@@ -260,7 +260,7 @@ jobs:
             github.event_name == 'push' ||
             steps.sonar-check.outputs.has_token == 'true'
           )
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -805,7 +805,7 @@ jobs:
         # workflow's Rust invocations. `command` carries only the
         # subcommand; the check names go in `command-arguments`, the
         # input the action defines for subcommand args.
-        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           manifest-path: ./rust/Cargo.toml
           arguments: --all-features --locked
