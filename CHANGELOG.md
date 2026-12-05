@@ -6,7 +6,7 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
-## 11.1.0
+## 12.0.0
 
 ### Added
 
@@ -19,6 +19,15 @@ tarball.
   post-quantum Grover margin while preserving RFC 8915 mandatory ID 15
   fallback. The example formatter (`aeadLabel`) and health classifier
   (`HealthThresholds.baselineAeadIds`) now recognize all four AEADs.
+  ([#441](https://github.com/nick-llewellyn/nts/pull/441))
+
+  **Behaviour change / caller impact:** Against any NTS-KE server that
+  supports `AEAD_AES_SIV_CMAC_512` (17) or `AEAD_AES_256_GCM_SIV` (31)
+  and honours client preference, `NtsTimeSample.aeadId` now resolves to
+  `17` or `31` instead of `15`. Callers or monitoring rules that
+  hard-code an assertion on `aeadId == 15` (or treat only `{15, 30}` as
+  baseline) must widen their allow-list to include `17` and `31`. Servers
+  that only support ID 15 continue to negotiate `15` unchanged.
 
 
 ## 11.0.0

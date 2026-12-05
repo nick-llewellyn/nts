@@ -880,7 +880,7 @@ mod tests {
         let key = AeadKey::from_keying_material(31, &[0xA5; KEY_LEN_GCM_SIV_256]).unwrap();
         assert_eq!(key.algorithm_id(), 31);
         assert_eq!(key.nonce_len(), NONCE_LEN_GCM_SIV);
-        let nonce = [0x11u8; NONCE_LEN_GCM_SIV];
+        let nonce = hex("111111111111111111111111");
         let aad = b"ntp header || extensions";
         let plaintext = b"new-cookie payload bytes";
         let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn aead_key_gcm_siv_256_rejects_tampered_ciphertext() {
         let key = AeadKey::from_keying_material(31, &[0xD7; KEY_LEN_GCM_SIV_256]).unwrap();
-        let nonce = [0x05u8; NONCE_LEN_GCM_SIV];
+        let nonce = hex("050505050505050505050505");
         let mut sealed = key.seal_packet(b"ad", &nonce, b"payload").unwrap();
         sealed[0] ^= 0x01;
         match key.open_packet(b"ad", &nonce, &sealed) {
@@ -1123,7 +1123,7 @@ mod tests {
         use zeroize::Zeroize;
         let mut key_aa = AeadKey::from_keying_material(31, &[0xAA; KEY_LEN_GCM_SIV_256]).unwrap();
         let key_zero = AeadKey::from_keying_material(31, &[0u8; KEY_LEN_GCM_SIV_256]).unwrap();
-        let nonce = [0x55u8; NONCE_LEN_GCM_SIV];
+        let nonce = hex("555555555555555555555555");
         let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
         let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
         assert_ne!(

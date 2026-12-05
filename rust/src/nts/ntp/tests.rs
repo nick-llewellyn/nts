@@ -859,7 +859,7 @@ mod alt_aead {
             unique_id: UID.to_vec(),
             cookie: Zeroizing::new(COOKIE.to_vec()),
             placeholder_count: 0,
-            nonce: vec![0x44; NONCE_LEN_GCM_SIV],
+            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
             transmit_timestamp: CLIENT_TX,
         };
         let packet = build_client_request(&req, &c2s).unwrap();
@@ -886,7 +886,7 @@ mod alt_aead {
             unique_id: UID.to_vec(),
             cookie: Zeroizing::new(COOKIE.to_vec()),
             placeholder_count: 0,
-            nonce: vec![0x44; NONCE_LEN_GCM_SIV],
+            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
             transmit_timestamp: CLIENT_TX,
         };
         let packet = build_client_request(&req, &c2s).unwrap();
