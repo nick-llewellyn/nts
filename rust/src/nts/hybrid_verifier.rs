@@ -121,6 +121,10 @@ pub struct HybridVerifier {
     /// Trust-anchor policy for this verifier instance. Gates both
     /// per-chain fallback arms in [`Self::verify_server_cert`].
     trust_mode: KeTrustMode,
+    /// Explicit provider passed to the lazy `WebPkiServerVerifier`
+    /// fallback so it never falls back to a host-installed default
+    /// `CryptoProvider`.
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl HybridVerifier {
@@ -135,10 +139,11 @@ impl HybridVerifier {
         crypto_provider: Arc<CryptoProvider>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            platform: Arc::new(PlatformVerifier::new(crypto_provider)?),
+            platform: Arc::new(PlatformVerifier::new(crypto_provider.clone())?),
             fallback: OnceLock::new(),
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider,
         })
     }
 
@@ -157,6 +162,7 @@ impl HybridVerifier {
             fallback: OnceLock::new(),
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider: crate::nts::ke::nts_crypto_provider(),
         }
     }
 
@@ -196,6 +202,7 @@ impl HybridVerifier {
             fallback: fallback_lock,
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider: crate::nts::ke::nts_crypto_provider(),
         }
     }
 
@@ -204,6 +211,14 @@ impl HybridVerifier {
     /// firing on this specific handshake.
     pub fn fallback_count(&self) -> u64 {
         self.fallback_count.load(Ordering::Relaxed)
+    }
+
+    /// Test-only accessor returning the lazily-initialized fallback
+    /// verifier's `supported_verify_schemes()`, or `None` if `fallback()`
+    /// has not been initialized yet.
+    #[cfg(test)]
+    pub(crate) fn fallback_verify_schemes(&self) -> Option<Vec<SignatureScheme>> {
+        self.fallback.get().map(|v| v.supported_verify_schemes())
     }
 
     fn record_fallback(&self) {
@@ -221,9 +236,12 @@ impl HybridVerifier {
         // annotation coerces it to `Arc<dyn ServerCertVerifier>` at the
         // assignment site so the `OnceLock::set` call below has nothing
         // to infer.
-        let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| Error::General(format!("nts: webpki-roots fallback unavailable: {e}")))?;
+        let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            self.crypto_provider.clone(),
+        )
+        .build()
+        .map_err(|e| Error::General(format!("nts: webpki-roots fallback unavailable: {e}")))?;
         // First-writer-wins under a TLS-config build race; the loser drops
         // its own `verifier` and the next `get` returns the winner.
         let _ = self.fallback.set(verifier);
@@ -876,12 +894,12 @@ mod tests {
     /// `PlatformVerifier::new` so the behavioural tests do not depend
     /// on a real platform-verifier dependency; this test fills the
     /// remaining gap by asserting the real constructor succeeds with
-    /// the ring provider used in production.
+    /// the aws-lc-rs provider used in production.
     #[test]
-    fn new_constructs_with_ring_provider() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+    fn new_constructs_with_aws_lc_rs_provider() {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = HybridVerifier::new(KeTrustMode::PlatformOnly, provider)
-            .expect("HybridVerifier::new must succeed with the ring CryptoProvider");
+            .expect("HybridVerifier::new must succeed with the aws-lc-rs CryptoProvider");
         assert_eq!(verifier.fallback_count(), 0);
     }
 

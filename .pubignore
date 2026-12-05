@@ -172,3 +172,4 @@ test/
 # form so future test-module extractions are covered automatically.
 rust/src/**/tests.rs
 rust/src/**/test_helpers.rs
+rust/src/**/testdata/
