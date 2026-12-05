@@ -213,6 +213,14 @@ impl HybridVerifier {
         self.fallback_count.load(Ordering::Relaxed)
     }
 
+    /// Test-only accessor returning the lazily-initialized fallback
+    /// verifier's `supported_verify_schemes()`, or `None` if `fallback()`
+    /// has not been initialized yet.
+    #[cfg(test)]
+    pub(crate) fn fallback_verify_schemes(&self) -> Option<Vec<SignatureScheme>> {
+        self.fallback.get().map(|v| v.supported_verify_schemes())
+    }
+
     fn record_fallback(&self) {
         self.fallback_count.fetch_add(1, Ordering::Relaxed);
         TRUST_STATE.bump_hybrid_fallback();

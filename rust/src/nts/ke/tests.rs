@@ -2715,7 +2715,6 @@ mod loopback_preferred_aeads {
         let bad_req = make_loopback_ke_request(bad_port, decode_hex(TEST_CA_DER_HEX));
         let err = perform_handshake(&bad_req, &clock)
             .expect_err("ML-DSA-44 chain must be rejected under unrelated CA");
-        reject_server.join().expect("reject server thread");
         let is_unknown_issuer = match &err.error {
             KeError::Io(io_err) => matches!(
                 io_err
@@ -2731,6 +2730,7 @@ mod loopback_preferred_aeads {
             is_unknown_issuer,
             "expected UnknownIssuer on mismatched CA, got {err:?}",
         );
+        reject_server.join().expect("reject server thread");
     }
 
     fn assert_provider_has_pq_defaults(provider: &rustls::crypto::CryptoProvider, label: &str) {
@@ -2754,12 +2754,133 @@ mod loopback_preferred_aeads {
         }
     }
 
+    /// Emits a TLS 1.3 `ClientHello` from `config` and parses the
+    /// `signature_algorithms` extension (`0x000d`) wire list, which
+    /// `rustls` populates directly from the installed
+    /// `ServerCertVerifier::supported_verify_schemes()`.
+    fn client_hello_signature_schemes(config: Arc<ClientConfig>) -> Vec<u16> {
+        let server_name = ServerName::try_from("example.com").expect("valid DNS name");
+        let mut conn = ClientConnection::new(config, server_name).expect("client conn");
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire).expect("emit ClientHello");
+        assert!(wire.len() > 9 && wire[0] == 0x16 && wire[5] == 0x01);
+        let hs_len = ((wire[6] as usize) << 16) | ((wire[7] as usize) << 8) | (wire[8] as usize);
+        let body = &wire[9..9 + hs_len];
+        let mut pos = 2 + 32; // legacy_version + random
+        let sid_len = body[pos] as usize;
+        pos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2 + cs_len;
+        let comp_len = body[pos] as usize;
+        pos += 1 + comp_len;
+        let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        let exts_end = pos + exts_len;
+        while pos + 4 <= exts_end {
+            let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+            let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+            pos += 4;
+            if ext_type == 0x000d {
+                let list_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+                let data = &body[pos + 2..pos + 2 + list_len];
+                let (pairs, _) = data.as_chunks::<2>();
+                return pairs.iter().copied().map(u16::from_be_bytes).collect();
+            }
+            pos += ext_len;
+        }
+        panic!("ClientHello missing signature_algorithms extension (0x000d)");
+    }
+
+    fn assert_client_hello_advertises_ml_dsa(config: Arc<ClientConfig>, label: &str) {
+        let schemes = client_hello_signature_schemes(config);
+        for pq_scheme in [
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
+        ] {
+            let code = u16::from(pq_scheme);
+            assert!(
+                schemes.contains(&code),
+                "{label}: ClientHello signature_algorithms missing {pq_scheme:?} ({code:#06x}): {schemes:#06x?}",
+            );
+        }
+    }
+
+    fn assert_hybrid_fallback_uses_explicit_provider() {
+        use crate::nts::hybrid_verifier::HybridVerifier;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+
+        #[derive(Debug)]
+        struct AlwaysRevokedPlatform;
+        impl ServerCertVerifier for AlwaysRevokedPlatform {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Err(Error::InvalidCertificate(CertificateError::Revoked))
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("not invoked in fallback init test")
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("not invoked in fallback init test")
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                Vec::new()
+            }
+        }
+
+        let hybrid = HybridVerifier::with_platform(
+            KeTrustMode::PlatformWithFallback,
+            Arc::new(AlwaysRevokedPlatform),
+        );
+        let leaf = CertificateDer::from(TEST_MLDSA44_LEAF_DER);
+        let name = ServerName::try_from("127.0.0.1").expect("valid IP server name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS));
+        // Triggers the real lazy `HybridVerifier::fallback()` init; the
+        // self-signed test cert will not chain to webpki-roots, which is
+        // expected — what matters is that `fallback()` builds with
+        // `nts_crypto_provider()` rather than the hostile global default.
+        let _ = hybrid.verify_server_cert(&leaf, &[], &name, &[], now);
+        let fallback_schemes = hybrid
+            .fallback_verify_schemes()
+            .expect("Revoked verdict must initialize real HybridVerifier fallback");
+        for pq_scheme in [
+            SignatureScheme::ML_DSA_44,
+            SignatureScheme::ML_DSA_65,
+            SignatureScheme::ML_DSA_87,
+        ] {
+            assert!(
+                fallback_schemes.contains(&pq_scheme),
+                "HybridVerifier fallback missing {pq_scheme:?}: {fallback_schemes:?}",
+            );
+        }
+    }
+
     /// Runs in a fresh child process that preinstalls a classical-only,
     /// verification-stripped `CryptoProvider` as the process-global
     /// default before invoking any NTS-KE builder. Proves that
-    /// `build_tls_config` and `perform_handshake` never inherit a
-    /// host-installed default provider and retain both `X25519MLKEM768`
-    /// and `ML-DSA` verification across every trust mode.
+    /// `build_tls_config`, every installed certificate verifier,
+    /// `HybridVerifier::fallback()`, and `perform_handshake` never
+    /// inherit a host-installed default provider and retain both
+    /// `X25519MLKEM768` and `ML-DSA` verification across every trust mode.
     #[test]
     fn build_tls_config_ignores_foreign_default_crypto_provider_in_isolated_process() {
         const CHILD_ENV: &str = "NTS_TEST_FOREIGN_PROVIDER_CHILD";
@@ -2774,12 +2895,16 @@ mod loopback_preferred_aeads {
                 ])
                 .output()
                 .expect("spawn isolated provider test child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success(),
-                "isolated provider child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                "isolated provider child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "isolated provider child did not run exactly 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
             );
             return;
         }
@@ -2822,7 +2947,10 @@ mod loopback_preferred_aeads {
             let built = build_tls_config(mode, None)
                 .unwrap_or_else(|e| panic!("{label}: build_tls_config failed: {e:?}"));
             assert_provider_has_pq_defaults(built.config.crypto_provider(), label);
+            assert_client_hello_advertises_ml_dsa(built.config, label);
         }
+
+        assert_hybrid_fallback_uses_explicit_provider();
 
         // End-to-end handshake under the hostile global provider: both
         // X25519MLKEM768 key exchange and ML-DSA-44 verification must

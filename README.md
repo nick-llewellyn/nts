@@ -109,7 +109,7 @@ the underlying RFC 8915 layering and cryptographic specifics.
   | **Android** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) | Android NDK r28+ (`clang`, already required above) | No (`cc` builder + universal bindings) |
   | **Linux** (`x86_64`, `aarch64`) | C compiler (`gcc` or `clang`, e.g. `build-essential`) | No (`cc` builder + universal bindings) |
   | **Windows x86_64** (`x86_64-pc-windows-msvc`) | Visual Studio C++ Build Tools (MSVC) | No (`rustls/aws_lc_rs` enables `prebuilt-nasm`; install `nasm` on `PATH` to assemble from source instead — setting `AWS_LC_SYS_PREBUILT_NASM=0` disables prebuilt objects and requires `nasm` to be installed) |
-  | **Windows ARM64** (`aarch64-pc-windows-msvc`) | Visual Studio C++ Build Tools **plus** C++ Clang Compiler for Windows (`clang-cl`) | No `cmake`/`nasm`, but `clang-cl` is required by `aws-lc-sys` on ARM64 Windows |
+  | **Windows ARM64** (`aarch64-pc-windows-msvc`) | Visual Studio C++ Build Tools **plus** C++ Clang Compiler for Windows (`clang-cl`) | No `cmake`/`nasm`, but `clang-cl` is required by `aws-lc-sys` on ARM64 Windows (per upstream `aws-lc-sys` guidance; not yet CI-verified in this repository) |
 
   Custom/non-standard targets or opting into
   `AWS_LC_SYS_CMAKE_BUILDER=1` require `cmake` (and `libclang` if
