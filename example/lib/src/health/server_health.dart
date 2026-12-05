@@ -29,8 +29,9 @@ enum HealthVerdict {
   dnsExhausted,
 }
 
-/// Tunable classification limits. Defaults: ±1s clock offset, the two
-/// RFC 8915 AEADs (15 = AES-SIV-CMAC-256 baseline, 30 = AES-128-GCM-SIV),
+/// Tunable classification limits. Defaults: ±1s clock offset, the four
+/// supported RFC 8915 / RFC 8452 AEADs (15 = AES-SIV-CMAC-256 baseline,
+/// 17 = AES-SIV-CMAC-512, 30 = AES-128-GCM-SIV, 31 = AES-256-GCM-SIV),
 /// and a usable stratum window of 1..15 (0 and ≥16 are unusable).
 class HealthThresholds {
   final int offsetThresholdMicros;
@@ -39,7 +40,7 @@ class HealthThresholds {
   final int maxStratum;
   const HealthThresholds({
     this.offsetThresholdMicros = 1000000,
-    this.baselineAeadIds = const {15, 30},
+    this.baselineAeadIds = const {15, 17, 30, 31},
     this.minStratum = 1,
     this.maxStratum = 15,
   });

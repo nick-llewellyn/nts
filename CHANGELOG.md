@@ -6,6 +6,21 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
+## 11.1.0
+
+### Added
+
+- **AEAD_AES_256_GCM_SIV (IANA ID 31, RFC 8452) and 256-bit AEAD
+  preference.** The NTS-KE client now supports `AEAD_AES_256_GCM_SIV`
+  (256-bit AES key, 96-bit nonce, 128-bit tag) alongside
+  `AEAD_AES_SIV_CMAC_512` (ID 17), `AEAD_AES_SIV_CMAC_256` (ID 15), and
+  `AEAD_AES_128_GCM_SIV` (ID 30), and offers the 256-bit-effective
+  algorithms ahead of the 128-bit ones (`[17, 31, 15, 30]`) for
+  post-quantum Grover margin while preserving RFC 8915 mandatory ID 15
+  fallback. The example formatter (`aeadLabel`) and health classifier
+  (`HealthThresholds.baselineAeadIds`) now recognize all four AEADs.
+
+
 ## 11.0.0
 
 ### Security

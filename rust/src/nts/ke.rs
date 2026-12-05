@@ -1050,8 +1050,9 @@ impl From<CodecError> for KeError {
 /// invariant test catches at CI time if it leaves the three surfaces
 /// out of step.
 pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
-    aead::AES_SIV_CMAC_256,
     aead::AES_SIV_CMAC_512,
+    aead::AES_256_GCM_SIV,
+    aead::AES_SIV_CMAC_256,
     aead::AES_128_GCM_SIV,
 ];
 
@@ -1072,7 +1073,7 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
 /// otherwise.
 fn aead_key_len(id: u16) -> Option<usize> {
     match id {
-        aead::AES_SIV_CMAC_256 => Some(32),
+        aead::AES_SIV_CMAC_256 | aead::AES_256_GCM_SIV => Some(32),
         aead::AES_SIV_CMAC_512 => Some(64),
         aead::AES_128_GCM_SIV => Some(16),
         _ => None,

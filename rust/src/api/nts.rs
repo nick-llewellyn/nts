@@ -2654,19 +2654,19 @@ fn effective_dns_concurrency_cap(dns_concurrency_cap: u32) -> usize {
 
 /// Drive a complete NTS-KE handshake and convert its outcome into a [`Session`].
 ///
-/// The KE driver offers AES-SIV-CMAC-256 first, then AES-SIV-CMAC-512, then
-/// AES-128-GCM-SIV: the 256-bit SIV-CMAC variant is the RFC 8915 §5.1
-/// mandatory baseline and is what every public NTS server we tested actually
-/// picks today; the 512-bit SIV-CMAC variant (RFC 8915 §5.1 optional, AEAD ID
-/// 17) is added so a server that prefers the larger key still resolves to a
-/// same-family AEAD rather than falling back to GCM-SIV; GCM-SIV is the
-/// nonce-misuse-resistant fallback for servers that prefer it over either
-/// SIV-CMAC variant. The offered set lives in [`OFFERED_AEAD_IDS`] (in
-/// `crate::nts::ke`) — adding or removing an algorithm requires a
-/// single-site edit there, and the cross-surface invariant tests in that
-/// module catch any drift between the offered list, the `aead_key_len`
-/// lookup table, and the `AeadKey::from_keying_material` constructor at CI
-/// time.
+/// The KE driver offers 256-bit-effective AEADs ahead of 128-bit ones:
+/// AES-SIV-CMAC-512 (IANA ID 17, 64-byte key = two AES-256 subkeys),
+/// AES-256-GCM-SIV (IANA ID 31, 32-byte AES-256 key), AES-SIV-CMAC-256
+/// (IANA ID 15, the RFC 8915 §5.1 mandatory baseline — 32-byte key split into
+/// two AES-128 subkeys), and AES-128-GCM-SIV (IANA ID 30, 16-byte AES-128 key).
+/// Preferring the 256-bit block-cipher variants gives a 128-bit post-quantum
+/// Grover margin on servers that honour client preference, while keeping ID 15
+/// in the offer list preserves full RFC 8915 interoperability. The offered set
+/// lives in [`OFFERED_AEAD_IDS`] (in `crate::nts::ke`) — adding or removing an
+/// algorithm requires a single-site edit there, and the cross-surface invariant
+/// tests in that module catch any drift between the offered list, the
+/// `aead_key_len` lookup table, and the `AeadKey::from_keying_material`
+/// constructor at CI time.
 ///
 /// Returns the `Session` together with the per-phase wall-clock
 /// breakdown reported by [`perform_handshake`] so callers

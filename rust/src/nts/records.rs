@@ -39,6 +39,7 @@ pub mod aead {
     pub const AES_SIV_CMAC_384: u16 = 16;
     pub const AES_SIV_CMAC_512: u16 = 17;
     pub const AES_128_GCM_SIV: u16 = 30;
+    pub const AES_256_GCM_SIV: u16 = 31;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

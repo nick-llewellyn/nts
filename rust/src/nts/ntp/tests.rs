@@ -873,6 +873,33 @@ mod alt_aead {
         assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
     }
 
+    /// End-to-end round trip under AES-256-GCM-SIV (AEAD ID 31): mirrors
+    /// `build_and_parse_round_trip_under_aes_128_gcm_siv` with a 32-byte key.
+    #[test]
+    fn build_and_parse_round_trip_under_aes_256_gcm_siv() {
+        let c2s = AeadKey::from_keying_material(31, &[0x77; 32]).unwrap();
+        let s2c = AeadKey::from_keying_material(31, &[0x88; 32]).unwrap();
+        assert_eq!(c2s.algorithm_id(), 31);
+        assert_eq!(s2c.nonce_len(), NONCE_LEN_GCM_SIV);
+
+        let req = ClientRequest {
+            unique_id: UID.to_vec(),
+            cookie: Zeroizing::new(COOKIE.to_vec()),
+            placeholder_count: 0,
+            nonce: vec![0x44; NONCE_LEN_GCM_SIV],
+            transmit_timestamp: CLIENT_TX,
+        };
+        let packet = build_client_request(&req, &c2s).unwrap();
+        let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
+        assert_eq!(exts.last().unwrap().field_type, ext_type::NTS_AUTHENTICATOR);
+
+        let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
+        let response = craft_response(&UID, cookies, &s2c);
+        let parsed = parse_server_response(&response, &UID, CLIENT_TX, &s2c).unwrap();
+        assert_eq!(parsed.fresh_cookies.len(), 2);
+        assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
+    }
+
     /// Cross-algorithm key confusion must fail closed: a packet sealed under
     /// SIV-CMAC must not open under GCM-SIV (and vice-versa) even when the
     /// raw key bytes happen to share a prefix.

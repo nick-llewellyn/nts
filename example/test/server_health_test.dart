@@ -196,11 +196,13 @@ void main() {
     );
 
     test('baseline reply -> healthy, not a drop', () {
-      final h = _summarize([ok()]);
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.isDropCandidate, isFalse);
-      expect(h.reasons, isEmpty);
-      expect(h.medianRttMicros, 1000);
+      for (final aeadId in [15, 17, 30, 31]) {
+        final h = _summarize([ok(aeadId: aeadId)]);
+        expect(h.verdict, HealthVerdict.healthy);
+        expect(h.isDropCandidate, isFalse);
+        expect(h.reasons, isEmpty);
+        expect(h.medianRttMicros, 1000);
+      }
     });
 
     test('a local saturation blip never downgrades a server that answered', () {

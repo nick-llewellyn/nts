@@ -400,6 +400,14 @@ mod aead_negotiation {
             exporter_context(aead::AES_SIV_CMAC_512, true),
             [0, 0, 0, 17, 1]
         );
+        assert_eq!(
+            exporter_context(aead::AES_256_GCM_SIV, false),
+            [0, 0, 0, 31, 0]
+        );
+        assert_eq!(
+            exporter_context(aead::AES_256_GCM_SIV, true),
+            [0, 0, 0, 31, 1]
+        );
     }
 
     #[test]
@@ -409,8 +417,10 @@ mod aead_negotiation {
         // 64-byte key into a 32-byte CMAC-AES-256 subkey and a
         // 32-byte AES-256 encryption key.
         assert_eq!(aead_key_len(aead::AES_SIV_CMAC_512), Some(64));
-        // RFC 8452 §4 — AES-128-GCM-SIV uses a 128-bit key.
+        // RFC 8452 §4 — AES-128-GCM-SIV uses a 128-bit key;
+        // AES-256-GCM-SIV uses a 256-bit key.
         assert_eq!(aead_key_len(aead::AES_128_GCM_SIV), Some(16));
+        assert_eq!(aead_key_len(aead::AES_256_GCM_SIV), Some(32));
         // SIV-CMAC-384 is a valid IANA registry entry (RFC 8915
         // §5.1) but is not in the supported set: the AEAD
         // constructor in `crate::nts::aead` does not implement it,
@@ -438,20 +448,21 @@ mod aead_negotiation {
     /// `KeError::UnsupportedAead(id)`.
     ///
     /// The walked set covers the full IANA SIV-CMAC family (15-17)
-    /// plus AES-128-GCM-SIV (30) plus a handful of out-of-registry
-    /// IDs (0, 14, 31, 0xFFFF) so both arms of the invariant
-    /// (positive and negative) are pinned.
+    /// plus both RFC 8452 GCM-SIV variants (30, 31) plus a handful
+    /// of out-of-registry / unsupported IDs (0, 14, 32, 0xFFFF) so
+    /// both arms of the invariant (positive and negative) are pinned.
     #[test]
     fn aead_key_len_agrees_with_constructor() {
         use crate::nts::aead::{AeadError, AeadKey};
         for id in [
             aead::AES_SIV_CMAC_256, // 15 — both Some / Ok
             aead::AES_SIV_CMAC_384, // 16 — both None / UnsupportedAlgorithm
-            aead::AES_SIV_CMAC_512, // 17 — both None / UnsupportedAlgorithm
+            aead::AES_SIV_CMAC_512, // 17 — both Some / Ok
             aead::AES_128_GCM_SIV,  // 30 — both Some / Ok
+            aead::AES_256_GCM_SIV,  // 31 — both Some / Ok
             0,
             14,
-            31,
+            32,
             0xFFFF,
         ] {
             match aead_key_len(id) {
@@ -522,6 +533,24 @@ mod aead_negotiation {
             AeadKey::from_keying_material(id, &key_buf)
                 .unwrap_or_else(|e| panic!("offered AEAD {id} is not constructible: {e:?}"));
         }
+    }
+
+    /// Pin the post-quantum preference order of [`super::OFFERED_AEAD_IDS`]:
+    /// 256-bit-effective algorithms (AES-SIV-CMAC-512 and AES-256-GCM-SIV)
+    /// must precede 128-bit-effective ones (AES-SIV-CMAC-256 and
+    /// AES-128-GCM-SIV), while keeping the RFC 8915 mandatory baseline
+    /// (ID 15) in the offered set for universal interoperability.
+    #[test]
+    fn offered_aead_ids_prefer_256_bit_before_128_bit() {
+        assert_eq!(
+            OFFERED_AEAD_IDS,
+            &[
+                aead::AES_SIV_CMAC_512,
+                aead::AES_256_GCM_SIV,
+                aead::AES_SIV_CMAC_256,
+                aead::AES_128_GCM_SIV,
+            ],
+        );
     }
 }
 
