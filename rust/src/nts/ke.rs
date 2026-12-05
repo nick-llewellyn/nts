@@ -1428,8 +1428,10 @@ pub(crate) struct TlsConfigBuild {
 /// bundled webpki roots), `ntske/1` ALPN, and TLS 1.3 as the only acceptable
 /// protocol version (RFC 8915 §3).
 ///
-/// Idempotently installs `ring` as the default crypto provider; an error from
-/// `install_default()` after the first call is benign (provider already set).
+/// Idempotently installs `aws-lc-rs` (with `prefer-post-quantum`, which
+/// puts `X25519MLKEM768` first in `kx_groups`) as the default crypto
+/// provider; an error from `install_default()` after the first call is
+/// benign (provider already set).
 ///
 /// All three builder paths below funnel through
 /// [`ClientConfig::builder_with_protocol_versions`] with
@@ -1468,7 +1470,7 @@ pub(crate) fn build_tls_config(
     trust_mode: KeTrustMode,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     build_tls_config_inner(trust_mode, verification_time_override)
 }
 

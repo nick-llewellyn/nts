@@ -64,8 +64,8 @@ Dart  : ntsQuery() / ntsWarmCookies()
         └─ FRB v2 stub  (timeoutMs, dnsConcurrencyCap)
 Rust  : nts_query()
         ├─ Bounded DNS resolver (timeout-respecting, configurable cap, default 4)
-        ├─ NTS-KE handshake (rustls, TLS 1.3, ALPN ntske/1, port 4460)
-        ├─ AEAD-protected NTPv4 over UDP/123 (AES-SIV-CMAC-256)
+        ├─ NTS-KE handshake (rustls + aws-lc-rs, TLS 1.3, X25519MLKEM768 preferred, ALPN ntske/1, port 4460)
+        ├─ AEAD-protected NTPv4 over UDP/123 (AES-SIV-CMAC-512 / AES-256-GCM-SIV preferred; AES-SIV-CMAC-256 baseline)
         └─ Cookie store (RAM, optional persisted blob)
 ```
 
@@ -90,7 +90,9 @@ The seven load-bearing observations:
    context `[0x00, 0x00, aead_hi, aead_lo, direction]` where
    `direction` is `0x00` for C2S and `0x01` for S2C. The output
    length is determined by the negotiated AEAD (32 octets for
-   AES-SIV-CMAC-256). Our derivation is pinned by
+   `AEAD_AES_SIV_CMAC_256` and `AEAD_AES_256_GCM_SIV`, 64 octets for
+   `AEAD_AES_SIV_CMAC_512`, 16 octets for `AEAD_AES_128_GCM_SIV`).
+   Our derivation is pinned by
    `rust/src/nts/ke.rs::EXPORTER_LABEL` and the
    `exporter_context(aead_id, s2c)` helper, with the
    `exporter_context_matches_rfc_8915` regression test asserting
@@ -182,6 +184,47 @@ The seven load-bearing observations:
    surface to just the TLS + exporter shim. Until then, the
    architecture is shaped by the API surface available, not by a
    Rust preference.
+
+## Cryptographic posture and post-quantum readiness
+
+The Rust core uses `rustls` 0.23 with the `aws_lc_rs` and
+`prefer-post-quantum` Cargo features (`rust/Cargo.toml`), replacing
+the earlier `ring` provider:
+
+- **TLS 1.3 provider (`aws-lc-rs` + `prefer-post-quantum`).**
+  `build_tls_config` (`rust/src/nts/ke.rs`) installs
+  `rustls::crypto::aws_lc_rs::default_provider()` as the process
+  default. With `prefer-post-quantum` enabled, `kx_groups` places
+  `NamedGroup::X25519MLKEM768` (`0x11ec`) first ahead of classical
+  `X25519`, `secp256r1`, and `secp384r1`, so hybrid ML-KEM-768 key
+  exchange is negotiated automatically against PQ-capable NTS-KE
+  servers while classical-only servers continue to complete via
+  standard TLS 1.3 fallback. The provider's signature verification
+  table also includes `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87`.
+  TLS 1.2 remains compiled out (`tls12` feature omitted) and blocked
+  in code (`TLS_PROTOCOL_VERSIONS = &[&TLS13]`).
+- **Build model (`cc` builder + `prebuilt-nasm`).** `rustls`'s
+  `aws_lc_rs` feature forwards `aws-lc-rs/aws-lc-sys` and
+  `aws-lc-rs/prebuilt-nasm`. Because `aws-lc-sys` compiles via its
+  `cc` builder with universal pregenerated Rust bindings on all
+  standard Apple, Android, Linux, and Windows targets, consumers do
+  not need `cmake`, `bindgen`, or `nasm` on those platforms — only
+  the platform C compiler (`clang` / `gcc` / MSVC, plus `clang-cl`
+  on Windows ARM64). See [README.md](README.md#prerequisites) for the
+  per-platform table.
+- **AEAD preference (`OFFERED_AEAD_IDS = [17, 31, 15, 30]`).**
+  `rust/src/nts/aead.rs` implements `AEAD_AES_SIV_CMAC_512` (17),
+  `AEAD_AES_256_GCM_SIV` (31), `AEAD_AES_SIV_CMAC_256` (15), and
+  `AEAD_AES_128_GCM_SIV` (30). Offering the two 256-bit-keyed AEADs
+  ahead of the 128-bit baseline gives ~128-bit Grover key-search
+  margin whenever the server supports them while remaining RFC 8915
+  interoperable with baseline-only servers.
+- **Telemetry.** `perform_handshake` reads
+  `conn.negotiated_key_exchange_group()` and
+  `conn.negotiated_cipher_suite()` after the TLS handshake completes
+  and stores both raw IANA `u16` code points on `KeOutcome` and
+  `Session`, surfacing them through FRB on `NtsTimeSample` and
+  `NtsWarmCookiesOutcome`.
 
 ## Timeout budget and bounded DNS
 

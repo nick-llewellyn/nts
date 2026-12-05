@@ -33,6 +33,18 @@ else mandatory. The load-bearing facts:
 - **Flutter tracks the `stable` channel** (see `.fvmrc`); CI also
   runs an old-SDK leg (3.47.9 — latest patch of the declared
   `flutter: '>=3.47.0'` floor line) as a second matrix leg.
+- **Native C compiler (`aws-lc-sys`).** `rustls` uses `aws-lc-rs`,
+  whose `aws-lc-sys` crate builds via its `cc` builder with universal
+  pregenerated bindings on every target listed in
+  `rust/rust-toolchain.toml` (`rustls/aws_lc_rs` also enables
+  `aws-lc-rs/prebuilt-nasm` for Windows x86_64 MSVC). Standard local
+  builds and macOS/iOS/Android cross-checks therefore need only the
+  platform C compiler (`clang` / `gcc` / MSVC, plus `clang-cl` on
+  Windows ARM64) — not `cmake`, `bindgen`, or `nasm`. See the
+  per-platform table in
+  [README.md](README.md#prerequisites) for consumer details; `cmake`
+  is only needed if you explicitly opt into
+  `AWS_LC_SYS_CMAKE_BUILDER=1` or target a non-standard platform.
 - **Native dylib for local testing:** on every supported SDK
   (Flutter ≥ 3.47, Dart ≥ 3.13), `flutter test`, `flutter run`,
   `flutter build` and `dart run` all run the Native Assets hook, so

@@ -2277,17 +2277,30 @@ mod loopback_preferred_aeads {
         expected_key_len: usize,
         server_cookie: Vec<u8>,
     ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        spawn_ke_server_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+        )
+    }
+
+    fn spawn_ke_server_with_provider(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        selected_aead_id: u16,
+        expected_key_len: usize,
+        server_cookie: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
         let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
         let leaf_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
 
-        let mut server_cfg =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&TLS13])
-                .expect("TLS 1.3 server config")
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf_der], leaf_key)
-                .expect("test cert and key load");
+        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
         server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
         let server_cfg = Arc::new(server_cfg);
 
@@ -2399,6 +2412,21 @@ mod loopback_preferred_aeads {
     /// process-wide 4-slot DNS pool (`GLOBAL_POOL_STATS`) and cannot
     /// flake under parallel `cargo test` load; the server thread enforces
     /// 5 s socket timeouts to bound any failure.
+    fn make_loopback_ke_request(port: u16, ca_der: Vec<u8>) -> KeRequest {
+        KeRequest {
+            host: "127.0.0.1".to_owned(),
+            port,
+            aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
+            deadline: None,
+            dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
+            trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
+            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                TEST_VERIFY_TIME_SECS,
+            ))),
+            phase_reporter: None,
+        }
+    }
+
     fn assert_loopback_ke_and_ntp_exchange(
         selected_aead_id: u16,
         expected_key_len: usize,
@@ -2410,18 +2438,7 @@ mod loopback_preferred_aeads {
             spawn_ke_server(selected_aead_id, expected_key_len, initial_cookie.clone());
 
         let clock = SequentialReader::bind();
-        let req = KeRequest {
-            host: "127.0.0.1".to_owned(),
-            port,
-            aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
-            deadline: None,
-            dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
-            trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
-            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
-            ))),
-            phase_reporter: None,
-        };
+        let req = make_loopback_ke_request(port, ca_der);
 
         let outcome = perform_handshake(&req, &clock).expect("loopback KE handshake");
         let ServerHandshakeResult {
@@ -2432,9 +2449,10 @@ mod loopback_preferred_aeads {
         } = server_thread.join().expect("server thread");
 
         assert_eq!(outcome.aead_id, selected_aead_id);
-        assert!(
-            outcome.tls_key_exchange_group.is_some(),
-            "TLS 1.3 handshake must report a negotiated key-exchange group",
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+            "default aws-lc-rs + prefer-post-quantum peers must negotiate X25519MLKEM768",
         );
         assert_eq!(
             outcome.tls_key_exchange_group, server_tls_kx,
@@ -2530,6 +2548,86 @@ mod loopback_preferred_aeads {
             aead::AES_256_GCM_SIV,
             KEY_LEN_GCM_SIV_256,
             NONCE_LEN_GCM_SIV,
+        );
+    }
+
+    #[test]
+    fn default_tls_provider_prefers_x25519mlkem768_and_retains_classical_fallbacks() {
+        let built = build_tls_config(KeTrustMode::BundledOnly, None)
+            .expect("BundledOnly TLS config must build");
+        let groups: Vec<rustls::NamedGroup> = built
+            .config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "prefer-post-quantum must place X25519MLKEM768 first in kx_groups: {groups:?}",
+        );
+        for classical in [
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+            rustls::NamedGroup::secp384r1,
+        ] {
+            assert!(
+                groups.contains(&classical),
+                "classical fallback group {classical:?} must remain offered: {groups:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn default_tls_provider_supports_ml_dsa_verification_schemes() {
+        let built = build_tls_config(KeTrustMode::BundledOnly, None)
+            .expect("BundledOnly TLS config must build");
+        let schemes = built
+            .config
+            .crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        for pq_scheme in [
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
+        ] {
+            assert!(
+                schemes.contains(&pq_scheme),
+                "aws-lc-rs provider must support {pq_scheme:?} verification: {schemes:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_ke_falls_back_to_classical_x25519_when_server_is_classical_only() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let initial_cookie = vec![0xC2u8; 64];
+        let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
+        classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+
+        let (port, server_thread) = spawn_ke_server_with_provider(
+            Arc::new(classical_only),
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            initial_cookie,
+        );
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, ca_der);
+
+        let outcome = perform_handshake(&req, &clock).expect("classical fallback KE handshake");
+        let server_result = server_thread.join().expect("server thread");
+
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519)),
+            "client must fall back to X25519 when server does not support X25519MLKEM768",
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            server_result.tls_key_exchange_group,
         );
     }
 }

@@ -46,6 +46,32 @@ tarball.
   check (`NtsError.abiMismatch`).
   ([#442](https://github.com/nick-llewellyn/nts/pull/442))
 
+- **TLS crypto provider switched from `ring` to `aws-lc-rs`
+  (`prefer-post-quantum`).** On macOS, iOS, Android (NDK r28+),
+  Linux, and Windows x86_64 MSVC, `aws-lc-sys` compiles via its `cc`
+  builder with universal pregenerated bindings and `prebuilt-nasm`
+  (enabled automatically by `rustls/aws_lc_rs`), requiring no `cmake`
+  or `nasm` beyond the platform C toolchain Flutter already expects.
+  **Windows ARM64 (`aarch64-pc-windows-msvc`) build prerequisite:**
+  consumers building for Windows ARM64 now need the Visual Studio
+  **C++ Clang Compiler for Windows (`clang-cl`)** component installed
+  alongside the MSVC Build Tools. See `README.md` → Prerequisites for
+  the full per-platform toolchain matrix.
+
+### Security
+
+- **Hybrid post-quantum TLS 1.3 (`X25519MLKEM768`) and `ML-DSA`
+  verification via `aws-lc-rs`.** Switched `rustls` from `ring` to
+  `aws_lc_rs` + `prefer-post-quantum`, placing `X25519MLKEM768`
+  (`0x11ec`) first in offered TLS 1.3 key-exchange groups (with
+  automatic fallback to classical `X25519` / `secp256r1` /
+  `secp384r1` against classical-only servers) and enabling
+  `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` certificate verification
+  schemes. `ring` is no longer in the active dependency graph (and
+  the stale `getrandom 0.2.17` / `windows-sys 0.52.0` skips and
+  `Apache-2.0 WITH LLVM-exception` license entry were removed from
+  `rust/deny.toml` and CI `dependency-review`).
+
 ### Added
 
 - **Negotiated TLS 1.3 key-exchange group and cipher-suite telemetry.**

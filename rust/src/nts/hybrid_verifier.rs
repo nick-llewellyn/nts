@@ -876,12 +876,12 @@ mod tests {
     /// `PlatformVerifier::new` so the behavioural tests do not depend
     /// on a real platform-verifier dependency; this test fills the
     /// remaining gap by asserting the real constructor succeeds with
-    /// the ring provider used in production.
+    /// the aws-lc-rs provider used in production.
     #[test]
-    fn new_constructs_with_ring_provider() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+    fn new_constructs_with_aws_lc_rs_provider() {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = HybridVerifier::new(KeTrustMode::PlatformOnly, provider)
-            .expect("HybridVerifier::new must succeed with the ring CryptoProvider");
+            .expect("HybridVerifier::new must succeed with the aws-lc-rs CryptoProvider");
         assert_eq!(verifier.fallback_count(), 0);
     }
 

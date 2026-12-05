@@ -95,6 +95,24 @@ the underlying RFC 8915 layering and cryptographic specifics.
   Assets build resolves its toolchain from the SDK independently, so
   raising or lowering `ndkVersion` does not change which NDK compiles
   the Rust library.
+- **Native C toolchain (for `aws-lc-sys`).** The Rust TLS stack uses
+  `rustls` backed by `aws-lc-rs`, which compiles AWS-LC's C and
+  assembly primitives from source via `aws-lc-sys`'s `cc` builder with
+  universal pregenerated bindings. `cmake`, `bindgen`, and `nasm` are
+  **not** required on standard targets — each platform uses the C
+  compiler Flutter already expects, with one Windows ARM64 addition:
+
+  | Target platform | Required native C toolchain | `cmake` / `nasm` needed? |
+  |-----------------|-----------------------------|--------------------------|
+  | **macOS & iOS** (`aarch64` / `x86_64`) | Xcode / Xcode Command Line Tools (`clang`) | No (`cc` builder + universal bindings) |
+  | **Android** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) | Android NDK r28+ (`clang`, already required above) | No (`cc` builder + universal bindings) |
+  | **Linux** (`x86_64`, `aarch64`) | C compiler (`gcc` or `clang`, e.g. `build-essential`) | No (`cc` builder + universal bindings) |
+  | **Windows x86_64** (`x86_64-pc-windows-msvc`) | Visual Studio C++ Build Tools (MSVC) | No (`rustls/aws_lc_rs` enables `prebuilt-nasm`; install `nasm` or set `AWS_LC_SYS_PREBUILT_NASM=0` to assemble from source) |
+  | **Windows ARM64** (`aarch64-pc-windows-msvc`) | Visual Studio C++ Build Tools **plus** C++ Clang Compiler for Windows (`clang-cl`) | No `cmake`/`nasm`, but `clang-cl` is required by `aws-lc-sys` on ARM64 Windows |
+
+  Custom/non-standard targets or opting into
+  `AWS_LC_SYS_CMAKE_BUILDER=1` require `cmake` (and `libclang` if
+  regenerating bindings via `bindgen`).
 
 ### Install
 
@@ -643,6 +661,40 @@ the [API summary](#api-summary) section) bounds the *amplification*
 exposure of a saturated hostname-resolution path, but does not gate
 *destinations* — that gate is the caller's responsibility.
 
+### Post-quantum cryptography
+
+The package is configured for hybrid post-quantum NTS-KE and
+256-bit-keyed NTPv4 authentication by default, while preserving full
+RFC 8915 interoperability with classical servers:
+
+- **Hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`).**
+  NTS-KE runs on `rustls` backed by `aws-lc-rs` with the
+  `prefer-post-quantum` feature enabled. `X25519MLKEM768` (IANA
+  `0x11ec`) is offered first in the TLS 1.3 `ClientHello`, protecting
+  NTS-KE sessions — and the exported C2S/S2C AEAD keys derived from
+  them — against harvest-now-decrypt-later attacks whenever the peer
+  supports hybrid ML-KEM. Classical groups (`X25519`, `secp256r1`,
+  `secp384r1`) remain offered as fallbacks for servers that have not
+  deployed ML-KEM yet.
+- **Post-quantum certificate verification schemes (`ML-DSA`).** The
+  `aws-lc-rs` provider advertises `ML_DSA_44` (`0x0904`),
+  `ML_DSA_65` (`0x0905`), and `ML_DSA_87` (`0x0906`) verification
+  schemes so certificate chains using ML-DSA signatures are verifiable
+  as CAs adopt them.
+- **256-bit AEAD preference.** NTS-KE offers AEAD algorithms in the
+  order `[17, 31, 15, 30]` (`AEAD_AES_SIV_CMAC_512` and
+  `AEAD_AES_256_GCM_SIV` ahead of `AEAD_AES_SIV_CMAC_256` and
+  `AEAD_AES_128_GCM_SIV`), providing ~128-bit Grover key-search margin
+  against servers that support 256-bit AES while keeping RFC 8915's
+  mandatory baseline (`15`) available.
+- **Runtime negotiation telemetry.** Both `NtsTimeSample` and
+  `NtsWarmCookiesOutcome` expose `tlsKeyExchangeGroup` and
+  `tlsCipherSuite` as raw IANA code points (e.g. `0x11ec` for
+  `X25519MLKEM768`, `0x001d` for `X25519`, `0x1302` for
+  `TLS_AES_256_GCM_SHA384`), alongside `NtsTimeSample.aeadId`, so
+  applications and monitoring tools can verify what was actually
+  negotiated on the wire.
+
 ### Trust-anchor selection
 
 The default `TrustMode.platformWithFallback` consults the platform
@@ -868,8 +920,8 @@ a second call site guarding on it maps its library anyway.
 | `StrictClockContext` | **Preferred strict sleep-aware clock.** Where `MonotonicClock` is best-effort and carries no provenance, `StrictClockContext.resolve()` binds one explicit `ClockSourceDescriptor` and one live `generation` on the native bridge, with `provenance` `StrictClockProvenance.native`. `now()` returns a `StrictReading` on that coordinate; `elapsedSince(reading)` returns a `Duration` from any reading taken through the same bridge incarnation on the same coordinate and generation, rejecting a foreign one (`StrictClockSourceIncompatible` / `StrictClockDescriptorIncompatible` / `StrictClockGenerationIncompatible`) without reading the clock. A source fault or a regression throws a `StrictClockError` on that call and leaves the context permanently invalid; a lifecycle event (bridge reset, native generation advance, explicit `invalidate()`) makes the next `now()` / `elapsedSince()` throw `StrictClockInvalidated` — there is no `Stopwatch` fallback and no repair short of resolving a new context. `isValid` and `invalidationReason` report only invalidations the context has already observed — an explicit `invalidate()`, or a call that threw — not liveness: a bridge reset or generation advance not yet seen by a read leaves them unchanged until the next call fails. `resolve()` fails distinctly on an uninitialized bridge (`StrictClockUninitialized`), a hand-written mock (`StrictClockMockOnly`; tests use `resolveForTesting()`, whose contexts carry `testInjected` provenance) and an unsupported platform (`StrictClockUnsupported`). `exportReference(time, provider:)` / `bindReference(reference, provider:)` are the same-boot transfer surface: they carry a `StrictSyncedTime`'s reference reading — the winning sample's wire receipt, on an instance from `getTimeStrict` — between engines or processes of one boot as a `SameBootReference`. `exportReference` checks that the instance is bound to the exporting context; the public `StrictSyncedTime` constructor means wire-receipt provenance is the claim of whoever built the instance, so what is exported is its reference reading, which is always an instant that context attributed and that orders at or before a read taken during the export. `bindReference` first refuses a reference whose coordinate is not exactly compatible with `StrictClockDescriptorIncompatible` — an inexact mapping is never converted — and an unprovable boot scope is then refused with `StrictClockBootScopeUnavailable`; both leave the context valid, while a lifecycle or read failure invalidates it as any failed read does. Both are **explicitly unavailable as shipped** — `kApprovedBootScopeProviders` is empty, so a native context refuses with `BootScopeUnavailableReason.providerNotApproved` every call that reaches the provider step; the checks that precede it still fire first, so a `time` bound to another context is an `ArgumentError` and an incompatible reference a `StrictClockDescriptorIncompatible`. Local strict reads are unaffected. |
 | `StrictClockError` | Sealed hierarchy every strict clock failure belongs to, for exhaustive `switch`ing. Thrown by `StrictClockContext.resolve()`, `now()`, `elapsedSince()`, `exportReference()` and `bindReference()` and by the `StrictSyncedTime` projections (`resolveForTesting()` throws the same errors once past its mock-only precondition; violating that precondition is a test-setup `StateError` outside the hierarchy): `StrictClockUninitialized`, `StrictClockMockOnly`, `StrictClockUnsupported`, `StrictClockSourceFault(kind: SourceFaultKind, detail: String, errno?)` (`errno` present exactly for `SourceFaultKind.syscallFailed`; the constructor throws `ArgumentError` on any other pairing, at runtime in every build mode), `StrictClockRegression(previous, observed)`, `StrictClockInvalidated(generation, reason: StrictClockInvalidationReason)`, `StrictClockUnknownSource`, `StrictClockSourceIncompatible`, `StrictClockDescriptorIncompatible`, `StrictClockGenerationIncompatible`, `StrictClockBootScopeUnavailable(reason: BootScopeUnavailableReason, providerId)` (raised only by `exportReference` / `bindReference`; it reports that same-boot scope could not be proven, not that the clock failed, so — like the three `Incompatible` subtypes before it, which are likewise raised without reading the clock — it leaves the context valid). Three further subtypes arise only while a call acquires a sample and reach the caller as the `fault` of an `NtsError.clockFault`, never from a context method: `StrictClockSuspendedInFlight` (the native core's per-sample verdict at `ClockFaultStage.receipt` that the device slept between send and receive — checked for every caller, so `ntsQuery` surfaces it with or without a `context`), and `StrictClockMissingReceipt` / `StrictClockForeignReceipt` (a sample with no native receipt stamp, or one from another generation or backend, at `ClockFaultStage.attribution` — raised only by the strict `getTimeStrict` surfaces, which are the only ones that attribute). A failure is only ever thrown, never returned in place of a reading. Two failures on the transfer surface sit outside the hierarchy, so an exhaustive `StrictClockError` catch does not cover them: the `ArgumentError` `exportReference` throws for a `StrictSyncedTime` bound to another context, and whatever `BootScopeProvider.current()` throws, which propagates unchanged — the transfer is abandoned and nothing is exported, adopted or invalidated. |
 | `ClockSourceDescriptor` | The coordinate a `StrictClockContext` is bound to: `backend` (`ClockBackend.linuxBoottime` / `appleContinuous` / `windowsInterruptTime`), `semanticsVersion`, `conversionVersion`. Two descriptors are compatible when all three match, independent of package version. |
-| `NtsTimeSample` | `utcUnixMicros`, `roundTripMicros`, `serverStratum`, `aeadId`, `freshCookies`, `phaseTimings`, `trustBackend`, `recvBoottimeMicros` (sleep-aware wire-level receipt stamp, taken as a strict read immediately after the UDP recv in the native worker; per-boot epoch, never persist), `recvClockGeneration` and `recvClockBackend` (the strict-clock generation and backend that read took — a stamp is attributed by comparing them with a `StrictClockContext`'s own, not by its numeric plausibility and not by assuming it shares `MonotonicClock`'s coordinate, since the best-effort clock can latch its `Instant` fallback while strict receipts stay on the native clock; `0` / `null` mark a fixture with no strict receipt), plus the RFC 5905 statistics `offsetMicros` (θ), `peerDelayMicros` (δ), `rootDelayMicros`, `rootDispersionMicros`, `serverPrecision`, plus `keWarnings` (non-fatal NTS-KE warning codes from the establishing handshake, RFC 8915 §4.1.4 record type 3, as raw `int` values — empty for every server observed in practice, since the IANA registry has no assignments as of RFC 8915). `roundTripMicros` is the UDP-phase wall-clock cost; the four pre-NTP phases live on `phaseTimings`; `trustBackend` records which trust-anchor backend the post-handshake TLS verification chose. `keWarnings` describes the handshake rather than the call, so like `trustBackend` — and unlike `phaseTimings` — it follows the session across cached-session queries instead of resetting to empty. |
-| `NtsWarmCookiesOutcome` | `freshCookies`, `phaseTimings`, `trustBackend`, `keWarnings`. The UDP phase does not run on this path, so only KE-pipeline timings are populated; `trustBackend` carries the same per-handshake attribution as on `NtsTimeSample`. `keWarnings` carries the same warning codes, with no cached-path nuance: this call always runs a fresh handshake, so the codes are always that handshake's own. |
+| `NtsTimeSample` | `utcUnixMicros`, `roundTripMicros`, `serverStratum`, `aeadId`, `freshCookies`, `phaseTimings`, `trustBackend`, `recvBoottimeMicros` (sleep-aware wire-level receipt stamp, taken as a strict read immediately after the UDP recv in the native worker; per-boot epoch, never persist), `recvClockGeneration` and `recvClockBackend` (the strict-clock generation and backend that read took — a stamp is attributed by comparing them with a `StrictClockContext`'s own, not by its numeric plausibility and not by assuming it shares `MonotonicClock`'s coordinate, since the best-effort clock can latch its `Instant` fallback while strict receipts stay on the native clock; `0` / `null` mark a fixture with no strict receipt), plus the RFC 5905 statistics `offsetMicros` (θ), `peerDelayMicros` (δ), `rootDelayMicros`, `rootDispersionMicros`, `serverPrecision`, plus `keWarnings` (non-fatal NTS-KE warning codes from the establishing handshake, RFC 8915 §4.1.4 record type 3, as raw `int` values — empty for every server observed in practice, since the IANA registry has no assignments as of RFC 8915), plus `tlsKeyExchangeGroup` and `tlsCipherSuite` (raw IANA TLS 1.3 code points negotiated during NTS-KE — e.g. `0x11ec` for `X25519MLKEM768`, `0x001d` for `X25519`, `0x1302` for `TLS_AES_256_GCM_SHA384` — or `null` in fixtures/mocks). `roundTripMicros` is the UDP-phase wall-clock cost; the four pre-NTP phases live on `phaseTimings`; `trustBackend` records which trust-anchor backend the post-handshake TLS verification chose. `keWarnings`, `tlsKeyExchangeGroup`, and `tlsCipherSuite` describe the handshake rather than the call, so like `trustBackend` — and unlike `phaseTimings` — they follow the session across cached-session queries instead of resetting. |
+| `NtsWarmCookiesOutcome` | `freshCookies`, `phaseTimings`, `trustBackend`, `keWarnings`, `tlsKeyExchangeGroup`, `tlsCipherSuite`. The UDP phase does not run on this path, so only KE-pipeline timings are populated; `trustBackend`, `keWarnings`, `tlsKeyExchangeGroup`, and `tlsCipherSuite` carry the same per-handshake attribution as on `NtsTimeSample` (singleflight waiters inherit the leader's handshake values). |
 | `PhaseTimings` | `dnsMicros`, `connectMicros`, `tlsHandshakeMicros`, `keRecordIoMicros`. Microsecond-resolution wall-clock breakdown of the four pre-NTP phases of an `ntsQuery` / `ntsWarmCookies` call. Phases that did not run report `0`. See ARCHITECTURE.md's "Phase attribution and timings" section. |
 | `TimeoutPhase` | `bridgeSaturation`, `dnsSaturation`, `dnsTimeout`, `connect`, `tls`, `keRecordIo`, `ntp`. Carried as the payload of `NtsError.timeout` so callers can attribute a budget exhaustion to a specific phase without parsing diagnostic strings. `bridgeSaturation` is Dart-authored (budget elapsed while queued at the bridge admission gate, before any FFI dispatch) and always carries a `null` `trustBackend`. |
 | `NtsDnsPoolStats` | `inFlight`, `highWaterMark`, `recovered`, `refused`. Process-wide pool counters; relaxed-atomic snapshot. |

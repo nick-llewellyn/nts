@@ -437,7 +437,7 @@ jobs:
       # so an API break in the JNI bindings (such as the `jni` 0.22
       # `Env`/`EnvUnowned` split that broke the v5 Android build) stays
       # invisible to them. A `cargo check` for the Android target closes
-      # that gap. `ring`'s build script compiles target objects, so the
+      # that gap. `aws-lc-sys`'s build script compiles target objects, so the
       # NDK clang must back CC/AR; ubuntu-latest ships the NDK at
       # $ANDROID_NDK_LATEST_HOME. API level 21 is used purely to select an
       # always-present per-API clang wrapper; it does not affect the
@@ -671,7 +671,6 @@ jobs:
           allow-licenses: >-
             MIT,
             Apache-2.0,
-            Apache-2.0 WITH LLVM-exception,
             ISC,
             BSD-3-Clause,
             Zlib,

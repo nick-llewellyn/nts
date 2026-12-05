@@ -23,7 +23,7 @@ screenshots:
 
 # Explicit platform allow-list. RFC 8915 requires raw TCP (NTS-KE on
 # :4460) and raw UDP (NTPv4 on :123) sockets, neither of which is
-# reachable from a browser tab, and the underlying rustls + ring stack
+# reachable from a browser tab, and the underlying rustls + aws-lc-rs stack
 # has no wasm32-unknown-unknown build target. `web` and `wasm` are
 # therefore omitted so the declared platform set matches what the
 # package can actually run on.
