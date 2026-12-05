@@ -6,7 +6,8 @@
 // list. Kept separate from the classifier so the decision logic and its
 // presentation can be tested independently.
 
-import '../state/nts_format.dart' show aeadLabel, formatRtt;
+import '../state/nts_format.dart'
+    show aeadLabel, formatRtt, tlsCipherSuiteLabel, tlsKeyExchangeGroupLabel;
 import 'server_health.dart';
 
 /// Hostnames of every drop candidate (verdict != healthy), sorted.
@@ -31,6 +32,14 @@ List<Map<String, Object?>> jsonReport(List<ServerHealth> all) => [
       'stratum': h.stratum,
       'aead_id': h.aeadId,
       'aead_label': h.aeadId == null ? null : aeadLabel(h.aeadId!),
+      'tls_kx_group': h.tlsKeyExchangeGroup,
+      'tls_kx_group_label': h.tlsKeyExchangeGroup == null
+          ? null
+          : tlsKeyExchangeGroupLabel(h.tlsKeyExchangeGroup!),
+      'tls_cipher_suite': h.tlsCipherSuite,
+      'tls_cipher_suite_label': h.tlsCipherSuite == null
+          ? null
+          : tlsCipherSuiteLabel(h.tlsCipherSuite!),
       'offset_micros': h.offsetMicros,
       'error_type': h.dominantErrorType,
     },
@@ -118,8 +127,11 @@ String renderTextReport(
       final aead = aeadLabel(h.aeadId ?? -1).padRight(22);
       final off = (h.offsetMicros == null ? '' : offsetLabel(h.offsetMicros!))
           .padLeft(9);
+      final kx = h.tlsKeyExchangeGroup == null
+          ? ''
+          : '  kx=${tlsKeyExchangeGroupLabel(h.tlsKeyExchangeGroup!)}';
       final note = h.note == null ? '' : '  (${h.note})';
-      b.writeln('  $rtt  $st  $aead  $off  ${h.hostname}$note');
+      b.writeln('  $rtt  $st  $aead  $off  ${h.hostname}$kx$note');
     }
   }
   b.writeln();

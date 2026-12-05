@@ -519,7 +519,7 @@ carrying the same counters described under
 
 ```text
 {"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"start"}
-{"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"success","utc_unix_micros":…,"utc":"…","rtt_micros":68570,"stratum":1,"aead_id":15,"aead_label":"AES-SIV-CMAC-256(15)","cookies":2,"trust_backend":"platform","ke_warnings":[]}
+{"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"success","utc_unix_micros":…,"utc":"…","rtt_micros":68570,"stratum":1,"aead_id":15,"aead_label":"AES-SIV-CMAC-256(15)","cookies":2,"trust_backend":"platform","tls_kx_group":29,"tls_kx_group_label":"X25519(0x001d)","tls_cipher_suite":4866,"tls_cipher_suite_label":"TLS_AES_256_GCM_SHA384(0x1302)","ke_warnings":[]}
 {"ts":"…","level":"INFO","source":"nts_dns_pool","host":"-","event":"dns_pool_stats","refused":0,"spawn_failed":0,"recovered":2,"in_flight":0,"high_water_mark":2}
 ```
 

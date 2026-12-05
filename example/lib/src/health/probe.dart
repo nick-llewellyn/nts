@@ -290,6 +290,8 @@ Future<ServerHealth> probeHost(
           stratum: ok[i].serverStratum,
           aeadId: ok[i].aeadId,
           offsetMicros: offset,
+          tlsKeyExchangeGroup: ok[i].tlsKeyExchangeGroup,
+          tlsCipherSuite: ok[i].tlsCipherSuite,
         ),
     ],
     thresholds: thresholds,

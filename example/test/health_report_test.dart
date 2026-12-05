@@ -21,6 +21,8 @@ ServerHealth _h(
   int? medianRttMicros,
   int? stratum,
   int? aeadId,
+  int? tlsKeyExchangeGroup,
+  int? tlsCipherSuite,
   int? offsetMicros,
   String? dominantErrorType,
 }) => ServerHealth(
@@ -33,6 +35,8 @@ ServerHealth _h(
   medianRttMicros: medianRttMicros,
   stratum: stratum,
   aeadId: aeadId,
+  tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+  tlsCipherSuite: tlsCipherSuite,
   offsetMicros: offsetMicros,
   dominantErrorType: dominantErrorType,
 );
@@ -80,6 +84,8 @@ void main() {
         medianRttMicros: 1500,
         stratum: 1,
         aeadId: 15,
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
         offsetMicros: 1200,
       );
       expect(jsonReport([h]).single, {
@@ -92,6 +98,10 @@ void main() {
         'stratum': 1,
         'aead_id': 15,
         'aead_label': 'AES-SIV-CMAC-256(15)',
+        'tls_kx_group': 0x11ec,
+        'tls_kx_group_label': 'X25519MLKEM768(0x11ec)',
+        'tls_cipher_suite': 0x1302,
+        'tls_cipher_suite_label': 'TLS_AES_256_GCM_SHA384(0x1302)',
         'offset_micros': 1200,
         'error_type': null,
       });
@@ -116,6 +126,10 @@ void main() {
         'stratum': null,
         'aead_id': null,
         'aead_label': null,
+        'tls_kx_group': null,
+        'tls_kx_group_label': null,
+        'tls_cipher_suite': null,
+        'tls_cipher_suite_label': null,
         'offset_micros': null,
         'error_type': 'Network',
       });
@@ -313,6 +327,22 @@ void main() {
       expect(out, contains('Healthy (0), ranked by median RTT:\n  (none)'));
       expect(out, contains('(0 total)'));
       expect(out, contains('Suggested removals (0):\n  (none)'));
+    });
+
+    test('healthy row includes kx label when tlsKeyExchangeGroup is set', () {
+      final out = renderTextReport([
+        _h(
+          'pq.example',
+          HealthVerdict.healthy,
+          medianRttMicros: 1200,
+          stratum: 1,
+          aeadId: 17,
+          tlsKeyExchangeGroup: 0x11ec,
+          tlsCipherSuite: 0x1302,
+          offsetMicros: 0,
+        ),
+      ]);
+      expect(out, contains('pq.example  kx=X25519MLKEM768(0x11ec)'));
     });
   });
 

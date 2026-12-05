@@ -690,6 +690,22 @@ pub struct KeOutcome {
     /// `webpki-roots` fallback, `WebpkiRoots` if `build_tls_config`
     /// itself fell back to the static bundle at construction time.
     pub trust_backend: KeTrustBackend,
+    /// IANA TLS Supported Group ID negotiated for the NTS-KE TLS 1.3
+    /// key exchange (for example `0x001d` = `X25519`, `0x0017` =
+    /// `secp256r1`, `0x11ec` = `X25519MLKEM768`), or `None` if `rustls`
+    /// did not report a group (such as a PSK-only resumption without
+    /// `(EC)DHE`). Captured from
+    /// `ClientConnection::negotiated_key_exchange_group` after the
+    /// TLS 1.3 handshake completes.
+    pub tls_key_exchange_group: Option<u16>,
+    /// IANA TLS Cipher Suite ID negotiated for the NTS-KE TLS 1.3
+    /// handshake (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+    /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+    /// `TLS_CHACHA20_POLY1305_SHA256`), or `None` if `rustls` did not
+    /// report a suite. Captured from
+    /// `ClientConnection::negotiated_cipher_suite` after the TLS 1.3
+    /// handshake completes.
+    pub tls_cipher_suite: Option<u16>,
 }
 
 impl std::fmt::Debug for KeOutcome {
@@ -699,7 +715,8 @@ impl std::fmt::Debug for KeOutcome {
     /// length stays observable for diagnostics without leaking the
     /// underlying material. Non-secret fields (`ntpv4_host`,
     /// `ntpv4_port`, `ntpv4_server_record`, `ke_peer`, `aead_id`,
-    /// `warnings`, `phase_timings`, `trust_backend`) pass through
+    /// `warnings`, `phase_timings`, `trust_backend`,
+    /// `tls_key_exchange_group`, `tls_cipher_suite`) pass through
     /// verbatim. See the type-level rustdoc on [`KeOutcome`] for the
     /// threat model.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -724,6 +741,8 @@ impl std::fmt::Debug for KeOutcome {
             .field("warnings", &self.warnings)
             .field("phase_timings", &self.phase_timings)
             .field("trust_backend", &self.trust_backend)
+            .field("tls_key_exchange_group", &self.tls_key_exchange_group)
+            .field("tls_cipher_suite", &self.tls_cipher_suite)
             .finish()
     }
 }
@@ -1973,6 +1992,13 @@ pub fn perform_handshake(
             .map_err(attribute)?,
     );
 
+    let tls_key_exchange_group = conn
+        .negotiated_key_exchange_group()
+        .map(|kx| u16::from(kx.name()));
+    let tls_cipher_suite = conn
+        .negotiated_cipher_suite()
+        .map(|cs| u16::from(cs.suite()));
+
     conn.send_close_notify();
     let _ = Stream::new(&mut conn, &mut tcp).flush();
 
@@ -1987,13 +2013,15 @@ pub fn perform_handshake(
     // colons (e.g. `2001:db8::1` + port `4460`).
     log::info!(
         target: "nts::ke",
-        "KE handshake ok: host={} aead_id={} cookies={} ntp_host={} ntp_port={} trust_backend={:?}",
+        "KE handshake ok: host={} aead_id={} cookies={} ntp_host={} ntp_port={} trust_backend={:?} tls_kx={:?} tls_cipher={:?}",
         req.host,
         partial.aead_id,
         partial.cookies.len(),
         partial.ntpv4_host,
         partial.ntpv4_port,
         trust_backend,
+        tls_key_exchange_group,
+        tls_cipher_suite,
     );
 
     Ok(KeOutcome {
@@ -2013,6 +2041,8 @@ pub fn perform_handshake(
             ke_record_io_micros,
         },
         trust_backend,
+        tls_key_exchange_group,
+        tls_cipher_suite,
     })
 }
 

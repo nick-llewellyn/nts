@@ -448,6 +448,44 @@ void main() {
       expect(lines[1], endsWith('ke-warnings=[1,4097]'));
       expect(lines[0], isNot(contains('ke-warnings')));
     });
+
+    test('renders negotiated TLS kx group and cipher suite when present', () {
+      final sample = NtsTimeSample(
+        utcUnixMicros: 1_777_334_400 * 1000000,
+        roundTripMicros: 226_000,
+        serverStratum: 1,
+        aeadId: 17,
+        freshCookies: 2,
+        phaseTimings: _zeroPhaseTimings(),
+        trustBackend: TrustBackend.platform,
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
+      );
+      final lines = formatQuerySuccess(sample).split('\n');
+      expect(lines, hasLength(2));
+      expect(lines[1], contains('kx=X25519MLKEM768(0x11ec)'));
+      expect(lines[1], contains('cipher=TLS_AES_256_GCM_SHA384(0x1302)'));
+    });
+  });
+
+  group('tlsKeyExchangeGroupLabel / tlsCipherSuiteLabel', () {
+    test('maps classical, PQ hybrid, and unknown TLS supported groups', () {
+      expect(tlsKeyExchangeGroupLabel(0x001d), 'X25519(0x001d)');
+      expect(tlsKeyExchangeGroupLabel(0x0017), 'secp256r1(0x0017)');
+      expect(tlsKeyExchangeGroupLabel(0x11ec), 'X25519MLKEM768(0x11ec)');
+      expect(tlsKeyExchangeGroupLabel(0x11eb), 'SecP256r1MLKEM768(0x11eb)');
+      expect(tlsKeyExchangeGroupLabel(0x00ff), 'unknown(0x00ff)');
+    });
+
+    test('maps TLS 1.3 cipher suites and unknown codes', () {
+      expect(tlsCipherSuiteLabel(0x1301), 'TLS_AES_128_GCM_SHA256(0x1301)');
+      expect(tlsCipherSuiteLabel(0x1302), 'TLS_AES_256_GCM_SHA384(0x1302)');
+      expect(
+        tlsCipherSuiteLabel(0x1303),
+        'TLS_CHACHA20_POLY1305_SHA256(0x1303)',
+      );
+      expect(tlsCipherSuiteLabel(0x9999), 'unknown(0x9999)');
+    });
   });
 
   group('formatWarmSuccess', () {
@@ -463,16 +501,20 @@ void main() {
       );
     });
 
-    test('appends ke-warnings when the handshake carried codes', () {
+    test('appends TLS telemetry and ke-warnings when present', () {
       final outcome = NtsWarmCookiesOutcome(
         freshCookies: 8,
         phaseTimings: _zeroPhaseTimings(),
         trustBackend: TrustBackend.platform,
         keWarnings: const [7],
+        tlsKeyExchangeGroup: 0x001d,
+        tlsCipherSuite: 0x1302,
       );
       expect(
         formatWarmSuccess(outcome),
-        'OK  recovered 8 fresh cookie(s)  trust=platform  ke-warnings=[7]',
+        'OK  recovered 8 fresh cookie(s)  trust=platform  '
+        'kx=X25519(0x001d)  cipher=TLS_AES_256_GCM_SHA384(0x1302)  '
+        'ke-warnings=[7]',
       );
     });
   });
@@ -742,10 +784,33 @@ void main() {
         'aead_label': 'AES-SIV-CMAC-256(15)',
         'cookies': 2,
         'trust_backend': 'platform',
+        'tls_kx_group': null,
+        'tls_kx_group_label': null,
+        'tls_cipher_suite': null,
+        'tls_cipher_suite_label': null,
         // Present unconditionally, empty in the common case, so
         // consumers can index the key without a presence branch.
         'ke_warnings': <int>[],
       });
+    });
+
+    test('populates TLS telemetry fields and labels when present', () {
+      final sample = NtsTimeSample(
+        utcUnixMicros: 1_777_334_400 * 1000000,
+        roundTripMicros: 750,
+        serverStratum: 1,
+        aeadId: 17,
+        freshCookies: 2,
+        phaseTimings: _zeroPhaseTimings(),
+        trustBackend: TrustBackend.platform,
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
+      );
+      final map = jsonQuerySuccess(sample);
+      expect(map['tls_kx_group'], 0x11ec);
+      expect(map['tls_kx_group_label'], 'X25519MLKEM768(0x11ec)');
+      expect(map['tls_cipher_suite'], 0x1302);
+      expect(map['tls_cipher_suite_label'], 'TLS_AES_256_GCM_SHA384(0x1302)');
     });
 
     test('carries the raw ke_warnings codes when the server sent any', () {
@@ -794,8 +859,27 @@ void main() {
       expect(jsonWarmSuccess(outcome), {
         'cookies': 8,
         'trust_backend': 'platformWithHybridFallback',
+        'tls_kx_group': null,
+        'tls_kx_group_label': null,
+        'tls_cipher_suite': null,
+        'tls_cipher_suite_label': null,
         'ke_warnings': <int>[],
       });
+    });
+
+    test('populates TLS telemetry fields and labels when present', () {
+      final outcome = NtsWarmCookiesOutcome(
+        freshCookies: 8,
+        phaseTimings: _zeroPhaseTimings(),
+        trustBackend: TrustBackend.platform,
+        tlsKeyExchangeGroup: 0x001d,
+        tlsCipherSuite: 0x1301,
+      );
+      final map = jsonWarmSuccess(outcome);
+      expect(map['tls_kx_group'], 0x001d);
+      expect(map['tls_kx_group_label'], 'X25519(0x001d)');
+      expect(map['tls_cipher_suite'], 0x1301);
+      expect(map['tls_cipher_suite_label'], 'TLS_AES_128_GCM_SHA256(0x1301)');
     });
 
     test('carries the raw ke_warnings codes when the server sent any', () {

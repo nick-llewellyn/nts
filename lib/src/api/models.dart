@@ -351,6 +351,26 @@ class NtsTimeSample {
   /// started after the first query. New in 9.0.
   final List<int> keWarnings;
 
+  /// IANA TLS Supported Group ID negotiated for the NTS-KE TLS 1.3
+  /// key exchange (for example `0x001d` = `X25519`, `0x0017` =
+  /// `secp256r1`, `0x0018` = `secp384r1`, `0x11ec` = `X25519MLKEM768`,
+  /// `0x11eb` = `SecP256r1MLKEM768`), or `null` when not reported
+  /// (such as a fixture without TLS telemetry).
+  ///
+  /// Like [trustBackend] and [keWarnings], this describes the
+  /// *handshake*, so steady-state cached-session queries report the
+  /// original handshake's group rather than `null`. New in 12.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS Cipher Suite ID negotiated for the NTS-KE TLS 1.3
+  /// handshake (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+  /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+  /// `TLS_CHACHA20_POLY1305_SHA256`), or `null` when not reported.
+  ///
+  /// Like [trustBackend] and [keWarnings], this follows the original
+  /// handshake across cached-session queries. New in 12.0.
+  final int? tlsCipherSuite;
+
   /// Construct a sample. Intended for the wrapper-layer conversion
   /// boundary and for test fixtures; production code receives instances
   /// from `ntsQuery`.
@@ -370,6 +390,8 @@ class NtsTimeSample {
   /// [recvClockGeneration] defaults to `0` and [recvClockBackend] to
   /// `null` — together "no strict receipt", which the strict
   /// acquisition path rejects and the legacy path ignores.
+  /// [tlsKeyExchangeGroup] and [tlsCipherSuite] default to `null`
+  /// ("not reported") so existing fixture constructions keep compiling.
   const NtsTimeSample({
     required this.utcUnixMicros,
     required this.roundTripMicros,
@@ -387,6 +409,8 @@ class NtsTimeSample {
     this.rootDispersionMicros = 0,
     this.serverPrecision = 0,
     this.keWarnings = const [],
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
   });
 
   @override
@@ -407,6 +431,8 @@ class NtsTimeSample {
     rootDispersionMicros,
     serverPrecision,
     Object.hashAll(keWarnings),
+    tlsKeyExchangeGroup,
+    tlsCipherSuite,
   );
 
   @override
@@ -428,7 +454,9 @@ class NtsTimeSample {
           rootDelayMicros == other.rootDelayMicros &&
           rootDispersionMicros == other.rootDispersionMicros &&
           serverPrecision == other.serverPrecision &&
-          _intListEquals(keWarnings, other.keWarnings));
+          _intListEquals(keWarnings, other.keWarnings) &&
+          tlsKeyExchangeGroup == other.tlsKeyExchangeGroup &&
+          tlsCipherSuite == other.tlsCipherSuite);
 
   @override
   String toString() =>
@@ -445,7 +473,9 @@ class NtsTimeSample {
       'rootDelayMicros: $rootDelayMicros, '
       'rootDispersionMicros: $rootDispersionMicros, '
       'serverPrecision: $serverPrecision, '
-      'keWarnings: $keWarnings)';
+      'keWarnings: $keWarnings, '
+      'tlsKeyExchangeGroup: $tlsKeyExchangeGroup, '
+      'tlsCipherSuite: $tlsCipherSuite)';
 }
 
 /// Element-wise equality for the `List<int>` DTO fields.
@@ -499,14 +529,31 @@ class NtsWarmCookiesOutcome {
   /// always that handshake's own. New in 9.0.
   final List<int> keWarnings;
 
+  /// IANA TLS Supported Group ID negotiated for this handshake's
+  /// TLS 1.3 key exchange (for example `0x001d` = `X25519`, `0x11ec`
+  /// = `X25519MLKEM768`), or `null` when not reported. A singleflight
+  /// waiter reports the leader's value, matching [trustBackend] and
+  /// [keWarnings]. New in 12.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS Cipher Suite ID negotiated for this handshake's TLS 1.3
+  /// connection (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+  /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+  /// `TLS_CHACHA20_POLY1305_SHA256`), or `null` when not reported. A
+  /// singleflight waiter reports the leader's value. New in 12.0.
+  final int? tlsCipherSuite;
+
   /// Construct an outcome. Intended for the wrapper-layer conversion
   /// boundary and for test fixtures. [keWarnings] defaults to
-  /// `const []`, which is also what every real server produces today.
+  /// `const []`, which is also what every real server produces today;
+  /// [tlsKeyExchangeGroup] and [tlsCipherSuite] default to `null`.
   const NtsWarmCookiesOutcome({
     required this.freshCookies,
     required this.phaseTimings,
     required this.trustBackend,
     this.keWarnings = const [],
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
   });
 
   @override
@@ -515,6 +562,8 @@ class NtsWarmCookiesOutcome {
     phaseTimings,
     trustBackend,
     Object.hashAll(keWarnings),
+    tlsKeyExchangeGroup,
+    tlsCipherSuite,
   );
 
   @override
@@ -524,13 +573,17 @@ class NtsWarmCookiesOutcome {
           freshCookies == other.freshCookies &&
           phaseTimings == other.phaseTimings &&
           trustBackend == other.trustBackend &&
-          _intListEquals(keWarnings, other.keWarnings));
+          _intListEquals(keWarnings, other.keWarnings) &&
+          tlsKeyExchangeGroup == other.tlsKeyExchangeGroup &&
+          tlsCipherSuite == other.tlsCipherSuite);
 
   @override
   String toString() =>
       'NtsWarmCookiesOutcome(freshCookies: $freshCookies, '
       'phaseTimings: $phaseTimings, trustBackend: ${trustBackend.name}, '
-      'keWarnings: $keWarnings)';
+      'keWarnings: $keWarnings, '
+      'tlsKeyExchangeGroup: $tlsKeyExchangeGroup, '
+      'tlsCipherSuite: $tlsCipherSuite)';
 }
 
 /// Trust-anchor backend that authenticated a TLS chain, or that a

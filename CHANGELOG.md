@@ -36,6 +36,20 @@ tarball.
 
 ### Added
 
+- **Negotiated TLS 1.3 key-exchange group and cipher-suite telemetry.**
+  `KeOutcome` now captures `conn.negotiated_key_exchange_group()` and
+  `conn.negotiated_cipher_suite()` as raw IANA code points
+  (`tls_key_exchange_group: Option<u16>` and
+  `tls_cipher_suite: Option<u16>`), threaded through `Session`, the FRB
+  bindings, `NtsTimeSample` (`tlsKeyExchangeGroup`, `tlsCipherSuite`),
+  and `NtsWarmCookiesOutcome` (cached-session queries preserve the
+  original handshake's values; singleflight warm-cookies waiters inherit
+  the leader's values). The example CLI formatter and health auditor now
+  surface human-readable labels (`kx=...`, `cipher=...`, and
+  `tls_kx_group*` / `tls_cipher_suite*` JSON fields) so post-quantum
+  hybrid group negotiation (`X25519MLKEM768` = `0x11ec`, etc.) is
+  verifiable end-to-end.
+
 - **`AEAD_AES_256_GCM_SIV` (IANA ID 31, RFC 8452).** The Rust NTS core
   now implements `AEAD_AES_256_GCM_SIV` (256-bit AES key, 96-bit nonce,
   128-bit tag) alongside `AEAD_AES_SIV_CMAC_512` (17),

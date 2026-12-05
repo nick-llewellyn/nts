@@ -377,6 +377,8 @@ class MockNtsApi implements NtsRustLibApi {
       // the IANA NTS-KE warning registry has no assignments as of
       // RFC 8915.
       keWarnings: Uint16List(0),
+      tlsKeyExchangeGroup: 0x001d,
+      tlsCipherSuite: 0x1302,
     );
   }
 
@@ -386,6 +388,8 @@ class MockNtsApi implements NtsRustLibApi {
         phaseTimings: _mockPhaseTimings(),
         trustBackend: backend,
         keWarnings: Uint16List(0),
+        tlsKeyExchangeGroup: 0x001d,
+        tlsCipherSuite: 0x1302,
       );
 
   @override

@@ -432,6 +432,23 @@ pub struct NtsTimeSample {
     /// since by definition a warning did not stop the handshake.
     /// New in 9.0.
     pub ke_warnings: Vec<u16>,
+    /// IANA TLS Supported Group ID negotiated for the NTS-KE TLS 1.3
+    /// key exchange (for example `0x001d` = `X25519`, `0x0017` =
+    /// `secp256r1`, `0x11ec` = `X25519MLKEM768`), or `None` when not
+    /// reported (such as a fixture without TLS telemetry).
+    ///
+    /// Like `trust_backend` and `ke_warnings`, this describes the
+    /// *handshake*, so steady-state cached-session queries report the
+    /// original handshake's group rather than `None`. New in 12.0.
+    pub tls_key_exchange_group: Option<u16>,
+    /// IANA TLS Cipher Suite ID negotiated for the NTS-KE TLS 1.3
+    /// handshake (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+    /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+    /// `TLS_CHACHA20_POLY1305_SHA256`), or `None` when not reported.
+    ///
+    /// Like `trust_backend` and `ke_warnings`, this follows the
+    /// original handshake across cached-session queries. New in 12.0.
+    pub tls_cipher_suite: Option<u16>,
 }
 
 /// Successful outcome of `nts_warm_cookies` (Dart: `ntsWarmCookies`).
@@ -467,6 +484,18 @@ pub struct NtsWarmCookiesOutcome {
     /// leader's codes, matching how `fresh_cookies` and
     /// `trust_backend` already cross that boundary. New in 9.0.
     pub ke_warnings: Vec<u16>,
+    /// IANA TLS Supported Group ID negotiated for this handshake's
+    /// TLS 1.3 key exchange (for example `0x001d` = `X25519`, `0x11ec`
+    /// = `X25519MLKEM768`), or `None` when not reported. A singleflight
+    /// waiter reports the leader's value, matching `trust_backend` and
+    /// `ke_warnings`. New in 12.0.
+    pub tls_key_exchange_group: Option<u16>,
+    /// IANA TLS Cipher Suite ID negotiated for this handshake's TLS 1.3
+    /// connection (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+    /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+    /// `TLS_CHACHA20_POLY1305_SHA256`), or `None` when not reported. A
+    /// singleflight waiter reports the leader's value. New in 12.0.
+    pub tls_cipher_suite: Option<u16>,
 }
 
 /// Snapshot of the bounded DNS resolver pool counters.
@@ -1670,6 +1699,15 @@ struct Session {
     /// [`crate::nts::WarningCode`] so the hot cached path clones a
     /// plain `Vec<u16>` instead of re-mapping typed codes per query.
     ke_warnings: Vec<u16>,
+    /// IANA TLS Supported Group ID from the KE handshake that
+    /// established this session. Cached here alongside `trust_backend`
+    /// and `ke_warnings` so steady-state cached-session queries report
+    /// the original handshake's key exchange group.
+    tls_key_exchange_group: Option<u16>,
+    /// IANA TLS Cipher Suite ID from the KE handshake that established
+    /// this session. Same cached-value provenance as
+    /// `tls_key_exchange_group`.
+    tls_cipher_suite: Option<u16>,
     /// Last time this session was installed or drawn from on a
     /// successful checkout. Drives both eviction policies in
     /// [`prune_sessions`]: the [`SESSION_TABLE_IDLE_TTL`] age check
@@ -1718,6 +1756,38 @@ struct HandshakeSlotOk {
     /// waiter reports the handshake it actually collapsed onto rather
     /// than an empty list. Same rationale as `trust_backend` above.
     ke_warnings: Vec<u16>,
+    /// Negotiated TLS 1.3 key-exchange group from the leader's KE
+    /// handshake, carried to singleflight warm-cookies waiters.
+    tls_key_exchange_group: Option<u16>,
+    /// Negotiated TLS 1.3 cipher suite from the leader's KE handshake,
+    /// carried to singleflight warm-cookies waiters.
+    tls_cipher_suite: Option<u16>,
+}
+
+/// Result returned by [`SessionTable::warm_cookies_with`] and
+/// [`SessionTable::warm_cookies`]. Named fields replace the legacy
+/// positional tuple as handshake telemetry grows.
+#[derive(Clone, Debug)]
+struct WarmCookiesResult {
+    fresh_cookies: u32,
+    ke_timings: KePhaseTimings,
+    trust_backend: TrustBackend,
+    ke_warnings: Vec<u16>,
+    tls_key_exchange_group: Option<u16>,
+    tls_cipher_suite: Option<u16>,
+}
+
+impl WarmCookiesResult {
+    fn from_slot_ok(payload: HandshakeSlotOk, ke_timings: KePhaseTimings) -> Self {
+        Self {
+            fresh_cookies: payload.fresh_cookies,
+            ke_timings,
+            trust_backend: payload.trust_backend,
+            ke_warnings: payload.ke_warnings,
+            tls_key_exchange_group: payload.tls_key_exchange_group,
+            tls_cipher_suite: payload.tls_cipher_suite,
+        }
+    }
 }
 
 /// Recover the inner `MutexGuard` from a poisoned mutex instead of
@@ -2773,6 +2843,8 @@ fn establish_session(
         jar,
         trust_backend,
         ke_warnings,
+        tls_key_exchange_group: outcome.tls_key_exchange_group,
+        tls_cipher_suite: outcome.tls_cipher_suite,
         // Not a reading: the singleflight leader stamps `atime` from
         // the operation's strict reader under the `map` lock at
         // install. A legacy `BootInstant::now()` here would be a
@@ -2836,6 +2908,12 @@ struct QueryContext {
     /// reports the original handshake's codes. Same cached-value
     /// provenance as `trust_backend` above.
     ke_warnings: Vec<u16>,
+    /// Negotiated TLS 1.3 key-exchange group carried verbatim from the
+    /// [`Session`] this context was checked out from.
+    tls_key_exchange_group: Option<u16>,
+    /// Negotiated TLS 1.3 cipher suite carried verbatim from the
+    /// [`Session`] this context was checked out from.
+    tls_cipher_suite: Option<u16>,
 }
 
 /// Outcome of `checkout`'s role-election step. The leader will run the
@@ -2900,6 +2978,8 @@ fn build_query_context(s: &Session, cookie: Zeroizing<Vec<u8>>) -> QueryContext 
         aead_id: s.aead_id,
         trust_backend: s.trust_backend,
         ke_warnings: s.ke_warnings.clone(),
+        tls_key_exchange_group: s.tls_key_exchange_group,
+        tls_cipher_suite: s.tls_cipher_suite,
     }
 }
 
@@ -3179,6 +3259,8 @@ impl SessionTable {
                             // slot payload rather than re-acquiring
                             // `map`.
                             let session_warnings = session.ke_warnings.clone();
+                            let session_tls_kx = session.tls_key_exchange_group;
+                            let session_tls_cipher = session.tls_cipher_suite;
                             // Same defensive `take`-shape as the
                             // cache-hit branch: the leader's
                             // `cookies_remaining() == 0` check above
@@ -3238,6 +3320,8 @@ impl SessionTable {
                                         fresh_cookies: harvested_cookies,
                                         trust_backend: session_backend,
                                         ke_warnings: session_warnings,
+                                        tls_key_exchange_group: session_tls_kx,
+                                        tls_cipher_suite: session_tls_cipher,
                                     }));
                                     return Ok((ctx, ke_timings));
                                 }
@@ -3367,7 +3451,7 @@ impl SessionTable {
         deadline: BootInstant,
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
-    ) -> Result<(u32, KePhaseTimings, TrustBackend, Vec<u16>), NtsError> {
+    ) -> Result<WarmCookiesResult, NtsError> {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         // `deadline` is the caller's absolute endpoint, anchored from
@@ -3454,6 +3538,8 @@ impl SessionTable {
                         let count = session.cookies_remaining() as u32;
                         // Snapshot before the move, same as `count`.
                         let session_warnings = session.ke_warnings.clone();
+                        let session_tls_kx = session.tls_key_exchange_group;
+                        let session_tls_cipher = session.tls_cipher_suite;
                         {
                             let mut g = lock_recover(&self.map);
                             // Same install discipline as the
@@ -3492,12 +3578,15 @@ impl SessionTable {
                         // cookie pops a concurrent query waiter
                         // might race in between this install and
                         // the warm waiter's wake.
-                        guard.complete(Ok(HandshakeSlotOk {
+                        let payload = HandshakeSlotOk {
                             fresh_cookies: count,
                             trust_backend: session_backend,
-                            ke_warnings: session_warnings.clone(),
-                        }));
-                        Ok((count, ke_timings, session_backend, session_warnings))
+                            ke_warnings: session_warnings,
+                            tls_key_exchange_group: session_tls_kx,
+                            tls_cipher_suite: session_tls_cipher,
+                        };
+                        guard.complete(Ok(payload.clone()));
+                        Ok(WarmCookiesResult::from_slot_ok(payload, ke_timings))
                     }
                     Err(e) => {
                         guard.complete(Err(e.clone()));
@@ -3519,11 +3608,9 @@ impl SessionTable {
                         // ourselves (matches the convention
                         // `checkout_with` already established for
                         // its waiter and cache-hit paths).
-                        Ok((
-                            payload.fresh_cookies,
+                        Ok(WarmCookiesResult::from_slot_ok(
+                            payload,
                             KePhaseTimings::default(),
-                            payload.trust_backend,
-                            payload.ke_warnings,
                         ))
                     }
                     Some(Err(e)) => Err(e),
@@ -3555,7 +3642,7 @@ impl SessionTable {
         dns_concurrency_cap: usize,
         trust_mode: KeTrustMode,
         verification_time_ms: Option<i64>,
-    ) -> Result<(u32, KePhaseTimings, TrustBackend, Vec<u16>), NtsError> {
+    ) -> Result<WarmCookiesResult, NtsError> {
         self.warm_cookies_with(
             clock,
             spec,
@@ -4606,6 +4693,8 @@ where
         root_dispersion_micros: ntp_short_to_micros(response.header.root_dispersion),
         server_precision: response.header.precision,
         ke_warnings: ctx.ke_warnings,
+        tls_key_exchange_group: ctx.tls_key_exchange_group,
+        tls_cipher_suite: ctx.tls_cipher_suite,
     })
 }
 
@@ -4683,7 +4772,14 @@ fn nts_warm_cookies_inner(
         .instant()
         .and_then(|now| now.checked_add(timeout))
         .map_err(&admission_fault)?;
-    let (count, ke_timings, trust_backend, ke_warnings) = table.warm_cookies(
+    let WarmCookiesResult {
+        fresh_cookies: count,
+        ke_timings,
+        trust_backend,
+        ke_warnings,
+        tls_key_exchange_group,
+        tls_cipher_suite,
+    } = table.warm_cookies(
         &clock,
         &spec,
         deadline,
@@ -4696,16 +4792,20 @@ fn nts_warm_cookies_inner(
     }
     log::info!(
         target: "nts::warm",
-        "warm cookies: host={} cookies_in_jar={} trust_backend={:?}",
+        "warm cookies: host={} cookies_in_jar={} trust_backend={:?} tls_kx={:?} tls_cipher={:?}",
         spec.host,
         count,
         trust_backend,
+        tls_key_exchange_group,
+        tls_cipher_suite,
     );
     Ok(NtsWarmCookiesOutcome {
         fresh_cookies: count,
         phase_timings: PhaseTimings::from(ke_timings),
         trust_backend,
         ke_warnings,
+        tls_key_exchange_group,
+        tls_cipher_suite,
     })
 }
 

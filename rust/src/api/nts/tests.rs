@@ -722,6 +722,8 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         jar: CookieJar::new(),
         trust_backend: TrustBackend::Platform,
         ke_warnings: Vec::new(),
+        tls_key_exchange_group: None,
+        tls_cipher_suite: None,
         atime: BootInstant::now(),
     }
 }
@@ -2318,6 +2320,14 @@ fn assert_cloudflare_time_sample(sample: &NtsTimeSample) {
         sample.aead_id,
         OFFERED_AEAD_IDS,
     );
+    assert!(
+        sample.tls_key_exchange_group.is_some(),
+        "live Cloudflare sample must report a negotiated TLS key-exchange group",
+    );
+    assert!(
+        sample.tls_cipher_suite.is_some(),
+        "live Cloudflare sample must report a negotiated TLS cipher suite",
+    );
     assert!(sample.server_stratum > 0 && sample.server_stratum < 16);
     assert!(
         sample.round_trip_micros >= 1_000,
@@ -2509,6 +2519,14 @@ fn nts_warm_cookies_live_cloudflare() {
         "warm_cookies must harvest at least one cookie; got {}",
         outcome.fresh_cookies,
     );
+    assert!(
+        outcome.tls_key_exchange_group.is_some(),
+        "live Cloudflare warm_cookies must report a negotiated TLS key-exchange group",
+    );
+    assert!(
+        outcome.tls_cipher_suite.is_some(),
+        "live Cloudflare warm_cookies must report a negotiated TLS cipher suite",
+    );
 }
 
 /// Live probe of `NtsClient::warm_cookies` (per-client method) against
@@ -2531,6 +2549,14 @@ fn nts_warm_cookies_live_cloudflare_via_client() {
         outcome.fresh_cookies > 0,
         "warm_cookies must harvest at least one cookie; got {}",
         outcome.fresh_cookies,
+    );
+    assert!(
+        outcome.tls_key_exchange_group.is_some(),
+        "live Cloudflare client.warm_cookies must report a negotiated TLS key-exchange group",
+    );
+    assert!(
+        outcome.tls_cipher_suite.is_some(),
+        "live Cloudflare client.warm_cookies must report a negotiated TLS cipher suite",
     );
 }
 
@@ -3234,6 +3260,141 @@ fn ke_warnings_propagate_to_cached_session_queries() {
     );
 }
 
+#[test]
+fn tls_telemetry_propagates_to_cached_session_queries() {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "tls-telemetry-cached.test".into(),
+        port: 4460,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_inner = Arc::clone(&calls);
+    let do_handshake = move |spec: &NtsServerSpec,
+                             _deadline: BootInstant,
+                             _c: usize,
+                             _r: Option<&PhaseReporter>| {
+        calls_inner.fetch_add(1, Ordering::SeqCst);
+        let mut s = make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 2);
+        s.tls_key_exchange_group = Some(0x11ec);
+        s.tls_cipher_suite = Some(0x1302);
+        Ok((s, KePhaseTimings::default()))
+    };
+
+    let clock = SequentialReader::bind();
+    let (first, _) = table
+        .checkout_with(
+            &clock,
+            &spec,
+            deadline_after(&clock, Duration::from_secs(5)),
+            4,
+            &do_handshake,
+        )
+        .unwrap_or_else(|e| panic!("first checkout failed: {e:?}"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(first.tls_key_exchange_group, Some(0x11ec));
+    assert_eq!(first.tls_cipher_suite, Some(0x1302));
+
+    let (second, _) = table
+        .checkout_with(
+            &clock,
+            &spec,
+            deadline_after(&clock, Duration::from_secs(5)),
+            4,
+            &do_handshake,
+        )
+        .unwrap_or_else(|e| panic!("second checkout failed: {e:?}"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        second.tls_key_exchange_group,
+        Some(0x11ec),
+        "cached-session query must preserve the original handshake's TLS key-exchange group",
+    );
+    assert_eq!(
+        second.tls_cipher_suite,
+        Some(0x1302),
+        "cached-session query must preserve the original handshake's TLS cipher suite",
+    );
+}
+
+#[test]
+fn tls_telemetry_propagates_to_warm_cookies_singleflight_waiter() {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "tls-telemetry-warm-waiter.test".into(),
+        port: 4460,
+    };
+    let release = BoundedRelease::new();
+    let release_handle = release.handle();
+    let do_handshake = move |spec: &NtsServerSpec,
+                             _deadline: BootInstant,
+                             _c: usize,
+                             _r: Option<&PhaseReporter>| {
+        release_handle
+            .wait_release(Duration::from_secs(5))
+            .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
+        let mut s = make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4);
+        s.tls_key_exchange_group = Some(0x11ec);
+        s.tls_cipher_suite = Some(0x1302);
+        Ok((s, KePhaseTimings::default()))
+    };
+
+    let leader = {
+        let table = table.clone();
+        let spec = spec.clone();
+        let do_handshake = do_handshake.clone();
+        thread::spawn(move || {
+            let clock = SequentialReader::bind();
+            table.warm_cookies_with(
+                &clock,
+                &spec,
+                deadline_after(&clock, Duration::from_secs(5)),
+                4,
+                &do_handshake,
+            )
+        })
+    };
+    let key = session_key(&spec);
+    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 2)
+    });
+
+    let waiter = {
+        let table = table.clone();
+        let spec = spec.clone();
+        thread::spawn(move || {
+            let clock = SequentialReader::bind();
+            table.warm_cookies_with(
+                &clock,
+                &spec,
+                deadline_after(&clock, Duration::from_secs(5)),
+                4,
+                &|_: &NtsServerSpec, _d: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
+                    panic!("waiter must collapse onto leader slot")
+                },
+            )
+        })
+    };
+    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 3)
+    });
+    release.release();
+
+    let leader_res = leader.join().expect("leader").expect("leader ok");
+    let waiter_res = waiter.join().expect("waiter").expect("waiter ok");
+    assert_eq!(leader_res.tls_key_exchange_group, Some(0x11ec));
+    assert_eq!(leader_res.tls_cipher_suite, Some(0x1302));
+    assert_eq!(
+        waiter_res.tls_key_exchange_group,
+        Some(0x11ec),
+        "singleflight warm-cookies waiter must inherit leader's TLS key-exchange group",
+    );
+    assert_eq!(
+        waiter_res.tls_cipher_suite,
+        Some(0x1302),
+        "singleflight warm-cookies waiter must inherit leader's TLS cipher suite",
+    );
+}
+
 /// The overwhelmingly common case: no warning records, empty list.
 #[test]
 fn ke_warnings_empty_when_server_sends_none() {
@@ -3557,7 +3718,11 @@ fn warm_cookies_collapses_concurrent_forced_refreshes_onto_one_handshake() {
     let mut leader_count = 0;
     let mut waiter_count = 0;
     for h in handles {
-        let (count, timings, _backend, _warnings) = h
+        let WarmCookiesResult {
+            fresh_cookies: count,
+            ke_timings: timings,
+            ..
+        } = h
             .join()
             .expect("warm_cookies thread panicked")
             .expect("warm_cookies returned Err");
@@ -3747,7 +3912,10 @@ fn warm_cookies_collapses_with_concurrent_query_against_same_host() {
         .join()
         .expect("query thread panicked")
         .expect("checkout returned Err");
-    assert!(warm_outcome.0 > 0, "warm reported a non-zero cookie count");
+    assert!(
+        warm_outcome.fresh_cookies > 0,
+        "warm reported a non-zero cookie count"
+    );
     assert!(
         !query_outcome.cookie.is_empty(),
         "query returned a non-empty cookie",
@@ -3876,7 +4044,7 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
         "query leader returned a non-empty cookie",
     );
     assert_eq!(
-        warm_outcome.0, DELIVERED as u32,
+        warm_outcome.fresh_cookies, DELIVERED as u32,
         "warm waiter reported the leader's harvested count, \
          not a post-pop snapshot of the cache",
     );
@@ -4074,7 +4242,7 @@ fn warm_cookies_waiter_returns_timeout_when_leader_outlasts_deadline() {
 /// leader cannot publish before the waiter is parked; the leader's
 /// own reads all precede the waiter's wake read, and the leader's
 /// thread has no override. Both outcomes are therefore deterministic.
-type WarmOutcome = Result<(u32, KePhaseTimings, TrustBackend, Vec<u16>), NtsError>;
+type WarmOutcome = Result<WarmCookiesResult, NtsError>;
 
 fn run_warm_waiter_with_scripted_wake_read(
     host: &str,
@@ -4206,7 +4374,9 @@ fn warm_cookies_waiter_reads_its_clock_before_accepting_a_published_result() {
         other => panic!("expected ClockFault(Session, SyscallFailed 5); got {other:?}"),
     }
     match leader {
-        Ok((4, ..)) => {}
+        Ok(WarmCookiesResult {
+            fresh_cookies: 4, ..
+        }) => {}
         other => panic!("leader's own outcome must be unaffected by a waiter's fault: {other:?}"),
     }
 }
@@ -4234,7 +4404,9 @@ fn warm_cookies_waiter_expires_on_a_result_published_after_its_deadline() {
         other => panic!("expected Timeout(Tls); got {other:?}"),
     }
     match leader {
-        Ok((4, ..)) => {}
+        Ok(WarmCookiesResult {
+            fresh_cookies: 4, ..
+        }) => {}
         other => panic!("leader's own outcome must be unaffected: {other:?}"),
     }
 }
@@ -4574,7 +4746,10 @@ fn warm_cookies_leader_refuses_zero_cookie_session() {
             trust_backend: Some(_),
         }) => {}
         Err(other) => panic!("expected NoCookies(Some(_)); got {other:?}"),
-        Ok((count, _, _, _)) => {
+        Ok(WarmCookiesResult {
+            fresh_cookies: count,
+            ..
+        }) => {
             panic!("warm_cookies returned Ok with count={count} despite a 0-cookie handshake",)
         }
     }
@@ -5188,6 +5363,8 @@ fn query_context_cookie_is_zeroizing_wrapped() {
         aead_id: AES_SIV_CMAC_256,
         trust_backend: super::TrustBackend::Platform,
         ke_warnings: Vec::new(),
+        tls_key_exchange_group: None,
+        tls_cipher_suite: None,
     };
     assert_zeroizing_vec(&ctx.cookie);
 }

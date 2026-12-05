@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These functions are ignored because they are not marked as `pub`: `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`
 
 /// Snapshot the bounded DNS resolver pool counters. Reads four atomics
 /// with `Relaxed` ordering; the snapshot is intended for
@@ -1008,6 +1008,25 @@ class NtsTimeSample {
   /// New in 9.0.
   final Uint16List keWarnings;
 
+  /// IANA TLS Supported Group ID negotiated for the NTS-KE TLS 1.3
+  /// key exchange (for example `0x001d` = `X25519`, `0x0017` =
+  /// `secp256r1`, `0x11ec` = `X25519MLKEM768`), or `None` when not
+  /// reported (such as a fixture without TLS telemetry).
+  ///
+  /// Like `trust_backend` and `ke_warnings`, this describes the
+  /// *handshake*, so steady-state cached-session queries report the
+  /// original handshake's group rather than `None`. New in 12.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS Cipher Suite ID negotiated for the NTS-KE TLS 1.3
+  /// handshake (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+  /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+  /// `TLS_CHACHA20_POLY1305_SHA256`), or `None` when not reported.
+  ///
+  /// Like `trust_backend` and `ke_warnings`, this follows the
+  /// original handshake across cached-session queries. New in 12.0.
+  final int? tlsCipherSuite;
+
   const NtsTimeSample({
     required this.utcUnixMicros,
     required this.roundTripMicros,
@@ -1025,6 +1044,8 @@ class NtsTimeSample {
     required this.rootDispersionMicros,
     required this.serverPrecision,
     required this.keWarnings,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
   });
 
   @override
@@ -1044,7 +1065,9 @@ class NtsTimeSample {
       rootDelayMicros.hashCode ^
       rootDispersionMicros.hashCode ^
       serverPrecision.hashCode ^
-      keWarnings.hashCode;
+      keWarnings.hashCode ^
+      tlsKeyExchangeGroup.hashCode ^
+      tlsCipherSuite.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1066,7 +1089,9 @@ class NtsTimeSample {
           rootDelayMicros == other.rootDelayMicros &&
           rootDispersionMicros == other.rootDispersionMicros &&
           serverPrecision == other.serverPrecision &&
-          keWarnings == other.keWarnings;
+          keWarnings == other.keWarnings &&
+          tlsKeyExchangeGroup == other.tlsKeyExchangeGroup &&
+          tlsCipherSuite == other.tlsCipherSuite;
 }
 
 /// Process-global trust-anchor diagnostic snapshot returned by
@@ -1227,11 +1252,27 @@ class NtsWarmCookiesOutcome {
   /// `trust_backend` already cross that boundary. New in 9.0.
   final Uint16List keWarnings;
 
+  /// IANA TLS Supported Group ID negotiated for this handshake's
+  /// TLS 1.3 key exchange (for example `0x001d` = `X25519`, `0x11ec`
+  /// = `X25519MLKEM768`), or `None` when not reported. A singleflight
+  /// waiter reports the leader's value, matching `trust_backend` and
+  /// `ke_warnings`. New in 12.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS Cipher Suite ID negotiated for this handshake's TLS 1.3
+  /// connection (for example `0x1301` = `TLS_AES_128_GCM_SHA256`,
+  /// `0x1302` = `TLS_AES_256_GCM_SHA384`, `0x1303` =
+  /// `TLS_CHACHA20_POLY1305_SHA256`), or `None` when not reported. A
+  /// singleflight waiter reports the leader's value. New in 12.0.
+  final int? tlsCipherSuite;
+
   const NtsWarmCookiesOutcome({
     required this.freshCookies,
     required this.phaseTimings,
     required this.trustBackend,
     required this.keWarnings,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
   });
 
   @override
@@ -1239,7 +1280,9 @@ class NtsWarmCookiesOutcome {
       freshCookies.hashCode ^
       phaseTimings.hashCode ^
       trustBackend.hashCode ^
-      keWarnings.hashCode;
+      keWarnings.hashCode ^
+      tlsKeyExchangeGroup.hashCode ^
+      tlsCipherSuite.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1249,7 +1292,9 @@ class NtsWarmCookiesOutcome {
           freshCookies == other.freshCookies &&
           phaseTimings == other.phaseTimings &&
           trustBackend == other.trustBackend &&
-          keWarnings == other.keWarnings;
+          keWarnings == other.keWarnings &&
+          tlsKeyExchangeGroup == other.tlsKeyExchangeGroup &&
+          tlsCipherSuite == other.tlsCipherSuite;
 }
 
 /// Microsecond-resolution wall-clock breakdown of a successful
