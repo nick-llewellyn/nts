@@ -3950,6 +3950,7 @@ fn warm_cookies_collapses_with_concurrent_query_against_same_host() {
 #[test]
 fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
     const DELIVERED: usize = 4;
+    const EXPECTED_TLS: (Option<u16>, Option<u16>) = (Some(0x11ec), Some(0x1302));
     let table = Arc::new(SessionTable::new());
     let spec = NtsServerSpec {
         host: "warm-waiter-vs-query-leader-pop.test".into(),
@@ -3968,15 +3969,14 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
             release_handle
                 .wait_release(Duration::from_secs(10))
                 .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-            Ok((
-                make_test_session_with_cookies(
-                    &spec.host,
-                    123,
-                    next_session_generation(),
-                    DELIVERED,
-                ),
-                KePhaseTimings::default(),
-            ))
+            let mut s = make_test_session_with_cookies(
+                &spec.host,
+                123,
+                next_session_generation(),
+                DELIVERED,
+            );
+            (s.tls_key_exchange_group, s.tls_cipher_suite) = EXPECTED_TLS;
+            Ok((s, KePhaseTimings::default()))
         }
     };
 
@@ -3984,19 +3984,12 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
     // Strong count = 1 (inflight map) + 1 (LeaderGuard) = 2.
     let key = session_key(&spec);
     let query = {
-        let table = table.clone();
-        let spec = spec.clone();
-        let do_handshake = do_handshake.clone();
+        let (table, spec, do_handshake) = (table.clone(), spec.clone(), do_handshake.clone());
         thread::spawn(move || {
             let clock = SequentialReader::bind();
+            let dl = deadline_after(&clock, Duration::from_secs(10));
             table
-                .checkout_with(
-                    &clock,
-                    &spec,
-                    deadline_after(&clock, Duration::from_secs(10)),
-                    4,
-                    &do_handshake,
-                )
+                .checkout_with(&clock, &spec, dl, 4, &do_handshake)
                 .map(|(ctx, _)| ctx)
         })
     };
@@ -4006,18 +3999,11 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
 
     // Phase 2: spawn warm waiter. Strong count rises to 3.
     let warm = {
-        let table = table.clone();
-        let spec = spec.clone();
-        let do_handshake = do_handshake.clone();
+        let (table, spec, do_handshake) = (table.clone(), spec.clone(), do_handshake.clone());
         thread::spawn(move || {
             let clock = SequentialReader::bind();
-            table.warm_cookies_with(
-                &clock,
-                &spec,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
+            let dl = deadline_after(&clock, Duration::from_secs(10));
+            table.warm_cookies_with(&clock, &spec, dl, 4, &do_handshake)
         })
     };
     await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
@@ -4047,6 +4033,21 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
         warm_outcome.fresh_cookies, DELIVERED as u32,
         "warm waiter reported the leader's harvested count, \
          not a post-pop snapshot of the cache",
+    );
+    assert_eq!(
+        (
+            query_outcome.tls_key_exchange_group,
+            query_outcome.tls_cipher_suite
+        ),
+        EXPECTED_TLS,
+    );
+    assert_eq!(
+        (
+            warm_outcome.tls_key_exchange_group,
+            warm_outcome.tls_cipher_suite
+        ),
+        EXPECTED_TLS,
+        "warm waiter must inherit the query leader's TLS telemetry",
     );
     assert_eq!(
         handshake_count.load(Ordering::SeqCst),
