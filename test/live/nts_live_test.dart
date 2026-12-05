@@ -54,9 +54,11 @@ const _servers = <NtsServerSpec>[_cloudflare, _netnod, _ptb];
 /// lookup plus the full NTS-KE handshake on a loaded CI runner.
 const _timeout = Duration(milliseconds: 10000);
 
-/// IANA AEAD id for `AEAD_AES_SIV_CMAC_256`, the algorithm Cloudflare
-/// negotiates (`rust/src/nts/ke/aead.rs` `AES_SIV_CMAC_256`).
-const _aeadAesSivCmac256 = 15;
+/// Supported IANA AEAD algorithm IDs offered by the native NTS-KE
+/// client (`rust/src/nts/ke.rs` `OFFERED_AEAD_IDS`):
+/// `15` (`AEAD_AES_SIV_CMAC_256`), `17` (`AEAD_AES_SIV_CMAC_512`),
+/// `30` (`AEAD_AES_128_GCM_SIV`), and `31` (`AEAD_AES_256_GCM_SIV`).
+const _supportedAeadIds = <int>{15, 17, 30, 31};
 
 void main() {
   // Matches the other suites in this repo (api_smoke_test.dart,
@@ -149,8 +151,10 @@ void main() {
       _assertHealthySample(_cloudflare, sample);
       expect(
         sample.aeadId,
-        _aeadAesSivCmac256,
-        reason: 'Cloudflare must negotiate AES-SIV-CMAC-256 (IANA AEAD id 15)',
+        isIn(_supportedAeadIds),
+        reason:
+            'Cloudflare must negotiate one of the offered IANA AEAD ids '
+            '$_supportedAeadIds; got ${sample.aeadId}',
       );
     });
 

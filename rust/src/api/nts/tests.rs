@@ -2312,7 +2312,12 @@ where
 /// Cloudflare's cookie-buffer policy but would also flake the day
 /// Cloudflare moves to 1 or 3, so the soft floor is preferred.
 fn assert_cloudflare_time_sample(sample: &NtsTimeSample) {
-    assert_eq!(sample.aead_id, aead_ids::AES_SIV_CMAC_256);
+    assert!(
+        OFFERED_AEAD_IDS.contains(&sample.aead_id),
+        "Cloudflare negotiated unexpected IANA AEAD id {} (offered: {:?})",
+        sample.aead_id,
+        OFFERED_AEAD_IDS,
+    );
     assert!(sample.server_stratum > 0 && sample.server_stratum < 16);
     assert!(
         sample.round_trip_micros >= 1_000,

@@ -256,44 +256,8 @@ void main() {
 
       final recordsSource = resolveRepoFile('rust/src/nts/records.rs')
           .readAsStringSync();
-      final aeadModMatch = RegExp(
-        r'pub\s+mod\s+aead\s*\{([^}]*)\}',
-        multiLine: true,
-      ).firstMatch(recordsSource);
-      expect(
-        aeadModMatch,
-        isNotNull,
-        reason: 'expected `pub mod aead { ... }` in rust/src/nts/records.rs',
-      );
-      final constIds = <String, int>{};
-      for (final m in RegExp(
-        r'pub\s+const\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*(\d+)\s*;',
-      ).allMatches(aeadModMatch!.group(1)!)) {
-        constIds[m.group(1)!] = int.parse(m.group(2)!);
-      }
-
       final keSource = resolveRepoFile('rust/src/nts/ke.rs').readAsStringSync();
-      final offeredMatch = RegExp(
-        r'const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[([^\]]*)\]',
-        multiLine: true,
-      ).firstMatch(keSource);
-      expect(
-        offeredMatch,
-        isNotNull,
-        reason: 'expected `OFFERED_AEAD_IDS` in rust/src/nts/ke.rs',
-      );
-      final rustOfferedIds = <int>{};
-      for (final m in RegExp(
-        r'aead::([A-Z0-9_]+)',
-      ).allMatches(offeredMatch!.group(1)!)) {
-        final name = m.group(1)!;
-        expect(
-          constIds.containsKey(name),
-          isTrue,
-          reason: 'OFFERED_AEAD_IDS references unknown aead::$name',
-        );
-        rustOfferedIds.add(constIds[name]!);
-      }
+      final rustOfferedIds = _parseRustOfferedAeadIds(recordsSource, keSource);
 
       const defaults = HealthThresholds();
       expect(
@@ -303,6 +267,54 @@ void main() {
             'HealthThresholds.baselineAeadIds must match Rust OFFERED_AEAD_IDS '
             'so servers negotiating any supported AEAD are not misclassified '
             'as drop candidates',
+      );
+    });
+
+    test('OFFERED_AEAD_IDS parser strips comments, parses literals, and fails '
+        'on unrecognized entries', () {
+      const records = '''
+pub mod aead {
+    // pub const COMMENTED: u16 = 99;
+    pub const AES_SIV_CMAC_256: u16 = 15;
+    /* nested /* pub const FAKE: u16 = 88; */ */
+    pub const AES_256_GCM_SIV: u16 = 0x1f;
+}
+''';
+      const keValid = '''
+/// Example comment: const OFFERED_AEAD_IDS: &[u16] = &[99];
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    // aead::COMMENTED,
+    aead::AES_SIV_CMAC_256,
+    /* aead::FAKE, ] */
+    aead::AES_256_GCM_SIV,
+    17,
+    0x1e_u16,
+];
+''';
+      expect(
+        _parseRustOfferedAeadIds(records, keValid),
+        equals({15, 31, 17, 30}),
+      );
+
+      const keUnrecognized = '''
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::AES_SIV_CMAC_256,
+    OTHER_CONST,
+];
+''';
+      expect(
+        () => _parseRustOfferedAeadIds(records, keUnrecognized),
+        throwsFormatException,
+      );
+
+      const keUnknownAead = '''
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::DOES_NOT_EXIST,
+];
+''';
+      expect(
+        () => _parseRustOfferedAeadIds(records, keUnknownAead),
+        throwsFormatException,
       );
     });
   });
@@ -966,3 +978,163 @@ ffi.PhaseTimings _timings(int dnsMicros) => ffi.PhaseTimings(
   tlsHandshakeMicros: PlatformInt64Util.from(0),
   keRecordIoMicros: PlatformInt64Util.from(0),
 );
+
+/// Parses `pub mod aead { ... }` from `recordsSource` and
+/// `OFFERED_AEAD_IDS: &[u16] = &[ ... ]` from `keSource`.
+///
+/// Strips `//` line comments and nested `/* ... */` block comments inside each
+/// body, accepts both `aead::<NAME>` constants and decimal/hex `u16` literals,
+/// and throws [FormatException] on any unrecognized or malformed entry.
+Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
+  final aeadModMatch = RegExp(
+    r'^[ \t]*pub(?:\([^)]*\))?\s+mod\s+aead\s*\{',
+    multiLine: true,
+  ).firstMatch(recordsSource);
+  if (aeadModMatch == null) {
+    throw const FormatException('missing `pub mod aead { ... }`');
+  }
+  final aeadBody = _extractBalancedRustBody(
+    recordsSource,
+    aeadModMatch.end,
+    open: '{',
+    close: '}',
+    label: 'pub mod aead',
+  );
+  final constIds = <String, int>{};
+  for (final m in RegExp(
+    r'pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*([^;]+?)\s*;',
+  ).allMatches(aeadBody)) {
+    final name = m.group(1)!;
+    final value = _parseRustU16Literal(m.group(2)!.trim());
+    if (value == null) {
+      throw FormatException(
+        'unrecognized u16 literal `${m.group(2)}` for aead::$name',
+      );
+    }
+    constIds[name] = value;
+  }
+
+  final offeredMatch = RegExp(
+    r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[',
+    multiLine: true,
+  ).firstMatch(keSource);
+  if (offeredMatch == null) {
+    throw const FormatException('missing `OFFERED_AEAD_IDS`');
+  }
+  final offeredBody = _extractBalancedRustBody(
+    keSource,
+    offeredMatch.end,
+    open: '[',
+    close: ']',
+    label: 'OFFERED_AEAD_IDS',
+  );
+
+  final segments = offeredBody.split(',').map((s) => s.trim()).toList();
+  if (segments.isNotEmpty && segments.last.isEmpty) {
+    segments.removeLast();
+  }
+  if (segments.isEmpty) {
+    throw const FormatException('OFFERED_AEAD_IDS is empty');
+  }
+
+  final aeadRefPattern = RegExp(r'^aead::([A-Z0-9_]+)$');
+  final ids = <int>{};
+  for (final entry in segments) {
+    if (entry.isEmpty) {
+      throw const FormatException('empty element in OFFERED_AEAD_IDS');
+    }
+    final refMatch = aeadRefPattern.firstMatch(entry);
+    if (refMatch != null) {
+      final name = refMatch.group(1)!;
+      final id = constIds[name];
+      if (id == null) {
+        throw FormatException(
+          'OFFERED_AEAD_IDS references unknown aead::$name',
+        );
+      }
+      ids.add(id);
+      continue;
+    }
+    final literal = _parseRustU16Literal(entry);
+    if (literal != null) {
+      ids.add(literal);
+      continue;
+    }
+    throw FormatException('unrecognized OFFERED_AEAD_IDS entry: `$entry`');
+  }
+  return ids;
+}
+
+String _extractBalancedRustBody(
+  String source,
+  int startIndex, {
+  required String open,
+  required String close,
+  required String label,
+}) {
+  final out = StringBuffer();
+  var i = startIndex;
+  var depth = 1;
+  while (i < source.length) {
+    if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '/') {
+      i += 2;
+      while (i < source.length && source[i] != '\n') {
+        i++;
+      }
+      if (i < source.length) {
+        out.write('\n');
+        i++;
+      }
+      continue;
+    }
+    if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '*') {
+      i += 2;
+      var commentDepth = 1;
+      while (i < source.length && commentDepth > 0) {
+        if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '*') {
+          commentDepth++;
+          i += 2;
+        } else if (source[i] == '*' &&
+            i + 1 < source.length &&
+            source[i + 1] == '/') {
+          commentDepth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      if (commentDepth > 0) {
+        throw FormatException('unclosed block comment inside $label');
+      }
+      out.write(' ');
+      continue;
+    }
+    final ch = source[i];
+    if (ch == open) {
+      depth++;
+    } else if (ch == close) {
+      depth--;
+      if (depth == 0) {
+        return out.toString();
+      }
+    }
+    out.write(ch);
+    i++;
+  }
+  throw FormatException('unclosed `$open` inside $label');
+}
+
+int? _parseRustU16Literal(String token) {
+  final hexMatch = RegExp(r'^0x([0-9a-fA-F][0-9a-fA-F_]*)(?:_?u16)?$')
+      .firstMatch(token);
+  if (hexMatch != null) {
+    final value = int.parse(hexMatch.group(1)!.replaceAll('_', ''), radix: 16);
+    return value <= 0xffff ? value : null;
+  }
+  final decMatch = RegExp(r'^(\d[\d_]*)(?:_?u16)?$').firstMatch(token);
+  if (decMatch != null) {
+    final value = int.parse(decMatch.group(1)!.replaceAll('_', ''));
+    return value <= 0xffff ? value : null;
+  }
+  return null;
+}
