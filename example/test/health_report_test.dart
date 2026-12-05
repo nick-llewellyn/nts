@@ -329,7 +329,7 @@ void main() {
       expect(out, contains('Suggested removals (0):\n  (none)'));
     });
 
-    test('healthy row includes kx label when tlsKeyExchangeGroup is set', () {
+    test('healthy row includes kx and cipher labels independently', () {
       final out = renderTextReport([
         _h(
           'pq.example',
@@ -341,8 +341,27 @@ void main() {
           tlsCipherSuite: 0x1302,
           offsetMicros: 0,
         ),
+        _h(
+          'cipher-only.example',
+          HealthVerdict.healthy,
+          medianRttMicros: 1500,
+          stratum: 1,
+          aeadId: 15,
+          tlsCipherSuite: 0x1301,
+          offsetMicros: 0,
+        ),
       ]);
-      expect(out, contains('pq.example  kx=X25519MLKEM768(0x11ec)'));
+      expect(
+        out,
+        contains(
+          'pq.example  kx=X25519MLKEM768(0x11ec)  '
+          'cipher=TLS_AES_256_GCM_SHA384(0x1302)',
+        ),
+      );
+      expect(
+        out,
+        contains('cipher-only.example  cipher=TLS_AES_128_GCM_SHA256(0x1301)'),
+      );
     });
   });
 

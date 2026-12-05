@@ -7,7 +7,12 @@
 // presentation can be tested independently.
 
 import '../state/nts_format.dart'
-    show aeadLabel, formatRtt, tlsCipherSuiteLabel, tlsKeyExchangeGroupLabel;
+    show
+        aeadLabel,
+        formatRtt,
+        tlsCipherSuiteLabel,
+        tlsKeyExchangeGroupLabel,
+        tlsTelemetrySegment;
 import 'server_health.dart';
 
 /// Hostnames of every drop candidate (verdict != healthy), sorted.
@@ -127,11 +132,9 @@ String renderTextReport(
       final aead = aeadLabel(h.aeadId ?? -1).padRight(22);
       final off = (h.offsetMicros == null ? '' : offsetLabel(h.offsetMicros!))
           .padLeft(9);
-      final kx = h.tlsKeyExchangeGroup == null
-          ? ''
-          : '  kx=${tlsKeyExchangeGroupLabel(h.tlsKeyExchangeGroup!)}';
+      final tls = tlsTelemetrySegment(h.tlsKeyExchangeGroup, h.tlsCipherSuite);
       final note = h.note == null ? '' : '  (${h.note})';
-      b.writeln('  $rtt  $st  $aead  $off  ${h.hostname}$kx$note');
+      b.writeln('  $rtt  $st  $aead  $off  ${h.hostname}$tls$note');
     }
   }
   b.writeln();
