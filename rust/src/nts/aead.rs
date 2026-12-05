@@ -4,14 +4,15 @@
 //!  * AES-SIV-CMAC-512 (IANA AEAD ID 17, RFC 5297 with AES-256) — same SIV
 //!    construction as ID 15 but on the AES-256 block cipher. The 64-byte key
 //!    splits into 32 bytes of CMAC-AES-256 subkey and 32 bytes of AES-256
-//!    encryption key, both consumed by [`Aes256Siv`] (256-bit effective
-//!    symmetric strength / 128-bit Grover post-quantum margin). Offered first
-//!    so servers that support the 256-bit block cipher and honour client
+//!    encryption key, both consumed by [`Aes256Siv`] (256-bit AES keys for
+//!    ~128-bit Grover key-search margin; 128-bit synthetic IV/tag). Offered
+//!    first so servers that support the 256-bit block cipher and honour client
 //!    preference negotiate it automatically.
 //!  * AES-256-GCM-SIV (IANA AEAD ID 31, RFC 8452) — nonce-misuse-resistant
 //!    GCM variant on AES-256 with native hardware acceleration on shipping
-//!    ARM and x86-64 parts. 32-byte key (256-bit symmetric strength), 12-byte
-//!    real nonce, 16-byte tag appended to ciphertext.
+//!    ARM and x86-64 parts. 32-byte AES-256 key (~128-bit Grover key-search
+//!    margin), 12-byte real nonce, 16-byte (128-bit) authentication tag
+//!    appended to ciphertext.
 //!  * AES-SIV-CMAC-256 (IANA AEAD ID 15, RFC 5297) — the RFC 8915 mandatory
 //!    baseline. Multi-AD, deterministic IV; the 32-byte key splits into two
 //!    16-byte AES-128 keys, the wire "nonce" is folded into the AD vector,

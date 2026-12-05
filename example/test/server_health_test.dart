@@ -273,6 +273,14 @@ void main() {
     test('OFFERED_AEAD_IDS parser strips comments, parses literals, and fails '
         'on unrecognized entries', () {
       const records = '''
+const NOTE: &'static str = "/* not a comment";
+const RAW: &str = r#"// also not a comment"#;
+const QUOTE: char = '"';
+/*
+pub mod aead {
+    pub const AES_SIV_CMAC_256: u16 = 99;
+}
+*/
 pub mod aead {
     // pub const COMMENTED: u16 = 99;
     pub const AES_SIV_CMAC_256: u16 = 15;
@@ -281,7 +289,15 @@ pub mod aead {
 }
 ''';
       const keValid = '''
+const NOTE: &'static str = "/* not a comment";
+const RAW: &str = br#"/* still not a comment */"#;
 /// Example comment: const OFFERED_AEAD_IDS: &[u16] = &[99];
+/*
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::AES_SIV_CMAC_256,
+    99,
+];
+*/
 pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
     // aead::COMMENTED,
     aead::AES_SIV_CMAC_256,
@@ -982,19 +998,22 @@ ffi.PhaseTimings _timings(int dnsMicros) => ffi.PhaseTimings(
 /// Parses `pub mod aead { ... }` from `recordsSource` and
 /// `OFFERED_AEAD_IDS: &[u16] = &[ ... ]` from `keSource`.
 ///
-/// Strips `//` line comments and nested `/* ... */` block comments inside each
-/// body, accepts both `aead::<NAME>` constants and decimal/hex `u16` literals,
-/// and throws [FormatException] on any unrecognized or malformed entry.
+/// Strips `//` line comments and nested `/* ... */` block comments across the
+/// full Rust source (respecting string, raw-string, and char literals) before
+/// locating either declaration, accepts both `aead::<NAME>` constants and
+/// decimal/hex `u16` literals, and throws [FormatException] on any unrecognized
+/// or malformed entry.
 Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
+  final cleanRecords = _stripRustComments(recordsSource);
   final aeadModMatch = RegExp(
     r'^[ \t]*pub(?:\([^)]*\))?\s+mod\s+aead\s*\{',
     multiLine: true,
-  ).firstMatch(recordsSource);
+  ).firstMatch(cleanRecords);
   if (aeadModMatch == null) {
     throw const FormatException('missing `pub mod aead { ... }`');
   }
   final aeadBody = _extractBalancedRustBody(
-    recordsSource,
+    cleanRecords,
     aeadModMatch.end,
     open: '{',
     close: '}',
@@ -1014,15 +1033,16 @@ Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
     constIds[name] = value;
   }
 
+  final cleanKe = _stripRustComments(keSource);
   final offeredMatch = RegExp(
     r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[',
     multiLine: true,
-  ).firstMatch(keSource);
+  ).firstMatch(cleanKe);
   if (offeredMatch == null) {
     throw const FormatException('missing `OFFERED_AEAD_IDS`');
   }
   final offeredBody = _extractBalancedRustBody(
-    keSource,
+    cleanKe,
     offeredMatch.end,
     open: '[',
     close: ']',
@@ -1065,6 +1085,158 @@ Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
   return ids;
 }
 
+bool _isAsciiIdentChar(int codeUnit) =>
+    (codeUnit >= 0x30 && codeUnit <= 0x39) ||
+    (codeUnit >= 0x41 && codeUnit <= 0x5a) ||
+    (codeUnit >= 0x61 && codeUnit <= 0x7a) ||
+    codeUnit == 0x5f;
+
+/// Replaces Rust `//` line comments and nested `/* ... */` block comments with
+/// spaces (preserving newlines) while skipping string, raw-string, and char
+/// literals so comment delimiters inside literals are never misread.
+String _stripRustComments(String source) {
+  final out = StringBuffer();
+  final len = source.length;
+  var i = 0;
+  while (i < len) {
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if (source[i] == 'r') {
+      final prevIsPrefix =
+          i > 0 && (source[i - 1] == 'b' || source[i - 1] == 'c');
+      final beforeToken = prevIsPrefix ? i - 2 : i - 1;
+      final atTokenStart =
+          beforeToken < 0 || !_isAsciiIdentChar(source.codeUnitAt(beforeToken));
+      if (atTokenStart) {
+        var j = i + 1;
+        while (j < len && source[j] == '#') {
+          j++;
+        }
+        if (j < len && source[j] == '"') {
+          final hashes = j - (i + 1);
+          out.write(source.substring(i, j + 1));
+          i = j + 1;
+          var closed = false;
+          while (i < len) {
+            out.write(source[i]);
+            if (source[i] == '"') {
+              var matched = 0;
+              while (matched < hashes &&
+                  i + 1 + matched < len &&
+                  source[i + 1 + matched] == '#') {
+                matched++;
+              }
+              if (matched == hashes) {
+                for (var k = 0; k < hashes; k++) {
+                  out.write('#');
+                }
+                i += 1 + hashes;
+                closed = true;
+                break;
+              }
+            }
+            i++;
+          }
+          if (!closed) {
+            throw const FormatException('unclosed raw string literal');
+          }
+          continue;
+        }
+      }
+    }
+
+    // Standard, byte, or C string literal: "..."
+    if (source[i] == '"') {
+      out.write('"');
+      i++;
+      var closed = false;
+      while (i < len) {
+        final ch = source[i];
+        out.write(ch);
+        i++;
+        if (ch == '\\' && i < len) {
+          out.write(source[i]);
+          i++;
+          continue;
+        }
+        if (ch == '"') {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        throw const FormatException('unclosed string literal');
+      }
+      continue;
+    }
+
+    // Char or byte-char literal without consuming Rust lifetimes ('a, 'static).
+    if (source[i] == "'") {
+      if (i + 2 < len &&
+          source[i + 1] != '\\' &&
+          source[i + 1] != "'" &&
+          source[i + 1] != '\n' &&
+          source[i + 2] == "'") {
+        out.write(source.substring(i, i + 3));
+        i += 3;
+        continue;
+      }
+      if (i + 3 < len && source[i + 1] == '\\') {
+        var j = i + 3;
+        while (j < len && source[j] != "'" && source[j] != '\n') {
+          j++;
+        }
+        if (j < len && source[j] == "'") {
+          out.write(source.substring(i, j + 1));
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    // Line comment: // ... \n
+    if (source[i] == '/' && i + 1 < len && source[i + 1] == '/') {
+      i += 2;
+      while (i < len && source[i] != '\n') {
+        i++;
+      }
+      if (i < len) {
+        out.write('\n');
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comment: /* ... */
+    if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
+      i += 2;
+      var commentDepth = 1;
+      while (i < len && commentDepth > 0) {
+        if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
+          commentDepth++;
+          i += 2;
+        } else if (source[i] == '*' && i + 1 < len && source[i + 1] == '/') {
+          commentDepth--;
+          i += 2;
+        } else {
+          if (source[i] == '\n') {
+            out.write('\n');
+          }
+          i++;
+        }
+      }
+      if (commentDepth > 0) {
+        throw const FormatException('unclosed block comment');
+      }
+      out.write(' ');
+      continue;
+    }
+
+    out.write(source[i]);
+    i++;
+  }
+  return out.toString();
+}
+
 String _extractBalancedRustBody(
   String source,
   int startIndex, {
@@ -1076,39 +1248,6 @@ String _extractBalancedRustBody(
   var i = startIndex;
   var depth = 1;
   while (i < source.length) {
-    if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '/') {
-      i += 2;
-      while (i < source.length && source[i] != '\n') {
-        i++;
-      }
-      if (i < source.length) {
-        out.write('\n');
-        i++;
-      }
-      continue;
-    }
-    if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '*') {
-      i += 2;
-      var commentDepth = 1;
-      while (i < source.length && commentDepth > 0) {
-        if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '*') {
-          commentDepth++;
-          i += 2;
-        } else if (source[i] == '*' &&
-            i + 1 < source.length &&
-            source[i + 1] == '/') {
-          commentDepth--;
-          i += 2;
-        } else {
-          i++;
-        }
-      }
-      if (commentDepth > 0) {
-        throw FormatException('unclosed block comment inside $label');
-      }
-      out.write(' ');
-      continue;
-    }
     final ch = source[i];
     if (ch == open) {
       depth++;

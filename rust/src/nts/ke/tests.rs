@@ -536,10 +536,12 @@ mod aead_negotiation {
     }
 
     /// Pin the post-quantum preference order of [`super::OFFERED_AEAD_IDS`]:
-    /// 256-bit-effective algorithms (AES-SIV-CMAC-512 and AES-256-GCM-SIV)
-    /// must precede 128-bit-effective ones (AES-SIV-CMAC-256 and
-    /// AES-128-GCM-SIV), while keeping the RFC 8915 mandatory baseline
-    /// (ID 15) in the offered set for universal interoperability.
+    /// AES-256-keyed algorithms (AES-SIV-CMAC-512 and AES-256-GCM-SIV;
+    /// 256-bit AES keys for ~128-bit Grover key-search margin, 128-bit
+    /// authentication tags) must precede AES-128-keyed ones
+    /// (AES-SIV-CMAC-256 and AES-128-GCM-SIV), while keeping the RFC 8915
+    /// mandatory baseline (ID 15) in the offered set for universal
+    /// interoperability.
     #[test]
     fn offered_aead_ids_prefer_256_bit_before_128_bit() {
         assert_eq!(
@@ -2190,5 +2192,248 @@ mod ke_outcome_partial {
         let clone = reporter.clone();
         reporter.enter(KeTimeoutPhase::Tls);
         assert_eq!(clone.current(), KeTimeoutPhase::Tls);
+    }
+}
+
+mod loopback_aead_31 {
+    use super::*;
+    use crate::nts::aead::{AeadKey, IdentityAead, NONCE_LEN_GCM_SIV};
+    use crate::nts::ntp::{
+        build_client_request, ext_type, parse_authenticator_body, parse_extensions,
+        parse_server_response, ClientRequest, EXT_HEADER_LEN, HEADER_LEN,
+    };
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+    use crate::nts::test_helpers::{craft_response, CLIENT_TX, UID};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+    use rustls::version::TLS13;
+    use rustls::{ServerConfig, ServerConnection};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    // Test-only Ed25519 CA + leaf certificate for IP:127.0.0.1 (valid
+    // 2026-12-05 through 2027-12-05). Pinned to `TEST_VERIFY_TIME_SECS`
+    // (2027-01-15T08:00:00Z) via `verification_time_override` so the test
+    // remains deterministic forever and never depends on wall-clock time.
+    const TEST_VERIFY_TIME_SECS: u64 = 1_800_000_000;
+    const TEST_CA_DER_HEX: &str = "\
+        308201323081e5a003020102021452e59f9b42e644a6baa8a0fa909694333dc0\
+        39e6300506032b657030163114301206035504030c0b6e74732d746573742d63\
+        61301e170d3236313230353131323035375a170d323731323035313132303537\
+        5a30163114301206035504030c0b6e74732d746573742d6361302a300506032b\
+        65700321005c6a9dd388e45a713719e621a4ddd2d6fcfc8d3537380a72413e14\
+        b24bba42faa345304330120603551d130101ff040830060101ff020100300e06\
+        03551d0f0101ff040403020204301d0603551d0e04160414f18ff265aab19a34\
+        00fd42cc6eeb8a36269e7c76300506032b657003410031e9c18f2c12c04f9840\
+        bb8830763776f7d5b24a0c14e0663ff132f2cc55bd04690143a0d21d1f0347c3\
+        e0d3394c85577eb7e382f29df21084db1f3115b6d801";
+    const TEST_LEAF_DER_HEX: &str = "\
+        308201313081e4a0030201020214121a0a5e9944e1491c293740a6ae2cf9d8f5\
+        cd09300506032b657030163114301206035504030c0b6e74732d746573742d63\
+        61301e170d3236313230353131323035375a170d323731323035313132303537\
+        5a30143112301006035504030c093132372e302e302e31302a300506032b6570\
+        0321008ebf030ffb902d6d0e855637b5a076ef71317d26c96e734a12e8e64b9e\
+        55a389a3463044300c0603551d130101ff04023000300e0603551d0f0101ff04\
+        040302078030130603551d25040c300a06082b06010505070301300f0603551d\
+        110408300687047f000001300506032b657003410036046ff902ffe367ae36a3\
+        e41ed44467fd21050da8fd487818ccc6ccae07f89b3d97eebe7b345e590d71e5\
+        e6dcf8647b9c1a1b0727d05c5074a72a80a226bd03";
+    const TEST_LEAF_KEY_DER_HEX: &str = "\
+        302e020100300506032b6570042204204a9e01eec50e872016871e8e5f916f26\
+        7bd8054b4a3d960ac631206d974f3f49";
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2));
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    struct ExportedKeys {
+        c2s: Vec<u8>,
+        s2c: Vec<u8>,
+    }
+
+    fn spawn_id_31_ke_server(
+        server_cookie: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<ExportedKeys>) {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+
+        let mut server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&TLS13])
+                .expect("TLS 1.3 server config")
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], leaf_key)
+                .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let server_cfg = Arc::new(server_cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let handle = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("server read timeout");
+            tcp.set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("server write timeout");
+            let mut conn = ServerConnection::new(server_cfg).expect("server conn");
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            let client_records = loop {
+                let n = stream.read(&mut chunk).expect("read client KE request");
+                assert!(n > 0, "client closed before sending full KE request");
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Ok(records) = crate::nts::records::parse_message(&req_buf) {
+                    break records;
+                }
+            };
+
+            let offered = client_records
+                .iter()
+                .find_map(|r| match &r.kind {
+                    RecordKind::AeadAlgorithm(ids) => Some(ids.as_slice()),
+                    _ => None,
+                })
+                .expect("client must send AeadAlgorithm record");
+            assert_eq!(offered, OFFERED_AEAD_IDS);
+
+            let reply = serialize_message(&[
+                Record {
+                    critical: true,
+                    kind: RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]),
+                },
+                Record {
+                    critical: true,
+                    kind: RecordKind::AeadAlgorithm(vec![aead::AES_256_GCM_SIV]),
+                },
+                Record {
+                    critical: false,
+                    kind: RecordKind::NewCookie(Zeroizing::new(server_cookie)),
+                },
+                Record {
+                    critical: true,
+                    kind: RecordKind::EndOfMessage,
+                },
+            ]);
+            stream.write_all(&reply).expect("write server KE reply");
+            stream.flush().expect("flush server KE reply");
+
+            let c2s_ctx = exporter_context(aead::AES_256_GCM_SIV, false);
+            let s2c_ctx = exporter_context(aead::AES_256_GCM_SIV, true);
+            let server_c2s = stream
+                .conn
+                .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&c2s_ctx))
+                .expect("server export C2S key");
+            let server_s2c = stream
+                .conn
+                .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&s2c_ctx))
+                .expect("server export S2C key");
+
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+            ExportedKeys {
+                c2s: server_c2s,
+                s2c: server_s2c,
+            }
+        });
+        (port, handle)
+    }
+
+    /// Deterministic end-to-end loopback test for `AEAD_AES_256_GCM_SIV`
+    /// (IANA ID 31): runs a real TLS 1.3 NTS-KE handshake through
+    /// [`perform_handshake`] against a local peer that selects ID 31 from
+    /// [`OFFERED_AEAD_IDS`], derives both directional keys via RFC 8915 §5.1
+    /// TLS keying material export on both peers, and verifies an
+    /// authenticated NTPv4 request and response using the exported keys.
+    #[test]
+    fn loopback_ke_negotiates_id_31_and_authenticates_ntp_exchange() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let initial_cookie = vec![0xC1u8; 64];
+        let (port, server_thread) = spawn_id_31_ke_server(initial_cookie.clone());
+
+        let clock = SequentialReader::bind();
+        let deadline = clock
+            .instant()
+            .and_then(|now| now.checked_add(Duration::from_secs(5)))
+            .expect("deadline");
+        let req = KeRequest {
+            host: "127.0.0.1".to_owned(),
+            port,
+            aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
+            deadline: Some(deadline),
+            dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
+            trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
+            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                TEST_VERIFY_TIME_SECS,
+            ))),
+            phase_reporter: None,
+        };
+
+        let outcome = perform_handshake(&req, &clock).expect("loopback KE handshake");
+        let ExportedKeys {
+            c2s: server_c2s_raw,
+            s2c: server_s2c_raw,
+        } = server_thread.join().expect("server thread");
+
+        assert_eq!(outcome.aead_id, aead::AES_256_GCM_SIV);
+        assert_eq!(outcome.c2s_key.len(), 32);
+        assert_eq!(outcome.s2c_key.len(), 32);
+        assert_eq!(outcome.c2s_key.as_slice(), server_c2s_raw.as_slice());
+        assert_eq!(outcome.s2c_key.as_slice(), server_s2c_raw.as_slice());
+        assert_ne!(outcome.c2s_key.as_slice(), outcome.s2c_key.as_slice());
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].as_slice(), initial_cookie.as_slice());
+
+        // Wire the exported keys into real AeadKey instances and run an
+        // authenticated NTPv4 request/response exchange under ID 31.
+        let client_c2s = AeadKey::from_keying_material(outcome.aead_id, &outcome.c2s_key)
+            .expect("client C2S key");
+        let client_s2c = AeadKey::from_keying_material(outcome.aead_id, &outcome.s2c_key)
+            .expect("client S2C key");
+        let server_c2s = AeadKey::from_keying_material(aead::AES_256_GCM_SIV, &server_c2s_raw)
+            .expect("server C2S key");
+        let server_s2c = AeadKey::from_keying_material(aead::AES_256_GCM_SIV, &server_s2c_raw)
+            .expect("server S2C key");
+        assert_eq!(client_c2s.algorithm_id(), aead::AES_256_GCM_SIV);
+        assert_eq!(client_c2s.nonce_len(), NONCE_LEN_GCM_SIV);
+
+        let ntp_req = ClientRequest {
+            unique_id: UID.to_vec(),
+            cookie: Zeroizing::new(outcome.cookies[0].to_vec()),
+            placeholder_count: 1,
+            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
+            transmit_timestamp: CLIENT_TX,
+        };
+        let req_wire = build_client_request(&ntp_req, &client_c2s).expect("build NTP request");
+
+        // Server verifies the client's request authenticator using its exported C2S key.
+        let exts = parse_extensions(&req_wire[HEADER_LEN..]).expect("parse request extensions");
+        let auth_ext = exts.last().expect("authenticator extension");
+        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
+        let auth_offset = req_wire.len() - (EXT_HEADER_LEN + auth_ext.body.len());
+        let parsed_auth = parse_authenticator_body(&auth_ext.body).expect("parse auth body");
+        let opened_req = server_c2s
+            .open_packet(
+                &req_wire[..auth_offset],
+                parsed_auth.nonce,
+                parsed_auth.ciphertext,
+            )
+            .expect("server must authenticate client request under exported C2S key");
+        assert!(opened_req.is_empty());
+
+        // Server crafts an authenticated reply under its exported S2C key; client verifies.
+        let fresh_cookie = [0xD2u8; 64];
+        let reply_wire = craft_response(&UID, &[&fresh_cookie], &server_s2c);
+        let parsed = parse_server_response(&reply_wire, &UID, CLIENT_TX, &client_s2c)
+            .expect("client must authenticate server reply under exported S2C key");
+        assert_eq!(parsed.fresh_cookies.len(), 1);
+        assert_eq!(parsed.fresh_cookies[0].as_slice(), &fresh_cookie);
     }
 }
