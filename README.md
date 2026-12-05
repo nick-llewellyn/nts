@@ -104,7 +104,8 @@ the underlying RFC 8915 layering and cryptographic specifics.
 
   | Target platform | Required native C toolchain | `cmake` / `nasm` needed? |
   |-----------------|-----------------------------|--------------------------|
-  | **macOS & iOS** (`aarch64` / `x86_64`) | Xcode / Xcode Command Line Tools (`clang`) | No (`cc` builder + universal bindings) |
+  | **macOS** (`aarch64` / `x86_64`) | Xcode or Xcode Command Line Tools (`clang`) | No (`cc` builder + universal bindings) |
+  | **iOS** (`aarch64` device / simulator, `x86_64` simulator) | Xcode with the iOS SDK (`clang`; Command Line Tools alone do not include iOS SDKs) | No (`cc` builder + universal bindings) |
   | **Android** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) | Android NDK r28+ (`clang`, already required above) | No (`cc` builder + universal bindings) |
   | **Linux** (`x86_64`, `aarch64`) | C compiler (`gcc` or `clang`, e.g. `build-essential`) | No (`cc` builder + universal bindings) |
   | **Windows x86_64** (`x86_64-pc-windows-msvc`) | Visual Studio C++ Build Tools (MSVC) | No (`rustls/aws_lc_rs` enables `prebuilt-nasm`; install `nasm` on `PATH` to assemble from source instead — setting `AWS_LC_SYS_PREBUILT_NASM=0` disables prebuilt objects and requires `nasm` to be installed) |
@@ -672,27 +673,32 @@ RFC 8915 interoperability with classical servers:
   `prefer-post-quantum` feature enabled. `X25519MLKEM768` (IANA
   `0x11ec`) is offered first in the TLS 1.3 `ClientHello`, protecting
   NTS-KE sessions — and the exported C2S/S2C AEAD keys derived from
-  them — against harvest-now-decrypt-later attacks whenever the peer
-  supports hybrid ML-KEM. Classical groups (`X25519`, `secp256r1`,
+  them — against harvest-now-decrypt-later attacks when the peer
+  negotiates `X25519MLKEM768` (a server that supports both may still
+  select a classical group). Classical groups (`X25519`, `secp256r1`,
   `secp384r1`) remain offered as fallbacks for servers that have not
   deployed ML-KEM yet.
 - **Post-quantum signature verification schemes (`ML-DSA`).** The
   `aws-lc-rs` provider advertises `ML_DSA_44` (`0x0904`),
   `ML_DSA_65` (`0x0905`), and `ML_DSA_87` (`0x0906`) for TLS 1.3
   handshake `CertificateVerify` and `rustls-webpki` certificate-chain
-  validation (`TrustMode.bundledOnly` and `TrustMode.custom`). In
-  platform trust modes (`TrustMode.platformWithFallback` and
-  `TrustMode.platformOnly`), X.509 certificate-chain validation is
-  delegated to the OS trust backend (`rustls-platform-verifier`), so
-  whether an ML-DSA-signed chain is accepted depends on the host OS's
-  algorithm support (Android's per-chain hybrid fallback does not
-  retry unsupported-algorithm failures).
+  validation (`TrustMode.bundledOnly`, `TrustMode.custom`, and Linux
+  platform modes, which load OS roots and verify chains through
+  provider-backed `rustls-webpki`). On Android, Apple platforms
+  (iOS/macOS), and Windows in platform trust modes
+  (`TrustMode.platformWithFallback` and `TrustMode.platformOnly`),
+  X.509 certificate-chain validation is delegated to the OS trust
+  backend (`rustls-platform-verifier`), so whether an ML-DSA-signed
+  chain is accepted depends on the host OS's algorithm support
+  (Android's per-chain hybrid fallback does not retry
+  unsupported-algorithm failures).
 - **256-bit AEAD preference.** NTS-KE offers AEAD algorithms in the
   order `[17, 31, 15, 30]` (`AEAD_AES_SIV_CMAC_512` and
   `AEAD_AES_256_GCM_SIV` ahead of `AEAD_AES_SIV_CMAC_256` and
   `AEAD_AES_128_GCM_SIV`), providing ~128-bit Grover key-search margin
-  against servers that support 256-bit AES while keeping RFC 8915's
-  mandatory baseline (`15`) available.
+  when the server negotiates a 256-bit AEAD (a server may still select
+  the offered AES-128 baseline, which remains available for RFC 8915
+  interoperability).
 - **Runtime negotiation telemetry.** Both `NtsTimeSample` and
   `NtsWarmCookiesOutcome` expose `tlsKeyExchangeGroup` and
   `tlsCipherSuite` as raw IANA code points (e.g. `0x11ec` for

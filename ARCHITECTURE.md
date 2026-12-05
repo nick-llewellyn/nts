@@ -192,20 +192,26 @@ The Rust core uses `rustls` 0.23 with the `aws_lc_rs` and
 the earlier `ring` provider:
 
 - **TLS 1.3 provider (`aws-lc-rs` + `prefer-post-quantum`).**
-  `build_tls_config` (`rust/src/nts/ke.rs`) installs
-  `rustls::crypto::aws_lc_rs::default_provider()` as the process
-  default. With `prefer-post-quantum` enabled, `kx_groups` places
-  `NamedGroup::X25519MLKEM768` (`0x11ec`) first ahead of classical
-  `X25519`, `secp256r1`, and `secp384r1`, so hybrid ML-KEM-768 key
-  exchange is negotiated automatically against PQ-capable NTS-KE
-  servers while classical-only servers continue to complete via
-  standard TLS 1.3 fallback. The provider's signature verification
-  table also includes `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` for
-  TLS 1.3 `CertificateVerify` and `rustls-webpki` chain validation
-  (`TrustMode.bundledOnly` / `TrustMode.custom`); in platform trust
-  modes, X.509 chain validation remains delegated to the OS verifier
-  via `rustls-platform-verifier` and depends on host-OS algorithm
-  support.
+  Every `ClientConfig` and `WebPkiServerVerifier` builder in
+  `rust/src/nts/ke.rs` (and the Android `HybridVerifier` fallback in
+  `rust/src/nts/hybrid_verifier.rs`) explicitly passes the shared
+  `nts_crypto_provider()` (`rustls::crypto::aws_lc_rs::default_provider()`)
+  instead of relying on the process-global default provider slot, so a
+  Rust host with a classical-only default provider cannot silently
+  downgrade NTS-KE. With `prefer-post-quantum` enabled, `kx_groups`
+  places `NamedGroup::X25519MLKEM768` (`0x11ec`) first ahead of
+  classical `X25519`, `secp256r1`, and `secp384r1`, so hybrid
+  ML-KEM-768 key exchange is negotiated with PQ-capable NTS-KE servers
+  that select it (servers that prefer classical groups or lack ML-KEM
+  support complete via standard TLS 1.3 fallback). The provider's
+  signature verification table also includes `ML_DSA_44`, `ML_DSA_65`,
+  and `ML_DSA_87` for TLS 1.3 `CertificateVerify` and `rustls-webpki`
+  chain validation (`TrustMode.bundledOnly`, `TrustMode.custom`, and
+  Linux platform modes, where `rustls-platform-verifier` loads OS
+  roots and verifies chains through provider-backed `rustls-webpki`);
+  on Android, Apple platforms, and Windows in platform trust modes,
+  X.509 chain validation remains delegated to the OS verifier and
+  depends on host-OS algorithm support.
   TLS 1.2 remains compiled out (`tls12` feature omitted) and blocked
   in code (`TLS_PROTOCOL_VERSIONS = &[&TLS13]`).
 - **Build model (`cc` builder + `prebuilt-nasm`).** `rustls`'s
@@ -222,8 +228,9 @@ the earlier `ring` provider:
   `AEAD_AES_256_GCM_SIV` (31), `AEAD_AES_SIV_CMAC_256` (15), and
   `AEAD_AES_128_GCM_SIV` (30). Offering the two 256-bit-keyed AEADs
   ahead of the 128-bit baseline gives ~128-bit Grover key-search
-  margin whenever the server supports them while remaining RFC 8915
-  interoperable with baseline-only servers.
+  margin when the server negotiates a 256-bit AEAD (a server may still
+  select the offered AES-128 baseline, preserving RFC 8915
+  interoperability).
 - **Telemetry.** `perform_handshake` reads
   `conn.negotiated_key_exchange_group()` and
   `conn.negotiated_cipher_suite()` after the TLS handshake completes

@@ -69,8 +69,9 @@ tarball.
   `secp384r1` against classical-only servers) and enabling
   `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` for TLS 1.3
   `CertificateVerify` and `rustls-webpki` chain validation
-  (`TrustMode.bundledOnly` / `TrustMode.custom`; platform trust modes
-  continue to depend on OS verifier support). `ring` is no longer in
+  (`TrustMode.bundledOnly`, `TrustMode.custom`, and Linux platform
+  modes; Android, Apple, and Windows platform trust modes continue to
+  depend on OS verifier support). `ring` is no longer in
   the active compiled dependency graph (and the stale `getrandom
   0.2.17` / `windows-sys 0.52.0` skips and `Apache-2.0 WITH
   LLVM-exception` license entry were removed from `rust/deny.toml` and

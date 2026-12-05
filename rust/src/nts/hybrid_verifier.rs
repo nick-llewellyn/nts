@@ -121,6 +121,10 @@ pub struct HybridVerifier {
     /// Trust-anchor policy for this verifier instance. Gates both
     /// per-chain fallback arms in [`Self::verify_server_cert`].
     trust_mode: KeTrustMode,
+    /// Explicit provider passed to the lazy `WebPkiServerVerifier`
+    /// fallback so it never falls back to a host-installed default
+    /// `CryptoProvider`.
+    crypto_provider: Arc<CryptoProvider>,
 }
 
 impl HybridVerifier {
@@ -135,10 +139,11 @@ impl HybridVerifier {
         crypto_provider: Arc<CryptoProvider>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            platform: Arc::new(PlatformVerifier::new(crypto_provider)?),
+            platform: Arc::new(PlatformVerifier::new(crypto_provider.clone())?),
             fallback: OnceLock::new(),
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider,
         })
     }
 
@@ -157,6 +162,7 @@ impl HybridVerifier {
             fallback: OnceLock::new(),
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider: crate::nts::ke::nts_crypto_provider(),
         }
     }
 
@@ -196,6 +202,7 @@ impl HybridVerifier {
             fallback: fallback_lock,
             fallback_count: AtomicU64::new(0),
             trust_mode,
+            crypto_provider: crate::nts::ke::nts_crypto_provider(),
         }
     }
 
@@ -221,9 +228,12 @@ impl HybridVerifier {
         // annotation coerces it to `Arc<dyn ServerCertVerifier>` at the
         // assignment site so the `OnceLock::set` call below has nothing
         // to infer.
-        let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| Error::General(format!("nts: webpki-roots fallback unavailable: {e}")))?;
+        let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            self.crypto_provider.clone(),
+        )
+        .build()
+        .map_err(|e| Error::General(format!("nts: webpki-roots fallback unavailable: {e}")))?;
         // First-writer-wins under a TLS-config build race; the loser drops
         // its own `verifier` and the next `get` returns the winner.
         let _ = self.fallback.set(verifier);

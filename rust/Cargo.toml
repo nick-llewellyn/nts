@@ -109,10 +109,12 @@ log = "0.4"
 #
 # `aws_lc_rs` + `prefer-post-quantum` puts `X25519MLKEM768` first in the
 # default TLS 1.3 key-exchange group list (with classical X25519 / P-256 /
-# P-384 fallback) and enables ML-DSA-{44,65,87} certificate verification
-# schemes. `rustls`'s `aws_lc_rs` feature already forwards
+# P-384 fallback) and enables ML-DSA-{44,65,87} signature verification
+# schemes. The `0.23.46` floor prevents independent Rust resolvers from
+# selecting older 0.23.x releases affected by RUSTSEC-2026-0349 when hybrid
+# key exchange is enabled. `rustls`'s `aws_lc_rs` feature already forwards
 # `aws-lc-rs/prebuilt-nasm` for Windows MSVC builds.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 rustls-pki-types = "1"
 rustls-platform-verifier = "0.7"
 webpki-roots = "1.0"
