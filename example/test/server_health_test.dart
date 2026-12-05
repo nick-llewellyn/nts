@@ -18,6 +18,7 @@
 // over, the same way `lib/src/mock_api.dart` does.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:io' show File;
 import 'dart:typed_data' show Uint16List;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
@@ -41,6 +42,7 @@ import 'package:nts_example/src/data/server_entry.dart' show NtsServerEntry;
 import 'package:nts_example/src/health/probe.dart';
 import 'package:nts_example/src/health/server_health.dart';
 import 'package:nts_example/src/mock_api.dart';
+import 'package:nts_example/src/state/nts_format.dart' show aeadLabel;
 
 ProbeFailure _fail(
   String type, {
@@ -227,6 +229,81 @@ void main() {
       final h = _summarize([ok(stratum: 0)]);
       expect(h.verdict, HealthVerdict.nonStandard);
       expect(h.reasons, contains(contains('unusable stratum 0')));
+    });
+  });
+
+  group('AEAD consistency across Dart health defaults, labels, and Rust', () {
+    test('every default baseline AEAD ID resolves to a known label', () {
+      const defaults = HealthThresholds();
+      expect(defaults.baselineAeadIds, isNotEmpty);
+      for (final id in defaults.baselineAeadIds) {
+        final label = aeadLabel(id);
+        expect(
+          label,
+          isNot(startsWith('unknown(')),
+          reason:
+              'baseline AEAD ID $id must have an explicit label in aeadLabel()',
+        );
+      }
+    });
+
+    test('default baselineAeadIds matches Rust OFFERED_AEAD_IDS', () {
+      File resolveRepoFile(String relative) {
+        final fromExample = File('../$relative');
+        if (fromExample.existsSync()) return fromExample;
+        return File(relative);
+      }
+
+      final recordsSource = resolveRepoFile('rust/src/nts/records.rs')
+          .readAsStringSync();
+      final aeadModMatch = RegExp(
+        r'pub\s+mod\s+aead\s*\{([^}]*)\}',
+        multiLine: true,
+      ).firstMatch(recordsSource);
+      expect(
+        aeadModMatch,
+        isNotNull,
+        reason: 'expected `pub mod aead { ... }` in rust/src/nts/records.rs',
+      );
+      final constIds = <String, int>{};
+      for (final m in RegExp(
+        r'pub\s+const\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*(\d+)\s*;',
+      ).allMatches(aeadModMatch!.group(1)!)) {
+        constIds[m.group(1)!] = int.parse(m.group(2)!);
+      }
+
+      final keSource = resolveRepoFile('rust/src/nts/ke.rs').readAsStringSync();
+      final offeredMatch = RegExp(
+        r'const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[([^\]]*)\]',
+        multiLine: true,
+      ).firstMatch(keSource);
+      expect(
+        offeredMatch,
+        isNotNull,
+        reason: 'expected `OFFERED_AEAD_IDS` in rust/src/nts/ke.rs',
+      );
+      final rustOfferedIds = <int>{};
+      for (final m in RegExp(
+        r'aead::([A-Z0-9_]+)',
+      ).allMatches(offeredMatch!.group(1)!)) {
+        final name = m.group(1)!;
+        expect(
+          constIds.containsKey(name),
+          isTrue,
+          reason: 'OFFERED_AEAD_IDS references unknown aead::$name',
+        );
+        rustOfferedIds.add(constIds[name]!);
+      }
+
+      const defaults = HealthThresholds();
+      expect(
+        defaults.baselineAeadIds,
+        equals(rustOfferedIds),
+        reason:
+            'HealthThresholds.baselineAeadIds must match Rust OFFERED_AEAD_IDS '
+            'so servers negotiating any supported AEAD are not misclassified '
+            'as drop candidates',
+      );
     });
   });
 
