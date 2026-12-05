@@ -33,9 +33,11 @@
 //!   Server-record-override path; using a stable value keeps that
 //!   surface reachable without making it the only thing the fuzzer
 //!   explores.
-//! - `offered_aead = &[AES_SIV_CMAC_256]` — the production default.
-//!   Drives the unsupported-AEAD arm whenever the parsed records
-//!   advertise anything other than `AES_SIV_CMAC_256`.
+//! - `offered_aead = &[AES_SIV_CMAC_256]` — a deliberate single-ID
+//!   mandatory-baseline fixture (production `OFFERED_AEAD_IDS` offers
+//!   `[17, 31, 15, 30]`). Keeping the offer set to ID 15 lets the committed
+//!   seed corpus hit the accept path while driving the unsupported-AEAD arm
+//!   whenever mutated records advertise any other ID.
 //!
 //! Seed corpus (`corpus/validate_response/`, committed): the same
 //! three files as `parse_message` (PR #49) — the

@@ -36,7 +36,9 @@ import 'package:nts/nts.dart'
 /// IANA AEAD identifier → human label used in success log lines.
 String aeadLabel(int id) => switch (id) {
   15 => 'AES-SIV-CMAC-256(15)',
+  17 => 'AES-SIV-CMAC-512(17)',
   30 => 'AES-128-GCM-SIV(30)',
+  31 => 'AES-256-GCM-SIV(31)',
   _ => 'unknown($id)',
 };
 

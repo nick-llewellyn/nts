@@ -66,7 +66,9 @@ void main() {
   group('aeadLabel', () {
     test('known IANA ids resolve to their canonical names', () {
       expect(aeadLabel(15), 'AES-SIV-CMAC-256(15)');
+      expect(aeadLabel(17), 'AES-SIV-CMAC-512(17)');
       expect(aeadLabel(30), 'AES-128-GCM-SIV(30)');
+      expect(aeadLabel(31), 'AES-256-GCM-SIV(31)');
     });
 
     test('unknown ids fall back to "unknown(id)"', () {

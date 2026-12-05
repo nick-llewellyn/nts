@@ -159,6 +159,21 @@ class NtsTimeSample {
   final int serverStratum;
 
   /// AEAD algorithm IANA ID negotiated during NTS-KE.
+  ///
+  /// The native client offers four algorithms (all use 128-bit authentication
+  /// tags; the two preferred algorithms use 256-bit AES keys for ~128-bit
+  /// Grover key-search margin):
+  /// - `17` — `AEAD_AES_SIV_CMAC_512` (RFC 5297, two 256-bit AES subkeys,
+  ///   128-bit synthetic IV/tag)
+  /// - `31` — `AEAD_AES_256_GCM_SIV` (RFC 8452, 256-bit AES key, 128-bit tag)
+  /// - `15` — `AEAD_AES_SIV_CMAC_256` (RFC 5297, two 128-bit AES subkeys,
+  ///   128-bit synthetic IV/tag; mandatory-to-implement in RFC 8915)
+  /// - `30` — `AEAD_AES_128_GCM_SIV` (RFC 8452, 128-bit AES key, 128-bit tag)
+  ///
+  /// Since 12.0: offered in preference order `[17, 31, 15, 30]` (AES-256-keyed
+  /// algorithms ahead of AES-128-keyed ones, with `31` newly supported), so
+  /// servers that previously negotiated `15` or `30` may now negotiate `17` or
+  /// `31`. Callers branching on [aeadId] should handle all four values.
   final int aeadId;
 
   /// Number of fresh cookies recovered from the encrypted reply.

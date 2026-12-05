@@ -176,8 +176,11 @@ response. You can compare values across servers without converting.
 
 The `aead=` field names the authenticated-encryption algorithm the
 server negotiated during the handshake. `AES-SIV-CMAC-256(15)` is the
-RFC 8915 mandatory baseline and what every server in the bundled catalog
-uses today; the parenthesised number is the IANA registry id.
+RFC 8915 mandatory baseline; since 12.0 the client offers the
+AES-256-keyed algorithms `AES-SIV-CMAC-512(17)` and
+`AES-256-GCM-SIV(31)` first (`[17, 31, 15, 30]`), so catalog servers
+that support 17 or 31 and honour client preference may negotiate those
+instead of 15. The parenthesised number is the IANA registry id.
 
 ### Copying and sharing
 

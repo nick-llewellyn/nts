@@ -18,6 +18,7 @@
 // over, the same way `lib/src/mock_api.dart` does.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:io' show File;
 import 'dart:typed_data' show Uint16List;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
@@ -41,6 +42,7 @@ import 'package:nts_example/src/data/server_entry.dart' show NtsServerEntry;
 import 'package:nts_example/src/health/probe.dart';
 import 'package:nts_example/src/health/server_health.dart';
 import 'package:nts_example/src/mock_api.dart';
+import 'package:nts_example/src/state/nts_format.dart' show aeadLabel;
 
 ProbeFailure _fail(
   String type, {
@@ -196,11 +198,13 @@ void main() {
     );
 
     test('baseline reply -> healthy, not a drop', () {
-      final h = _summarize([ok()]);
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.isDropCandidate, isFalse);
-      expect(h.reasons, isEmpty);
-      expect(h.medianRttMicros, 1000);
+      for (final aeadId in [15, 17, 30, 31]) {
+        final h = _summarize([ok(aeadId: aeadId)]);
+        expect(h.verdict, HealthVerdict.healthy);
+        expect(h.isDropCandidate, isFalse);
+        expect(h.reasons, isEmpty);
+        expect(h.medianRttMicros, 1000);
+      }
     });
 
     test('a local saturation blip never downgrades a server that answered', () {
@@ -225,6 +229,109 @@ void main() {
       final h = _summarize([ok(stratum: 0)]);
       expect(h.verdict, HealthVerdict.nonStandard);
       expect(h.reasons, contains(contains('unusable stratum 0')));
+    });
+  });
+
+  group('AEAD consistency across Dart health defaults, labels, and Rust', () {
+    test('every default baseline AEAD ID resolves to a known label', () {
+      const defaults = HealthThresholds();
+      expect(defaults.baselineAeadIds, isNotEmpty);
+      for (final id in defaults.baselineAeadIds) {
+        final label = aeadLabel(id);
+        expect(
+          label,
+          isNot(startsWith('unknown(')),
+          reason:
+              'baseline AEAD ID $id must have an explicit label in aeadLabel()',
+        );
+      }
+    });
+
+    test('default baselineAeadIds matches Rust OFFERED_AEAD_IDS', () {
+      File resolveRepoFile(String relative) {
+        final fromExample = File('../$relative');
+        if (fromExample.existsSync()) return fromExample;
+        return File(relative);
+      }
+
+      final recordsSource = resolveRepoFile('rust/src/nts/records.rs')
+          .readAsStringSync();
+      final keSource = resolveRepoFile('rust/src/nts/ke.rs').readAsStringSync();
+      final rustOfferedIds = _parseRustOfferedAeadIds(recordsSource, keSource);
+
+      const defaults = HealthThresholds();
+      expect(
+        defaults.baselineAeadIds,
+        equals(rustOfferedIds),
+        reason:
+            'HealthThresholds.baselineAeadIds must match Rust OFFERED_AEAD_IDS '
+            'so servers negotiating any supported AEAD are not misclassified '
+            'as drop candidates',
+      );
+    });
+
+    test('OFFERED_AEAD_IDS parser strips comments, parses literals, and fails '
+        'on unrecognized entries', () {
+      const records = '''
+const NOTE: &'static str = "/* not a comment";
+const RAW: &str = r#"// also not a comment"#;
+const QUOTE: char = '"';
+/*
+pub mod aead {
+    pub const AES_SIV_CMAC_256: u16 = 99;
+}
+*/
+pub mod aead {
+    // pub const COMMENTED: u16 = 99;
+    pub const AES_SIV_CMAC_256: u16 = 15;
+    /* nested /* pub const FAKE: u16 = 88; */ */
+    pub const AES_256_GCM_SIV: u16 = 0x1f;
+}
+''';
+      const keValid = '''
+const NOTE: &'static str = "/* not a comment";
+const RAW: &str = br#"/* still not a comment */"#;
+/// Example comment: const OFFERED_AEAD_IDS: &[u16] = &[99];
+/*
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::AES_SIV_CMAC_256,
+    99,
+];
+*/
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    // aead::COMMENTED,
+    aead::AES_SIV_CMAC_256,
+    /* aead::FAKE, ] */
+    aead::AES_256_GCM_SIV,
+    17,
+    0x1e_u16,
+];
+''';
+      expect(
+        _parseRustOfferedAeadIds(records, keValid),
+        equals({15, 31, 17, 30}),
+      );
+
+      const keUnrecognized = '''
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::AES_SIV_CMAC_256,
+    OTHER_CONST,
+];
+''';
+      expect(
+        () => _parseRustOfferedAeadIds(records, keUnrecognized),
+        throwsFormatException,
+      );
+
+      const keUnknownAead = '''
+pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
+    aead::DOES_NOT_EXIST,
+];
+''';
+      expect(
+        () => _parseRustOfferedAeadIds(records, keUnknownAead),
+        throwsFormatException,
+      );
     });
   });
 
@@ -887,3 +994,286 @@ ffi.PhaseTimings _timings(int dnsMicros) => ffi.PhaseTimings(
   tlsHandshakeMicros: PlatformInt64Util.from(0),
   keRecordIoMicros: PlatformInt64Util.from(0),
 );
+
+/// Parses `pub mod aead { ... }` from `recordsSource` and
+/// `OFFERED_AEAD_IDS: &[u16] = &[ ... ]` from `keSource`.
+///
+/// Strips `//` line comments and nested `/* ... */` block comments across the
+/// full Rust source (respecting string, raw-string, and char literals) before
+/// locating either declaration, accepts both `aead::<NAME>` constants and
+/// decimal/hex `u16` literals, and throws [FormatException] on any unrecognized
+/// or malformed entry.
+Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
+  final cleanRecords = _stripRustComments(recordsSource);
+  final aeadModMatch = RegExp(
+    r'^[ \t]*pub(?:\([^)]*\))?\s+mod\s+aead\s*\{',
+    multiLine: true,
+  ).firstMatch(cleanRecords);
+  if (aeadModMatch == null) {
+    throw const FormatException('missing `pub mod aead { ... }`');
+  }
+  final aeadBody = _extractBalancedRustBody(
+    cleanRecords,
+    aeadModMatch.end,
+    open: '{',
+    close: '}',
+    label: 'pub mod aead',
+  );
+  final constIds = <String, int>{};
+  for (final m in RegExp(
+    r'pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*([^;]+?)\s*;',
+  ).allMatches(aeadBody)) {
+    final name = m.group(1)!;
+    final value = _parseRustU16Literal(m.group(2)!.trim());
+    if (value == null) {
+      throw FormatException(
+        'unrecognized u16 literal `${m.group(2)}` for aead::$name',
+      );
+    }
+    constIds[name] = value;
+  }
+
+  final cleanKe = _stripRustComments(keSource);
+  final offeredMatch = RegExp(
+    r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[',
+    multiLine: true,
+  ).firstMatch(cleanKe);
+  if (offeredMatch == null) {
+    throw const FormatException('missing `OFFERED_AEAD_IDS`');
+  }
+  final offeredBody = _extractBalancedRustBody(
+    cleanKe,
+    offeredMatch.end,
+    open: '[',
+    close: ']',
+    label: 'OFFERED_AEAD_IDS',
+  );
+
+  final segments = offeredBody.split(',').map((s) => s.trim()).toList();
+  if (segments.isNotEmpty && segments.last.isEmpty) {
+    segments.removeLast();
+  }
+  if (segments.isEmpty) {
+    throw const FormatException('OFFERED_AEAD_IDS is empty');
+  }
+
+  final aeadRefPattern = RegExp(r'^aead::([A-Z0-9_]+)$');
+  final ids = <int>{};
+  for (final entry in segments) {
+    if (entry.isEmpty) {
+      throw const FormatException('empty element in OFFERED_AEAD_IDS');
+    }
+    final refMatch = aeadRefPattern.firstMatch(entry);
+    if (refMatch != null) {
+      final name = refMatch.group(1)!;
+      final id = constIds[name];
+      if (id == null) {
+        throw FormatException(
+          'OFFERED_AEAD_IDS references unknown aead::$name',
+        );
+      }
+      ids.add(id);
+      continue;
+    }
+    final literal = _parseRustU16Literal(entry);
+    if (literal != null) {
+      ids.add(literal);
+      continue;
+    }
+    throw FormatException('unrecognized OFFERED_AEAD_IDS entry: `$entry`');
+  }
+  return ids;
+}
+
+bool _isAsciiIdentChar(int codeUnit) =>
+    (codeUnit >= 0x30 && codeUnit <= 0x39) ||
+    (codeUnit >= 0x41 && codeUnit <= 0x5a) ||
+    (codeUnit >= 0x61 && codeUnit <= 0x7a) ||
+    codeUnit == 0x5f;
+
+/// Replaces Rust `//` line comments and nested `/* ... */` block comments with
+/// spaces (preserving newlines) while skipping string, raw-string, and char
+/// literals so comment delimiters inside literals are never misread.
+String _stripRustComments(String source) {
+  final out = StringBuffer();
+  final len = source.length;
+  var i = 0;
+  while (i < len) {
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if (source[i] == 'r') {
+      final prevIsPrefix =
+          i > 0 && (source[i - 1] == 'b' || source[i - 1] == 'c');
+      final beforeToken = prevIsPrefix ? i - 2 : i - 1;
+      final atTokenStart =
+          beforeToken < 0 || !_isAsciiIdentChar(source.codeUnitAt(beforeToken));
+      if (atTokenStart) {
+        var j = i + 1;
+        while (j < len && source[j] == '#') {
+          j++;
+        }
+        if (j < len && source[j] == '"') {
+          final hashes = j - (i + 1);
+          out.write(source.substring(i, j + 1));
+          i = j + 1;
+          var closed = false;
+          while (i < len) {
+            out.write(source[i]);
+            if (source[i] == '"') {
+              var matched = 0;
+              while (matched < hashes &&
+                  i + 1 + matched < len &&
+                  source[i + 1 + matched] == '#') {
+                matched++;
+              }
+              if (matched == hashes) {
+                for (var k = 0; k < hashes; k++) {
+                  out.write('#');
+                }
+                i += 1 + hashes;
+                closed = true;
+                break;
+              }
+            }
+            i++;
+          }
+          if (!closed) {
+            throw const FormatException('unclosed raw string literal');
+          }
+          continue;
+        }
+      }
+    }
+
+    // Standard, byte, or C string literal: "..."
+    if (source[i] == '"') {
+      out.write('"');
+      i++;
+      var closed = false;
+      while (i < len) {
+        final ch = source[i];
+        out.write(ch);
+        i++;
+        if (ch == '\\' && i < len) {
+          out.write(source[i]);
+          i++;
+          continue;
+        }
+        if (ch == '"') {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        throw const FormatException('unclosed string literal');
+      }
+      continue;
+    }
+
+    // Char or byte-char literal without consuming Rust lifetimes ('a, 'static).
+    if (source[i] == "'") {
+      if (i + 2 < len &&
+          source[i + 1] != '\\' &&
+          source[i + 1] != "'" &&
+          source[i + 1] != '\n' &&
+          source[i + 2] == "'") {
+        out.write(source.substring(i, i + 3));
+        i += 3;
+        continue;
+      }
+      if (i + 3 < len && source[i + 1] == '\\') {
+        var j = i + 3;
+        while (j < len && source[j] != "'" && source[j] != '\n') {
+          j++;
+        }
+        if (j < len && source[j] == "'") {
+          out.write(source.substring(i, j + 1));
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    // Line comment: // ... \n
+    if (source[i] == '/' && i + 1 < len && source[i + 1] == '/') {
+      i += 2;
+      while (i < len && source[i] != '\n') {
+        i++;
+      }
+      if (i < len) {
+        out.write('\n');
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comment: /* ... */
+    if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
+      i += 2;
+      var commentDepth = 1;
+      while (i < len && commentDepth > 0) {
+        if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
+          commentDepth++;
+          i += 2;
+        } else if (source[i] == '*' && i + 1 < len && source[i + 1] == '/') {
+          commentDepth--;
+          i += 2;
+        } else {
+          if (source[i] == '\n') {
+            out.write('\n');
+          }
+          i++;
+        }
+      }
+      if (commentDepth > 0) {
+        throw const FormatException('unclosed block comment');
+      }
+      out.write(' ');
+      continue;
+    }
+
+    out.write(source[i]);
+    i++;
+  }
+  return out.toString();
+}
+
+String _extractBalancedRustBody(
+  String source,
+  int startIndex, {
+  required String open,
+  required String close,
+  required String label,
+}) {
+  final out = StringBuffer();
+  var i = startIndex;
+  var depth = 1;
+  while (i < source.length) {
+    final ch = source[i];
+    if (ch == open) {
+      depth++;
+    } else if (ch == close) {
+      depth--;
+      if (depth == 0) {
+        return out.toString();
+      }
+    }
+    out.write(ch);
+    i++;
+  }
+  throw FormatException('unclosed `$open` inside $label');
+}
+
+int? _parseRustU16Literal(String token) {
+  final hexMatch = RegExp(r'^0x([0-9a-fA-F][0-9a-fA-F_]*)(?:_?u16)?$')
+      .firstMatch(token);
+  if (hexMatch != null) {
+    final value = int.parse(hexMatch.group(1)!.replaceAll('_', ''), radix: 16);
+    return value <= 0xffff ? value : null;
+  }
+  final decMatch = RegExp(r'^(\d[\d_]*)(?:_?u16)?$').firstMatch(token);
+  if (decMatch != null) {
+    final value = int.parse(decMatch.group(1)!.replaceAll('_', ''));
+    return value <= 0xffff ? value : null;
+  }
+  return null;
+}

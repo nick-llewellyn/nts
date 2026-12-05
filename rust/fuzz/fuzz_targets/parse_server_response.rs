@@ -43,7 +43,9 @@
 //!   (`0xDEAD_BEEF_CAFE_F00D`)
 //! - `s2c_key` = AES-SIV-CMAC-256 from keying material
 //!   `test_helpers::S2C` (`[0x22; 32]`; IANA AEAD ID 15
-//!   (`AES_SIV_CMAC_256`), the production default)
+//!   (`AES_SIV_CMAC_256`), a deliberate mandatory-baseline fixture matching
+//!   the sealed seed corpus — production `OFFERED_AEAD_IDS` offers
+//!   `[17, 31, 15, 30]`)
 //!
 //! Seed corpus (`corpus/parse_server_response/`, committed):
 //!

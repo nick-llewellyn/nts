@@ -6,6 +6,46 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
+## 12.0
+
+### Breaking
+
+- **NTS-KE now prefers AES-256-keyed AEADs (`[17, 31, 15, 30]`).**
+  `OFFERED_AEAD_IDS` previously offered `[15, 17, 30]`, placing the
+  AES-128-keyed mandatory baseline (`AEAD_AES_SIV_CMAC_256`, ID 15)
+  first. It now offers `AEAD_AES_SIV_CMAC_512` (ID 17) and the newly
+  added `AEAD_AES_256_GCM_SIV` (ID 31) — both using 256-bit AES keys
+  (~128-bit Grover key-search margin) with 128-bit authentication tags
+  — ahead of ID 15 and `AEAD_AES_128_GCM_SIV` (ID 30).
+
+  **Caller impact / migration:** `NtsTimeSample.aeadId` can now return a
+  different value for servers whose negotiated AEAD changes:
+  - Servers that honour client preference and previously selected `15`
+    (or `30`) will now resolve to `17` or `31` if they support either
+    AES-256-keyed algorithm.
+  - Servers that enforce server-side preference and prefer the newly
+    offered `31` over `15`, `17`, or `30` will now resolve to `31`.
+  - Servers that only support `15` (or only `30`, or whose server-side
+    preference already pinned `15`/`30` above `17` and `31`) keep
+    their existing selection unchanged.
+
+  Callers, tests, or monitoring rules that hard-code `aeadId == 15` or
+  `aeadId == 30` (or accept only `{15, 30}`) must widen their allow-list
+  to `{15, 17, 30, 31}`.
+  ([#441](https://github.com/nick-llewellyn/nts/pull/441))
+
+### Added
+
+- **`AEAD_AES_256_GCM_SIV` (IANA ID 31, RFC 8452).** The Rust NTS core
+  now implements `AEAD_AES_256_GCM_SIV` (256-bit AES key, 96-bit nonce,
+  128-bit tag) alongside `AEAD_AES_SIV_CMAC_512` (17),
+  `AEAD_AES_SIV_CMAC_256` (15), and `AEAD_AES_128_GCM_SIV` (30). The
+  example formatter (`aeadLabel`) and health classifier
+  (`HealthThresholds.baselineAeadIds`) now recognize all four supported
+  AEADs.
+  ([#441](https://github.com/nick-llewellyn/nts/pull/441))
+
+
 ## 11.0.0
 
 ### Security

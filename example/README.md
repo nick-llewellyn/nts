@@ -692,9 +692,10 @@ Each host is reduced to one verdict across all its probes:
 | `nonConforming`  | ❌    | No successful sample, with at least one error-severity (`isErrorSeverity`) failure — authentication, KE-protocol, NTP-protocol, internal, ABI-mismatch, trust-backend-unavailable, or clock-fault — or a `--require-trust-backend` mismatch on any call the host was probed with — any call that reported a differing resolved backend, whether it went on to succeed or to fail, including one that failed before reaching TLS. A failure that reports no backend — because it fired before resolution, or because its shape carries no attribution field at all — keeps its own error type. |
 | `dnsExhausted`   | ✅    | Every probe fast-failed on the *local* DNS resolver cap — a probe-side artifact, so the server was never contacted and is **not** condemned. |
 
-The default thresholds are ±1 s clock offset, the two RFC 8915 AEADs
-(15 = AES-SIV-CMAC-256 baseline, 30 = AES-128-GCM-SIV), and a usable
-stratum window of `1..15`. Aggregation across `--samples` probes uses
+The default thresholds are ±1 s clock offset, the four supported RFC 8915 /
+RFC 8452 AEADs (15 = AES-SIV-CMAC-256 baseline, 17 = AES-SIV-CMAC-512,
+30 = AES-128-GCM-SIV, 31 = AES-256-GCM-SIV), and a usable stratum window of
+`1..15`. Aggregation across `--samples` probes uses
 the **median** RTT and offset and the **mode** stratum / AEAD, so a
 single outlier sample does not flip a verdict. **Suggested removals** is
 every drop candidate (`❌` above) — i.e. all verdicts except `healthy`

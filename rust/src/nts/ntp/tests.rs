@@ -859,12 +859,87 @@ mod alt_aead {
             unique_id: UID.to_vec(),
             cookie: Zeroizing::new(COOKIE.to_vec()),
             placeholder_count: 0,
-            nonce: vec![0x44; NONCE_LEN_GCM_SIV],
+            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
             transmit_timestamp: CLIENT_TX,
         };
         let packet = build_client_request(&req, &c2s).unwrap();
         let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
-        assert_eq!(exts.last().unwrap().field_type, ext_type::NTS_AUTHENTICATOR);
+        let auth_ext = exts.last().unwrap();
+        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
+
+        // Verify the request authenticator itself: the preceding bytes
+        // (NTP header + non-authenticator extensions) are the AAD, the
+        // transmitted nonce must match `req.nonce`, opening with `c2s`
+        // must yield empty plaintext, and tampering with AAD must fail.
+        let auth_offset = packet.len() - (EXT_HEADER_LEN + auth_ext.body.len());
+        let parsed_auth = parse_authenticator_body(&auth_ext.body).unwrap();
+        assert_eq!(parsed_auth.nonce, req.nonce.as_slice());
+        let opened_req = c2s
+            .open_packet(
+                &packet[..auth_offset],
+                parsed_auth.nonce,
+                parsed_auth.ciphertext,
+            )
+            .expect("request authenticator must open under C2S key");
+        assert!(opened_req.is_empty());
+
+        let mut tampered_aad = packet[..auth_offset].to_vec();
+        tampered_aad[0] ^= 0x01;
+        match c2s.open_packet(&tampered_aad, parsed_auth.nonce, parsed_auth.ciphertext) {
+            Err(crate::nts::aead::AeadError::OpenFailed) => {}
+            other => panic!("expected OpenFailed on tampered request AAD, got {other:?}"),
+        }
+
+        let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
+        let response = craft_response(&UID, cookies, &s2c);
+        let parsed = parse_server_response(&response, &UID, CLIENT_TX, &s2c).unwrap();
+        assert_eq!(parsed.fresh_cookies.len(), 2);
+        assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
+    }
+
+    /// End-to-end round trip under AES-256-GCM-SIV (AEAD ID 31): mirrors
+    /// `build_and_parse_round_trip_under_aes_128_gcm_siv` with a 32-byte key.
+    #[test]
+    fn build_and_parse_round_trip_under_aes_256_gcm_siv() {
+        let c2s = AeadKey::from_keying_material(31, &[0x77; 32]).unwrap();
+        let s2c = AeadKey::from_keying_material(31, &[0x88; 32]).unwrap();
+        assert_eq!(c2s.algorithm_id(), 31);
+        assert_eq!(s2c.nonce_len(), NONCE_LEN_GCM_SIV);
+
+        let req = ClientRequest {
+            unique_id: UID.to_vec(),
+            cookie: Zeroizing::new(COOKIE.to_vec()),
+            placeholder_count: 0,
+            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
+            transmit_timestamp: CLIENT_TX,
+        };
+        let packet = build_client_request(&req, &c2s).unwrap();
+        let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
+        let auth_ext = exts.last().unwrap();
+        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
+
+        // Verify the request authenticator itself: the preceding bytes
+        // (NTP header + non-authenticator extensions) are the AAD, the
+        // transmitted nonce must match `req.nonce`, opening with `c2s`
+        // must yield empty plaintext, and tampering with AAD must fail.
+        let auth_offset = packet.len() - (EXT_HEADER_LEN + auth_ext.body.len());
+        let parsed_auth = parse_authenticator_body(&auth_ext.body).unwrap();
+        assert_eq!(parsed_auth.nonce, req.nonce.as_slice());
+        let opened_req = c2s
+            .open_packet(
+                &packet[..auth_offset],
+                parsed_auth.nonce,
+                parsed_auth.ciphertext,
+            )
+            .expect("request authenticator must open under C2S key");
+        assert!(opened_req.is_empty());
+
+        let mut tampered_aad = packet[..auth_offset].to_vec();
+        tampered_aad[0] ^= 0x01;
+        match c2s.open_packet(&tampered_aad, parsed_auth.nonce, parsed_auth.ciphertext) {
+            Err(crate::nts::aead::AeadError::OpenFailed) => {}
+            other => panic!("expected OpenFailed on tampered request AAD, got {other:?}"),
+        }
 
         let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
         let response = craft_response(&UID, cookies, &s2c);

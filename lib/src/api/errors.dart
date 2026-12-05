@@ -198,10 +198,10 @@ sealed class NtsError implements Exception {
   ///
   /// Reserved for cryptographic-verification failures of the AEAD
   /// primitive itself on a fully negotiated algorithm — i.e. the
-  /// `Aes128Siv`/`Aes128GcmSiv` `decrypt`/`encrypt` call returned an
-  /// error against a key derived from the TLS exporter. A monitoring
-  /// rule wired to "tag mismatch" alarms should key on this variant
-  /// only.
+  /// `Aes128Siv`/`Aes256Siv`/`Aes128GcmSiv`/`Aes256GcmSiv`
+  /// `decrypt`/`encrypt` call returned an error against a key derived
+  /// from the TLS exporter. A monitoring rule wired to "tag mismatch"
+  /// alarms should key on this variant only.
   ///
   /// AEAD-algorithm *negotiation* failures during NTS-KE — a server
   /// picking an AEAD identifier this client does not implement —
