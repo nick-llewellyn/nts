@@ -200,7 +200,12 @@ the earlier `ring` provider:
   exchange is negotiated automatically against PQ-capable NTS-KE
   servers while classical-only servers continue to complete via
   standard TLS 1.3 fallback. The provider's signature verification
-  table also includes `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87`.
+  table also includes `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` for
+  TLS 1.3 `CertificateVerify` and `rustls-webpki` chain validation
+  (`TrustMode.bundledOnly` / `TrustMode.custom`); in platform trust
+  modes, X.509 chain validation remains delegated to the OS verifier
+  via `rustls-platform-verifier` and depends on host-OS algorithm
+  support.
   TLS 1.2 remains compiled out (`tls12` feature omitted) and blocked
   in code (`TLS_PROTOCOL_VERSIONS = &[&TLS13]`).
 - **Build model (`cc` builder + `prebuilt-nasm`).** `rustls`'s

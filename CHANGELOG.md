@@ -57,6 +57,7 @@ tarball.
   **C++ Clang Compiler for Windows (`clang-cl`)** component installed
   alongside the MSVC Build Tools. See `README.md` → Prerequisites for
   the full per-platform toolchain matrix.
+  ([#443](https://github.com/nick-llewellyn/nts/pull/443))
 
 ### Security
 
@@ -66,11 +67,15 @@ tarball.
   (`0x11ec`) first in offered TLS 1.3 key-exchange groups (with
   automatic fallback to classical `X25519` / `secp256r1` /
   `secp384r1` against classical-only servers) and enabling
-  `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` certificate verification
-  schemes. `ring` is no longer in the active dependency graph (and
-  the stale `getrandom 0.2.17` / `windows-sys 0.52.0` skips and
-  `Apache-2.0 WITH LLVM-exception` license entry were removed from
-  `rust/deny.toml` and CI `dependency-review`).
+  `ML_DSA_44`, `ML_DSA_65`, and `ML_DSA_87` for TLS 1.3
+  `CertificateVerify` and `rustls-webpki` chain validation
+  (`TrustMode.bundledOnly` / `TrustMode.custom`; platform trust modes
+  continue to depend on OS verifier support). `ring` is no longer in
+  the active compiled dependency graph (and the stale `getrandom
+  0.2.17` / `windows-sys 0.52.0` skips and `Apache-2.0 WITH
+  LLVM-exception` license entry were removed from `rust/deny.toml` and
+  CI `dependency-review`).
+  ([#443](https://github.com/nick-llewellyn/nts/pull/443))
 
 ### Added
 

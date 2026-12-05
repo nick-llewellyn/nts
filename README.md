@@ -107,7 +107,7 @@ the underlying RFC 8915 layering and cryptographic specifics.
   | **macOS & iOS** (`aarch64` / `x86_64`) | Xcode / Xcode Command Line Tools (`clang`) | No (`cc` builder + universal bindings) |
   | **Android** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) | Android NDK r28+ (`clang`, already required above) | No (`cc` builder + universal bindings) |
   | **Linux** (`x86_64`, `aarch64`) | C compiler (`gcc` or `clang`, e.g. `build-essential`) | No (`cc` builder + universal bindings) |
-  | **Windows x86_64** (`x86_64-pc-windows-msvc`) | Visual Studio C++ Build Tools (MSVC) | No (`rustls/aws_lc_rs` enables `prebuilt-nasm`; install `nasm` or set `AWS_LC_SYS_PREBUILT_NASM=0` to assemble from source) |
+  | **Windows x86_64** (`x86_64-pc-windows-msvc`) | Visual Studio C++ Build Tools (MSVC) | No (`rustls/aws_lc_rs` enables `prebuilt-nasm`; install `nasm` on `PATH` to assemble from source instead — setting `AWS_LC_SYS_PREBUILT_NASM=0` disables prebuilt objects and requires `nasm` to be installed) |
   | **Windows ARM64** (`aarch64-pc-windows-msvc`) | Visual Studio C++ Build Tools **plus** C++ Clang Compiler for Windows (`clang-cl`) | No `cmake`/`nasm`, but `clang-cl` is required by `aws-lc-sys` on ARM64 Windows |
 
   Custom/non-standard targets or opting into
@@ -676,11 +676,17 @@ RFC 8915 interoperability with classical servers:
   supports hybrid ML-KEM. Classical groups (`X25519`, `secp256r1`,
   `secp384r1`) remain offered as fallbacks for servers that have not
   deployed ML-KEM yet.
-- **Post-quantum certificate verification schemes (`ML-DSA`).** The
+- **Post-quantum signature verification schemes (`ML-DSA`).** The
   `aws-lc-rs` provider advertises `ML_DSA_44` (`0x0904`),
-  `ML_DSA_65` (`0x0905`), and `ML_DSA_87` (`0x0906`) verification
-  schemes so certificate chains using ML-DSA signatures are verifiable
-  as CAs adopt them.
+  `ML_DSA_65` (`0x0905`), and `ML_DSA_87` (`0x0906`) for TLS 1.3
+  handshake `CertificateVerify` and `rustls-webpki` certificate-chain
+  validation (`TrustMode.bundledOnly` and `TrustMode.custom`). In
+  platform trust modes (`TrustMode.platformWithFallback` and
+  `TrustMode.platformOnly`), X.509 certificate-chain validation is
+  delegated to the OS trust backend (`rustls-platform-verifier`), so
+  whether an ML-DSA-signed chain is accepted depends on the host OS's
+  algorithm support (Android's per-chain hybrid fallback does not
+  retry unsupported-algorithm failures).
 - **256-bit AEAD preference.** NTS-KE offers AEAD algorithms in the
   order `[17, 31, 15, 30]` (`AEAD_AES_SIV_CMAC_512` and
   `AEAD_AES_256_GCM_SIV` ahead of `AEAD_AES_SIV_CMAC_256` and
