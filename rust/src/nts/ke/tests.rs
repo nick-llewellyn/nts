@@ -2195,9 +2195,12 @@ mod ke_outcome_partial {
     }
 }
 
-mod loopback_aead_31 {
+mod loopback_preferred_aeads {
     use super::*;
-    use crate::nts::aead::{AeadKey, IdentityAead, NONCE_LEN_GCM_SIV};
+    use crate::nts::aead::{
+        AeadKey, IdentityAead, KEY_LEN_GCM_SIV_256, KEY_LEN_SIV_512, NONCE_LEN_GCM_SIV,
+        RECOMMENDED_NONCE_LEN,
+    };
     use crate::nts::ntp::{
         build_client_request, ext_type, parse_authenticator_body, parse_extensions,
         parse_server_response, ClientRequest, EXT_HEADER_LEN, HEADER_LEN,
@@ -2255,7 +2258,9 @@ mod loopback_aead_31 {
         s2c: Zeroizing<Vec<u8>>,
     }
 
-    fn spawn_id_31_ke_server(
+    fn spawn_ke_server(
+        selected_aead_id: u16,
+        expected_key_len: usize,
         server_cookie: Vec<u8>,
     ) -> (u16, std::thread::JoinHandle<ExportedKeys>) {
         let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
@@ -2311,7 +2316,7 @@ mod loopback_aead_31 {
                 },
                 Record {
                     critical: true,
-                    kind: RecordKind::AeadAlgorithm(vec![aead::AES_256_GCM_SIV]),
+                    kind: RecordKind::AeadAlgorithm(vec![selected_aead_id]),
                 },
                 Record {
                     critical: false,
@@ -2325,18 +2330,26 @@ mod loopback_aead_31 {
             stream.write_all(&reply).expect("write server KE reply");
             stream.flush().expect("flush server KE reply");
 
-            let c2s_ctx = exporter_context(aead::AES_256_GCM_SIV, false);
-            let s2c_ctx = exporter_context(aead::AES_256_GCM_SIV, true);
+            let c2s_ctx = exporter_context(selected_aead_id, false);
+            let s2c_ctx = exporter_context(selected_aead_id, true);
             let server_c2s = Zeroizing::new(
                 stream
                     .conn
-                    .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&c2s_ctx))
+                    .export_keying_material(
+                        vec![0u8; expected_key_len],
+                        EXPORTER_LABEL,
+                        Some(&c2s_ctx),
+                    )
                     .expect("server export C2S key"),
             );
             let server_s2c = Zeroizing::new(
                 stream
                     .conn
-                    .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&s2c_ctx))
+                    .export_keying_material(
+                        vec![0u8; expected_key_len],
+                        EXPORTER_LABEL,
+                        Some(&s2c_ctx),
+                    )
                     .expect("server export S2C key"),
             );
 
@@ -2350,28 +2363,33 @@ mod loopback_aead_31 {
         (port, handle)
     }
 
-    /// Deterministic end-to-end loopback test for `AEAD_AES_256_GCM_SIV`
-    /// (IANA ID 31): runs a real TLS 1.3 NTS-KE handshake through
-    /// [`perform_handshake`] against a local peer that selects ID 31 from
-    /// [`OFFERED_AEAD_IDS`], derives both directional keys via RFC 8915 §5.1
-    /// TLS keying material export on both peers, and verifies an
-    /// authenticated NTPv4 request and response using the exported keys.
-    #[test]
-    fn loopback_ke_negotiates_id_31_and_authenticates_ntp_exchange() {
+    /// Runs a real loopback TLS 1.3 NTS-KE handshake through
+    /// [`perform_handshake`] against a local peer that selects
+    /// `selected_aead_id` from [`OFFERED_AEAD_IDS`], derives both
+    /// directional keys via RFC 8915 §5.1 TLS keying material export on
+    /// both peers, and verifies an authenticated NTPv4 request and
+    /// response using the exported keys.
+    ///
+    /// Uses `deadline: None` so the loopback connect bypasses the
+    /// process-wide 4-slot DNS pool (`GLOBAL_POOL_STATS`) and cannot
+    /// flake under parallel `cargo test` load; the server thread enforces
+    /// 5 s socket timeouts to bound any failure.
+    fn assert_loopback_ke_and_ntp_exchange(
+        selected_aead_id: u16,
+        expected_key_len: usize,
+        expected_nonce_len: usize,
+    ) {
         let ca_der = decode_hex(TEST_CA_DER_HEX);
         let initial_cookie = vec![0xC1u8; 64];
-        let (port, server_thread) = spawn_id_31_ke_server(initial_cookie.clone());
+        let (port, server_thread) =
+            spawn_ke_server(selected_aead_id, expected_key_len, initial_cookie.clone());
 
         let clock = SequentialReader::bind();
-        let deadline = clock
-            .instant()
-            .and_then(|now| now.checked_add(Duration::from_secs(5)))
-            .expect("deadline");
         let req = KeRequest {
             host: "127.0.0.1".to_owned(),
             port,
             aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
-            deadline: Some(deadline),
+            deadline: None,
             dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
             trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
             verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
@@ -2386,9 +2404,9 @@ mod loopback_aead_31 {
             s2c: server_s2c_raw,
         } = server_thread.join().expect("server thread");
 
-        assert_eq!(outcome.aead_id, aead::AES_256_GCM_SIV);
-        assert_eq!(outcome.c2s_key.len(), 32);
-        assert_eq!(outcome.s2c_key.len(), 32);
+        assert_eq!(outcome.aead_id, selected_aead_id);
+        assert_eq!(outcome.c2s_key.len(), expected_key_len);
+        assert_eq!(outcome.s2c_key.len(), expected_key_len);
         assert!(
             outcome.c2s_key.as_slice() == server_c2s_raw.as_slice(),
             "client and server exported C2S keys must match",
@@ -2407,24 +2425,22 @@ mod loopback_aead_31 {
             "received cookie must match server-issued cookie",
         );
 
-        // Wire the exported keys into real AeadKey instances and run an
-        // authenticated NTPv4 request/response exchange under ID 31.
         let client_c2s = AeadKey::from_keying_material(outcome.aead_id, &outcome.c2s_key)
             .expect("client C2S key");
         let client_s2c = AeadKey::from_keying_material(outcome.aead_id, &outcome.s2c_key)
             .expect("client S2C key");
-        let server_c2s = AeadKey::from_keying_material(aead::AES_256_GCM_SIV, &server_c2s_raw)
+        let server_c2s = AeadKey::from_keying_material(selected_aead_id, &server_c2s_raw)
             .expect("server C2S key");
-        let server_s2c = AeadKey::from_keying_material(aead::AES_256_GCM_SIV, &server_s2c_raw)
+        let server_s2c = AeadKey::from_keying_material(selected_aead_id, &server_s2c_raw)
             .expect("server S2C key");
-        assert_eq!(client_c2s.algorithm_id(), aead::AES_256_GCM_SIV);
-        assert_eq!(client_c2s.nonce_len(), NONCE_LEN_GCM_SIV);
+        assert_eq!(client_c2s.algorithm_id(), selected_aead_id);
+        assert_eq!(client_c2s.nonce_len(), expected_nonce_len);
 
         let ntp_req = ClientRequest {
             unique_id: UID.to_vec(),
             cookie: Zeroizing::new(outcome.cookies[0].to_vec()),
             placeholder_count: 1,
-            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
+            nonce: IdentityAead::new(expected_nonce_len).nonce(),
             transmit_timestamp: CLIENT_TX,
         };
         let req_wire = build_client_request(&ntp_req, &client_c2s).expect("build NTP request");
@@ -2450,6 +2466,27 @@ mod loopback_aead_31 {
         let parsed = parse_server_response(&reply_wire, &UID, CLIENT_TX, &client_s2c)
             .expect("client must authenticate server reply under exported S2C key");
         assert_eq!(parsed.fresh_cookies.len(), 1);
-        assert_eq!(parsed.fresh_cookies[0].as_slice(), &fresh_cookie);
+        assert!(
+            parsed.fresh_cookies[0].as_slice() == fresh_cookie.as_slice(),
+            "decrypted fresh cookie must match server-issued cookie",
+        );
+    }
+
+    #[test]
+    fn loopback_ke_negotiates_id_17_and_authenticates_ntp_exchange() {
+        assert_loopback_ke_and_ntp_exchange(
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            RECOMMENDED_NONCE_LEN,
+        );
+    }
+
+    #[test]
+    fn loopback_ke_negotiates_id_31_and_authenticates_ntp_exchange() {
+        assert_loopback_ke_and_ntp_exchange(
+            aead::AES_256_GCM_SIV,
+            KEY_LEN_GCM_SIV_256,
+            NONCE_LEN_GCM_SIV,
+        );
     }
 }
