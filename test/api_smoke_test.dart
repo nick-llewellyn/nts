@@ -631,6 +631,8 @@ ffi.NtsTimeSample _ffiSample({
   int rootDispersionMicros = 0,
   int serverPrecision = 0,
   Uint16List? keWarnings,
+  int? tlsKeyExchangeGroup,
+  int? tlsCipherSuite,
 }) => ffi.NtsTimeSample(
   utcUnixMicros: PlatformInt64Util.from(utcUnixMicros),
   roundTripMicros: PlatformInt64Util.from(roundTripMicros),
@@ -648,17 +650,23 @@ ffi.NtsTimeSample _ffiSample({
   rootDispersionMicros: PlatformInt64Util.from(rootDispersionMicros),
   serverPrecision: serverPrecision,
   keWarnings: keWarnings ?? Uint16List(0),
+  tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+  tlsCipherSuite: tlsCipherSuite,
 );
 
 ffi.NtsWarmCookiesOutcome _ffiWarm(
   int cookies, {
   ffi.TrustBackend trustBackend = ffi.TrustBackend.platform,
   Uint16List? keWarnings,
+  int? tlsKeyExchangeGroup,
+  int? tlsCipherSuite,
 }) => ffi.NtsWarmCookiesOutcome(
   freshCookies: cookies,
   phaseTimings: _zeroFfiPhaseTimings(),
   trustBackend: trustBackend,
   keWarnings: keWarnings ?? Uint16List(0),
+  tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+  tlsCipherSuite: tlsCipherSuite,
 );
 
 ffi.NtsDnsPoolStats _zeroFfiDnsPoolStats() => ffi.NtsDnsPoolStats(
@@ -1279,6 +1287,8 @@ void main() {
           keRecordIoMicros: PlatformInt64Util.from(44_444),
         ),
         recvBoottimeMicros: 987_654_321,
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
       );
       final sample = await ntsQuery(spec: spec);
       expect(sample, isA<NtsTimeSample>());
@@ -1296,14 +1306,22 @@ void main() {
       expect(sample.phaseTimings.tlsHandshakeMicros, 33_333);
       expect(sample.phaseTimings.keRecordIoMicros, 44_444);
       expect(sample.recvBoottimeMicros, 987_654_321);
+      expect(sample.tlsKeyExchangeGroup, 0x11ec);
+      expect(sample.tlsCipherSuite, 0x1302);
     });
 
     test('ntsWarmCookies surfaces a public NtsWarmCookiesOutcome', () async {
-      api.nextWarm = _ffiWarm(8);
+      api.nextWarm = _ffiWarm(
+        8,
+        tlsKeyExchangeGroup: 0x001d,
+        tlsCipherSuite: 0x1301,
+      );
       final outcome = await ntsWarmCookies(spec: spec);
       expect(outcome, isA<NtsWarmCookiesOutcome>());
       expect(outcome.freshCookies, 8);
       expect(outcome.phaseTimings, isA<PhaseTimings>());
+      expect(outcome.tlsKeyExchangeGroup, 0x001d);
+      expect(outcome.tlsCipherSuite, 0x1301);
     });
 
     test(
@@ -1768,6 +1786,8 @@ void main() {
         rootDispersionMicros: 1_500,
         serverPrecision: -20,
         keWarnings: [1, 2],
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
       );
       const sameValue = NtsTimeSample(
         utcUnixMicros: 1_777_334_400_000_000,
@@ -1789,6 +1809,8 @@ void main() {
         // contents: `List` is identity-compared, so this is what
         // proves the DTO does element-wise comparison.
         keWarnings: [1, 2],
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
       );
       expect(base, equals(sameValue));
       expect(base.hashCode, sameValue.hashCode);
@@ -1813,6 +1835,8 @@ void main() {
         int rootDispersionMicros = 1_500,
         int serverPrecision = -20,
         List<int> keWarnings = const [1, 2],
+        int? tlsKeyExchangeGroup = 0x11ec,
+        int? tlsCipherSuite = 0x1302,
       }) => NtsTimeSample(
         utcUnixMicros: utcUnixMicros,
         roundTripMicros: roundTripMicros,
@@ -1830,6 +1854,8 @@ void main() {
         rootDispersionMicros: rootDispersionMicros,
         serverPrecision: serverPrecision,
         keWarnings: keWarnings,
+        tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+        tlsCipherSuite: tlsCipherSuite,
       );
       expect(base, equals(variant()));
       final perturbations = <NtsTimeSample>[
@@ -1854,6 +1880,10 @@ void main() {
         variant(keWarnings: const [1, 3]),
         // Prefix of the base list: catches a length-only comparison.
         variant(keWarnings: const [1]),
+        variant(tlsKeyExchangeGroup: 0x001d),
+        variant(tlsKeyExchangeGroup: null),
+        variant(tlsCipherSuite: 0x1301),
+        variant(tlsCipherSuite: null),
       ];
       for (final p in perturbations) {
         expect(base, isNot(equals(p)));
@@ -1869,7 +1899,8 @@ void main() {
         'recvClockGeneration: 3, recvClockBackend: linuxBoottime, '
         'offsetMicros: -250, peerDelayMicros: 11000, '
         'rootDelayMicros: 3000, rootDispersionMicros: 1500, '
-        'serverPrecision: -20, keWarnings: [1, 2])',
+        'serverPrecision: -20, keWarnings: [1, 2], '
+        'tlsKeyExchangeGroup: 4588, tlsCipherSuite: 4866)',
       );
     });
 
@@ -1922,17 +1953,32 @@ void main() {
         trustBackend: TrustBackend.platform,
         keWarnings: [7],
       );
+      const differentKx = NtsWarmCookiesOutcome(
+        freshCookies: 8,
+        phaseTimings: phase,
+        trustBackend: TrustBackend.platform,
+        tlsKeyExchangeGroup: 0x11ec,
+      );
+      const differentCipher = NtsWarmCookiesOutcome(
+        freshCookies: 8,
+        phaseTimings: phase,
+        trustBackend: TrustBackend.platform,
+        tlsCipherSuite: 0x1302,
+      );
       expect(base, isNot(equals(differentCookies)));
       expect(base, isNot(equals(differentPhase)));
       expect(base, isNot(equals(differentTrust)));
       expect(base, isNot(equals(differentWarnings)));
+      expect(base, isNot(equals(differentKx)));
+      expect(base, isNot(equals(differentCipher)));
 
       expect(
         base.toString(),
         'NtsWarmCookiesOutcome(freshCookies: 8, '
         'phaseTimings: PhaseTimings(dnsMicros: 1, connectMicros: 2, '
         'tlsHandshakeMicros: 3, keRecordIoMicros: 4), '
-        'trustBackend: platform, keWarnings: [])',
+        'trustBackend: platform, keWarnings: [], '
+        'tlsKeyExchangeGroup: null, tlsCipherSuite: null)',
       );
     });
 

@@ -34,7 +34,34 @@ tarball.
   to `{15, 17, 30, 31}`.
   ([#441](https://github.com/nick-llewellyn/nts/pull/441))
 
+- **Native FFI / FRB wire-layout ABI change for `NtsTimeSample` and
+  `NtsWarmCookiesOutcome`.** Adding `tls_key_exchange_group: Option<u16>`
+  and `tls_cipher_suite: Option<u16>` grows `NtsTimeSample` from 16 to 18
+  wire fields and `NtsWarmCookiesOutcome` from 4 to 6 wire fields across
+  both the DCO and SSE codecs. Dart callers constructing fixtures remain
+  source-compatible (the new named parameters default to `null`), but
+  deployments shipping a separately built native library (`libnts_rust`)
+  must rebuild the native artifact against the matching 12.0 bindings;
+  loading an older native binary fails the FRB content-hash / decoder
+  check (`NtsError.abiMismatch`).
+  ([#442](https://github.com/nick-llewellyn/nts/pull/442))
+
 ### Added
+
+- **Negotiated TLS 1.3 key-exchange group and cipher-suite telemetry.**
+  `KeOutcome` now captures `conn.negotiated_key_exchange_group()` and
+  `conn.negotiated_cipher_suite()` as raw IANA code points
+  (`tls_key_exchange_group: Option<u16>` and
+  `tls_cipher_suite: Option<u16>`), threaded through `Session`, the FRB
+  bindings, `NtsTimeSample` (`tlsKeyExchangeGroup`, `tlsCipherSuite`),
+  and `NtsWarmCookiesOutcome` (cached-session queries preserve the
+  original handshake's values; singleflight warm-cookies waiters inherit
+  the leader's values). The example CLI formatter and health auditor now
+  surface human-readable labels (`kx=...`, `cipher=...`, and
+  `tls_kx_group*` / `tls_cipher_suite*` JSON fields) so post-quantum
+  hybrid group negotiation (`X25519MLKEM768` = `0x11ec`, etc.) is
+  verifiable end-to-end.
+  ([#442](https://github.com/nick-llewellyn/nts/pull/442))
 
 - **`AEAD_AES_256_GCM_SIV` (IANA ID 31, RFC 8452).** The Rust NTS core
   now implements `AEAD_AES_256_GCM_SIV` (256-bit AES key, 96-bit nonce,

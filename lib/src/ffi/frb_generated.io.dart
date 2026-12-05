@@ -65,6 +65,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   TrustMode dco_decode_box_autoadd_trust_mode(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw);
+
+  @protected
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw);
 
   @protected
@@ -117,6 +120,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   TrustBackend? dco_decode_opt_box_autoadd_trust_backend(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
   PhaseTimings dco_decode_phase_timings(dynamic raw);
@@ -191,6 +197,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   TrustMode sse_decode_box_autoadd_trust_mode(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
   ClockFaultStage sse_decode_clock_fault_stage(SseDeserializer deserializer);
 
   @protected
@@ -251,6 +260,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   TrustBackend? sse_decode_opt_box_autoadd_trust_backend(
     SseDeserializer deserializer,
   );
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
   PhaseTimings sse_decode_phase_timings(SseDeserializer deserializer);
@@ -335,6 +347,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
     TrustMode self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_clock_fault_stage(
@@ -422,6 +437,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
     TrustBackend? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_phase_timings(PhaseTimings self, SseSerializer serializer);

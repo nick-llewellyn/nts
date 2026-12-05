@@ -177,15 +177,19 @@ attached to a hardware reference clock, stratum-2 derives its time from
 a stratum-1 peer, and so on. Lower is closer to the source of truth;
 most public NTS servers report stratum 1 or 2.
 
-### Cryptographic line (`aead=`, `cookies=`)
+### Cryptographic line (`aead=`, `cookies=`, `kx=`, `cipher=`)
 
-The indented continuation reports two things:
+The indented continuation reports the negotiated cryptographic and session details:
 
 - `aead=` — the authenticated-encryption algorithm the server negotiated
   during the handshake. `AES-SIV-CMAC-256(15)` is the RFC 8915 mandatory
   baseline; the parenthesised number is the algorithm's IANA id.
 - `cookies=` — how many fresh single-use authentication cookies the
   server returned for use on subsequent queries.
+- `kx=` / `cipher=` — the IANA TLS 1.3 Supported Group (for example
+  `X25519(0x001d)` or `X25519MLKEM768(0x11ec)`) and Cipher Suite (for
+  example `TLS_AES_256_GCM_SHA384(0x1302)`) negotiated during NTS-KE
+  (omitted when not reported).
 
 ### DNS pool line (`nts_dns_pool`)
 
@@ -289,8 +293,11 @@ envelope:
 
 `success` events for `nts_query` carry the parsed sample (`utc`,
 `utc_unix_micros`, `rtt_micros`, `stratum`, `aead_id`, `aead_label`,
-`cookies`); `success` events for `nts_warm_cookies` carry just the
-`cookies` count. `error` events add `error_type` (the variant tag —
+`cookies`, `trust_backend`, `tls_kx_group`, `tls_kx_group_label`,
+`tls_cipher_suite`, `tls_cipher_suite_label`, `ke_warnings`); `success`
+events for `nts_warm_cookies` carry `cookies`, `trust_backend`, the same
+`tls_kx_group*` / `tls_cipher_suite*` fields, and `ke_warnings`. `error`
+events add `error_type` (the variant tag —
 `Network`, `Timeout`, `Authentication`, …), `message` (the same
 human-readable description text mode prints), and `severity` (`warn`
 or `error`).

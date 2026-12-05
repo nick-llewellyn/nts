@@ -42,6 +42,32 @@ String aeadLabel(int id) => switch (id) {
   _ => 'unknown($id)',
 };
 
+/// IANA TLS Supported Group identifier → human label used in success log lines
+/// and machine-readable JSON output.
+String tlsKeyExchangeGroupLabel(int id) => switch (id) {
+  0x0017 => 'secp256r1(0x0017)',
+  0x0018 => 'secp384r1(0x0018)',
+  0x0019 => 'secp521r1(0x0019)',
+  0x001d => 'X25519(0x001d)',
+  0x001e => 'X448(0x001e)',
+  0x0200 => 'MLKEM512(0x0200)',
+  0x0201 => 'MLKEM768(0x0201)',
+  0x0202 => 'MLKEM1024(0x0202)',
+  0x11eb => 'SecP256r1MLKEM768(0x11eb)',
+  0x11ec => 'X25519MLKEM768(0x11ec)',
+  0x11ed => 'SecP384r1MLKEM1024(0x11ed)',
+  _ => 'unknown(0x${id.toRadixString(16).padLeft(4, '0')})',
+};
+
+/// IANA TLS 1.3 Cipher Suite identifier → human label used in success log lines
+/// and machine-readable JSON output.
+String tlsCipherSuiteLabel(int id) => switch (id) {
+  0x1301 => 'TLS_AES_128_GCM_SHA256(0x1301)',
+  0x1302 => 'TLS_AES_256_GCM_SHA384(0x1302)',
+  0x1303 => 'TLS_CHACHA20_POLY1305_SHA256(0x1303)',
+  _ => 'unknown(0x${id.toRadixString(16).padLeft(4, '0')})',
+};
+
 /// Round-trip time as a human-friendly string with auto-selected
 /// units. The width is bounded (≤ 8 chars) so callers can right-pad
 /// for column alignment in monospaced renderings.
@@ -299,6 +325,17 @@ Map<String, Object?> jsonTrustMismatch(
 String keWarningsSegment(List<int> codes) =>
     codes.isEmpty ? '' : '  ke-warnings=[${codes.join(',')}]';
 
+/// Optional `  kx=...` / `  cipher=...` continuation segment for
+/// [formatQuerySuccess] and [formatWarmSuccess]. Each field is omitted when
+/// `null` (for example on synthetic fixtures without TLS telemetry).
+String tlsTelemetrySegment(int? kxGroup, int? cipherSuite) {
+  final parts = <String>[
+    if (kxGroup != null) 'kx=${tlsKeyExchangeGroupLabel(kxGroup)}',
+    if (cipherSuite != null) 'cipher=${tlsCipherSuiteLabel(cipherSuite)}',
+  ];
+  return parts.isEmpty ? '' : '  ${parts.join('  ')}';
+}
+
 /// Two-line success rendering of an `ntsQuery` result.
 ///
 /// Headline carries the metrics a user actually scans for (RTT,
@@ -322,17 +359,20 @@ String formatQuerySuccess(NtsTimeSample sample) {
       '    \u2514\u2500 aead=${aeadLabel(sample.aeadId)}  '
       'cookies=${sample.freshCookies}  '
       'trust=${formatTrustBackend(sample.trustBackend)}'
+      '${tlsTelemetrySegment(sample.tlsKeyExchangeGroup, sample.tlsCipherSuite)}'
       '${keWarningsSegment(sample.keWarnings)}';
 }
 
 /// Single-line success rendering of an `ntsWarmCookies` result.
 /// Carries the trust backend so a warm-only diagnostic flow surfaces
-/// the same backend attribution as a full query, and any NTS-KE
-/// warning codes the handshake produced (omitted when empty, as in
+/// the same backend attribution as a full query, any negotiated TLS
+/// key-exchange / cipher-suite telemetry, and any NTS-KE warning codes
+/// the handshake produced (omitted when empty, as in
 /// [formatQuerySuccess]).
 String formatWarmSuccess(NtsWarmCookiesOutcome outcome) =>
     'OK  recovered ${outcome.freshCookies} fresh cookie(s)  '
     'trust=${formatTrustBackend(outcome.trustBackend)}'
+    '${tlsTelemetrySegment(outcome.tlsKeyExchangeGroup, outcome.tlsCipherSuite)}'
     '${keWarningsSegment(outcome.keWarnings)}';
 
 /// Two-line success rendering of a `getTime` result.
@@ -645,17 +685,33 @@ Map<String, Object?> jsonQuerySuccess(NtsTimeSample sample) => {
   'aead_label': aeadLabel(sample.aeadId),
   'cookies': sample.freshCookies,
   'trust_backend': sample.trustBackend.name,
+  'tls_kx_group': sample.tlsKeyExchangeGroup,
+  'tls_kx_group_label': sample.tlsKeyExchangeGroup == null
+      ? null
+      : tlsKeyExchangeGroupLabel(sample.tlsKeyExchangeGroup!),
+  'tls_cipher_suite': sample.tlsCipherSuite,
+  'tls_cipher_suite_label': sample.tlsCipherSuite == null
+      ? null
+      : tlsCipherSuiteLabel(sample.tlsCipherSuite!),
   'ke_warnings': sample.keWarnings,
 };
 
 /// JSON-shaped success payload for an `ntsWarmCookies` result.
-/// Mirrors the per-handshake trust-backend attribution and the
-/// unconditional `ke_warnings` key carried by [jsonQuerySuccess] so a
-/// warm-only diagnostic flow stays machine-readable without a
-/// separate code path.
+/// Mirrors the per-handshake trust-backend attribution, negotiated TLS
+/// telemetry, and the unconditional `ke_warnings` key carried by
+/// [jsonQuerySuccess] so a warm-only diagnostic flow stays
+/// machine-readable without a separate code path.
 Map<String, Object?> jsonWarmSuccess(NtsWarmCookiesOutcome outcome) => {
   'cookies': outcome.freshCookies,
   'trust_backend': outcome.trustBackend.name,
+  'tls_kx_group': outcome.tlsKeyExchangeGroup,
+  'tls_kx_group_label': outcome.tlsKeyExchangeGroup == null
+      ? null
+      : tlsKeyExchangeGroupLabel(outcome.tlsKeyExchangeGroup!),
+  'tls_cipher_suite': outcome.tlsCipherSuite,
+  'tls_cipher_suite_label': outcome.tlsCipherSuite == null
+      ? null
+      : tlsCipherSuiteLabel(outcome.tlsCipherSuite!),
   'ke_warnings': outcome.keWarnings,
 };
 

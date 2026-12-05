@@ -756,6 +756,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return ClockFaultStage.values[raw as int];
@@ -947,8 +953,8 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   NtsTimeSample dco_decode_nts_time_sample(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 16)
-      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
+    if (arr.length != 18)
+      throw Exception('unexpected arr length: expect 18 but see ${arr.length}');
     return NtsTimeSample(
       utcUnixMicros: dco_decode_i_64(arr[0]),
       roundTripMicros: dco_decode_i_64(arr[1]),
@@ -966,6 +972,8 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       rootDispersionMicros: dco_decode_i_64(arr[13]),
       serverPrecision: dco_decode_i_8(arr[14]),
       keWarnings: dco_decode_list_prim_u_16_strict(arr[15]),
+      tlsKeyExchangeGroup: dco_decode_opt_box_autoadd_u_16(arr[16]),
+      tlsCipherSuite: dco_decode_opt_box_autoadd_u_16(arr[17]),
     );
   }
 
@@ -990,13 +998,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   NtsWarmCookiesOutcome dco_decode_nts_warm_cookies_outcome(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return NtsWarmCookiesOutcome(
       freshCookies: dco_decode_u_32(arr[0]),
       phaseTimings: dco_decode_phase_timings(arr[1]),
       trustBackend: dco_decode_trust_backend(arr[2]),
       keWarnings: dco_decode_list_prim_u_16_strict(arr[3]),
+      tlsKeyExchangeGroup: dco_decode_opt_box_autoadd_u_16(arr[4]),
+      tlsCipherSuite: dco_decode_opt_box_autoadd_u_16(arr[5]),
     );
   }
 
@@ -1010,6 +1020,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   TrustBackend? dco_decode_opt_box_autoadd_trust_backend(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_trust_backend(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_16(raw);
   }
 
   @protected
@@ -1170,6 +1186,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   TrustMode sse_decode_box_autoadd_trust_mode(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_trust_mode(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_16(deserializer));
   }
 
   @protected
@@ -1429,6 +1451,10 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     final var_rootDispersionMicros = sse_decode_i_64(deserializer);
     final var_serverPrecision = sse_decode_i_8(deserializer);
     final var_keWarnings = sse_decode_list_prim_u_16_strict(deserializer);
+    final var_tlsKeyExchangeGroup = sse_decode_opt_box_autoadd_u_16(
+      deserializer,
+    );
+    final var_tlsCipherSuite = sse_decode_opt_box_autoadd_u_16(deserializer);
     return NtsTimeSample(
       utcUnixMicros: var_utcUnixMicros,
       roundTripMicros: var_roundTripMicros,
@@ -1446,6 +1472,8 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       rootDispersionMicros: var_rootDispersionMicros,
       serverPrecision: var_serverPrecision,
       keWarnings: var_keWarnings,
+      tlsKeyExchangeGroup: var_tlsKeyExchangeGroup,
+      tlsCipherSuite: var_tlsCipherSuite,
     );
   }
 
@@ -1481,11 +1509,17 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     final var_phaseTimings = sse_decode_phase_timings(deserializer);
     final var_trustBackend = sse_decode_trust_backend(deserializer);
     final var_keWarnings = sse_decode_list_prim_u_16_strict(deserializer);
+    final var_tlsKeyExchangeGroup = sse_decode_opt_box_autoadd_u_16(
+      deserializer,
+    );
+    final var_tlsCipherSuite = sse_decode_opt_box_autoadd_u_16(deserializer);
     return NtsWarmCookiesOutcome(
       freshCookies: var_freshCookies,
       phaseTimings: var_phaseTimings,
       trustBackend: var_trustBackend,
       keWarnings: var_keWarnings,
+      tlsKeyExchangeGroup: var_tlsKeyExchangeGroup,
+      tlsCipherSuite: var_tlsCipherSuite,
     );
   }
 
@@ -1508,6 +1542,17 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_trust_backend(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_16(deserializer));
     } else {
       return null;
     }
@@ -1687,6 +1732,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_trust_mode(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_16(self, serializer);
   }
 
   @protected
@@ -1926,6 +1977,8 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     sse_encode_i_64(self.rootDispersionMicros, serializer);
     sse_encode_i_8(self.serverPrecision, serializer);
     sse_encode_list_prim_u_16_strict(self.keWarnings, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.tlsKeyExchangeGroup, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.tlsCipherSuite, serializer);
   }
 
   @protected
@@ -1956,6 +2009,8 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     sse_encode_phase_timings(self.phaseTimings, serializer);
     sse_encode_trust_backend(self.trustBackend, serializer);
     sse_encode_list_prim_u_16_strict(self.keWarnings, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.tlsKeyExchangeGroup, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.tlsCipherSuite, serializer);
   }
 
   @protected
@@ -1981,6 +2036,16 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_trust_backend(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_16(self, serializer);
     }
   }
 

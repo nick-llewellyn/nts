@@ -1039,6 +1039,8 @@ impl SseDecode for crate::api::nts::NtsTimeSample {
         let mut var_rootDispersionMicros = <i64>::sse_decode(deserializer);
         let mut var_serverPrecision = <i8>::sse_decode(deserializer);
         let mut var_keWarnings = <Vec<u16>>::sse_decode(deserializer);
+        let mut var_tlsKeyExchangeGroup = <Option<u16>>::sse_decode(deserializer);
+        let mut var_tlsCipherSuite = <Option<u16>>::sse_decode(deserializer);
         return crate::api::nts::NtsTimeSample {
             utc_unix_micros: var_utcUnixMicros,
             round_trip_micros: var_roundTripMicros,
@@ -1056,6 +1058,8 @@ impl SseDecode for crate::api::nts::NtsTimeSample {
             root_dispersion_micros: var_rootDispersionMicros,
             server_precision: var_serverPrecision,
             ke_warnings: var_keWarnings,
+            tls_key_exchange_group: var_tlsKeyExchangeGroup,
+            tls_cipher_suite: var_tlsCipherSuite,
         };
     }
 }
@@ -1090,11 +1094,15 @@ impl SseDecode for crate::api::nts::NtsWarmCookiesOutcome {
         let mut var_phaseTimings = <crate::api::nts::PhaseTimings>::sse_decode(deserializer);
         let mut var_trustBackend = <crate::api::nts::TrustBackend>::sse_decode(deserializer);
         let mut var_keWarnings = <Vec<u16>>::sse_decode(deserializer);
+        let mut var_tlsKeyExchangeGroup = <Option<u16>>::sse_decode(deserializer);
+        let mut var_tlsCipherSuite = <Option<u16>>::sse_decode(deserializer);
         return crate::api::nts::NtsWarmCookiesOutcome {
             fresh_cookies: var_freshCookies,
             phase_timings: var_phaseTimings,
             trust_backend: var_trustBackend,
             ke_warnings: var_keWarnings,
+            tls_key_exchange_group: var_tlsKeyExchangeGroup,
+            tls_cipher_suite: var_tlsCipherSuite,
         };
     }
 }
@@ -1115,6 +1123,17 @@ impl SseDecode for Option<crate::api::nts::TrustBackend> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::nts::TrustBackend>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u16>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -1588,6 +1607,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::nts::NtsTimeSample {
             self.root_dispersion_micros.into_into_dart().into_dart(),
             self.server_precision.into_into_dart().into_dart(),
             self.ke_warnings.into_into_dart().into_dart(),
+            self.tls_key_exchange_group.into_into_dart().into_dart(),
+            self.tls_cipher_suite.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -1649,6 +1670,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::nts::NtsWarmCookiesOutcome {
             self.phase_timings.into_into_dart().into_dart(),
             self.trust_backend.into_into_dart().into_dart(),
             self.ke_warnings.into_into_dart().into_dart(),
+            self.tls_key_exchange_group.into_into_dart().into_dart(),
+            self.tls_cipher_suite.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2049,6 +2072,8 @@ impl SseEncode for crate::api::nts::NtsTimeSample {
         <i64>::sse_encode(self.root_dispersion_micros, serializer);
         <i8>::sse_encode(self.server_precision, serializer);
         <Vec<u16>>::sse_encode(self.ke_warnings, serializer);
+        <Option<u16>>::sse_encode(self.tls_key_exchange_group, serializer);
+        <Option<u16>>::sse_encode(self.tls_cipher_suite, serializer);
     }
 }
 
@@ -2075,6 +2100,8 @@ impl SseEncode for crate::api::nts::NtsWarmCookiesOutcome {
         <crate::api::nts::PhaseTimings>::sse_encode(self.phase_timings, serializer);
         <crate::api::nts::TrustBackend>::sse_encode(self.trust_backend, serializer);
         <Vec<u16>>::sse_encode(self.ke_warnings, serializer);
+        <Option<u16>>::sse_encode(self.tls_key_exchange_group, serializer);
+        <Option<u16>>::sse_encode(self.tls_cipher_suite, serializer);
     }
 }
 
@@ -2094,6 +2121,16 @@ impl SseEncode for Option<crate::api::nts::TrustBackend> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::nts::TrustBackend>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u16>::sse_encode(value, serializer);
         }
     }
 }

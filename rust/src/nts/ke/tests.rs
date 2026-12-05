@@ -2023,6 +2023,8 @@ mod ke_outcome {
                 ke_record_io_micros: 0,
             },
             trust_backend: KeTrustBackend::Platform,
+            tls_key_exchange_group: None,
+            tls_cipher_suite: None,
         };
         assert_zeroizing_vec(&outcome.c2s_key);
         assert_zeroizing_vec(&outcome.s2c_key);
@@ -2076,6 +2078,8 @@ mod ke_outcome {
                 ke_record_io_micros: 0,
             },
             trust_backend: KeTrustBackend::Platform,
+            tls_key_exchange_group: Some(0x11ec),
+            tls_cipher_suite: Some(0x1302),
         };
         let rendered = format!("{outcome:?}");
         assert_eq!(
@@ -2100,6 +2104,14 @@ mod ke_outcome {
         assert!(
             rendered.contains("203.0.113.7:4460"),
             "non-secret KE peer address must remain visible: {rendered}",
+        );
+        assert!(
+            rendered.contains("tls_key_exchange_group: Some(4588)"),
+            "non-secret TLS key-exchange group must remain visible: {rendered}",
+        );
+        assert!(
+            rendered.contains("tls_cipher_suite: Some(4866)"),
+            "non-secret TLS cipher suite must remain visible: {rendered}",
         );
     }
 }
@@ -2253,16 +2265,18 @@ mod loopback_preferred_aeads {
             .collect()
     }
 
-    struct ExportedKeys {
+    struct ServerHandshakeResult {
         c2s: Zeroizing<Vec<u8>>,
         s2c: Zeroizing<Vec<u8>>,
+        tls_key_exchange_group: Option<u16>,
+        tls_cipher_suite: Option<u16>,
     }
 
     fn spawn_ke_server(
         selected_aead_id: u16,
         expected_key_len: usize,
         server_cookie: Vec<u8>,
-    ) -> (u16, std::thread::JoinHandle<ExportedKeys>) {
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
         let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
         let leaf_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
@@ -2353,11 +2367,22 @@ mod loopback_preferred_aeads {
                     .expect("server export S2C key"),
             );
 
+            let tls_key_exchange_group = stream
+                .conn
+                .negotiated_key_exchange_group()
+                .map(|kx| u16::from(kx.name()));
+            let tls_cipher_suite = stream
+                .conn
+                .negotiated_cipher_suite()
+                .map(|cs| u16::from(cs.suite()));
+
             stream.conn.send_close_notify();
             let _ = stream.flush();
-            ExportedKeys {
+            ServerHandshakeResult {
                 c2s: server_c2s,
                 s2c: server_s2c,
+                tls_key_exchange_group,
+                tls_cipher_suite,
             }
         });
         (port, handle)
@@ -2399,12 +2424,30 @@ mod loopback_preferred_aeads {
         };
 
         let outcome = perform_handshake(&req, &clock).expect("loopback KE handshake");
-        let ExportedKeys {
+        let ServerHandshakeResult {
             c2s: server_c2s_raw,
             s2c: server_s2c_raw,
+            tls_key_exchange_group: server_tls_kx,
+            tls_cipher_suite: server_tls_cipher,
         } = server_thread.join().expect("server thread");
 
         assert_eq!(outcome.aead_id, selected_aead_id);
+        assert!(
+            outcome.tls_key_exchange_group.is_some(),
+            "TLS 1.3 handshake must report a negotiated key-exchange group",
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group, server_tls_kx,
+            "client and server must agree on negotiated TLS key-exchange group",
+        );
+        assert!(
+            outcome.tls_cipher_suite.is_some(),
+            "TLS 1.3 handshake must report a negotiated cipher suite",
+        );
+        assert_eq!(
+            outcome.tls_cipher_suite, server_tls_cipher,
+            "client and server must agree on negotiated TLS cipher suite",
+        );
         assert_eq!(outcome.c2s_key.len(), expected_key_len);
         assert_eq!(outcome.s2c_key.len(), expected_key_len);
         assert!(

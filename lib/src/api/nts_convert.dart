@@ -50,6 +50,8 @@ NtsTimeSample _publicSample(ffi.NtsTimeSample s) => NtsTimeSample(
   rootDispersionMicros: s.rootDispersionMicros.toInt(),
   serverPrecision: s.serverPrecision,
   keWarnings: _publicKeWarnings(s.keWarnings),
+  tlsKeyExchangeGroup: s.tlsKeyExchangeGroup,
+  tlsCipherSuite: s.tlsCipherSuite,
 );
 
 NtsWarmCookiesOutcome _publicWarm(ffi.NtsWarmCookiesOutcome o) =>
@@ -58,6 +60,8 @@ NtsWarmCookiesOutcome _publicWarm(ffi.NtsWarmCookiesOutcome o) =>
       phaseTimings: _publicPhase(o.phaseTimings),
       trustBackend: _publicTrustBackend(o.trustBackend),
       keWarnings: _publicKeWarnings(o.keWarnings),
+      tlsKeyExchangeGroup: o.tlsKeyExchangeGroup,
+      tlsCipherSuite: o.tlsCipherSuite,
     );
 
 // `Vec<u16>` crosses the boundary as a `Uint16List`. The public DTOs

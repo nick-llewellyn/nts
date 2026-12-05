@@ -139,6 +139,17 @@ void main() {
             'warmCookies against a public server (no custom roots) must '
             'not resolve to the custom trust backend',
       );
+      expect(
+        outcome.tlsKeyExchangeGroup,
+        isNotNull,
+        reason:
+            'live warmCookies must report negotiated TLS key-exchange group',
+      );
+      expect(
+        outcome.tlsCipherSuite,
+        isNotNull,
+        reason: 'live warmCookies must report negotiated TLS cipher suite',
+      );
     });
 
     // (3) Per-instance NtsClient round-trip (non-singleton path).
@@ -155,6 +166,16 @@ void main() {
         reason:
             'Cloudflare must negotiate one of the offered IANA AEAD ids '
             '$_supportedAeadIds; got ${sample.aeadId}',
+      );
+      expect(
+        sample.tlsKeyExchangeGroup,
+        isNotNull,
+        reason: 'live query must report negotiated TLS key-exchange group',
+      );
+      expect(
+        sample.tlsCipherSuite,
+        isNotNull,
+        reason: 'live query must report negotiated TLS cipher suite',
       );
     });
 

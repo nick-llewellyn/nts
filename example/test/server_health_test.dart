@@ -341,12 +341,27 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
       int stratum = 1,
       int aeadId = 15,
       int? offset = 0,
+      int? tlsKeyExchangeGroup,
+      int? tlsCipherSuite,
     }) => ProbeOk(
       rttMicros: rtt,
       stratum: stratum,
       aeadId: aeadId,
       offsetMicros: offset,
+      tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+      tlsCipherSuite: tlsCipherSuite,
     );
+
+    test('aggregates mode of non-null TLS key-exchange and cipher suite', () {
+      final h = _summarize([
+        ok(tlsKeyExchangeGroup: 0x001d, tlsCipherSuite: 0x1301),
+        ok(tlsKeyExchangeGroup: 0x11ec, tlsCipherSuite: 0x1302),
+        ok(tlsKeyExchangeGroup: 0x11ec, tlsCipherSuite: 0x1302),
+        ok(),
+      ]);
+      expect(h.tlsKeyExchangeGroup, 0x11ec);
+      expect(h.tlsCipherSuite, 0x1302);
+    });
 
     test('samples with no usable θ are dropped from the median', () {
       // A suppressed sample must not be read as a zero offset: doing so

@@ -76,11 +76,15 @@ class ProbeOk extends ProbeResult {
   final int stratum;
   final int aeadId;
   final int? offsetMicros;
+  final int? tlsKeyExchangeGroup;
+  final int? tlsCipherSuite;
   const ProbeOk({
     required this.rttMicros,
     required this.stratum,
     required this.aeadId,
     required this.offsetMicros,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
   });
 }
 
@@ -145,6 +149,8 @@ class ServerHealth {
   final int? medianRttMicros;
   final int? stratum;
   final int? aeadId;
+  final int? tlsKeyExchangeGroup;
+  final int? tlsCipherSuite;
   final int? offsetMicros;
   final String? dominantErrorType;
   const ServerHealth({
@@ -157,6 +163,8 @@ class ServerHealth {
     this.medianRttMicros,
     this.stratum,
     this.aeadId,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
     this.offsetMicros,
     this.dominantErrorType,
   });
@@ -240,6 +248,10 @@ ServerHealth summarizeServer({
   final offsets = oks.map((o) => o.offsetMicros).nonNulls.toList()..sort();
   final stratum = _mode(oks.map((o) => o.stratum))!;
   final aeadId = _mode(oks.map((o) => o.aeadId))!;
+  final tlsKeyExchangeGroup = _mode(
+    oks.map((o) => o.tlsKeyExchangeGroup).nonNulls,
+  );
+  final tlsCipherSuite = _mode(oks.map((o) => o.tlsCipherSuite).nonNulls);
   final offset = offsets.isEmpty ? null : _median(offsets);
 
   final reasons = <String>[];
@@ -270,6 +282,8 @@ ServerHealth summarizeServer({
     medianRttMicros: _median(rtts),
     stratum: stratum,
     aeadId: aeadId,
+    tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+    tlsCipherSuite: tlsCipherSuite,
     offsetMicros: offset,
   );
 }
