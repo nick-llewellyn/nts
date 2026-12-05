@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::boottime::{BootInstant, ClockFault, SequentialReader};
@@ -1424,15 +1424,31 @@ pub(crate) struct TlsConfigBuild {
     pub(crate) hybrid: Option<Arc<crate::nts::hybrid_verifier::HybridVerifier>>,
 }
 
+/// Shared `aws-lc-rs` crypto provider (with `prefer-post-quantum`,
+/// which puts `X25519MLKEM768` first in `kx_groups` and enables
+/// `ML_DSA_{44,65,87}` verification schemes).
+///
+/// Passed explicitly to every `ClientConfig` and
+/// `WebPkiServerVerifier` builder rather than relying on the
+/// process-global `CryptoProvider::install_default()` slot, so linking
+/// `nts_rust` into a Rust host that already installed a classical-only
+/// provider cannot silently downgrade NTS-KE key exchange or signature
+/// verification.
+pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .clone()
+}
+
 /// Build a `ClientConfig` with the configured trust store (either platform or
 /// bundled webpki roots), `ntske/1` ALPN, and TLS 1.3 as the only acceptable
 /// protocol version (RFC 8915 §3).
 ///
-/// Idempotently installs `ring` as the default crypto provider; an error from
-/// `install_default()` after the first call is benign (provider already set).
-///
-/// All three builder paths below funnel through
-/// [`ClientConfig::builder_with_protocol_versions`] with
+/// Every builder path below passes [`nts_crypto_provider`] explicitly
+/// via [`ClientConfig::builder_with_provider`] and
+/// [`WebPkiServerVerifier::builder_with_provider`] rather than mutating
+/// or consulting the process-global default `CryptoProvider`, and pins
 /// [`TLS_PROTOCOL_VERSIONS`] so the resulting config will refuse to
 /// negotiate TLS 1.2 even if a future `Cargo.toml` edit re-introduces
 /// the `tls12` feature on the `rustls` dependency. The two layers of
@@ -1468,7 +1484,6 @@ pub(crate) fn build_tls_config(
     trust_mode: KeTrustMode,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     build_tls_config_inner(trust_mode, verification_time_override)
 }
 
@@ -1622,8 +1637,9 @@ fn build_with_native_verifier_android(
     rustls::Error,
 > {
     use crate::nts::hybrid_verifier::HybridVerifier;
-    let builder = ClientConfig::builder_with_protocol_versions(TLS_PROTOCOL_VERSIONS);
-    let provider = builder.crypto_provider().clone();
+    let provider = nts_crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let hybrid = Arc::new(HybridVerifier::new(trust_mode, provider)?);
     // Install a (possibly time-override-wrapped) dyn-coerced clone, but
     // still return the bare `hybrid` Arc so `perform_handshake` can
@@ -1646,11 +1662,13 @@ fn build_with_native_verifier(
     // expands to `with_safe_default_protocol_versions()`) and would re-
     // admit TLS 1.2 in any build that has the `rustls/tls12` feature on
     // — see RFC 8915 §3 for why that is forbidden. Constructing the
-    // `Verifier` directly and threading it through the protocol-version-
-    // pinned builder keeps the TLS 1.3-only invariant intact.
+    // `Verifier` directly and threading it through the provider- and
+    // protocol-version-pinned builder keeps both the TLS 1.3-only and
+    // explicit `aws-lc-rs` provider invariants intact.
     use rustls_platform_verifier::Verifier as PlatformVerifier;
-    let builder = ClientConfig::builder_with_protocol_versions(TLS_PROTOCOL_VERSIONS);
-    let provider = builder.crypto_provider().clone();
+    let provider = nts_crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
     Ok(builder
@@ -1672,24 +1690,26 @@ fn build_with_webpki_roots(
 ) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Build the webpki verifier explicitly (rather than via the terse
-    // `.with_root_certificates(roots)`, which hides the verifier inside
-    // the builder) so it can be wrapped by `maybe_wrap_time_override`.
-    // For a non-empty, valid root store this is behaviourally identical
-    // to `.with_root_certificates`, which constructs the same
-    // `WebPkiServerVerifier` internally.
-    let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|e| {
-            KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
-        })?;
+    // Build the webpki verifier explicitly with `nts_crypto_provider()`
+    // so it can be wrapped by `maybe_wrap_time_override` and never falls
+    // back to a host-installed default `CryptoProvider`.
+    let provider = nts_crypto_provider();
+    let verifier: Arc<dyn ServerCertVerifier> =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| {
+                KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
+            })?;
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    Ok(
-        ClientConfig::builder_with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth(),
-    )
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+        .map_err(|e| {
+            KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}"))
+        })?;
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
 }
 
 fn build_with_custom_roots(
@@ -1766,18 +1786,22 @@ fn build_with_custom_roots(
         ));
     }
 
-    // Build the verifier explicitly so it can be wrapped by
-    // `maybe_wrap_time_override`. Parse/add failures for malformed
-    // custom roots already surfaced above; for a populated, valid root
-    // store this is behaviourally identical to the prior
-    // `.with_root_certificates(roots)` call.
-    let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|e| {
-            KeError::TrustBackendUnavailable(format!("Failed to build custom-roots verifier: {e}"))
-        })?;
+    // Build the verifier explicitly with `nts_crypto_provider()` so it
+    // can be wrapped by `maybe_wrap_time_override` and never falls back
+    // to a host-installed default `CryptoProvider`.
+    let provider = nts_crypto_provider();
+    let verifier: Arc<dyn ServerCertVerifier> =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| {
+                KeError::TrustBackendUnavailable(format!(
+                    "Failed to build custom-roots verifier: {e}"
+                ))
+            })?;
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    let mut cfg = ClientConfig::builder_with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+        .map_err(|e| KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();

@@ -2257,6 +2257,12 @@ mod loopback_preferred_aeads {
         302e020100300506032b6570042204204a9e01eec50e872016871e8e5f916f26\
         7bd8054b4a3d960ac631206d974f3f49";
 
+    // Test-only ML-DSA-44 CA + leaf certificate for IP:127.0.0.1 (valid
+    // 2026-12-05 through 2027-12-05, covering `TEST_VERIFY_TIME_SECS`).
+    const TEST_MLDSA44_CA_DER: &[u8] = include_bytes!("testdata/mldsa44_ca.der");
+    const TEST_MLDSA44_LEAF_DER: &[u8] = include_bytes!("testdata/mldsa44_leaf.der");
+    const TEST_MLDSA44_LEAF_KEY_DER: &[u8] = include_bytes!("testdata/mldsa44_leaf_key.der");
+
     fn decode_hex(s: &str) -> Vec<u8> {
         assert!(s.len().is_multiple_of(2));
         (0..s.len())
@@ -2277,17 +2283,47 @@ mod loopback_preferred_aeads {
         expected_key_len: usize,
         server_cookie: Vec<u8>,
     ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        spawn_ke_server_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+        )
+    }
 
-        let mut server_cfg =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&TLS13])
-                .expect("TLS 1.3 server config")
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf_der], leaf_key)
-                .expect("test cert and key load");
+    fn spawn_ke_server_with_provider(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        selected_aead_id: u16,
+        expected_key_len: usize,
+        server_cookie: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        spawn_ke_server_with_cert_and_provider(
+            provider,
+            decode_hex(TEST_LEAF_DER_HEX),
+            decode_hex(TEST_LEAF_KEY_DER_HEX),
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+        )
+    }
+
+    fn spawn_ke_server_with_cert_and_provider(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        leaf_der_bytes: Vec<u8>,
+        leaf_key_bytes: Vec<u8>,
+        selected_aead_id: u16,
+        expected_key_len: usize,
+        server_cookie: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        let leaf_der = CertificateDer::from(leaf_der_bytes);
+        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_bytes));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
         server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
         let server_cfg = Arc::new(server_cfg);
 
@@ -2388,17 +2424,35 @@ mod loopback_preferred_aeads {
         (port, handle)
     }
 
+    /// Builds a loopback [`KeRequest`] pinned to `127.0.0.1:port` with a
+    /// custom CA root and deterministic verification timestamp
+    /// (`TEST_VERIFY_TIME_SECS`).
+    ///
+    /// Uses `deadline: None` so the loopback connect bypasses the
+    /// process-wide 4-slot DNS pool (`GLOBAL_POOL_STATS`) and cannot
+    /// flake under parallel `cargo test` load; the server thread enforces
+    /// 5 s socket timeouts to bound any failure.
+    fn make_loopback_ke_request(port: u16, ca_der: Vec<u8>) -> KeRequest {
+        KeRequest {
+            host: "127.0.0.1".to_owned(),
+            port,
+            aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
+            deadline: None,
+            dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
+            trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
+            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                TEST_VERIFY_TIME_SECS,
+            ))),
+            phase_reporter: None,
+        }
+    }
+
     /// Runs a real loopback TLS 1.3 NTS-KE handshake through
     /// [`perform_handshake`] against a local peer that selects
     /// `selected_aead_id` from [`OFFERED_AEAD_IDS`], derives both
     /// directional keys via RFC 8915 §5.1 TLS keying material export on
     /// both peers, and verifies an authenticated NTPv4 request and
     /// response using the exported keys.
-    ///
-    /// Uses `deadline: None` so the loopback connect bypasses the
-    /// process-wide 4-slot DNS pool (`GLOBAL_POOL_STATS`) and cannot
-    /// flake under parallel `cargo test` load; the server thread enforces
-    /// 5 s socket timeouts to bound any failure.
     fn assert_loopback_ke_and_ntp_exchange(
         selected_aead_id: u16,
         expected_key_len: usize,
@@ -2410,18 +2464,7 @@ mod loopback_preferred_aeads {
             spawn_ke_server(selected_aead_id, expected_key_len, initial_cookie.clone());
 
         let clock = SequentialReader::bind();
-        let req = KeRequest {
-            host: "127.0.0.1".to_owned(),
-            port,
-            aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
-            deadline: None,
-            dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
-            trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
-            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
-            ))),
-            phase_reporter: None,
-        };
+        let req = make_loopback_ke_request(port, ca_der);
 
         let outcome = perform_handshake(&req, &clock).expect("loopback KE handshake");
         let ServerHandshakeResult {
@@ -2432,9 +2475,10 @@ mod loopback_preferred_aeads {
         } = server_thread.join().expect("server thread");
 
         assert_eq!(outcome.aead_id, selected_aead_id);
-        assert!(
-            outcome.tls_key_exchange_group.is_some(),
-            "TLS 1.3 handshake must report a negotiated key-exchange group",
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+            "default aws-lc-rs + prefer-post-quantum peers must negotiate X25519MLKEM768",
         );
         assert_eq!(
             outcome.tls_key_exchange_group, server_tls_kx,
@@ -2530,6 +2574,407 @@ mod loopback_preferred_aeads {
             aead::AES_256_GCM_SIV,
             KEY_LEN_GCM_SIV_256,
             NONCE_LEN_GCM_SIV,
+        );
+    }
+
+    #[test]
+    fn default_tls_provider_prefers_x25519mlkem768_and_retains_classical_fallbacks() {
+        let built = build_tls_config(KeTrustMode::BundledOnly, None)
+            .expect("BundledOnly TLS config must build");
+        let groups: Vec<rustls::NamedGroup> = built
+            .config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "prefer-post-quantum must place X25519MLKEM768 first in kx_groups: {groups:?}",
+        );
+        for classical in [
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+            rustls::NamedGroup::secp384r1,
+        ] {
+            assert!(
+                groups.contains(&classical),
+                "classical fallback group {classical:?} must remain offered: {groups:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn default_tls_provider_supports_ml_dsa_verification_schemes() {
+        let built = build_tls_config(KeTrustMode::BundledOnly, None)
+            .expect("BundledOnly TLS config must build");
+        let schemes = built
+            .config
+            .crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        for pq_scheme in [
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
+        ] {
+            assert!(
+                schemes.contains(&pq_scheme),
+                "aws-lc-rs provider must support {pq_scheme:?} verification: {schemes:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_ke_falls_back_to_classical_x25519_when_server_is_classical_only() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let initial_cookie = vec![0xC2u8; 64];
+        let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
+        classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+
+        let (port, server_thread) = spawn_ke_server_with_provider(
+            Arc::new(classical_only),
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            initial_cookie,
+        );
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, ca_der);
+
+        let outcome = perform_handshake(&req, &clock).expect("classical fallback KE handshake");
+        let server_result = server_thread.join().expect("server thread");
+
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519)),
+            "client must fall back to X25519 when server does not support X25519MLKEM768",
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            server_result.tls_key_exchange_group,
+        );
+    }
+
+    /// Exercises real ML-DSA-44 X.509 certificate-chain verification and
+    /// TLS 1.3 `CertificateVerify` signature verification end-to-end
+    /// through `KeTrustMode::Custom` (positive match + negative wrong-CA
+    /// rejection).
+    #[test]
+    fn loopback_ke_verifies_ml_dsa_44_certificate_chain_and_tls_signature() {
+        let initial_cookie = vec![0xC3u8; 64];
+        let (port, server_thread) = spawn_ke_server_with_cert_and_provider(
+            nts_crypto_provider(),
+            TEST_MLDSA44_LEAF_DER.to_vec(),
+            TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            initial_cookie,
+        );
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, TEST_MLDSA44_CA_DER.to_vec());
+        let outcome = perform_handshake(&req, &clock).expect("ML-DSA-44 loopback KE handshake");
+        let server_result = server_thread.join().expect("server thread");
+
+        assert_eq!(outcome.aead_id, aead::AES_SIV_CMAC_512);
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            server_result.tls_key_exchange_group,
+        );
+
+        // Negative control: presenting the ML-DSA-44 leaf against an
+        // unrelated CA must fail TLS verification rather than succeeding.
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_MLDSA44_LEAF_DER.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_MLDSA44_LEAF_KEY_DER.to_vec())),
+            )
+            .expect("ML-DSA-44 cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let bad_port = listener.local_addr().expect("local addr").port();
+        let reject_server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+        });
+
+        let bad_req = make_loopback_ke_request(bad_port, decode_hex(TEST_CA_DER_HEX));
+        let err = perform_handshake(&bad_req, &clock)
+            .expect_err("ML-DSA-44 chain must be rejected under unrelated CA");
+        let is_unknown_issuer = match &err.error {
+            KeError::Io(io_err) => matches!(
+                io_err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            _ => false,
+        };
+        assert!(
+            is_unknown_issuer,
+            "expected UnknownIssuer on mismatched CA, got {err:?}",
+        );
+        reject_server.join().expect("reject server thread");
+    }
+
+    fn assert_provider_has_pq_defaults(provider: &rustls::crypto::CryptoProvider, label: &str) {
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "{label}: expected X25519MLKEM768 first in kx_groups",
+        );
+        let schemes = provider
+            .signature_verification_algorithms
+            .supported_schemes();
+        for pq_scheme in [
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
+        ] {
+            assert!(
+                schemes.contains(&pq_scheme),
+                "{label}: expected {pq_scheme:?} in verification schemes",
+            );
+        }
+    }
+
+    /// Emits a TLS 1.3 `ClientHello` from `config` and parses the
+    /// `signature_algorithms` extension (`0x000d`) wire list, which
+    /// `rustls` populates directly from the installed
+    /// `ServerCertVerifier::supported_verify_schemes()`.
+    fn client_hello_signature_schemes(config: Arc<ClientConfig>) -> Vec<u16> {
+        let server_name = ServerName::try_from("example.com").expect("valid DNS name");
+        let mut conn = ClientConnection::new(config, server_name).expect("client conn");
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire).expect("emit ClientHello");
+        assert!(wire.len() > 9 && wire[0] == 0x16 && wire[5] == 0x01);
+        let hs_len = ((wire[6] as usize) << 16) | ((wire[7] as usize) << 8) | (wire[8] as usize);
+        let body = &wire[9..9 + hs_len];
+        let mut pos = 2 + 32; // legacy_version + random
+        let sid_len = body[pos] as usize;
+        pos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2 + cs_len;
+        let comp_len = body[pos] as usize;
+        pos += 1 + comp_len;
+        let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        let exts_end = pos + exts_len;
+        while pos + 4 <= exts_end {
+            let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+            let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+            pos += 4;
+            if ext_type == 0x000d {
+                let list_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+                let data = &body[pos + 2..pos + 2 + list_len];
+                let (pairs, _) = data.as_chunks::<2>();
+                return pairs.iter().copied().map(u16::from_be_bytes).collect();
+            }
+            pos += ext_len;
+        }
+        panic!("ClientHello missing signature_algorithms extension (0x000d)");
+    }
+
+    fn assert_client_hello_advertises_ml_dsa(config: Arc<ClientConfig>, label: &str) {
+        let schemes = client_hello_signature_schemes(config);
+        for pq_scheme in [
+            rustls::SignatureScheme::ML_DSA_44,
+            rustls::SignatureScheme::ML_DSA_65,
+            rustls::SignatureScheme::ML_DSA_87,
+        ] {
+            let code = u16::from(pq_scheme);
+            assert!(
+                schemes.contains(&code),
+                "{label}: ClientHello signature_algorithms missing {pq_scheme:?} ({code:#06x}): {schemes:#06x?}",
+            );
+        }
+    }
+
+    fn assert_hybrid_fallback_uses_explicit_provider() {
+        use crate::nts::hybrid_verifier::HybridVerifier;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+
+        #[derive(Debug)]
+        struct AlwaysRevokedPlatform;
+        impl ServerCertVerifier for AlwaysRevokedPlatform {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Err(Error::InvalidCertificate(CertificateError::Revoked))
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("not invoked in fallback init test")
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("not invoked in fallback init test")
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                Vec::new()
+            }
+        }
+
+        let hybrid = HybridVerifier::with_platform(
+            KeTrustMode::PlatformWithFallback,
+            Arc::new(AlwaysRevokedPlatform),
+        );
+        let leaf = CertificateDer::from(TEST_MLDSA44_LEAF_DER);
+        let name = ServerName::try_from("127.0.0.1").expect("valid IP server name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS));
+        // Triggers the real lazy `HybridVerifier::fallback()` init; the
+        // self-signed test cert will not chain to webpki-roots, which is
+        // expected — what matters is that `fallback()` builds with
+        // `nts_crypto_provider()` rather than the hostile global default.
+        let _ = hybrid.verify_server_cert(&leaf, &[], &name, &[], now);
+        let fallback_schemes = hybrid
+            .fallback_verify_schemes()
+            .expect("Revoked verdict must initialize real HybridVerifier fallback");
+        for pq_scheme in [
+            SignatureScheme::ML_DSA_44,
+            SignatureScheme::ML_DSA_65,
+            SignatureScheme::ML_DSA_87,
+        ] {
+            assert!(
+                fallback_schemes.contains(&pq_scheme),
+                "HybridVerifier fallback missing {pq_scheme:?}: {fallback_schemes:?}",
+            );
+        }
+    }
+
+    /// Runs in a fresh child process that preinstalls a classical-only,
+    /// verification-stripped `CryptoProvider` as the process-global
+    /// default before invoking any NTS-KE builder. Proves that
+    /// `build_tls_config`, every installed certificate verifier,
+    /// `HybridVerifier::fallback()`, and `perform_handshake` never
+    /// inherit a host-installed default provider and retain both
+    /// `X25519MLKEM768` and `ML-DSA` verification across every trust mode.
+    #[test]
+    fn build_tls_config_ignores_foreign_default_crypto_provider_in_isolated_process() {
+        const CHILD_ENV: &str = "NTS_TEST_FOREIGN_PROVIDER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("resolve current test binary");
+            let output = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "nts::ke::tests::loopback_preferred_aeads::build_tls_config_ignores_foreign_default_crypto_provider_in_isolated_process",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn isolated provider test child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "isolated provider child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "isolated provider child did not run exactly 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            );
+            return;
+        }
+
+        // Preinstall a hostile classical-only provider with empty
+        // signature verification algorithms in this isolated child.
+        let mut foreign = rustls::crypto::aws_lc_rs::default_provider();
+        foreign.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        foreign.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
+            all: &[],
+            mapping: &[],
+        };
+        foreign
+            .install_default()
+            .expect("fresh child process must have no preinstalled CryptoProvider");
+
+        let global = rustls::crypto::CryptoProvider::get_default()
+            .expect("global default provider just installed");
+        assert_eq!(
+            global
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>(),
+            vec![rustls::NamedGroup::X25519],
+        );
+        assert!(global
+            .signature_verification_algorithms
+            .supported_schemes()
+            .is_empty());
+
+        for (label, mode) in [
+            ("BundledOnly", KeTrustMode::BundledOnly),
+            (
+                "Custom",
+                KeTrustMode::Custom(CustomRootsBytes::new(TEST_MLDSA44_CA_DER.to_vec())),
+            ),
+            ("PlatformWithFallback", KeTrustMode::PlatformWithFallback),
+        ] {
+            let built = build_tls_config(mode, None)
+                .unwrap_or_else(|e| panic!("{label}: build_tls_config failed: {e:?}"));
+            assert_provider_has_pq_defaults(built.config.crypto_provider(), label);
+            assert_client_hello_advertises_ml_dsa(built.config, label);
+        }
+
+        assert_hybrid_fallback_uses_explicit_provider();
+
+        // End-to-end handshake under the hostile global provider: both
+        // X25519MLKEM768 key exchange and ML-DSA-44 verification must
+        // still succeed via `nts_crypto_provider()`.
+        let (port, server_thread) = spawn_ke_server_with_cert_and_provider(
+            nts_crypto_provider(),
+            TEST_MLDSA44_LEAF_DER.to_vec(),
+            TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            vec![0xC4u8; 64],
+        );
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, TEST_MLDSA44_CA_DER.to_vec());
+        let outcome =
+            perform_handshake(&req, &clock).expect("handshake must ignore foreign default");
+        let server_result = server_thread.join().expect("server thread");
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            server_result.tls_key_exchange_group,
         );
     }
 }

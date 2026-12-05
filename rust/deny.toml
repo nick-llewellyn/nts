@@ -28,12 +28,6 @@ multiple-versions = "deny"
 wildcards = "deny"
 
 skip = [
-    # getrandom 0.2.x is still pulled in via the older `rand` line used
-    # by transitive deps; 0.4.x is the current line.
-    { name = "getrandom", version = "=0.2.17" },
-    # windows-sys 0.52 rides along with older windows-targets users;
-    # 0.61 is the current line.
-    { name = "windows-sys", version = "=0.52.0" },
     # Held by `flutter_rust_bridge_macros -> md-5 -> digest 0.10`,
     # against the hybrid-array traits line (digest 0.11 / crypto-common
     # 0.2) that both `aes-siv` 0.8 and `aes-gcm-siv` 0.12 sit on. The
@@ -55,7 +49,6 @@ skip = [
 allow = [
     "MIT",
     "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
     "ISC",
     "BSD-3-Clause",
     "Zlib",
