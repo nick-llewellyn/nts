@@ -2503,4 +2503,4 @@ const _ASSERT_HASH_DERIVES: fn() = || {
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

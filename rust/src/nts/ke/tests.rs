@@ -2209,7 +2209,7 @@ mod ke_outcome_partial {
     }
 }
 
-mod loopback_preferred_aeads {
+pub(crate) mod loopback_preferred_aeads {
     use super::*;
     use crate::nts::aead::{
         AeadKey, IdentityAead, KEY_LEN_GCM_SIV_256, KEY_LEN_SIV_512, NONCE_LEN_GCM_SIV,
@@ -2233,6 +2233,7 @@ mod loopback_preferred_aeads {
     // (2027-01-15T08:00:00Z) via `verification_time_override` so the test
     // remains deterministic forever and never depends on wall-clock time.
     const TEST_VERIFY_TIME_SECS: u64 = 1_800_000_000;
+    pub(crate) const TEST_VERIFY_TIME_MS: i64 = 1_800_000_000_000;
     const TEST_CA_DER_HEX: &str = "\
         308201323081e5a003020102021452e59f9b42e644a6baa8a0fa909694333dc0\
         39e6300506032b657030163114301206035504030c0b6e74732d746573742d63\
@@ -2273,11 +2274,34 @@ mod loopback_preferred_aeads {
             .collect()
     }
 
-    struct ServerHandshakeResult {
-        c2s: Zeroizing<Vec<u8>>,
-        s2c: Zeroizing<Vec<u8>>,
-        tls_key_exchange_group: Option<u16>,
-        tls_cipher_suite: Option<u16>,
+    pub(crate) fn test_ca_der() -> Vec<u8> {
+        decode_hex(TEST_CA_DER_HEX)
+    }
+
+    pub(crate) fn test_leaf_der() -> Vec<u8> {
+        decode_hex(TEST_LEAF_DER_HEX)
+    }
+
+    pub(crate) fn test_leaf_key_der() -> Vec<u8> {
+        decode_hex(TEST_LEAF_KEY_DER_HEX)
+    }
+
+    pub(crate) struct ServerHandshakeResult {
+        pub(crate) c2s: Zeroizing<Vec<u8>>,
+        pub(crate) s2c: Zeroizing<Vec<u8>>,
+        pub(crate) tls_key_exchange_group: Option<u16>,
+        pub(crate) tls_cipher_suite: Option<u16>,
+    }
+
+    pub(crate) struct TestKeServerConfig {
+        pub(crate) provider: Arc<rustls::crypto::CryptoProvider>,
+        pub(crate) leaf_der_bytes: Vec<u8>,
+        pub(crate) leaf_key_bytes: Vec<u8>,
+        pub(crate) expected_offered_aeads: &'static [u16],
+        pub(crate) selected_aead_id: u16,
+        pub(crate) expected_key_len: usize,
+        pub(crate) server_cookie: Vec<u8>,
+        pub(crate) ntp_port: Option<u16>,
     }
 
     fn spawn_ke_server(
@@ -2337,10 +2361,42 @@ mod loopback_preferred_aeads {
         expected_key_len: usize,
         server_cookie: Vec<u8>,
     ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        let leaf_der = CertificateDer::from(leaf_der_bytes);
-        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_bytes));
+        spawn_ke_server_with_config(TestKeServerConfig {
+            provider,
+            leaf_der_bytes,
+            leaf_key_bytes,
+            expected_offered_aeads,
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+            ntp_port: None,
+        })
+    }
 
-        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+    fn build_test_ke_reply(
+        selected_aead_id: u16,
+        server_cookie: Vec<u8>,
+        ntp_port: Option<u16>,
+    ) -> Vec<u8> {
+        let mut records = vec![
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::AeadAlgorithm(vec![selected_aead_id])),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(server_cookie))),
+        ];
+        if let Some(port) = ntp_port {
+            records.push(Record::new(false, RecordKind::Port(port)));
+        }
+        records.push(Record::new(true, RecordKind::EndOfMessage));
+        serialize_message(&records)
+    }
+
+    pub(crate) fn spawn_ke_server_with_config(
+        cfg: TestKeServerConfig,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        let leaf_der = CertificateDer::from(cfg.leaf_der_bytes);
+        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cfg.leaf_key_bytes));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(cfg.provider)
             .with_protocol_versions(&[&TLS13])
             .expect("TLS 1.3 server config")
             .with_no_client_auth()
@@ -2379,36 +2435,19 @@ mod loopback_preferred_aeads {
                     _ => None,
                 })
                 .expect("client must send AeadAlgorithm record");
-            assert_eq!(offered, expected_offered_aeads);
+            assert_eq!(offered, cfg.expected_offered_aeads);
 
-            let reply = serialize_message(&[
-                Record {
-                    critical: true,
-                    kind: RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]),
-                },
-                Record {
-                    critical: true,
-                    kind: RecordKind::AeadAlgorithm(vec![selected_aead_id]),
-                },
-                Record {
-                    critical: false,
-                    kind: RecordKind::NewCookie(Zeroizing::new(server_cookie)),
-                },
-                Record {
-                    critical: true,
-                    kind: RecordKind::EndOfMessage,
-                },
-            ]);
+            let reply = build_test_ke_reply(cfg.selected_aead_id, cfg.server_cookie, cfg.ntp_port);
             stream.write_all(&reply).expect("write server KE reply");
             stream.flush().expect("flush server KE reply");
 
-            let c2s_ctx = exporter_context(selected_aead_id, false);
-            let s2c_ctx = exporter_context(selected_aead_id, true);
+            let c2s_ctx = exporter_context(cfg.selected_aead_id, false);
+            let s2c_ctx = exporter_context(cfg.selected_aead_id, true);
             let server_c2s = Zeroizing::new(
                 stream
                     .conn
                     .export_keying_material(
-                        vec![0u8; expected_key_len],
+                        vec![0u8; cfg.expected_key_len],
                         EXPORTER_LABEL,
                         Some(&c2s_ctx),
                     )
@@ -2418,7 +2457,7 @@ mod loopback_preferred_aeads {
                 stream
                     .conn
                     .export_keying_material(
-                        vec![0u8; expected_key_len],
+                        vec![0u8; cfg.expected_key_len],
                         EXPORTER_LABEL,
                         Some(&s2c_ctx),
                     )
@@ -3001,7 +3040,7 @@ mod loopback_preferred_aeads {
         );
     }
 
-    fn spawn_rejecting_tls_server(
+    pub(crate) fn spawn_rejecting_tls_server(
         provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));

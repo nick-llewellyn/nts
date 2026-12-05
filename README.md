@@ -716,11 +716,15 @@ RFC 8915 interoperability with classical servers:
   (`X25519MLKEM768`, `SECP256R1MLKEM768`, `MLKEM1024`, `MLKEM768` —
   zero classical fallback), only 256-bit TLS 1.3 cipher suites
   (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`), and only
-  256-bit-keyed NTS AEADs (`[17, 31]`). Certificate-chain signature
-  verification retains classical WebPKI algorithms alongside
-  `ML-DSA-{44,65,87}` so servers presenting classical X.509
-  certificates remain reachable (it is therefore *not* an ML-DSA-only
-  / full CNSA 2.0 certificate profile). Expect `strictPostQuantum` to
+  256-bit-keyed NTS AEADs (`[17, 31]`). TLS 1.3 `CertificateVerify`
+  and provider-backed `rustls-webpki` chain validation
+  (`TrustMode.bundledOnly`, `TrustMode.custom`, and Linux platform
+  modes) retain classical WebPKI algorithms alongside
+  `ML-DSA-{44,65,87}`, while Android, Apple, and Windows platform
+  trust modes continue to delegate X.509 chain validation to the OS
+  verifier (it is therefore *not* an ML-DSA-only / full CNSA 2.0
+  certificate profile, and servers presenting classical X.509
+  certificates remain reachable). Expect `strictPostQuantum` to
   fail against most public internet NTS servers until operators deploy
   both ML-KEM TLS 1.3 and 256-bit NTS AEADs.
 
@@ -956,7 +960,7 @@ a second call site guarding on it maps its library anyway.
 | `NtsDnsPoolStats` | `inFlight`, `highWaterMark`, `recovered`, `refused`. Process-wide pool counters; relaxed-atomic snapshot. |
 | `NtsTrustStatus` | `defaultClientBackend`, `defaultBackendPlatformCount`, `defaultBackendHybridCount`, `defaultBackendWebpkiCount`, `defaultBackendCustomCount`, `androidPlatformInitSucceeded`, `androidHybridFallbackCount`. Returned by `ntsTrustStatus()`; the four `defaultBackend*Count` fields partition the default singleton's resolution history by backend. Per-counter monotonic across consecutive snapshots. |
 | `TrustMode` | `platformWithFallback` (default; build-time fallback to the `webpki-roots` static bundle on `build_with_native_verifier` failure), `platformOnly` (refuses the build-time silent fallback; `build_with_native_verifier` failure surfaces as `NtsError.trustBackendUnavailable`), `bundledOnly` (validates only against the bundled `webpki-roots` static set — no platform-store consultation, eliminating TLS-inspection exposure at the cost of rejecting private/enterprise-CA certificates), `custom` (validates only against caller-supplied roots passed as `customRoots` on the `NtsClient` constructor, PEM or DER). Caller-selected at `NtsClient` construction; immutable for the life of the client. See the per-variant dartdoc for the Android `HybridVerifier`'s separate per-chain interaction. |
-| `CryptoPolicy` | `standard` (default; offers hybrid `X25519MLKEM768` first with classical fallbacks, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`), `strictPostQuantum` (fail-closed ML-KEM-only key exchange `X25519MLKEM768` / `SECP256R1MLKEM768` / `MLKEM1024` / `MLKEM768`, 256-bit-only TLS 1.3 cipher suites `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`, and 256-bit-only NTS AEADs `[17, 31]`; certificate signature verification still admits classical WebPKI + `ML-DSA-{44,65,87}`). Caller-selected at `NtsClient` construction (or per-call on `ntsGetTime` / `ntsGetTimeStrict`); immutable for the life of an `NtsClient`. |
+| `CryptoPolicy` | `standard` (default; offers hybrid `X25519MLKEM768` first with classical fallbacks, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`), `strictPostQuantum` (fail-closed ML-KEM-only key exchange `X25519MLKEM768` / `SECP256R1MLKEM768` / `MLKEM1024` / `MLKEM768`, 256-bit-only TLS 1.3 cipher suites `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`, and 256-bit-only NTS AEADs `[17, 31]`; TLS 1.3 `CertificateVerify` and `rustls-webpki` chain validation still admit classical WebPKI + `ML-DSA-{44,65,87}`, while Android/Apple/Windows platform modes remain OS-dependent). Caller-selected at `NtsClient` construction (or per-call on `ntsGetTime` / `ntsGetTimeStrict`); immutable for the life of an `NtsClient`. |
 | `TrustBackend` | `platform` (OS trust store via `rustls-platform-verifier`), `platformWithHybridFallback` (Android-only — platform verifier's view was overridden by the `webpki-roots` fallback for a curated platform-failure shape such as Let's Encrypt R12 missing-OCSP-AIA chains), `webpkiRoots` (build-time fallback to the static bundle; loses visibility into MDM / user-installed roots), `custom` (caller-supplied custom root certificates authenticated the chain). Carried per-handshake on `NtsTimeSample.trustBackend` / `NtsWarmCookiesOutcome.trustBackend`, also exposed process-globally via `NtsTrustStatus.defaultClientBackend`. |
 | `NtsError` | Sealed class: `invalidSpec`, `network`, `keProtocol`, `ntpProtocol`, `authentication`, `timeout(TimeoutPhase)`, `noCookies`, `trustBackendUnavailable`, `internal`, `abiMismatch`, `clockFault(stage: ClockFaultStage, fault: StrictClockError, generation, trustBackend?)`. `clockFault` means the clock the call was bound to could not vouch for the result; every entry point can raise it, with or without a `context`, because the native core runs its own clock reads strictly for every caller. |
 | `ClockFaultStage` | `admission`, `handshake`, `session`, `udp`, `receipt`, `awaitResult`, `attribution`, `projection`. Carried on `NtsError.clockFault` to name where in the call the read that faulted served. The first five are native stages any call can report; the last three are Dart-authored and fire only on the strict surfaces (`ntsGetTimeStrict`, `NtsClient.getTimeStrict`, or `ntsQuery` / `ntsWarmCookies` given `context`). |

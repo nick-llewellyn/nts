@@ -1593,18 +1593,76 @@ void main() {
     test('every synchronous endpoint is guarded', () {
       api.nextSyncThrow = RangeError.range(9, 0, 4, 'byteOffset');
       final client = NtsClient();
-      // Constructing the client consumed no sync mock (the factory is
-      // not guarded — a failure there predates any decode), so all
-      // five guarded call sites are still armed.
+      // `crateApiNtsNtsClientNew` does not consult `nextSyncThrow` in
+      // `_RecordingApi`, so all six guarded instance/top-level call
+      // sites below are still armed. Constructor guards are tested
+      // separately below.
       expect(ntsDnsPoolStats, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(ntsTrustStatus, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(() => client.trustMode, throwsA(isA<NtsErrorAbiMismatch>()));
+      expect(() => client.cryptoPolicy, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(
         () => client.invalidate(spec),
         throwsA(isA<NtsErrorAbiMismatch>()),
       );
       expect(client.clear, throwsA(isA<NtsErrorAbiMismatch>()));
     });
+
+    test(
+      'NtsClient.withPolicy and withTrustMode convert ABI decode failures '
+      'to abiMismatch while wiping customRoots and preserving StateError',
+      () async {
+        // Truncated response from `withPolicy` converts to `abiMismatch`
+        // and still wipes the custom-roots buffer in `finally`.
+        final roots = [4, 5, 6];
+        api.nextWithPolicyThrow = RangeError.range(9, 0, 4, 'byteOffset');
+        expect(
+          () => NtsClient(
+            trustMode: TrustMode.custom,
+            customRoots: roots,
+            cryptoPolicy: CryptoPolicy.strictPostQuantum,
+          ),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+        expect(
+          (api.lastClientWithPolicyTrustMode as ffi.TrustMode_Custom).field0,
+          Uint8List.fromList([0, 0, 0]),
+        );
+        expect(roots, [4, 5, 6]);
+
+        // `ntsGetTime` / `ntsGetTimeStrict` on the strict-policy path
+        // propagate `NtsErrorAbiMismatch` rather than leaking `RangeError`.
+        await expectLater(
+          ntsGetTime(spec: spec, cryptoPolicy: CryptoPolicy.strictPostQuantum),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+        final ctx = StrictClockContext.resolveForTesting();
+        await expectLater(
+          ntsGetTimeStrict(
+            spec: spec,
+            context: ctx,
+            cryptoPolicy: CryptoPolicy.strictPostQuantum,
+          ),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+
+        // `withTrustMode` also converts decode failures to `abiMismatch`.
+        api.nextWithTrustModeThrow = UnimplementedError('unreachable tag 9');
+        expect(
+          () => NtsClient(trustMode: TrustMode.bundledOnly),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+
+        // An uninitialized-bridge `StateError` passes through unconverted.
+        api.nextWithPolicyThrow = StateError(
+          'Please call NtsRustLib.init() first.',
+        );
+        expect(
+          () => NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum),
+          throwsA(isA<StateError>()),
+        );
+      },
+    );
 
     group('failures produced by the real generated codec', () {
       // The tests above arm the mock with hand-written `RangeError` /

@@ -813,12 +813,18 @@ enum CryptoPolicy {
   ///   both 128-bit AEADs (`15` and `30`). Servers that support only
   ///   the RFC 8915 baseline fail with [NtsError.keProtocol].
   ///
-  /// **Certificate signature scope:** X.509 certificate verification
-  /// continues to accept classical WebPKI signature schemes alongside
-  /// `ML-DSA-{44,65,87}` so this mode interoperates with current
-  /// ML-KEM-capable NTS servers whose certificates are classically
-  /// signed. It enforces post-quantum key exchange and 256-bit
-  /// symmetric cryptography, not ML-DSA-only certificate chains.
+  /// **Certificate signature scope:** TLS 1.3 `CertificateVerify` and
+  /// provider-backed `rustls-webpki` chain validation
+  /// ([TrustMode.bundledOnly], [TrustMode.custom], and Linux platform
+  /// modes) continue to accept classical WebPKI signature schemes
+  /// alongside `ML-DSA-{44,65,87}`; on Android, Apple, and Windows
+  /// platform trust modes, X.509 certificate-chain validation remains
+  /// delegated to the OS verifier and depends on host-OS algorithm
+  /// support. This mode enforces post-quantum key exchange and 256-bit
+  /// symmetric cryptography so it interoperates with current
+  /// ML-KEM-capable NTS servers presenting classically signed
+  /// certificates, rather than requiring ML-DSA-only certificate
+  /// chains.
   strictPostQuantum,
 }
 

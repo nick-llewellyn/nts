@@ -118,7 +118,7 @@ class NtsClient {
     _validateTrustPolicy(trustMode: trustMode, customRoots: customRoots);
     if (trustMode == TrustMode.platformWithFallback &&
         cryptoPolicy == CryptoPolicy.standard) {
-      return NtsClient._(ffi.NtsClient());
+      return NtsClient._(_syncGuard(ffi.NtsClient.new));
     }
     // `_ffiTrustMode` copies `customRoots` into the `Uint8List` the FFI
     // encoder needs. The encode is synchronous and complete when
@@ -128,12 +128,16 @@ class NtsClient {
     final ffiMode = _ffiTrustMode(trustMode, customRoots);
     try {
       if (cryptoPolicy == CryptoPolicy.standard) {
-        return NtsClient._(ffi.NtsClient.withTrustMode(trustMode: ffiMode));
+        return NtsClient._(
+          _syncGuard(() => ffi.NtsClient.withTrustMode(trustMode: ffiMode)),
+        );
       }
       return NtsClient._(
-        ffi.NtsClient.withPolicy(
-          trustMode: ffiMode,
-          cryptoPolicy: _ffiCryptoPolicy(cryptoPolicy),
+        _syncGuard(
+          () => ffi.NtsClient.withPolicy(
+            trustMode: ffiMode,
+            cryptoPolicy: _ffiCryptoPolicy(cryptoPolicy),
+          ),
         ),
       );
     } finally {

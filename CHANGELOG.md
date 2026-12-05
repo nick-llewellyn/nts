@@ -91,9 +91,14 @@ tarball.
   `SECP256R1MLKEM768`, `MLKEM1024`, or `MLKEM768` — no classical
   fallback), a 256-bit TLS 1.3 cipher suite
   (`TLS_AES_256_GCM_SHA384` or `TLS_CHACHA20_POLY1305_SHA256`), and a
-  256-bit-keyed NTS AEAD (`[17, 31]`). Certificate-chain signature
-  verification retains classical WebPKI algorithms alongside
-  `ML-DSA-{44,65,87}`.
+  256-bit-keyed NTS AEAD (`[17, 31]`). TLS 1.3 `CertificateVerify` and
+  provider-backed `rustls-webpki` chain validation
+  (`TrustMode.bundledOnly`, `TrustMode.custom`, and Linux platform
+  modes) retain classical WebPKI algorithms alongside
+  `ML-DSA-{44,65,87}`; Android, Apple, and Windows platform trust
+  modes continue to delegate X.509 chain validation to the host OS
+  verifier.
+  ([#444](https://github.com/nick-llewellyn/nts/pull/444))
 
 - **Negotiated TLS 1.3 key-exchange group and cipher-suite telemetry.**
   `KeOutcome` now captures `conn.negotiated_key_exchange_group()` and
