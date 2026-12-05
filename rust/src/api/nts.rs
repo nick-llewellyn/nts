@@ -64,9 +64,11 @@ use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
 };
+#[cfg(test)]
+use crate::nts::ke::OFFERED_AEAD_IDS;
 use crate::nts::ke::{
-    perform_handshake, KeError, KeFailure, KeOutcome, KePhaseTimings, KeRequest, KeTimeoutPhase,
-    KeTrustMode, PhaseReporter, OFFERED_AEAD_IDS,
+    perform_handshake, KeCryptoPolicy, KeError, KeFailure, KeOutcome, KePhaseTimings, KeRequest,
+    KeTimeoutPhase, KeTrustMode, PhaseReporter,
 };
 use crate::nts::ntp::{build_client_request, parse_server_response, ClientRequest, NtpError};
 
@@ -1116,6 +1118,65 @@ impl From<TrustMode> for crate::nts::ke::KeTrustMode {
             // One-time `Vec<u8>` → `CustomRootsBytes` conversion at the
             // public-API boundary.
             TrustMode::Custom(bytes) => Self::Custom(crate::nts::ke::CustomRootsBytes::new(bytes)),
+        }
+    }
+}
+
+/// Caller-selected cryptographic posture applied to every NTS-KE
+/// handshake an [`NtsClient`] initiates. Set immutably at client
+/// construction via [`NtsClient::with_policy`]; the default singleton
+/// client and [`NtsClient::new`] / [`NtsClient::with_trust_mode`] use
+/// [`CryptoPolicy::Standard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CryptoPolicy {
+    /// Default interoperability posture: prefers hybrid post-quantum
+    /// `X25519MLKEM768` with classical fallback (`X25519`, `secp256r1`,
+    /// `secp384r1`), admits all TLS 1.3 cipher suites, and offers
+    /// 256-bit NTS AEADs ahead of the RFC 8915 128-bit baseline
+    /// (`[17, 31, 15, 30]`).
+    Standard,
+    /// Fail-closed opt-in policy requiring ML-KEM key exchange
+    /// (`X25519MLKEM768`, `SECP256R1MLKEM768`, `MLKEM1024`, `MLKEM768`;
+    /// no classical fallback), 256-bit TLS 1.3 cipher suites
+    /// (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`; no
+    /// `TLS_AES_128_GCM_SHA256`), and 256-bit NTS AEADs (`[17, 31]`).
+    /// Certificate signature verification continues to accept classical
+    /// WebPKI schemes alongside `ML-DSA-{44,65,87}`.
+    StrictPostQuantum,
+}
+
+impl From<CryptoPolicy> for KeCryptoPolicy {
+    fn from(p: CryptoPolicy) -> Self {
+        match p {
+            CryptoPolicy::Standard => Self::Standard,
+            CryptoPolicy::StrictPostQuantum => Self::StrictPostQuantum,
+        }
+    }
+}
+
+impl From<KeCryptoPolicy> for CryptoPolicy {
+    fn from(p: KeCryptoPolicy) -> Self {
+        match p {
+            KeCryptoPolicy::Standard => Self::Standard,
+            KeCryptoPolicy::StrictPostQuantum => Self::StrictPostQuantum,
+        }
+    }
+}
+
+/// Internal bundle pairing a client's immutable trust-anchor and
+/// cryptographic policies for plumbing into `establish_session`.
+#[derive(Clone, Debug)]
+struct HandshakePolicy {
+    trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
+}
+
+impl HandshakePolicy {
+    #[cfg(test)]
+    fn standard(trust_mode: KeTrustMode) -> Self {
+        Self {
+            trust_mode,
+            crypto_policy: KeCryptoPolicy::Standard,
         }
     }
 }
@@ -2365,6 +2426,10 @@ pub struct NtsClient {
     /// getter (`NtsClient.trustMode` on Dart) is called, which is a
     /// diagnostics path rather than a hot loop.
     trust_mode: KeTrustMode,
+    /// Cryptographic posture applied to every handshake this client
+    /// initiates. Set immutably at construction; defaults to
+    /// [`KeCryptoPolicy::Standard`].
+    crypto_policy: KeCryptoPolicy,
     /// `true` for the process-wide default singleton client returned
     /// by [`default_nts_client`]; `false` for every caller-minted
     /// client. Drives whether the post-handshake trust-backend value
@@ -2378,30 +2443,32 @@ pub struct NtsClient {
 
 impl NtsClient {
     /// Construct a fresh client with an empty session table and the
-    /// default trust-anchor policy ([`TrustMode::PlatformWithFallback`]).
+    /// default trust-anchor policy ([`TrustMode::PlatformWithFallback`])
+    /// and cryptographic policy ([`CryptoPolicy::Standard`]).
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` so the generated
     /// Dart side exposes this as the `NtsClient()` default
     /// constructor (synchronous; no isolate hop) rather than as an
     /// `await NtsClient.newInstance()` static factory.
     ///
-    /// Use [`NtsClient::with_trust_mode`] to opt into
-    /// [`TrustMode::PlatformOnly`] strict mode for clients that
-    /// pin a corporate CA or otherwise refuse to downgrade to the
-    /// `webpki-roots` static bundle. The top-level convenience
-    /// functions ([`nts_query`], [`nts_warm_cookies`]) always go
-    /// through a default-mode singleton and are unaffected.
+    /// Use [`NtsClient::with_trust_mode`] or [`NtsClient::with_policy`]
+    /// to opt into stricter trust or cryptographic policies. The
+    /// top-level convenience functions ([`nts_query`],
+    /// [`nts_warm_cookies`]) always go through a default-mode singleton
+    /// and are unaffected.
     #[flutter_rust_bridge::frb(sync)]
     pub fn new() -> Self {
         Self {
             table: SessionTable::new(),
             trust_mode: KeTrustMode::PlatformWithFallback,
+            crypto_policy: KeCryptoPolicy::Standard,
             is_default: false,
         }
     }
 
     /// Construct a fresh client with the caller-selected
-    /// [`TrustMode`] policy. Equivalent to [`NtsClient::new`] when
+    /// [`TrustMode`] policy and [`CryptoPolicy::Standard`]. Equivalent
+    /// to [`NtsClient::new`] when
     /// `trust_mode == TrustMode::PlatformWithFallback`; produces a
     /// strict-mode client when `trust_mode ==
     /// TrustMode::PlatformOnly`.
@@ -2413,9 +2480,18 @@ impl NtsClient {
     /// optional on the Dart `NtsClient` constructor).
     #[flutter_rust_bridge::frb(sync)]
     pub fn with_trust_mode(trust_mode: TrustMode) -> Self {
+        Self::with_policy(trust_mode, CryptoPolicy::Standard)
+    }
+
+    /// Construct a fresh client with caller-selected [`TrustMode`] and
+    /// [`CryptoPolicy`]. Both choices are immutable for the life of the
+    /// client.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn with_policy(trust_mode: TrustMode, crypto_policy: CryptoPolicy) -> Self {
         Self {
             table: SessionTable::new(),
             trust_mode: trust_mode.into(),
+            crypto_policy: crypto_policy.into(),
             is_default: false,
         }
     }
@@ -2436,6 +2512,19 @@ impl NtsClient {
         self.trust_mode.clone().into()
     }
 
+    /// Cryptographic policy this client was constructed with.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn crypto_policy(&self) -> CryptoPolicy {
+        self.crypto_policy.into()
+    }
+
+    fn handshake_policy(&self) -> HandshakePolicy {
+        HandshakePolicy {
+            trust_mode: self.trust_mode.clone(),
+            crypto_policy: self.crypto_policy,
+        }
+    }
+
     /// Per-client equivalent of the top-level `nts_query`
     /// (`ntsQuery` on the Dart side).
     pub fn query(
@@ -2450,7 +2539,7 @@ impl NtsClient {
             spec,
             timeout_ms,
             dns_concurrency_cap,
-            self.trust_mode.clone(),
+            self.handshake_policy(),
             self.is_default,
             verification_time_ms,
         )
@@ -2470,7 +2559,7 @@ impl NtsClient {
             spec,
             timeout_ms,
             dns_concurrency_cap,
-            self.trust_mode.clone(),
+            self.handshake_policy(),
             self.is_default,
             verification_time_ms,
         )
@@ -2529,6 +2618,7 @@ fn default_nts_client() -> &'static NtsClient {
     C.get_or_init(|| NtsClient {
         table: SessionTable::new(),
         trust_mode: KeTrustMode::PlatformWithFallback,
+        crypto_policy: KeCryptoPolicy::Standard,
         is_default: true,
     })
 }
@@ -2758,7 +2848,7 @@ fn establish_session(
     spec: &NtsServerSpec,
     deadline: BootInstant,
     dns_concurrency_cap: usize,
-    trust_mode: KeTrustMode,
+    policy: HandshakePolicy,
     verification_time_ms: Option<i64>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), NtsError> {
@@ -2775,10 +2865,11 @@ fn establish_session(
     let req = KeRequest {
         host: spec.host.clone(),
         port: spec.port,
-        aead_algorithms: OFFERED_AEAD_IDS.to_vec(),
+        aead_algorithms: policy.crypto_policy.offered_aead_ids().to_vec(),
         deadline: Some(deadline),
         dns_concurrency_cap,
-        trust_mode,
+        trust_mode: policy.trust_mode,
+        crypto_policy: policy.crypto_policy,
         verification_time_override,
         phase_reporter: reporter.cloned(),
     };
@@ -3010,7 +3101,7 @@ impl SessionTable {
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
-        trust_mode: KeTrustMode,
+        policy: HandshakePolicy,
         verification_time_ms: Option<i64>,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
         self.checkout_with(
@@ -3024,7 +3115,7 @@ impl SessionTable {
                     s,
                     d,
                     c,
-                    trust_mode.clone(),
+                    policy.clone(),
                     verification_time_ms,
                     reporter,
                 )
@@ -3640,7 +3731,7 @@ impl SessionTable {
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
-        trust_mode: KeTrustMode,
+        policy: HandshakePolicy,
         verification_time_ms: Option<i64>,
     ) -> Result<WarmCookiesResult, NtsError> {
         self.warm_cookies_with(
@@ -3654,7 +3745,7 @@ impl SessionTable {
                     s,
                     d,
                     c,
-                    trust_mode.clone(),
+                    policy.clone(),
                     verification_time_ms,
                     reporter,
                 )
@@ -4295,7 +4386,7 @@ fn nts_query_inner(
     spec: NtsServerSpec,
     timeout_ms: u32,
     dns_concurrency_cap: u32,
-    trust_mode: KeTrustMode,
+    policy: HandshakePolicy,
     is_default_client: bool,
     verification_time_ms: Option<i64>,
 ) -> Result<NtsTimeSample, NtsError> {
@@ -4304,7 +4395,7 @@ fn nts_query_inner(
         spec,
         timeout_ms,
         dns_concurrency_cap,
-        trust_mode,
+        policy,
         is_default_client,
         verification_time_ms,
         system_lookup,
@@ -4346,7 +4437,7 @@ fn nts_query_inner_using<F>(
     spec: NtsServerSpec,
     timeout_ms: u32,
     dns_concurrency_cap: u32,
-    trust_mode: KeTrustMode,
+    policy: HandshakePolicy,
     is_default_client: bool,
     verification_time_ms: Option<i64>,
     lookup: F,
@@ -4385,14 +4476,8 @@ where
     let admission_fault = NtsError::clock_fault(ClockFaultStage::Admission, &clock);
     let started = clock.instant().map_err(&admission_fault)?;
     let deadline = started.checked_add(timeout).map_err(&admission_fault)?;
-    let (ctx, ke_timings) = table.checkout(
-        &clock,
-        &spec,
-        deadline,
-        cap,
-        trust_mode,
-        verification_time_ms,
-    )?;
+    let (ctx, ke_timings) =
+        table.checkout(&clock, &spec, deadline, cap, policy, verification_time_ms)?;
     let session_generation = ctx.session_generation;
     if is_default_client {
         crate::nts::trust_state::TRUST_STATE.record_default_backend(ctx.trust_backend.into());
@@ -4741,7 +4826,7 @@ fn nts_warm_cookies_inner(
     spec: NtsServerSpec,
     timeout_ms: u32,
     dns_concurrency_cap: u32,
-    trust_mode: KeTrustMode,
+    policy: HandshakePolicy,
     is_default_client: bool,
     verification_time_ms: Option<i64>,
 ) -> Result<NtsWarmCookiesOutcome, NtsError> {
@@ -4779,14 +4864,7 @@ fn nts_warm_cookies_inner(
         ke_warnings,
         tls_key_exchange_group,
         tls_cipher_suite,
-    } = table.warm_cookies(
-        &clock,
-        &spec,
-        deadline,
-        cap,
-        trust_mode,
-        verification_time_ms,
-    )?;
+    } = table.warm_cookies(&clock, &spec, deadline, cap, policy, verification_time_ms)?;
     if is_default_client {
         crate::nts::trust_state::TRUST_STATE.record_default_backend(trust_backend.into());
     }

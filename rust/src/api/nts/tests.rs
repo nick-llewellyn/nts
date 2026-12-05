@@ -388,7 +388,7 @@ fn t1_is_stamped_after_the_udp_bind_on_the_production_path() {
         spec,
         5_000,
         64,
-        KeTrustMode::BundledOnly,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
         false,
         None,
         move |_host, _port| {
@@ -3633,7 +3633,7 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
             &spec,
             deadline_after(&clock, Duration::from_secs(5)),
             4,
-            crate::nts::ke::KeTrustMode::PlatformWithFallback,
+            HandshakePolicy::standard(crate::nts::ke::KeTrustMode::PlatformWithFallback),
             None,
         )
         .expect("cache hit");
@@ -4433,7 +4433,7 @@ fn warm_cookies_entry_read_fault_is_admission_before_any_handshake() {
                 spec.clone(),
                 10_000,
                 4,
-                crate::nts::ke::KeTrustMode::PlatformWithFallback,
+                HandshakePolicy::standard(crate::nts::ke::KeTrustMode::PlatformWithFallback),
                 false,
                 None,
             )
@@ -4946,7 +4946,15 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     // is non-resolvable, but the counter bump happens immediately after
     // `checkout` returns `Ok(ctx)`, before the NTP attempt. A 1 ms
     // timeout keeps the test fast without affecting correctness.
-    let _ = super::nts_query_inner(&table, spec, 1, 1, KeTrustMode::BundledOnly, true, None);
+    let _ = super::nts_query_inner(
+        &table,
+        spec,
+        1,
+        1,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
+        true,
+        None,
+    );
 
     let final_status = nts_trust_status();
     assert!(
@@ -4973,7 +4981,15 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     table.install(&spec2, session2);
 
     let before_custom_client = nts_trust_status();
-    let _ = super::nts_query_inner(&table, spec2, 1, 1, KeTrustMode::BundledOnly, false, None);
+    let _ = super::nts_query_inner(
+        &table,
+        spec2,
+        1,
+        1,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
+        false,
+        None,
+    );
     let after_custom_client = nts_trust_status();
     assert_eq!(
         after_custom_client.default_backend_custom_count,
@@ -5005,6 +5021,30 @@ fn nts_client_trust_mode_round_trips_construction_choice() {
     assert_eq!(
         NtsClient::with_trust_mode(TrustMode::BundledOnly).trust_mode(),
         TrustMode::BundledOnly,
+    );
+}
+
+#[test]
+fn nts_client_crypto_policy_round_trips_construction_choice() {
+    assert_eq!(NtsClient::new().crypto_policy(), CryptoPolicy::Standard);
+    assert_eq!(
+        NtsClient::with_trust_mode(TrustMode::BundledOnly).crypto_policy(),
+        CryptoPolicy::Standard,
+    );
+
+    let strict = NtsClient::with_policy(TrustMode::PlatformOnly, CryptoPolicy::StrictPostQuantum);
+    assert_eq!(strict.trust_mode(), TrustMode::PlatformOnly);
+    assert_eq!(strict.crypto_policy(), CryptoPolicy::StrictPostQuantum);
+
+    let custom_bytes = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n".to_vec();
+    let custom_strict = NtsClient::with_policy(
+        TrustMode::Custom(custom_bytes.clone()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    assert_eq!(custom_strict.trust_mode(), TrustMode::Custom(custom_bytes));
+    assert_eq!(
+        custom_strict.crypto_policy(),
+        CryptoPolicy::StrictPostQuantum
     );
 }
 

@@ -237,6 +237,24 @@ the earlier `ring` provider:
   and stores both raw IANA `u16` code points on `KeOutcome` and
   `Session`, surfacing them through FRB on `NtsTimeSample` and
   `NtsWarmCookiesOutcome`.
+- **Opt-in strict post-quantum policy (`KeCryptoPolicy` /
+  `CryptoPolicy`).** Every `NtsClient` binds a construction-time
+  `KeCryptoPolicy` alongside its `TrustMode` (bundled as private
+  `HandshakePolicy` inside `rust/src/api/nts.rs` and threaded through
+  `SessionTable` and `KeRequest`). `Standard` (the default) uses
+  `aws_lc_rs::default_provider()` and `OFFERED_AEAD_IDS`
+  (`[17, 31, 15, 30]`). `StrictPostQuantum` caches a dedicated
+  `Arc<CryptoProvider>` via `OnceLock` with `kx_groups` restricted to
+  `[X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768]` (zero
+  classical fallback), `cipher_suites` restricted to
+  `[TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256]`
+  (omitting `TLS13_AES_128_GCM_SHA256`), and NTS-KE AEADs restricted
+  to `STRICT_256BIT_AEAD_IDS` (`[17, 31]`). Certificate signature
+  verification keeps `aws_lc_rs::default_provider().signature_verification_algorithms`
+  (classical WebPKI + `ML-DSA-{44,65,87}`). As defense in depth,
+  `perform_handshake` also filters `req.aead_algorithms` against
+  `STRICT_256BIT_AEAD_IDS` before connecting and fails closed with
+  `KeError::MissingAead` if no allowed AEAD remains.
 
 ## Timeout budget and bounded DNS
 

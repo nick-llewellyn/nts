@@ -176,6 +176,16 @@ TrustMode _publicTrustMode(ffi.TrustMode m) => switch (m) {
   ffi.TrustMode_Custom() => TrustMode.custom,
 };
 
+CryptoPolicy _publicCryptoPolicy(ffi.CryptoPolicy p) => switch (p) {
+  ffi.CryptoPolicy.standard => CryptoPolicy.standard,
+  ffi.CryptoPolicy.strictPostQuantum => CryptoPolicy.strictPostQuantum,
+};
+
+ffi.CryptoPolicy _ffiCryptoPolicy(CryptoPolicy p) => switch (p) {
+  CryptoPolicy.standard => ffi.CryptoPolicy.standard,
+  CryptoPolicy.strictPostQuantum => ffi.CryptoPolicy.strictPostQuantum,
+};
+
 // The `custom` arm copies the caller's `List<int>` into the `Uint8List`
 // the FFI encoder requires. That copy is this package's to own, so it is
 // wiped by `_wipeCustomRoots` once the encode has consumed it; the

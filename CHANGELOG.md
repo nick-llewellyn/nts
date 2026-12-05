@@ -80,6 +80,21 @@ tarball.
 
 ### Added
 
+- **Opt-in `CryptoPolicy.strictPostQuantum` for `NtsClient`,
+  `ntsGetTime`, and `ntsGetTimeStrict`.** Added `CryptoPolicy`
+  (`standard`, `strictPostQuantum`), `NtsClient(cryptoPolicy:)` /
+  `NtsClient.cryptoPolicy` (backed by FRB `NtsClient::with_policy` and
+  `NtsClient::crypto_policy`), and optional `cryptoPolicy:` on
+  `ntsGetTime` and `ntsGetTimeStrict`. Under
+  `CryptoPolicy.strictPostQuantum`, NTS-KE fails closed unless the
+  server negotiates an ML-KEM key-exchange group (`X25519MLKEM768`,
+  `SECP256R1MLKEM768`, `MLKEM1024`, or `MLKEM768` — no classical
+  fallback), a 256-bit TLS 1.3 cipher suite
+  (`TLS_AES_256_GCM_SHA384` or `TLS_CHACHA20_POLY1305_SHA256`), and a
+  256-bit-keyed NTS AEAD (`[17, 31]`). Certificate-chain signature
+  verification retains classical WebPKI algorithms alongside
+  `ML-DSA-{44,65,87}`.
+
 - **Negotiated TLS 1.3 key-exchange group and cipher-suite telemetry.**
   `KeOutcome` now captures `conn.negotiated_key_exchange_group()` and
   `conn.negotiated_cipher_suite()` as raw IANA code points
