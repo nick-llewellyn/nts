@@ -2251,8 +2251,8 @@ mod loopback_aead_31 {
     }
 
     struct ExportedKeys {
-        c2s: Vec<u8>,
-        s2c: Vec<u8>,
+        c2s: Zeroizing<Vec<u8>>,
+        s2c: Zeroizing<Vec<u8>>,
     }
 
     fn spawn_id_31_ke_server(
@@ -2327,14 +2327,18 @@ mod loopback_aead_31 {
 
             let c2s_ctx = exporter_context(aead::AES_256_GCM_SIV, false);
             let s2c_ctx = exporter_context(aead::AES_256_GCM_SIV, true);
-            let server_c2s = stream
-                .conn
-                .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&c2s_ctx))
-                .expect("server export C2S key");
-            let server_s2c = stream
-                .conn
-                .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&s2c_ctx))
-                .expect("server export S2C key");
+            let server_c2s = Zeroizing::new(
+                stream
+                    .conn
+                    .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&c2s_ctx))
+                    .expect("server export C2S key"),
+            );
+            let server_s2c = Zeroizing::new(
+                stream
+                    .conn
+                    .export_keying_material(vec![0u8; 32], EXPORTER_LABEL, Some(&s2c_ctx))
+                    .expect("server export S2C key"),
+            );
 
             stream.conn.send_close_notify();
             let _ = stream.flush();
@@ -2385,11 +2389,23 @@ mod loopback_aead_31 {
         assert_eq!(outcome.aead_id, aead::AES_256_GCM_SIV);
         assert_eq!(outcome.c2s_key.len(), 32);
         assert_eq!(outcome.s2c_key.len(), 32);
-        assert_eq!(outcome.c2s_key.as_slice(), server_c2s_raw.as_slice());
-        assert_eq!(outcome.s2c_key.as_slice(), server_s2c_raw.as_slice());
-        assert_ne!(outcome.c2s_key.as_slice(), outcome.s2c_key.as_slice());
+        assert!(
+            outcome.c2s_key.as_slice() == server_c2s_raw.as_slice(),
+            "client and server exported C2S keys must match",
+        );
+        assert!(
+            outcome.s2c_key.as_slice() == server_s2c_raw.as_slice(),
+            "client and server exported S2C keys must match",
+        );
+        assert!(
+            outcome.c2s_key.as_slice() != outcome.s2c_key.as_slice(),
+            "exported C2S and S2C keys must be distinct",
+        );
         assert_eq!(outcome.cookies.len(), 1);
-        assert_eq!(outcome.cookies[0].as_slice(), initial_cookie.as_slice());
+        assert!(
+            outcome.cookies[0].as_slice() == initial_cookie.as_slice(),
+            "received cookie must match server-issued cookie",
+        );
 
         // Wire the exported keys into real AeadKey instances and run an
         // authenticated NTPv4 request/response exchange under ID 31.
