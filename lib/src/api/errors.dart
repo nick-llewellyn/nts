@@ -549,10 +549,11 @@ final class NtsErrorNoCookies extends NtsError {
 /// Android, the JNI bootstrap has not succeeded).
 /// New in 3.0.0; see [NtsError.trustBackendUnavailable].
 final class NtsErrorTrustBackendUnavailable extends NtsError {
-  /// Underlying setup or construction-failure diagnostic: an Android
-  /// uninitialized-JNI diagnostic (before native-verifier construction
-  /// runs) or a `rustls::Error` from `build_with_native_verifier`
-  /// rendered as a string.
+  /// Underlying setup or construction-failure diagnostic — for example,
+  /// an Android uninitialized-JNI diagnostic (before native-verifier
+  /// construction runs), a `rustls::Error` from
+  /// `build_with_native_verifier`, or another TLS-config / custom-root
+  /// setup failure rendered as a string.
   final String message;
 
   /// Construct a `TrustBackendUnavailable` variant.

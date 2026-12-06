@@ -326,7 +326,7 @@ q8P9uhno9+zDMKKpnQ==\n\
     #[test]
     fn android_uninitialized_jni_falls_back_to_webpki_under_platform_with_fallback() {
         let mut native_builder_called = false;
-        let (cfg, backend, hybrid) = build_tls_config_android_with::<_, ()>(
+        let (cfg, backend, hybrid, fallback_uninit) = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformWithFallback,
             KeCryptoPolicy::StrictPostQuantum,
             None,
@@ -341,6 +341,7 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert!(!native_builder_called);
         assert_eq!(backend, KeTrustBackend::WebpkiRoots);
         assert!(hybrid.is_none());
+        assert!(fallback_uninit);
         // Verify the fallback config preserves the caller's CryptoPolicy
         // (StrictPostQuantum omits classical X25519).
         let groups: Vec<rustls::NamedGroup> = cfg
@@ -355,7 +356,7 @@ q8P9uhno9+zDMKKpnQ==\n\
     #[test]
     fn android_uninitialized_jni_returns_trust_backend_unavailable_under_platform_only() {
         let mut native_builder_called = false;
-        let err = build_tls_config_android_with::<_, ()>(
+        let failure = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformOnly,
             KeCryptoPolicy::Standard,
             None,
@@ -368,7 +369,8 @@ q8P9uhno9+zDMKKpnQ==\n\
         .expect_err("PlatformOnly must refuse when Android JNI init did not run");
 
         assert!(!native_builder_called);
-        match err {
+        assert!(failure.due_to_uninit_android_jni);
+        match failure.error {
             KeError::TrustBackendUnavailable(msg) => {
                 assert_eq!(
                     msg,
@@ -381,33 +383,37 @@ q8P9uhno9+zDMKKpnQ==\n\
 
     #[test]
     fn android_uninitialized_jni_leaves_bundled_and_custom_modes_unaffected() {
-        let (_, bundled_backend, bundled_hybrid) = build_tls_config_android_with::<_, ()>(
-            KeTrustMode::BundledOnly,
-            KeCryptoPolicy::Standard,
-            None,
-            false,
-            |_mode, _policy, _time| unreachable!("BundledOnly never touches platform verifier"),
-        )
-        .expect("BundledOnly must succeed regardless of Android JNI init");
+        let (_, bundled_backend, bundled_hybrid, bundled_uninit) =
+            build_tls_config_android_with::<_, ()>(
+                KeTrustMode::BundledOnly,
+                KeCryptoPolicy::Standard,
+                None,
+                false,
+                |_mode, _policy, _time| unreachable!("BundledOnly never touches platform verifier"),
+            )
+            .expect("BundledOnly must succeed regardless of Android JNI init");
         assert_eq!(bundled_backend, KeTrustBackend::WebpkiRoots);
         assert!(bundled_hybrid.is_none());
+        assert!(!bundled_uninit);
 
-        let (_, custom_backend, custom_hybrid) = build_tls_config_android_with::<_, ()>(
-            KeTrustMode::Custom(CustomRootsBytes::new(TEST_CERT_DER.to_vec())),
-            KeCryptoPolicy::Standard,
-            None,
-            false,
-            |_mode, _policy, _time| unreachable!("Custom never touches platform verifier"),
-        )
-        .expect("Custom must succeed regardless of Android JNI init");
+        let (_, custom_backend, custom_hybrid, custom_uninit) =
+            build_tls_config_android_with::<_, ()>(
+                KeTrustMode::Custom(CustomRootsBytes::new(TEST_CERT_DER.to_vec())),
+                KeCryptoPolicy::Standard,
+                None,
+                false,
+                |_mode, _policy, _time| unreachable!("Custom never touches platform verifier"),
+            )
+            .expect("Custom must succeed regardless of Android JNI init");
         assert_eq!(custom_backend, KeTrustBackend::Custom);
         assert!(custom_hybrid.is_none());
+        assert!(!custom_uninit);
     }
 
     #[test]
     fn android_initialized_jni_delegates_to_native_builder() {
         let mut native_builder_called = false;
-        let (cfg, backend, hybrid) = build_tls_config_android_with(
+        let (cfg, backend, hybrid, fallback_uninit) = build_tls_config_android_with(
             KeTrustMode::PlatformWithFallback,
             KeCryptoPolicy::Standard,
             None,
@@ -429,13 +435,14 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert!(native_builder_called);
         assert_eq!(backend, KeTrustBackend::Platform);
         assert_eq!(hybrid, Some(42u8));
+        assert!(!fallback_uninit);
         assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
     }
 
     #[test]
     fn android_initialized_jni_native_error_falls_back_to_webpki_under_platform_with_fallback() {
         let mut native_builder_called = false;
-        let (cfg, backend, hybrid) = build_tls_config_android_with::<_, ()>(
+        let (cfg, backend, hybrid, fallback_uninit) = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformWithFallback,
             KeCryptoPolicy::StrictPostQuantum,
             None,
@@ -452,6 +459,7 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert!(native_builder_called);
         assert_eq!(backend, KeTrustBackend::WebpkiRoots);
         assert!(hybrid.is_none());
+        assert!(!fallback_uninit);
         assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
         let groups: Vec<rustls::NamedGroup> = cfg
             .crypto_provider()
@@ -466,7 +474,7 @@ q8P9uhno9+zDMKKpnQ==\n\
     fn android_initialized_jni_native_error_returns_trust_backend_unavailable_under_platform_only()
     {
         let mut native_builder_called = false;
-        let err = build_tls_config_android_with::<_, ()>(
+        let failure = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformOnly,
             KeCryptoPolicy::Standard,
             None,
@@ -481,7 +489,8 @@ q8P9uhno9+zDMKKpnQ==\n\
         .expect_err("PlatformOnly must surface TrustBackendUnavailable on native builder error");
 
         assert!(native_builder_called);
-        match err {
+        assert!(!failure.due_to_uninit_android_jni);
+        match failure.error {
             KeError::TrustBackendUnavailable(msg) => {
                 assert!(
                     msg.starts_with("PlatformOnly mode: "),
@@ -510,11 +519,13 @@ q8P9uhno9+zDMKKpnQ==\n\
         .expect("PlatformWithFallback must fall back to webpki-roots on Android without JNI init");
         assert_eq!(fallback.initial_backend, KeTrustBackend::WebpkiRoots);
         assert!(fallback.hybrid.is_none());
+        assert!(fallback.fallback_due_to_uninit_android_jni);
 
         let strict =
             build_tls_config_with_policy(KeTrustMode::PlatformOnly, KeCryptoPolicy::Standard, None)
                 .expect_err("PlatformOnly must fail with TrustBackendUnavailable without JNI init");
-        assert!(matches!(strict, KeError::TrustBackendUnavailable(_)));
+        assert!(strict.due_to_uninit_android_jni);
+        assert!(matches!(strict.error, KeError::TrustBackendUnavailable(_)));
     }
 }
 
@@ -2221,6 +2232,7 @@ mod ke_outcome {
             trust_backend: KeTrustBackend::Platform,
             tls_key_exchange_group: None,
             tls_cipher_suite: None,
+            fallback_due_to_uninit_android_jni: false,
         };
         assert_zeroizing_vec(&outcome.c2s_key);
         assert_zeroizing_vec(&outcome.s2c_key);
@@ -2276,6 +2288,7 @@ mod ke_outcome {
             trust_backend: KeTrustBackend::Platform,
             tls_key_exchange_group: Some(0x11ec),
             tls_cipher_suite: Some(0x1302),
+            fallback_due_to_uninit_android_jni: false,
         };
         let rendered = format!("{outcome:?}");
         assert_eq!(

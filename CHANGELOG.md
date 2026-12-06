@@ -156,7 +156,8 @@ tarball.
   sessions retry platform trust instead of remaining pinned to bundled roots
   (and post-bootstrap singleflight waiters retry within their original
   deadline rather than inheriting a pre-bootstrap leader's bundled-root
-  outcome).
+  outcome under `TrustMode.platformWithFallback` or its
+  `NtsError.trustBackendUnavailable` refusal under `TrustMode.platformOnly`).
   ([#453](https://github.com/nick-llewellyn/nts/pull/453))
 
 - **iOS / macOS: forward Apple deployment targets to Cargo in

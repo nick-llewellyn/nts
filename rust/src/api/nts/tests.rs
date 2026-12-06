@@ -6659,43 +6659,6 @@ fn a_faulting_source_refuses_every_strict_read_and_leaves_the_descriptor_alone()
 }
 
 #[test]
-fn should_retire_on_android_init_flags_only_pre_init_platform_with_fallback_webpki() {
-    assert!(should_retire_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        TrustBackend::WebpkiRoots,
-    ));
-    // Already initialized before handshake → native-verifier failure must not thrash.
-    assert!(!should_retire_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        true,
-        TrustBackend::WebpkiRoots,
-    ));
-    // Handshake raced with init and already used platform/hybrid → no re-handshake.
-    assert!(!should_retire_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        TrustBackend::Platform,
-    ));
-    assert!(!should_retire_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        TrustBackend::PlatformWithHybridFallback,
-    ));
-    // Non-platform modes are unaffected.
-    assert!(!should_retire_on_android_init(
-        &KeTrustMode::BundledOnly,
-        false,
-        TrustBackend::WebpkiRoots,
-    ));
-    assert!(!should_retire_on_android_init(
-        &KeTrustMode::Custom(crate::nts::ke::CustomRootsBytes::new(vec![1, 2, 3])),
-        false,
-        TrustBackend::Custom,
-    ));
-}
-
-#[test]
 fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
@@ -6800,93 +6763,89 @@ fn test_deadline_5s(clock: &SequentialReader) -> BootInstant {
         .expect("deadline")
 }
 
-fn unknown_issuer_ke_failure(backend: crate::nts::ke::KeTrustBackend) -> KeFailure {
+fn unknown_issuer_ke_failure(
+    backend: crate::nts::ke::KeTrustBackend,
+    due_to_uninit_android_jni: bool,
+) -> KeFailure {
     let io_err = std::io::Error::other(rustls::Error::InvalidCertificate(
         rustls::CertificateError::UnknownIssuer,
     ));
-    KeFailure::with_backend(KeError::Io(io_err), Some(backend))
+    KeFailure::with_backend_and_uninit_jni(
+        KeError::Io(io_err),
+        Some(backend),
+        due_to_uninit_android_jni,
+    )
 }
 
 #[test]
 fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_error() {
     use crate::nts::ke::KeTrustBackend;
-    let unavail = KeFailure::from(KeError::TrustBackendUnavailable("uninit".into()));
-    let io_cert_webpki = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots);
-    let tls_cert_webpki = KeFailure::with_backend(
+    let custom = KeTrustMode::Custom(crate::nts::ke::CustomRootsBytes::new(vec![1, 2, 3]));
+    let unavail_uninit = KeFailure::with_backend_and_uninit_jni(
+        KeError::TrustBackendUnavailable("uninit".into()),
+        None,
+        true,
+    );
+    let unavail_post = KeFailure::with_backend_and_uninit_jni(
+        KeError::TrustBackendUnavailable("native error".into()),
+        None,
+        false,
+    );
+    let io_cert_uninit = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, true);
+    let io_cert_post = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, false);
+    let tls_cert_uninit = KeFailure::with_backend_and_uninit_jni(
         KeError::Tls(rustls::Error::InvalidCertificate(
             rustls::CertificateError::UnknownIssuer,
         )),
         Some(KeTrustBackend::WebpkiRoots),
+        true,
     );
-    let io_cert_platform = unknown_issuer_ke_failure(KeTrustBackend::Platform);
-    let proto_err = KeFailure::with_backend(
+    let expired = KeFailure::with_backend_and_uninit_jni(
+        KeError::Io(std::io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Expired,
+        ))),
+        Some(KeTrustBackend::WebpkiRoots),
+        true,
+    );
+    let bad_name = KeFailure::with_backend_and_uninit_jni(
+        KeError::Tls(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForName,
+        )),
+        Some(KeTrustBackend::WebpkiRoots),
+        true,
+    );
+    let io_cert_platform = unknown_issuer_ke_failure(KeTrustBackend::Platform, true);
+    let proto_err = KeFailure::with_backend_and_uninit_jni(
         KeError::UnsupportedAead(99),
         Some(KeTrustBackend::WebpkiRoots),
+        true,
     );
-    let tcp_reset = KeFailure::with_backend(
+    let tcp_reset = KeFailure::with_backend_and_uninit_jni(
         KeError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,
             "reset",
         )),
         Some(KeTrustBackend::WebpkiRoots),
+        true,
     );
-    let custom = KeTrustMode::Custom(crate::nts::ke::CustomRootsBytes::new(vec![1, 2, 3]));
 
-    assert!(should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformOnly,
-        false,
-        &unavail
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformOnly,
-        true,
-        &unavail
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformOnly,
-        false,
-        &io_cert_webpki
-    ));
-    assert!(should_retry_ke_failure_on_android_init(
+    let retry = |m: &KeTrustMode, f: &KeFailure| should_retry_ke_failure_on_android_init(m, f);
+    assert!(retry(&KeTrustMode::PlatformOnly, &unavail_uninit));
+    assert!(!retry(&KeTrustMode::PlatformOnly, &unavail_post));
+    assert!(!retry(&KeTrustMode::PlatformOnly, &io_cert_uninit));
+    assert!(retry(&KeTrustMode::PlatformWithFallback, &io_cert_uninit));
+    assert!(retry(&KeTrustMode::PlatformWithFallback, &tls_cert_uninit));
+    assert!(!retry(&KeTrustMode::PlatformWithFallback, &io_cert_post));
+    assert!(!retry(&KeTrustMode::PlatformWithFallback, &expired));
+    assert!(!retry(&KeTrustMode::PlatformWithFallback, &bad_name));
+    assert!(!retry(
         &KeTrustMode::PlatformWithFallback,
-        false,
-        &io_cert_webpki
-    ));
-    assert!(should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        &tls_cert_webpki
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        true,
-        &io_cert_webpki
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
         &io_cert_platform
     ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        &proto_err
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::PlatformWithFallback,
-        false,
-        &tcp_reset
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &KeTrustMode::BundledOnly,
-        false,
-        &io_cert_webpki
-    ));
-    assert!(!should_retry_ke_failure_on_android_init(
-        &custom,
-        false,
-        &io_cert_webpki
-    ));
+    assert!(!retry(&KeTrustMode::PlatformWithFallback, &proto_err));
+    assert!(!retry(&KeTrustMode::PlatformWithFallback, &tcp_reset));
+    assert!(!retry(&KeTrustMode::BundledOnly, &io_cert_uninit));
+    assert!(!retry(&custom, &io_cert_uninit));
 }
 
 #[test]
@@ -7000,8 +6959,7 @@ fn checkout_post_init_waiter_retries_after_pre_init_leader_error() {
             // `NtsError::Network` conversion path via `classify_ke_failure`.
             Err(classify_ke_failure(
                 &KeTrustMode::PlatformWithFallback,
-                false,
-                unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots),
+                unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots, true),
             ))
         };
         lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
@@ -7071,8 +7029,10 @@ fn warm_cookies_post_init_waiter_retries_after_pre_init_webpki_or_error() {
                     if leader_fails {
                         return Err(classify_ke_failure(
                             &KeTrustMode::PlatformWithFallback,
-                            false,
-                            unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots),
+                            unknown_issuer_ke_failure(
+                                crate::nts::ke::KeTrustBackend::WebpkiRoots,
+                                true,
+                            ),
                         ));
                     }
                     Ok((
@@ -7201,7 +7161,7 @@ fn assert_no_retry_case(
         let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
             assert!(pre_handle.wait_release(Duration::from_secs(5)).is_ok());
             if let Some(err_fn) = make_err {
-                return Err(classify_ke_failure(&lm, false, err_fn()));
+                return Err(classify_ke_failure(&lm, err_fn()));
             }
             let mut s = make_test_session_with_cookies(host, 4460, 1, 5);
             s.trust_backend = TrustBackend::WebpkiRoots;
@@ -7246,20 +7206,31 @@ fn warm_and_checkout_do_not_retry_bundled_custom_or_trust_independent_outcomes()
     use crate::nts::ke::KeTrustBackend;
     let _shared = crate::nts::boottime::test_sync::shared();
     let custom = KeTrustMode::Custom(crate::nts::ke::CustomRootsBytes::new(vec![1, 2, 3]));
-    let webpki_cert = || unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots);
+    let webpki_cert = || unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, true);
     let proto_err = || {
-        KeFailure::with_backend(
+        KeFailure::with_backend_and_uninit_jni(
             KeError::UnsupportedAead(99),
             Some(KeTrustBackend::WebpkiRoots),
+            true,
+        )
+    };
+    let expired_cert = || {
+        KeFailure::with_backend_and_uninit_jni(
+            KeError::Io(std::io::Error::other(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired,
+            ))),
+            Some(KeTrustBackend::WebpkiRoots),
+            true,
         )
     };
     let tcp_reset = || {
-        KeFailure::with_backend(
+        KeFailure::with_backend_and_uninit_jni(
             KeError::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "tcp reset",
             )),
             Some(KeTrustBackend::WebpkiRoots),
+            true,
         )
     };
     assert_no_retry_case("bundled-ok.test", &KeTrustMode::BundledOnly, true, None);
@@ -7274,6 +7245,12 @@ fn warm_and_checkout_do_not_retry_bundled_custom_or_trust_independent_outcomes()
         &KeTrustMode::PlatformWithFallback,
         true,
         Some(proto_err),
+    );
+    assert_no_retry_case(
+        "fallback-expired-checkout.test",
+        &KeTrustMode::PlatformWithFallback,
+        false,
+        Some(expired_cert),
     );
     assert_no_retry_case(
         "fallback-proto-checkout.test",
@@ -7431,8 +7408,7 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
             if pre_leader_fails {
                 Err(classify_ke_failure(
                     &KeTrustMode::PlatformWithFallback,
-                    false,
-                    unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots),
+                    unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots, true),
                 ))
             } else {
                 Ok((
@@ -7857,10 +7833,11 @@ fn platform_only_pre_init_unavailable_retries_on_checkout_and_warm_cookies() {
                     assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
                     Err(classify_ke_failure(
                         &KeTrustMode::PlatformOnly,
-                        false,
-                        KeFailure::from(KeError::TrustBackendUnavailable(
-                            "Android JNI not initialized".into(),
-                        )),
+                        KeFailure::with_backend_and_uninit_jni(
+                            KeError::TrustBackendUnavailable("Android JNI not initialized".into()),
+                            None,
+                            true,
+                        ),
                     ))
                 };
             run_sf_op(&lt, &clock, &ls, is_warm, &pre_hs, &|| false)
@@ -7895,4 +7872,284 @@ fn platform_only_pre_init_unavailable_retries_on_checkout_and_warm_cookies() {
         );
         assert_eq!(post_calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn checkout_false_to_true_readiness_transition_links_successor_for_delayed_sibling() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let host = "sf-false-to-true.test";
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let (lt, ls) = (Arc::clone(&table), spec.clone());
+    let leader = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let pre_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
+            Ok((
+                pre_init_webpki_session(host, 1, 4),
+                KePhaseTimings::default(),
+            ))
+        };
+        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+    });
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+
+    // Waiter 1 sees `false` in initial Phase A (call 0) AND at waiter wake
+    // (call 1), then `true` in the post-wake Phase A pass (call 2+), retiring
+    // the pre-init session and running a failing retry that must still link
+    // onto `S0.post_init_successor`.
+    let (t1, s1, c1) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
+    let transitioning_w1 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let calls = AtomicUsize::new(0);
+        let flip_before_cache_pass = || calls.fetch_add(1, Ordering::SeqCst) >= 2;
+        let retry_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            c1.fetch_add(1, Ordering::SeqCst);
+            Err(platform_retry_error())
+        };
+        t1.checkout_with_android_init(
+            &clock,
+            &s1,
+            test_deadline_5s(&clock),
+            4,
+            &retry_hs,
+            &flip_before_cache_pass,
+        )
+    });
+
+    // Delayed sibling W2 wakes after W1's failed retry has already left `inflight`.
+    let (t2, s2, c2) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
+    let delayed_w2 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let calls = AtomicUsize::new(0);
+        let gated = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert!(delay_h.wait_release(Duration::from_secs(5)).is_ok());
+            }
+            true
+        };
+        let panic_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            panic!("delayed sibling must share failed retry from false->true transition");
+        };
+        t2.checkout_with_android_init(&clock, &s2, test_deadline_5s(&clock), 4, &panic_hs, &gated)
+    });
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
+    });
+    pre_rel.release();
+    assert!(leader.join().expect("leader").is_ok());
+    let w1_res = transitioning_w1.join().expect("w1");
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    delay_rel.release();
+    let w2_res = delayed_w2.join().expect("w2");
+    for res in [w1_res, w2_res] {
+        assert!(matches!(
+            res,
+            Err(NtsError::KeProtocol {
+                trust_backend: Some(TrustBackend::Platform),
+                ..
+            })
+        ));
+    }
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+}
+
+fn spawn_gated_expiring_leader(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    now_sec: Arc<std::sync::atomic::AtomicI64>,
+    expire_gate: ReleaseHandle,
+    is_warm: bool,
+) -> std::thread::JoinHandle<Result<TrustBackend, NtsError>> {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    std::thread::spawn(move || {
+        test_sync::adopt_exclusive();
+        let phase_b_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clk_flag = Arc::clone(&phase_b_ready);
+        let clk_sec = Arc::clone(&now_sec);
+        with_raw_override(
+            move || {
+                if clk_flag.load(Ordering::SeqCst) {
+                    assert!(expire_gate.wait_release(Duration::from_secs(5)).is_ok());
+                    clk_sec.store(1_005, Ordering::SeqCst);
+                }
+                Ok(RawSample::Linux {
+                    sec: clk_sec.load(Ordering::SeqCst),
+                    nsec: 0,
+                })
+            },
+            move || {
+                let clock = SequentialReader::bind();
+                let dl = clock
+                    .instant()
+                    .unwrap()
+                    .checked_add(Duration::from_secs(2))
+                    .unwrap();
+                let (calls, trigger_idx) = (AtomicUsize::new(0), if is_warm { 0 } else { 2 });
+                let ready = || {
+                    if calls.fetch_add(1, Ordering::SeqCst) == trigger_idx {
+                        phase_b_ready.store(true, Ordering::SeqCst);
+                    }
+                    true
+                };
+                let panic_hs =
+                    |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                        panic!("expired retry leader must not invoke handshake");
+                    };
+                run_sf_op_with_dl(&table, &clock, &spec, dl, is_warm, &panic_hs, &ready)
+            },
+        )
+    })
+}
+
+fn spawn_scripted_pre_init_leader(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    host: &'static str,
+    now_sec: Arc<std::sync::atomic::AtomicI64>,
+    pre_gate: ReleaseHandle,
+    is_warm: bool,
+) -> std::thread::JoinHandle<Result<TrustBackend, NtsError>> {
+    use crate::nts::boottime::test_sync;
+    std::thread::spawn(move || {
+        test_sync::adopt_exclusive();
+        with_scripted_sec_clock(&now_sec, |clock| {
+            let dl = clock
+                .instant()
+                .unwrap()
+                .checked_add(Duration::from_secs(60))
+                .unwrap();
+            let pre_hs =
+                |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                    assert!(pre_gate.wait_release(Duration::from_secs(5)).is_ok());
+                    Ok((
+                        pre_init_webpki_session(host, 1, 4),
+                        KePhaseTimings::default(),
+                    ))
+                };
+            run_sf_op_with_dl(&table, clock, &spec, dl, is_warm, &pre_hs, &|| false)
+        })
+    })
+}
+
+fn run_joined_expired_successor_case(is_warm: bool) {
+    let host = if is_warm {
+        "sf-joined-exp-warm.test"
+    } else {
+        "sf-joined-exp-co.test"
+    };
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    let (pre_rel, expire_rel, w2_rel, w3_rel) = (
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+    );
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let leader = spawn_scripted_pre_init_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        pre_rel.handle(),
+        is_warm,
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+    let pre_slot_ptr = {
+        let g = lock_recover(&table.inflight);
+        Arc::as_ptr(g.get(&key).expect("pre slot")) as usize
+    };
+
+    let w1 = spawn_gated_expiring_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&now_sec),
+        expire_rel.handle(),
+        is_warm,
+    );
+    let w2 = spawn_delayed_replacement_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        Arc::clone(&post_calls),
+        w2_rel.handle(),
+        is_warm,
+        true,
+    );
+    let w3 = spawn_delayed_replacement_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        Arc::clone(&post_calls),
+        w3_rel.handle(),
+        is_warm,
+        false,
+    );
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 5)
+    });
+    pre_rel.release();
+    assert!(leader.join().expect("leader").is_ok());
+
+    // Wait until W1 has registered the successor slot `S1` (blocked in `remaining_until`),
+    // then release W2 so W2 attaches directly to `S1` BEFORE `no_attempt_deadline` fires.
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr)
+    });
+    w2_rel.release();
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr && Arc::strong_count(s) >= 4)
+    });
+
+    // Now let W1 publish `no_attempt_deadline`; W2 must wake from `S1`, replace it, and succeed.
+    expire_rel.release();
+    assert!(matches!(
+        w1.join().expect("w1"),
+        Err(NtsError::Timeout {
+            phase: TimeoutPhase::DnsTimeout,
+            trust_backend: None,
+        })
+    ));
+    assert_eq!(
+        w2.join()
+            .expect("w2")
+            .expect("joined waiter recovers after attached successor expires"),
+        TrustBackend::Platform
+    );
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    w3_rel.release();
+    assert_eq!(
+        w3.join()
+            .expect("w3")
+            .expect("delayed sibling shares replacement"),
+        TrustBackend::Platform
+    );
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn joined_waiter_recovers_when_attached_successor_expires_before_handshake() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    run_joined_expired_successor_case(false);
+    run_joined_expired_successor_case(true);
 }

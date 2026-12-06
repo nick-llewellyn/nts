@@ -804,21 +804,26 @@ runs three phases per iteration:
    that timed out before attempting a handshake). The `map` and
    `inflight` mutexes are deliberately *not* held simultaneously to
    avoid lock-order discipline.
-3. **Lock-free body.** The leader samples Android JNI readiness
-   immediately before calling `establish_session` (with no locks
-   held), installs the session under `map`, then re-takes `inflight`
-   (via the `LeaderGuard` RAII handle) to remove the slot and publish
-   the outcome along with its `retire_on_android_platform_init` /
-   `retry_on_android_platform_init` / `no_attempt_deadline` flags.
-   Waiters park on the slot's `Condvar` bounded by their own per-call
-   wall-clock budget; on wake they loop back to phase 1 and pop a
-   cookie of their own. A post-bootstrap Android waiter that wakes
+3. **Lock-free body.** The leader runs `establish_session` (with no
+   locks held) — whose TLS-config builder (`build_tls_config_with_policy`)
+   records exact uninitialized-Android-JNI provenance on both
+   `KeOutcome.fallback_due_to_uninit_android_jni` and
+   `KeFailure.due_to_uninit_android_jni` — installs the session under
+   `map`, then re-takes `inflight` (via the `LeaderGuard` RAII handle)
+   to remove the slot and publish the outcome along with its
+   `retire_on_android_platform_init` / `retry_on_android_platform_init`
+   / `no_attempt_deadline` flags. Waiters park on the slot's `Condvar`
+   bounded by their own per-call wall-clock budget; on wake they loop
+   back to phase 1 and pop a cookie of their own (preserving any
+   retirable pre-bootstrap slot across phase 1 so a `false -> true`
+   bootstrap flip before the cache pass still links its retry onto
+   `post_init_successor`). A post-bootstrap Android waiter that wakes
    from a retirable pre-bootstrap outcome — a
    `retire_on_android_platform_init` session under
    `PlatformWithFallback`, or a policy-eligible pre-bootstrap failure
    classified from the typed `KeFailure` before `NtsError` conversion
-   (`KeError::TrustBackendUnavailable` under `PlatformOnly`, or a
-   certificate-verification rejection attributed to `WebpkiRoots`
+   (`KeError::TrustBackendUnavailable` under `PlatformOnly`, or an
+   `UnknownIssuer` certificate rejection attributed to `WebpkiRoots`
    under `PlatformWithFallback`) — retries within its original
    deadline through `post_init_successor`, so even delayed siblings
    that wake after the retry completes share one post-bootstrap
@@ -826,8 +831,10 @@ runs three phases per iteration:
    leader exhausts its own deadline before attempting a handshake
    (`no_attempt_deadline`), eligible waiters with remaining budget
    replace that successor rather than inheriting the expired caller's
-   timeout. `BundledOnly`, `Custom`, and trust-source-independent
-   failures never trigger this retry.
+   timeout. `BundledOnly`, `Custom`, post-bootstrap native-verifier
+   failures, and trust-source-independent failures (including
+   non-issuer certificate errors such as `Expired` or
+   `NotValidForName`) never trigger this retry.
 
 Three invariants make the loop converge:
 

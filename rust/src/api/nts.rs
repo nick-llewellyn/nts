@@ -2911,57 +2911,34 @@ fn effective_dns_concurrency_cap(dns_concurrency_cap: u32) -> usize {
     }
 }
 
-/// Whether a freshly established session should be retired once Android's
-/// JNI platform-verifier bootstrap later succeeds.
-///
-/// Only `PlatformWithFallback` sessions that started before JNI bootstrap and
-/// resolved to `TrustBackend::WebpkiRoots` qualify:
-/// - `BundledOnly` and `Custom` do not consult the platform store.
-/// - Sessions that already resolved to `Platform` /
-///   `PlatformWithHybridFallback` (e.g. JNI bootstrap completed mid-handshake)
-///   need no re-handshake.
-/// - Sessions that started *after* JNI bootstrap and still fell back to
-///   `WebpkiRoots` due to a native-verifier error must not re-handshake on
-///   every checkout.
-#[cfg(any(target_os = "android", test))]
-fn should_retire_on_android_init(
-    trust_mode: &KeTrustMode,
-    pre_handshake_android_init: bool,
-    resolved_backend: TrustBackend,
-) -> bool {
-    matches!(trust_mode, KeTrustMode::PlatformWithFallback)
-        && !pre_handshake_android_init
-        && resolved_backend == TrustBackend::WebpkiRoots
-}
-
 /// Whether a typed [`KeFailure`] should trigger a post-bootstrap retry for
 /// waiters that wake after Android's JNI bootstrap succeeds.
 ///
 /// Inspected *before* [`From<KeFailure>`] converts the error into [`NtsError`],
-/// because `rustls::Stream` surfaces certificate rejections (`UnknownIssuer`,
-/// etc.) as `KeError::Io` wrapping `rustls::Error::InvalidCertificate(_)`,
-/// which flattens onto `NtsError::Network`. Checking the typed failure
-/// preserves that provenance while refusing unrelated KE protocol or I/O
-/// errors:
-/// - `PlatformOnly`: [`KeError::TrustBackendUnavailable`].
-/// - `PlatformWithFallback`: [`KeError::is_certificate_verification_error`]
-///   attributed to `KeTrustBackend::WebpkiRoots`.
-/// - `BundledOnly`, `Custom`, post-bootstrap handshakes, and all other
-///   failures never trigger a retry.
+/// using the exact `due_to_uninit_android_jni` provenance recorded by
+/// `build_tls_config_with_policy` (eliminating any race between an earlier
+/// readiness sample and TLS-config construction):
+/// - `PlatformOnly`: [`KeError::TrustBackendUnavailable`] with
+///   `due_to_uninit_android_jni == true`.
+/// - `PlatformWithFallback`: [`KeError::is_unknown_issuer_error`] attributed
+///   to `KeTrustBackend::WebpkiRoots` with `due_to_uninit_android_jni == true`
+///   (`rustls::Stream` surfaces `UnknownIssuer` as `KeError::Io` wrapping
+///   `rustls::Error::InvalidCertificate(UnknownIssuer)`, which flattens onto
+///   `NtsError::Network`). Non-issuer certificate errors (`Expired`,
+///   `NotValidForName`, etc.) and unrelated KE protocol / I/O errors never
+///   trigger a retry.
+/// - `BundledOnly`, `Custom`, and post-bootstrap native-verifier failures
+///   never trigger a retry.
 #[cfg(any(target_os = "android", test))]
-fn should_retry_ke_failure_on_android_init(
-    trust_mode: &KeTrustMode,
-    pre_handshake_android_init: bool,
-    failure: &KeFailure,
-) -> bool {
-    if pre_handshake_android_init {
+fn should_retry_ke_failure_on_android_init(trust_mode: &KeTrustMode, failure: &KeFailure) -> bool {
+    if !failure.due_to_uninit_android_jni {
         return false;
     }
     match trust_mode {
         KeTrustMode::PlatformOnly => matches!(failure.error, KeError::TrustBackendUnavailable(_)),
         KeTrustMode::PlatformWithFallback => {
             failure.trust_backend == Some(crate::nts::ke::KeTrustBackend::WebpkiRoots)
-                && failure.error.is_certificate_verification_error()
+                && failure.error.is_unknown_issuer_error()
         }
         KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => false,
     }
@@ -2969,17 +2946,13 @@ fn should_retry_ke_failure_on_android_init(
 
 /// Convert a typed [`KeFailure`] into a [`HandshakeSlotErr`] while preserving
 /// whether a post-bootstrap Android waiter should retry on it.
-fn classify_ke_failure(
-    trust_mode: &KeTrustMode,
-    pre_handshake_android_init: bool,
-    failure: KeFailure,
-) -> HandshakeSlotErr {
+fn classify_ke_failure(trust_mode: &KeTrustMode, failure: KeFailure) -> HandshakeSlotErr {
     #[cfg(any(target_os = "android", test))]
     let retry_on_android_platform_init =
-        should_retry_ke_failure_on_android_init(trust_mode, pre_handshake_android_init, &failure);
+        should_retry_ke_failure_on_android_init(trust_mode, &failure);
     #[cfg(not(any(target_os = "android", test)))]
     let retry_on_android_platform_init = {
-        let _ = (trust_mode, pre_handshake_android_init);
+        let _ = trust_mode;
         false
     };
     HandshakeSlotErr {
@@ -3042,7 +3015,6 @@ fn establish_session(
     verification_time_ms: Option<i64>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
-    let pre_handshake_android_init = android_platform_init_ready();
     // Convert the optional caller-supplied epoch-ms override into the
     // `UnixTime` the TLS verifier expects. Negative values are rejected
     // upstream at both entry points — the Dart wrapper
@@ -3064,9 +3036,8 @@ fn establish_session(
         verification_time_override,
         phase_reporter: reporter.cloned(),
     };
-    let outcome: KeOutcome = perform_handshake(&req, clock).map_err(|failure| {
-        classify_ke_failure(&req.trust_mode, pre_handshake_android_init, failure)
-    })?;
+    let outcome: KeOutcome = perform_handshake(&req, clock)
+        .map_err(|failure| classify_ke_failure(&req.trust_mode, failure))?;
     let trust_backend: TrustBackend = outcome.trust_backend.into();
     let c2s_key =
         AeadKey::from_keying_material(outcome.aead_id, &outcome.c2s_key).map_err(|e| {
@@ -3124,11 +3095,7 @@ fn establish_session(
             ke_warnings,
         );
     }
-    #[cfg(target_os = "android")]
-    let retire_on_android_platform_init =
-        should_retire_on_android_init(&req.trust_mode, pre_handshake_android_init, trust_backend);
-    #[cfg(not(target_os = "android"))]
-    let retire_on_android_platform_init = false;
+    let retire_on_android_platform_init = outcome.fallback_due_to_uninit_android_jni;
     let session = Session {
         generation: next_session_generation(),
         aead_id: outcome.aead_id,
@@ -3471,6 +3438,12 @@ impl SessionTable {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
+        // Preserves a retirable pre-bootstrap slot across Phase A when a waiter
+        // woke while `is_android_init_ready()` was still `false`: if JNI
+        // bootstrap flips `true` before Phase A completes and retires the
+        // session (or a sibling already retired it), promoting this slot into
+        // `retry_from_slot` links the retry onto `post_init_successor`.
+        let mut woken_retirable_slot: Option<Arc<HandshakeSlot>> = None;
         loop {
             // Phase A: try the cache. Return immediately on a hit with
             // at least one cookie. Drop the `map` lock before any
@@ -3553,6 +3526,11 @@ impl SessionTable {
                         }
                     }
                 }
+                if let Some(prev) = woken_retirable_slot.take() {
+                    if android_init_ready {
+                        retry_from_slot.get_or_insert(prev);
+                    }
+                }
             }
 
             // Phase B: leader-or-waiter election. Holding only the
@@ -3604,10 +3582,6 @@ impl SessionTable {
                             return Err(err);
                         }
                     }
-                    // Sample Android JNI readiness immediately before starting
-                    // the handshake so a bootstrap that completed after Phase A
-                    // is not misclassified as pre-bootstrap.
-                    let leader_android_init_ready = is_android_init_ready();
                     let outcome =
                         do_handshake(spec, deadline, dns_concurrency_cap, Some(&guard.slot.phase));
                     match outcome {
@@ -3658,8 +3632,7 @@ impl SessionTable {
                             let session_warnings = session.ke_warnings.clone();
                             let session_tls_kx = session.tls_key_exchange_group;
                             let session_tls_cipher = session.tls_cipher_suite;
-                            let session_retire = session.retire_on_android_platform_init
-                                && !leader_android_init_ready;
+                            let session_retire = session.retire_on_android_platform_init;
                             // Same defensive `take`-shape as the
                             // cache-hit branch: the leader's
                             // `cookies_remaining() == 0` check above
@@ -3740,8 +3713,7 @@ impl SessionTable {
                                 }
                             }
                         }
-                        Err(mut slot_err) => {
-                            slot_err.retry_on_android_platform_init &= !leader_android_init_ready;
+                        Err(slot_err) => {
                             let err = slot_err.error.clone();
                             guard.complete(Err(slot_err));
                             return Err(err);
@@ -3772,10 +3744,18 @@ impl SessionTable {
                         // it was marked `retire_on_android_platform_init`
                         // and Android JNI bootstrap is now ready, linking
                         // onto `slot`'s shared post-init successor so
-                        // delayed siblings share one retry outcome).
+                        // delayed siblings share one retry outcome). If
+                        // readiness is still `false` at wake time, hold
+                        // `slot` in `woken_retirable_slot` across Phase A
+                        // so a `false -> true` transition before Phase A
+                        // still links its retry to `slot`.
                         Some(Ok(payload)) => {
-                            if payload.retire_on_android_platform_init && is_android_init_ready() {
-                                retry_from_slot = Some(slot);
+                            if payload.retire_on_android_platform_init {
+                                if is_android_init_ready() {
+                                    retry_from_slot = Some(slot);
+                                } else {
+                                    woken_retirable_slot = Some(slot);
+                                }
                             }
                         }
                         // A retry successor expired before attempting a
@@ -3976,7 +3956,6 @@ impl SessionTable {
                             return Err(err);
                         }
                     }
-                    let leader_android_init_ready = is_android_init_ready();
                     match do_handshake(spec, deadline, dns_concurrency_cap, Some(&guard.slot.phase))
                     {
                         Ok((session, ke_timings)) => {
@@ -4010,8 +3989,7 @@ impl SessionTable {
                             let session_warnings = session.ke_warnings.clone();
                             let session_tls_kx = session.tls_key_exchange_group;
                             let session_tls_cipher = session.tls_cipher_suite;
-                            let session_retire = session.retire_on_android_platform_init
-                                && !leader_android_init_ready;
+                            let session_retire = session.retire_on_android_platform_init;
                             {
                                 let mut g = lock_recover(&self.map);
                                 // Same install discipline as the
@@ -4065,8 +4043,7 @@ impl SessionTable {
                             guard.complete(Ok(payload.clone()));
                             return Ok(WarmCookiesResult::from_slot_ok(payload, ke_timings));
                         }
-                        Err(mut slot_err) => {
-                            slot_err.retry_on_android_platform_init &= !leader_android_init_ready;
+                        Err(slot_err) => {
                             let err = slot_err.error.clone();
                             guard.complete(Err(slot_err));
                             return Err(err);
