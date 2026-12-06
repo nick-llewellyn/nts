@@ -59,7 +59,7 @@ object PlatformInit {
      * then depends on the caller's `TrustMode`. With the default
      * `TrustMode.platformWithFallback`, the `nts` Rust code falls back to
      * the `webpki-roots` static trust bundle (see
-     * `nts/ke.rs::build_tls_config`), which still produces a working
+     * `nts/ke.rs::build_tls_config_with_policy`), which still produces a working
      * NTS-KE handshake against the major public NTS providers but loses
      * enterprise/MDM-managed root visibility. With the strict
      * `TrustMode.platformOnly` (added in 4.0.0), the same failure

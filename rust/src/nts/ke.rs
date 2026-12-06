@@ -1545,10 +1545,12 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// - **BundledOnly**: routes directly to a static `webpki-roots` config,
 ///   bypassing the platform verifier entirely.
 /// - **Fallback path**: a static `webpki-roots` config is also used as a
-///   fallback when platform verifier construction fails under
-///   `PlatformWithFallback`. Under `PlatformOnly`, this fallback path is
-///   disabled, and platform verifier construction failure surfaces as
-///   [`KeError::TrustBackendUnavailable`] so callers who pinned a corporate CA
+///   fallback when platform verifier construction fails — or on Android,
+///   when the JNI bootstrap (`PlatformInit.init`) has not succeeded —
+///   under `PlatformWithFallback`. Under `PlatformOnly`, this fallback
+///   path is disabled, and either condition surfaces as
+///   [`KeError::TrustBackendUnavailable`] rather than panicking inside
+///   `rustls-platform-verifier`, so callers who pinned a corporate CA
 ///   see a typed failure.
 ///
 /// `pub(crate)` because every caller — [`perform_handshake`] and the
@@ -1606,72 +1608,117 @@ fn maybe_wrap_time_override(
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+const ANDROID_JNI_UNINITIALIZED_REASON: &str =
+    "Android JNI platform verifier was not initialized (PlatformInit.init did not run or failed)";
+
+/// Core of Android's [`build_tls_config_inner`], parameterised over the
+/// JNI-bootstrap flag and native verifier builder so the exact uninitialized-
+/// JNI fallback and `PlatformOnly` refusal paths are unit-tested on non-Android
+/// hosts as well as compiled verbatim into the Android target.
+#[cfg(any(target_os = "android", test))]
+fn build_tls_config_android_with<F, H>(
+    trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
+    verification_time_override: Option<UnixTime>,
+    android_init_succeeded: bool,
+    build_native: F,
+) -> Result<(Arc<ClientConfig>, KeTrustBackend, Option<H>), KeError>
+where
+    F: FnOnce(
+        KeTrustMode,
+        KeCryptoPolicy,
+        Option<UnixTime>,
+    ) -> Result<(ClientConfig, H), rustls::Error>,
+{
+    if trust_mode == KeTrustMode::BundledOnly {
+        return Ok((
+            Arc::new(build_webpki_only_config(
+                crypto_policy,
+                verification_time_override,
+            )?),
+            KeTrustBackend::WebpkiRoots,
+            None,
+        ));
+    }
+    if let KeTrustMode::Custom(ref bytes) = trust_mode {
+        return Ok((
+            Arc::new(build_with_custom_roots(
+                bytes.as_slice(),
+                crypto_policy,
+                verification_time_override,
+            )?),
+            KeTrustBackend::Custom,
+            None,
+        ));
+    }
+    // `build_native` consumes `trust_mode` (the hybrid verifier stores it for
+    // per-handshake fallback gating), so capture a cheap `Arc`-refcount clone
+    // here for the post-call exhaustive match below. The clone is O(1)
+    // regardless of payload size (see `KeTrustMode::Custom` rustdoc).
+    let mode_for_fallback = trust_mode.clone();
+    // On Android, `rustls_platform_verifier::Verifier::new` succeeds even
+    // when the JNI bootstrap never ran, and the first `verify_server_cert`
+    // then panics inside upstream `android::global().expect(...)`. Treat an
+    // unset `TRUST_STATE.android_platform_init_succeeded()` flag identically
+    // to a platform-verifier construction error so `PlatformWithFallback`
+    // falls back to `webpki-roots` and `PlatformOnly` returns
+    // `KeError::TrustBackendUnavailable` with no panic.
+    let native_result = if android_init_succeeded {
+        build_native(trust_mode, crypto_policy, verification_time_override)
+    } else {
+        Err(rustls::Error::General(
+            ANDROID_JNI_UNINITIALIZED_REASON.to_owned(),
+        ))
+    };
+    match native_result {
+        Ok((mut cfg, hybrid)) => {
+            cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+            Ok((Arc::new(cfg), KeTrustBackend::Platform, Some(hybrid)))
+        }
+        // Exhaustive over `KeTrustMode` so any new variant forces a
+        // compile-time decision here rather than silently inheriting
+        // the `PlatformWithFallback` arm. `BundledOnly` / `Custom`
+        // are already short-circuited above before any call to
+        // `build_native`, so the corresponding arms are `unreachable!`
+        // rather than fabricating a behaviour.
+        Err(e) => match mode_for_fallback {
+            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
+            KeTrustMode::PlatformWithFallback => Ok((
+                Arc::new(build_webpki_only_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
+                KeTrustBackend::WebpkiRoots,
+                None,
+            )),
+            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
+                "BundledOnly and Custom are handled by early returns above; \
+                 build_native is only reached for PlatformOnly and \
+                 PlatformWithFallback"
+            ),
+        },
+    }
+}
+
 #[cfg(target_os = "android")]
 fn build_tls_config_inner(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
-    if trust_mode == KeTrustMode::BundledOnly {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_webpki_only_config(
-                crypto_policy,
-                verification_time_override,
-            )?),
-            initial_backend: KeTrustBackend::WebpkiRoots,
-            hybrid: None,
-        });
-    }
-    if let KeTrustMode::Custom(ref bytes) = trust_mode {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_with_custom_roots(
-                bytes.as_slice(),
-                crypto_policy,
-                verification_time_override,
-            )?),
-            initial_backend: KeTrustBackend::Custom,
-            hybrid: None,
-        });
-    }
-    // `build_with_native_verifier_android` consumes `trust_mode` (the
-    // hybrid verifier stores it for per-handshake fallback gating),
-    // so capture a cheap `Arc`-refcount clone here for the post-call
-    // exhaustive match below. The clone is O(1) regardless of
-    // payload size (see `KeTrustMode::Custom` rustdoc).
-    let mode_for_fallback = trust_mode.clone();
-    match build_with_native_verifier_android(trust_mode, crypto_policy, verification_time_override)
-    {
-        Ok((mut cfg, hybrid)) => {
-            cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-            Ok(TlsConfigBuild {
-                config: Arc::new(cfg),
-                initial_backend: KeTrustBackend::Platform,
-                hybrid: Some(hybrid),
-            })
-        }
-        // Exhaustive over `KeTrustMode` so any new variant forces a
-        // compile-time decision here rather than silently inheriting
-        // the `PlatformWithFallback` arm. `BundledOnly` / `Custom`
-        // are already short-circuited above before any call to
-        // `build_with_native_verifier_android`, so the corresponding
-        // arms are `unreachable!` rather than fabricating a behaviour.
-        Err(e) => match mode_for_fallback {
-            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
-            KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
-                config: Arc::new(build_webpki_only_config(
-                    crypto_policy,
-                    verification_time_override,
-                )?),
-                initial_backend: KeTrustBackend::WebpkiRoots,
-                hybrid: None,
-            }),
-            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
-                "BundledOnly and Custom are handled by early returns above; \
-                 build_with_native_verifier_android is only reached for \
-                 PlatformOnly and PlatformWithFallback"
-            ),
-        },
-    }
+    let (config, initial_backend, hybrid) = build_tls_config_android_with(
+        trust_mode,
+        crypto_policy,
+        verification_time_override,
+        crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded(),
+        build_with_native_verifier_android,
+    )?;
+    Ok(TlsConfigBuild {
+        config,
+        initial_backend,
+        hybrid,
+    })
 }
 
 #[cfg(not(target_os = "android"))]

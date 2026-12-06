@@ -137,6 +137,19 @@ tarball.
   AEADs.
   ([#441](https://github.com/nick-llewellyn/nts/pull/441))
 
+### Fixed
+
+- **Android: fall back instead of panicking when JNI bootstrap did not run.**
+  On Android, `rustls_platform_verifier::Verifier::new` succeeds even when
+  `PlatformInit.init` never ran or returned `false`, and the first
+  certificate check then panicked inside upstream `rustls-platform-verifier`.
+  `nts/ke.rs::build_tls_config_with_policy` now checks the `Release`/`Acquire`
+  `TRUST_STATE.android_platform_init_succeeded()` flag before constructing
+  the Android platform verifier, honouring the documented contract with no
+  panic: `TrustMode.platformWithFallback` falls back to `webpki-roots`
+  (preserving `CryptoPolicy`) and `TrustMode.platformOnly` surfaces
+  `NtsError.trustBackendUnavailable`. `TrustMode.bundledOnly` and
+  `TrustMode.custom` remain unaffected.
 
 ## 11.0.0
 
