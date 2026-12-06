@@ -3015,6 +3015,35 @@ fn establish_session(
     verification_time_ms: Option<i64>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+    establish_session_with_handshake(
+        clock,
+        spec,
+        deadline,
+        dns_concurrency_cap,
+        policy,
+        verification_time_ms,
+        reporter,
+        perform_handshake,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal test seam mirroring `establish_session` plus the handshake runner"
+)]
+fn establish_session_with_handshake<F>(
+    clock: &SequentialReader,
+    spec: &NtsServerSpec,
+    deadline: BootInstant,
+    dns_concurrency_cap: usize,
+    policy: HandshakePolicy,
+    verification_time_ms: Option<i64>,
+    reporter: Option<&PhaseReporter>,
+    run_handshake: F,
+) -> Result<(Session, KePhaseTimings), HandshakeSlotErr>
+where
+    F: FnOnce(&KeRequest, &SequentialReader) -> Result<KeOutcome, KeFailure>,
+{
     // Convert the optional caller-supplied epoch-ms override into the
     // `UnixTime` the TLS verifier expects. Negative values are rejected
     // upstream at both entry points — the Dart wrapper
@@ -3036,7 +3065,7 @@ fn establish_session(
         verification_time_override,
         phase_reporter: reporter.cloned(),
     };
-    let outcome: KeOutcome = perform_handshake(&req, clock)
+    let outcome: KeOutcome = run_handshake(&req, clock)
         .map_err(|failure| classify_ke_failure(&req.trust_mode, failure))?;
     let trust_backend: TrustBackend = outcome.trust_backend.into();
     let c2s_key =
@@ -3438,17 +3467,13 @@ impl SessionTable {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
-        // Preserves a retirable pre-bootstrap slot across Phase A when a waiter
-        // woke while `is_android_init_ready()` was still `false`: if JNI
-        // bootstrap flips `true` before Phase A completes and retires the
-        // session (or a sibling already retired it), promoting this slot into
-        // `retry_from_slot` links the retry onto `post_init_successor`.
-        let mut woken_retirable_slot: Option<Arc<HandshakeSlot>> = None;
         loop {
             // Phase A: try the cache. Return immediately on a hit with
-            // at least one cookie. Drop the `map` lock before any
-            // singleflight work so a slow leader cannot serialize
-            // unrelated cache hits behind itself.
+            // at least one cookie. Sample Android JNI readiness before
+            // taking `self.map` so the probe never runs under the map lock,
+            // and drop the `map` lock before any singleflight work so a slow
+            // leader cannot serialize unrelated cache hits behind itself.
+            let android_init_ready = is_android_init_ready();
             {
                 let mut g = lock_recover(&self.map);
                 // One strict reading under the lock serves both the
@@ -3457,7 +3482,6 @@ impl SessionTable {
                 // refreshed stamp is in program order with every other
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
-                let android_init_ready = is_android_init_ready();
                 // Enforce the idle TTL and post-JNI-bootstrap retirement
                 // before serving. `prune_sessions` runs only on installs, so
                 // without this check a table that went quiet past the TTL
@@ -3524,11 +3548,6 @@ impl SessionTable {
                                 });
                             }
                         }
-                    }
-                }
-                if let Some(prev) = woken_retirable_slot.take() {
-                    if android_init_ready {
-                        retry_from_slot.get_or_insert(prev);
                     }
                 }
             }
@@ -3740,22 +3759,18 @@ impl SessionTable {
                     // leader and the other waiters are unaffected.
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
                         // Leader installed a session; loop back to phase
-                        // A and pop a cookie (or retire the session if
-                        // it was marked `retire_on_android_platform_init`
-                        // and Android JNI bootstrap is now ready, linking
-                        // onto `slot`'s shared post-init successor so
-                        // delayed siblings share one retry outcome). If
-                        // readiness is still `false` at wake time, hold
-                        // `slot` in `woken_retirable_slot` across Phase A
-                        // so a `false -> true` transition before Phase A
-                        // still links its retry to `slot`.
+                        // A and pop a cookie. If the slot was marked
+                        // `retire_on_android_platform_init`, preserve it as
+                        // `retry_from_slot` unconditionally: a Phase A cache
+                        // hit returns immediately and drops it, whereas any
+                        // Phase A cache miss (whether from post-bootstrap
+                        // retirement or a drained pre-bootstrap cookie jar)
+                        // links the next handshake onto `slot`'s shared
+                        // `post_init_successor` even if JNI initialization
+                        // completes after Phase A.
                         Some(Ok(payload)) => {
                             if payload.retire_on_android_platform_init {
-                                if is_android_init_ready() {
-                                    retry_from_slot = Some(slot);
-                                } else {
-                                    woken_retirable_slot = Some(slot);
-                                }
+                                retry_from_slot = Some(slot);
                             }
                         }
                         // A retry successor expired before attempting a

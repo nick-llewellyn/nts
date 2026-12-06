@@ -357,11 +357,18 @@ impl std::hash::Hash for CustomRootsBytes {
 /// definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeTrustMode {
-    /// Platform store first, `webpki-roots` static bundle on
-    /// `build_with_native_verifier` failure. Default behaviour
-    /// preserved across all releases prior to 3.0.0.
+    /// Platform store first, falling back at setup time to the
+    /// `webpki-roots` static bundle if `build_with_native_verifier` fails
+    /// or — on Android — if `PlatformInit.init` JNI bootstrap has not
+    /// succeeded yet (bypassing the native verifier builder before any
+    /// handshake bytes go on the wire). Distinct from Android's per-chain
+    /// [`HybridVerifier`](crate::nts::hybrid_verifier::HybridVerifier)
+    /// fallback, which only runs after native-verifier construction
+    /// succeeds. Default behaviour preserved across all releases prior to
+    /// 3.0.0.
     PlatformWithFallback,
-    /// Platform store only; `build_with_native_verifier` failure
+    /// Platform store only; setup-time failure (`build_with_native_verifier`
+    /// error, or missing Android JNI bootstrap before builder invocation)
     /// surfaces as [`KeError::TrustBackendUnavailable`] rather than
     /// downgrading to the static bundle.
     PlatformOnly,
@@ -860,15 +867,19 @@ pub enum KeError {
     /// A critical record we don't recognize was received (RFC 8915 §4.1.4).
     UnknownCritical(u16),
     MissingNextProtocol,
-    /// `TrustMode::PlatformOnly` was selected and
-    /// `build_with_native_verifier` failed. The payload carries the
-    /// underlying `rustls::Error` rendered as a string so the API
-    /// layer can preserve the diagnostic on the typed
-    /// `NtsError::TrustBackendUnavailable` mapping. Distinct from
-    /// `Tls` because the error happens during `ClientConfig`
-    /// construction, before any TLS handshake bytes go on the wire,
-    /// and reflects a deployment-policy decision rather than a
-    /// protocol failure.
+    /// `TrustMode::PlatformOnly` was selected and the platform trust
+    /// backend was unavailable at setup time — either because
+    /// `build_with_native_verifier` failed (carrying the rendered
+    /// `rustls::Error`) or, on Android, because `PlatformInit.init` JNI
+    /// bootstrap had not succeeded yet (bypassing the native verifier
+    /// builder and supplying a plain diagnostic string). Also used for
+    /// setup-time `Custom` root-bundle configuration errors. The payload
+    /// preserves the diagnostic on the typed
+    /// `NtsError::TrustBackendUnavailable` mapping. Distinct from `Tls`
+    /// (and from Android's per-chain `HybridVerifier` fallback) because
+    /// the error happens during `ClientConfig` setup, before any TLS
+    /// handshake bytes go on the wire, and reflects a deployment-policy
+    /// decision rather than a protocol failure.
     TrustBackendUnavailable(String),
     /// RFC 8915 §4.1.2 — "The NTS Next Protocol Negotiation record [...]
     /// MUST be sent with the Critical Bit set." A server that ships this
@@ -2067,6 +2078,13 @@ fn build_with_custom_roots(
 /// deadline reads through it rather than binding a reader of its own,
 /// so the handshake's readings sit in the caller's sequence and a
 /// regression across the boundary is detected (see [`Deadline`]).
+pub fn perform_handshake(
+    req: &KeRequest,
+    clock: &SequentialReader,
+) -> Result<KeOutcome, KeFailure> {
+    perform_handshake_with_tls_builder(req, clock, build_tls_config_with_policy)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "linear handshake driver: deadline construction, TLS config build, \
@@ -2079,10 +2097,14 @@ fn build_with_custom_roots(
               invariants are visible at the call site rather than scattered \
               across helpers"
 )]
-pub fn perform_handshake(
+pub(crate) fn perform_handshake_with_tls_builder<F>(
     req: &KeRequest,
     clock: &SequentialReader,
-) -> Result<KeOutcome, KeFailure> {
+    build_tls: F,
+) -> Result<KeOutcome, KeFailure>
+where
+    F: FnOnce(KeTrustMode, KeCryptoPolicy, Option<UnixTime>) -> Result<TlsConfigBuild, KeFailure>,
+{
     let offered_aeads: Vec<u16> = match req.crypto_policy {
         KeCryptoPolicy::Standard => req.aead_algorithms.clone(),
         KeCryptoPolicy::StrictPostQuantum => req
@@ -2095,7 +2117,7 @@ pub fn perform_handshake(
     if offered_aeads.is_empty() {
         return Err(KeError::MissingAead.into());
     }
-    let build = build_tls_config_with_policy(
+    let build = build_tls(
         req.trust_mode.clone(),
         req.crypto_policy,
         req.verification_time_override,

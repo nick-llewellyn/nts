@@ -815,9 +815,11 @@ runs three phases per iteration:
    / `no_attempt_deadline` flags. Waiters park on the slot's `Condvar`
    bounded by their own per-call wall-clock budget; on wake they loop
    back to phase 1 and pop a cookie of their own (preserving any
-   retirable pre-bootstrap slot across phase 1 so a `false -> true`
-   bootstrap flip before the cache pass still links its retry onto
-   `post_init_successor`). A post-bootstrap Android waiter that wakes
+   retirable pre-bootstrap slot across phase 1 on every cache miss —
+   even if readiness is still `false` during phase 1 — so a subsequent
+   `false -> true` bootstrap flip before the next handshake still links
+   the attempt onto `post_init_successor`). A post-bootstrap Android
+   waiter that wakes
    from a retirable pre-bootstrap outcome — a
    `retire_on_android_platform_init` session under
    `PlatformWithFallback`, or a policy-eligible pre-bootstrap failure

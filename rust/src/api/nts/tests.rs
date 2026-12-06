@@ -7902,15 +7902,14 @@ fn checkout_false_to_true_readiness_transition_links_successor_for_delayed_sibli
     });
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
 
-    // Waiter 1 sees `false` in initial Phase A (call 0) AND at waiter wake
-    // (call 1), then `true` in the post-wake Phase A pass (call 2+), retiring
-    // the pre-init session and running a failing retry that must still link
-    // onto `S0.post_init_successor`.
+    // Waiter 1 sees `false` in initial Phase A (call 0), then `true` in the
+    // post-wake Phase A pass (call 1+), retiring the pre-init session and
+    // running a failing retry that must still link onto `S0.post_init_successor`.
     let (t1, s1, c1) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
     let transitioning_w1 = std::thread::spawn(move || {
         let clock = SequentialReader::bind();
         let calls = AtomicUsize::new(0);
-        let flip_before_cache_pass = || calls.fetch_add(1, Ordering::SeqCst) >= 2;
+        let flip_before_cache_pass = || calls.fetch_add(1, Ordering::SeqCst) >= 1;
         let retry_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
             c1.fetch_add(1, Ordering::SeqCst);
             Err(platform_retry_error())
@@ -7977,9 +7976,13 @@ fn spawn_gated_expiring_leader(
         let phase_b_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let clk_flag = Arc::clone(&phase_b_ready);
         let clk_sec = Arc::clone(&now_sec);
+        let post_ready_reads = AtomicUsize::new(0);
+        let gate_read_idx = usize::from(!is_warm);
         with_raw_override(
             move || {
-                if clk_flag.load(Ordering::SeqCst) {
+                if clk_flag.load(Ordering::SeqCst)
+                    && post_ready_reads.fetch_add(1, Ordering::SeqCst) == gate_read_idx
+                {
                     assert!(expire_gate.wait_release(Duration::from_secs(5)).is_ok());
                     clk_sec.store(1_005, Ordering::SeqCst);
                 }
@@ -7995,7 +7998,7 @@ fn spawn_gated_expiring_leader(
                     .unwrap()
                     .checked_add(Duration::from_secs(2))
                     .unwrap();
-                let (calls, trigger_idx) = (AtomicUsize::new(0), if is_warm { 0 } else { 2 });
+                let (calls, trigger_idx) = (AtomicUsize::new(0), usize::from(!is_warm));
                 let ready = || {
                     if calls.fetch_add(1, Ordering::SeqCst) == trigger_idx {
                         phase_b_ready.store(true, Ordering::SeqCst);
@@ -8152,4 +8155,269 @@ fn joined_waiter_recovers_when_attached_successor_expires_before_handshake() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
     run_joined_expired_successor_case(false);
     run_joined_expired_successor_case(true);
+}
+
+#[test]
+fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after_phase_a() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let host = "sf-drained-after-phase-a.test";
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
+    let post_calls = Arc::new(AtomicUsize::new(0));
+    let init_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // Pre-bootstrap leader installs a 1-cookie session and consumes that single
+    // cookie itself, leaving the cache drained for woken waiters.
+    let (lt, ls) = (Arc::clone(&table), spec.clone());
+    let leader = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let pre_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
+            Ok((
+                pre_init_webpki_session(host, 1, 1),
+                KePhaseTimings::default(),
+            ))
+        };
+        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+    });
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+
+    // Waiter 1 sees `false` in BOTH Phase A probes (misses the drained cookie
+    // cache), then JNI initialization completes *after* Phase A before W1's
+    // failing handshake runs. Because W1 preserved its origin slot across the
+    // drained cache miss, W1's slot is still linked onto `S0.post_init_successor`.
+    let (t1, s1, c1, ir1) = (
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&post_calls),
+        Arc::clone(&init_ready),
+    );
+    let draining_w1 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let ready = || ir1.load(Ordering::SeqCst);
+        let retry_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            ir1.store(true, Ordering::SeqCst);
+            c1.fetch_add(1, Ordering::SeqCst);
+            Err(platform_retry_error())
+        };
+        t1.checkout_with_android_init(&clock, &s1, test_deadline_5s(&clock), 4, &retry_hs, &ready)
+    });
+
+    // Delayed sibling W2 wakes after W1's failed attempt has completed and
+    // observes `init_ready == true`; it must share W1's linked outcome rather
+    // than starting a duplicate handshake.
+    let (t2, s2, c2, ir2) = (
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&post_calls),
+        Arc::clone(&init_ready),
+    );
+    let delayed_w2 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let calls = AtomicUsize::new(0);
+        let gated = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert!(delay_h.wait_release(Duration::from_secs(5)).is_ok());
+            }
+            ir2.load(Ordering::SeqCst)
+        };
+        let panic_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            panic!("delayed sibling must share failed attempt linked across drained cache miss");
+        };
+        t2.checkout_with_android_init(&clock, &s2, test_deadline_5s(&clock), 4, &panic_hs, &gated)
+    });
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
+    });
+    pre_rel.release();
+    assert!(leader.join().expect("leader").is_ok());
+    let w1_res = draining_w1.join().expect("w1");
+    assert!(init_ready.load(Ordering::SeqCst));
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    delay_rel.release();
+    let w2_res = delayed_w2.join().expect("w2");
+    for res in [w1_res, w2_res] {
+        assert!(matches!(
+            res,
+            Err(NtsError::KeProtocol {
+                trust_backend: Some(TrustBackend::Platform),
+                ..
+            })
+        ));
+    }
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
+    use crate::nts::aead::KEY_LEN_SIV_512;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{
+        build_tls_config_with_policy, nts_crypto_provider, perform_handshake_with_tls_builder,
+        CustomRootsBytes, KeCryptoPolicy, KeTrustBackend, KeTrustMode, OFFERED_AEAD_IDS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let clock = SequentialReader::bind();
+    let policy = HandshakePolicy {
+        trust_mode: KeTrustMode::PlatformWithFallback,
+        crypto_policy: KeCryptoPolicy::Standard,
+    };
+    let (ok_port, ok_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: nts_crypto_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: OFFERED_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: vec![0xAA; 16],
+        ntp_port: None,
+    });
+    let ok_spec = NtsServerSpec {
+        host: "127.0.0.1".into(),
+        port: ok_port,
+    };
+    let table = SessionTable::new();
+    let hs_calls = AtomicUsize::new(0);
+    let init_ready = std::sync::atomic::AtomicBool::new(false);
+    let do_hs = |s: &NtsServerSpec,
+                 dl: BootInstant,
+                 cap: usize,
+                 rep: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        if hs_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (mut session, timings) = establish_session_with_handshake(
+                &clock,
+                s,
+                dl,
+                cap,
+                policy.clone(),
+                Some(TEST_VERIFY_TIME_MS),
+                rep,
+                |req, clk| {
+                    let mut loopback_req = req.clone();
+                    loopback_req.deadline = None;
+                    let outcome =
+                        perform_handshake_with_tls_builder(&loopback_req, clk, |_, cp, vt| {
+                            let mut build = build_tls_config_with_policy(
+                                KeTrustMode::Custom(CustomRootsBytes::new(test_ca_der())),
+                                cp,
+                                vt,
+                            )?;
+                            build.initial_backend = KeTrustBackend::WebpkiRoots;
+                            build.fallback_due_to_uninit_android_jni = true;
+                            Ok(build)
+                        })?;
+                    assert!(outcome.fallback_due_to_uninit_android_jni);
+                    Ok(outcome)
+                },
+            )?;
+            assert!(session.retire_on_android_platform_init);
+            session.jar.put_many(vec![Zeroizing::new(vec![0xBB; 16])]);
+            Ok((session, timings))
+        } else {
+            Ok((platform_session(&s.host, 2, 4), KePhaseTimings::default()))
+        }
+    };
+    let (ctx1, _) = table
+        .checkout_with_android_init(
+            &clock,
+            &ok_spec,
+            test_deadline_5s(&clock),
+            4,
+            &do_hs,
+            &|| init_ready.load(Ordering::SeqCst),
+        )
+        .expect("pre-init loopback checkout");
+    assert_eq!(ctx1.trust_backend, TrustBackend::WebpkiRoots);
+    ok_server.join().expect("ok loopback server");
+
+    init_ready.store(true, Ordering::SeqCst);
+    let (ctx2, _) = table
+        .checkout_with_android_init(
+            &clock,
+            &ok_spec,
+            test_deadline_5s(&clock),
+            4,
+            &do_hs,
+            &|| init_ready.load(Ordering::SeqCst),
+        )
+        .expect("post-init checkout retires loopback pre-init session");
+    assert_eq!(ctx2.trust_backend, TrustBackend::Platform);
+    assert_eq!(hs_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_reject_ke_server, test_mldsa44_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{
+        build_tls_config_with_policy, perform_handshake_with_tls_builder, CustomRootsBytes,
+        KeCryptoPolicy, KeTrustBackend, KeTrustMode,
+    };
+
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let clock = SequentialReader::bind();
+    let policy = HandshakePolicy {
+        trust_mode: KeTrustMode::PlatformWithFallback,
+        crypto_policy: KeCryptoPolicy::Standard,
+    };
+    for uninit_jni in [true, false] {
+        let (rej_port, rej_server) = spawn_reject_ke_server();
+        let rej_spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: rej_port,
+        };
+        let slot_err = establish_session_with_handshake(
+            &clock,
+            &rej_spec,
+            test_deadline_5s(&clock),
+            4,
+            policy.clone(),
+            Some(TEST_VERIFY_TIME_MS),
+            None,
+            |req, clk| {
+                let mut loopback_req = req.clone();
+                loopback_req.deadline = None;
+                let err = perform_handshake_with_tls_builder(&loopback_req, clk, |_, cp, vt| {
+                    let mut build = build_tls_config_with_policy(
+                        KeTrustMode::Custom(CustomRootsBytes::new(test_mldsa44_ca_der())),
+                        cp,
+                        vt,
+                    )?;
+                    build.initial_backend = KeTrustBackend::WebpkiRoots;
+                    build.fallback_due_to_uninit_android_jni = uninit_jni;
+                    Ok(build)
+                })
+                .expect_err("mismatched CA must fail loopback TLS verification");
+                assert_eq!(err.due_to_uninit_android_jni, uninit_jni);
+                assert!(err.error.is_unknown_issuer_error());
+                Err(err)
+            },
+        )
+        .err()
+        .expect("establish_session must surface loopback TLS failure");
+        assert_eq!(slot_err.retry_on_android_platform_init, uninit_jni);
+        assert!(matches!(
+            slot_err.error,
+            NtsError::Network {
+                trust_backend: Some(TrustBackend::WebpkiRoots),
+                ..
+            }
+        ));
+        rej_server.join().expect("reject loopback server");
+    }
 }

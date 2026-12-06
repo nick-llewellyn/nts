@@ -2493,6 +2493,38 @@ pub(crate) mod loopback_preferred_aeads {
         decode_hex(TEST_LEAF_KEY_DER_HEX)
     }
 
+    pub(crate) fn test_mldsa44_ca_der() -> Vec<u8> {
+        TEST_MLDSA44_CA_DER.to_vec()
+    }
+
+    /// Spawns a single-accept TLS 1.3 loopback server presenting the Ed25519
+    /// test leaf that tolerates client-side certificate rejection without
+    /// panicking on the server read.
+    pub(crate) fn spawn_reject_ke_server() -> (u16, std::thread::JoinHandle<()>) {
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(test_leaf_der())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(test_leaf_key_der())),
+            )
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+        });
+        (port, handle)
+    }
+
     pub(crate) struct ServerHandshakeResult {
         pub(crate) c2s: Zeroizing<Vec<u8>>,
         pub(crate) s2c: Zeroizing<Vec<u8>>,
