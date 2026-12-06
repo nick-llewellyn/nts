@@ -797,11 +797,14 @@ runs three phases per iteration:
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `host:port` to become the
    leader; on a colliding key, clone the existing slot and become a
-   waiter. For a post-bootstrap Android waiter retrying a retirable
-   pre-bootstrap slot, `elect_or_join` first checks the completed
-   slot's `post_init_successor` (adopting an already-active slot or
-   reusing a completed retry outcome, while replacing any successor
-   that timed out before attempting a handshake). The `map` and
+   waiter. For a waiter waking from a retirable pre-bootstrap slot,
+   `elect_or_join` first checks the completed slot's
+   `post_init_successor` (joining any in-flight successor, adopting an
+   already-active slot, or — once Android JNI bootstrap is ready —
+   reusing a completed retry outcome while replacing any successor
+   that timed out before attempting a handshake; a never-ready process
+   does not reuse a completed sibling error and instead attempts its
+   own handshake). The `map` and
    `inflight` mutexes are deliberately *not* held simultaneously to
    avoid lock-order discipline.
 3. **Lock-free body.** The leader runs `establish_session` (with no

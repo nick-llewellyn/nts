@@ -1999,13 +1999,16 @@ struct HandshakeSlot {
     /// rather than a blanket `KeRecordIo`. See [`PhaseReporter`] for the
     /// `Relaxed`, monotonic, advisory semantics.
     phase: PhaseReporter,
-    /// Shared post-bootstrap retry slot linked on demand under
-    /// `SessionTable::inflight` when the first post-bootstrap Android waiter
-    /// wakes from a retriable pre-bootstrap outcome and starts (or adopts) a
-    /// successor handshake. Delayed sibling waiters waking after that
-    /// successor has already completed and been removed from `inflight` still
-    /// observe this shared slot and its outcome instead of launching duplicate
-    /// handshakes.
+    /// Shared successor slot linked on demand under `SessionTable::inflight`
+    /// when a waiter wakes from a retirable pre-bootstrap outcome and starts
+    /// (or adopts) a follow-up handshake — either for post-bootstrap Android
+    /// recovery or across a drained pre-bootstrap cache miss in case JNI
+    /// initialization completes after Phase A. In-flight successors are always
+    /// joined; already-completed successors are reused only once Android JNI
+    /// bootstrap is ready (`reuse_completed_successor == true`, excluding
+    /// `no_attempt_deadline` failures) so delayed post-bootstrap siblings share
+    /// one outcome without a never-ready process inheriting a shorter-deadline
+    /// sibling's completed error.
     post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
 }
 
@@ -2075,18 +2078,24 @@ impl HandshakeSlot {
         }
     }
 
-    /// Returns `true` if this slot has already completed with a pre-handshake
-    /// `no_attempt_deadline` failure (leader expired before attempting a
-    /// handshake), signalling that an eligible waiter may replace it as
-    /// `post_init_successor`.
-    fn is_completed_no_attempt_deadline(&self) -> bool {
-        matches!(
-            *lock_recover(&self.result),
+    /// Returns `true` if a waiter consulting `post_init_successor` may join
+    /// this slot:
+    /// - Any in-flight (`None`) successor is always joinable.
+    /// - A completed successor is joinable only when `reuse_completed` is
+    ///   `true` (post-bootstrap Android recovery) and its outcome is *not* a
+    ///   pre-handshake `no_attempt_deadline` failure. When `reuse_completed`
+    ///   is `false`, a completed sibling outcome is not reused so a
+    ///   never-ready process attempts its own handshake rather than inheriting
+    ///   a shorter-deadline sibling's completed error.
+    fn can_join_as_successor(&self, reuse_completed: bool) -> bool {
+        match &*lock_recover(&self.result) {
+            None => true,
             Some(Err(HandshakeSlotErr {
                 no_attempt_deadline: true,
                 ..
-            }))
-        )
+            })) => false,
+            Some(_) => reuse_completed,
+        }
     }
 
     /// The phase the leader was most recently observed in, mapped onto
@@ -3292,28 +3301,35 @@ fn build_query_context(s: &Session, cookie: Zeroizing<Vec<u8>>) -> QueryContext 
 impl SessionTable {
     /// Elect a singleflight leader or join an active slot for `key`.
     ///
-    /// When `retry_origin` is `Some(prev)` (a post-bootstrap Android waiter
-    /// retrying after a retirable pre-bootstrap slot), first checks
+    /// When `retry_origin` is `Some(prev)` (a waiter waking from a retirable
+    /// pre-bootstrap slot, either for post-bootstrap recovery or after a
+    /// drained pre-bootstrap cache miss), first checks
     /// `prev.post_init_successor` under `self.inflight`:
-    /// - If a sibling waiter already created (and possibly already completed)
-    ///   a shared successor slot whose outcome is *not* a pre-handshake
-    ///   `no_attempt_deadline` failure, joins that slot directly so delayed
-    ///   waiters never launch duplicate handshakes.
-    /// - If `prev.post_init_successor` is absent or completed with
-    ///   `no_attempt_deadline` (the prior retry leader expired before
-    ///   attempting a handshake), adopts an already-active `inflight[key]`
-    ///   slot if present or mints a fresh slot as `Role::Leader` and installs
-    ///   it into both `prev.post_init_successor` and `inflight[key]`.
+    /// - If a sibling waiter already created a successor slot that is still
+    ///   in-flight — or, when `reuse_completed_successor` is `true`
+    ///   (post-bootstrap Android recovery), already completed with an outcome
+    ///   other than `no_attempt_deadline` — joins that slot directly so
+    ///   delayed post-bootstrap waiters never launch duplicate handshakes.
+    /// - Otherwise (no successor yet, `no_attempt_deadline`, or a completed
+    ///   successor while `reuse_completed_successor` is `false` in a
+    ///   not-yet-ready process), adopts an already-active `inflight[key]` slot
+    ///   if present or mints a fresh slot as `Role::Leader` and installs it
+    ///   into both `prev.post_init_successor` and `inflight[key]`.
     ///
     /// Lock order is strictly `self.inflight` outer → `prev.post_init_successor`
     /// → `successor.result` (leaf lock), consistent with
     /// `LeaderGuard::complete`'s `self.inflight` → `slot.result`.
-    fn elect_or_join(&self, key: &str, retry_origin: Option<&Arc<HandshakeSlot>>) -> Role {
+    fn elect_or_join(
+        &self,
+        key: &str,
+        retry_origin: Option<&Arc<HandshakeSlot>>,
+        reuse_completed_successor: bool,
+    ) -> Role {
         let mut g = lock_recover(&self.inflight);
         if let Some(prev) = retry_origin {
             let mut succ = lock_recover(&prev.post_init_successor);
             if let Some(successor) = succ.as_ref() {
-                if !successor.is_completed_no_attempt_deadline() {
+                if successor.can_join_as_successor(reuse_completed_successor) {
                     return Role::Waiter(Arc::clone(successor));
                 }
             }
@@ -3555,7 +3571,7 @@ impl SessionTable {
             // Phase B: leader-or-waiter election. Holding only the
             // `inflight` lock; never the `map` lock at the same time.
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&key, retry_origin.as_ref());
+            let role = self.elect_or_join(&key, retry_origin.as_ref(), android_init_ready);
 
             match role {
                 Role::Leader(slot) => {
@@ -3937,7 +3953,7 @@ impl SessionTable {
             // `post_init_successor` (or replaces a `no_attempt_deadline`
             // successor).
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&key, retry_origin.as_ref());
+            let role = self.elect_or_join(&key, retry_origin.as_ref(), true);
 
             match role {
                 Role::Leader(slot) => {

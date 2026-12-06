@@ -8421,3 +8421,106 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
         rej_server.join().expect("reject loopback server");
     }
 }
+
+#[test]
+fn checkout_never_ready_waiter_does_not_reuse_completed_successor_error() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let host = "sf-never-ready.test";
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
+    let attempt_calls = Arc::new(AtomicUsize::new(0));
+
+    // Pre-bootstrap leader installs a 1-cookie session and consumes it, leaving the cache drained.
+    let (lt, ls) = (Arc::clone(&table), spec.clone());
+    let leader = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let pre_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
+            Ok((
+                pre_init_webpki_session(host, 1, 1),
+                KePhaseTimings::default(),
+            ))
+        };
+        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+    });
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+
+    // Waiter 1 misses the drained cache while JNI readiness remains `false`
+    // and fails with a shorter-deadline timeout on its follow-up handshake.
+    let (t1, s1, c1) = (Arc::clone(&table), spec.clone(), Arc::clone(&attempt_calls));
+    let failing_w1 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let timeout_hs =
+            |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Err(HandshakeSlotErr::non_retriable(NtsError::Timeout {
+                    phase: TimeoutPhase::Connect,
+                    trust_backend: Some(TrustBackend::WebpkiRoots),
+                }))
+            };
+        t1.checkout_with_android_init(
+            &clock,
+            &s1,
+            test_deadline_5s(&clock),
+            4,
+            &timeout_hs,
+            &|| false,
+        )
+    });
+
+    // Delayed sibling W2 still observes `false` after W1 completes; it must NOT
+    // reuse W1's completed timeout error and instead runs its own handshake.
+    let (t2, s2, c2) = (Arc::clone(&table), spec.clone(), Arc::clone(&attempt_calls));
+    let delayed_w2 = std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let calls = AtomicUsize::new(0);
+        let gated_false = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert!(delay_h.wait_release(Duration::from_secs(5)).is_ok());
+            }
+            false
+        };
+        let ok_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                pre_init_webpki_session(host, 2, 4),
+                KePhaseTimings::default(),
+            ))
+        };
+        t2.checkout_with_android_init(
+            &clock,
+            &s2,
+            test_deadline_5s(&clock),
+            4,
+            &ok_hs,
+            &gated_false,
+        )
+    });
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
+    });
+    pre_rel.release();
+    assert!(leader.join().expect("leader").is_ok());
+    assert!(matches!(
+        failing_w1.join().expect("w1"),
+        Err(NtsError::Timeout {
+            phase: TimeoutPhase::Connect,
+            trust_backend: Some(TrustBackend::WebpkiRoots),
+        })
+    ));
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    delay_rel.release();
+    let (ctx2, _) = delayed_w2
+        .join()
+        .expect("w2")
+        .expect("never-ready sibling runs its own handshake instead of inheriting timeout");
+    assert_eq!(ctx2.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(attempt_calls.load(Ordering::SeqCst), 2);
+}
