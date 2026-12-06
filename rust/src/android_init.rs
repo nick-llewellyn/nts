@@ -6,9 +6,13 @@
 //! point. The JVM hands that entry point an unowned [`jni::EnvUnowned`]
 //! handle and an [`android.content.Context`] reference; we upgrade the
 //! handle to an owned [`jni::Env`] via `EnvUnowned::with_env` and pass that
-//! owned env to `init_with_env`. If that step is skipped, the first TLS
-//! handshake panics with `Expect rustls-platform-verifier to be
-//! initialized…` (RFC 8915 §4 NTS-KE over TLS 1.3 in our case).
+//! owned env to `init_with_env`. Because upstream `rustls-platform-verifier`
+//! panics on the first certificate check if invoked uninitialized,
+//! `nts/ke.rs::build_tls_config_with_policy` checks
+//! `TRUST_STATE.android_platform_init_succeeded()` before constructing the
+//! platform verifier: when unset, `TrustMode.platformWithFallback` falls back
+//! to `webpki-roots` and `TrustMode.platformOnly` surfaces
+//! `NtsError.trustBackendUnavailable` instead of panicking.
 //!
 //! # Wire contract
 //!
@@ -44,8 +48,10 @@ use crate::nts::trust_state::TRUST_STATE;
 /// call to `rustls_platform_verifier::android::init_with_env` returned an
 /// error (e.g. the supplied object did not implement `getClassLoader`). The
 /// Kotlin side surfaces the boolean to the host app as a non-fatal warning
-/// so a failed bootstrap downgrades to the `webpki-roots` fallback in
-/// `nts/ke.rs::build_tls_config` rather than crashing the process.
+/// so a failed bootstrap triggers the `TrustMode`-governed path in
+/// `nts/ke.rs::build_tls_config_with_policy` (`webpki-roots` fallback under
+/// `TrustMode.platformWithFallback`, or `NtsError.trustBackendUnavailable`
+/// under `TrustMode.platformOnly`) rather than crashing the process.
 ///
 /// # Safety
 ///
@@ -78,18 +84,21 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
     // `init_with_env` now requires `&mut Env`. Upgrade the unowned handle to
     // an owned `Env` via `with_env`. The closure maps every outcome to
     // `Ok(bool)`, so the `ThrowRuntimeExAndDefault` error policy below is
-    // inert: a failed bootstrap must reach Kotlin as `false` (non-fatal,
-    // downgrades to the `webpki-roots` fallback) rather than throwing a Java
-    // exception.
+    // inert: a failed bootstrap must reach Kotlin as `false` (non-fatal;
+    // `nts/ke.rs::build_tls_config_with_policy` then applies the caller's
+    // `TrustMode` — `webpki-roots` fallback under `PlatformWithFallback`, or
+    // `NtsError::TrustBackendUnavailable` under `PlatformOnly`) rather than
+    // throwing a Java exception.
     env.with_env(|env| -> jni::errors::Result<bool> {
         match rustls_platform_verifier::android::init_with_env(env, context) {
             Ok(()) => {
-                // Latch the process-wide diagnostic flag so
-                // `nts_trust_status()` reports the JNI bootstrap as
-                // successful for the rest of the process lifetime. The
-                // underlying `init_with_env` is itself `OnceCell`-guarded, so
-                // re-entry from a second JNI call after a successful first
-                // call is idempotent on both sides.
+                // Latch the process-wide flag (with `Release` ordering) so
+                // `nts/ke.rs::build_tls_config_inner` knows the platform
+                // verifier is initialized and `nts_trust_status()` reports
+                // the JNI bootstrap as successful for the rest of the process
+                // lifetime. The underlying `init_with_env` is itself
+                // `OnceCell`-guarded, so re-entry from a second JNI call after
+                // a successful first call is idempotent on both sides.
                 TRUST_STATE.record_android_init_success();
                 Ok(true)
             }

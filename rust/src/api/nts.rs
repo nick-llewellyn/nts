@@ -658,8 +658,11 @@ fn counter_to_i64(v: u64) -> i64 {
 /// 6. `android_platform_init_succeeded` — `true` iff
 ///    `com.nllewellyn.nts.PlatformInit.nativeInit` reported success
 ///    at least once. `false` on every other platform. A `false` value
-///    on Android implies subsequent handshakes will run against the
-///    `webpki-roots` static bundle regardless of [`TrustMode`].
+///    on Android means the platform verifier is unavailable:
+///    [`TrustMode::PlatformWithFallback`] falls back to `webpki-roots`,
+///    [`TrustMode::PlatformOnly`] fails with
+///    [`NtsError::TrustBackendUnavailable`], and
+///    [`TrustMode::BundledOnly`] / [`TrustMode::Custom`] are unaffected.
 /// 7. `android_hybrid_fallback_count` — cumulative count of TLS
 ///    chains the Android `HybridVerifier` has accepted via the
 ///    `webpki-roots` fallback path. Always zero on non-Android
@@ -1037,13 +1040,16 @@ pub enum TrustBackend {
     /// view was rejected and the static bundle was authoritative for
     /// this chain.
     PlatformWithHybridFallback,
+    /// [`TrustMode::BundledOnly`] was selected, or
     /// `build_with_native_verifier` failed at TLS-config construction
-    /// time and the static `webpki-roots` bundle authenticated the
-    /// chain end-to-end. Loses visibility into MDM / user-installed
-    /// roots; works against the major public NTS providers but not
-    /// against corporate TLS-inspection appliances. See
-    /// [`TrustMode::PlatformOnly`] for the opt-in that surfaces this
-    /// path as [`NtsError::TrustBackendUnavailable`] instead.
+    /// time (or, on Android, the JNI bootstrap had not succeeded) under
+    /// [`TrustMode::PlatformWithFallback`], so the static
+    /// `webpki-roots` bundle authenticated the chain end-to-end. Loses
+    /// visibility into MDM / user-installed roots; works against the
+    /// major public NTS providers but not against corporate
+    /// TLS-inspection appliances. See [`TrustMode::PlatformOnly`] for
+    /// the opt-in that surfaces build-time platform-verifier
+    /// unavailability as [`NtsError::TrustBackendUnavailable`] instead.
     WebpkiRoots,
     /// Caller-supplied custom root certificates authenticated this chain.
     Custom,
@@ -1060,9 +1066,10 @@ pub enum TrustBackend {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum TrustMode {
     /// Platform store is the primary source of truth; on
-    /// `build_with_native_verifier` failure the client silently
-    /// downgrades to the `webpki-roots` static bundle. Default mode
-    /// for the top-level convenience functions and for
+    /// `build_with_native_verifier` failure — or, starting in 12.0.0 on
+    /// Android, when the JNI bootstrap has not succeeded — the client
+    /// silently downgrades to the `webpki-roots` static bundle. Default
+    /// mode for the top-level convenience functions and for
     /// [`NtsClient::new`].
     PlatformWithFallback,
     /// Refuses every silent fallback to the `webpki-roots` static
@@ -1073,9 +1080,12 @@ pub enum TrustMode {
     ///
     /// Two distinct surfaces are gated:
     ///
-    /// 1. **Build-time** (3.0.0): `build_with_native_verifier`
-    ///    failure surfaces as [`NtsError::TrustBackendUnavailable`]
-    ///    rather than constructing a `webpki-roots` config.
+    /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android to also
+    ///    cover missing JNI bootstrap when `PlatformInit.init` has not
+    ///    succeeded): `build_with_native_verifier` failure or missing
+    ///    Android JNI bootstrap surfaces as
+    ///    [`NtsError::TrustBackendUnavailable`] rather than constructing
+    ///    a `webpki-roots` config.
     /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
     ///    `HybridVerifier` no longer retries against `webpki-roots`
     ///    for the two curated fallback-eligible failure shapes
@@ -1288,7 +1298,8 @@ pub struct NtsTrustStatus {
     /// Cumulative count of default-singleton handshakes that resolved
     /// to [`TrustBackend::WebpkiRoots`] since process start. Bumped
     /// every time `build_with_native_verifier` failed at TLS-config
-    /// construction time on a [`TrustMode::PlatformWithFallback`]
+    /// construction time — or on Android, when the JNI bootstrap had
+    /// not succeeded — on a [`TrustMode::PlatformWithFallback`]
     /// singleton. Same monotonicity contract as
     /// `default_backend_platform_count`. `i64` for the same binding
     /// reason as `default_backend_platform_count`.
@@ -1302,9 +1313,12 @@ pub struct NtsTrustStatus {
     /// `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
     /// invoked at least once and reported success. `false` on every
     /// other platform (no JNI bootstrap step exists). A `false`
-    /// value on Android implies the process is currently running
-    /// against the `webpki-roots` static bundle for any subsequent
-    /// handshake, regardless of the caller's [`TrustMode`].
+    /// value on Android means the platform verifier is unavailable:
+    /// [`TrustMode::PlatformWithFallback`] falls back to the
+    /// `webpki-roots` static bundle, [`TrustMode::PlatformOnly`]
+    /// fails with [`NtsError::TrustBackendUnavailable`], and
+    /// [`TrustMode::BundledOnly`] / [`TrustMode::Custom`] are
+    /// unaffected.
     pub android_platform_init_succeeded: bool,
     /// Cumulative count of TLS chains the Android `HybridVerifier`
     /// has accepted via the `webpki-roots` fallback path since
@@ -1407,10 +1421,11 @@ pub enum NtsError {
     NoCookies { trust_backend: Option<TrustBackend> },
     /// Caller selected [`TrustMode::PlatformOnly`] and
     /// `build_with_native_verifier` could not construct a
-    /// platform-backed `ClientConfig`. Surfaced instead of silently
+    /// platform-backed `ClientConfig` (or, on Android, the JNI
+    /// bootstrap had not succeeded). Surfaced instead of silently
     /// downgrading to the `webpki-roots` static bundle. The payload
-    /// carries the underlying construction-failure diagnostic. New
-    /// in 3.0.0; consumers using exhaustive `switch` on `NtsError`
+    /// carries the underlying setup or construction-failure diagnostic.
+    /// New in 3.0.0; consumers using exhaustive `switch` on `NtsError`
     /// must add an arm for this variant.
     TrustBackendUnavailable(String),
     /// The strict sleep-aware clock faulted while this operation was
@@ -1779,6 +1794,17 @@ struct Session {
     /// `Instant` a table populated before a long sleep would retain
     /// its keys and cookies for the sleep duration plus the TTL.
     atime: BootInstant,
+    /// `true` iff this session was established on Android under
+    /// `TrustMode::PlatformWithFallback` before the JNI bootstrap
+    /// succeeded, causing a build-time fallback to `webpki-roots`.
+    /// Once `TRUST_STATE.android_platform_init_succeeded()` latches
+    /// `true`, `checkout_with_android_init` retires any session marked
+    /// here so active pre-bootstrap sessions retry platform trust on
+    /// the next query rather than staying pinned to bundled roots via
+    /// cookie replenishment. Always `false` for `BundledOnly`, `Custom`,
+    /// non-Android targets, and sessions established after JNI
+    /// bootstrap.
+    retire_on_android_platform_init: bool,
 }
 
 impl Session {
@@ -1823,6 +1849,37 @@ struct HandshakeSlotOk {
     /// Negotiated TLS 1.3 cipher suite from the leader's KE handshake,
     /// carried to singleflight warm-cookies waiters.
     tls_cipher_suite: Option<u16>,
+    /// Whether the installed session was marked for post-bootstrap retirement
+    /// on Android (true only for a pre-bootstrap `PlatformWithFallback`
+    /// handshake that resolved to `TrustBackend::WebpkiRoots`). Carried on
+    /// the slot payload so post-bootstrap `warm_cookies` and `checkout`
+    /// waiters retry only when the leader actually produced a retirable
+    /// pre-bootstrap session, never for `BundledOnly`, `Custom`, or post-init
+    /// fallback sessions.
+    retire_on_android_platform_init: bool,
+}
+
+/// Failure payload published on the singleflight slot. Carries the cloned
+/// [`NtsError`] plus whether a post-bootstrap Android waiter should retry
+/// through a shared successor slot rather than inheriting this failure.
+#[derive(Clone, Debug)]
+struct HandshakeSlotErr {
+    error: NtsError,
+    /// `true` only when the leader's handshake failed under a
+    /// platform-dependent trust policy before Android JNI bootstrap had
+    /// succeeded with an error shape that missing JNI bootstrap can cause
+    /// (`TrustBackendUnavailable` under `PlatformOnly`, or `KeProtocol`
+    /// attributed to `WebpkiRoots` under `PlatformWithFallback`).
+    retry_on_android_platform_init: bool,
+}
+
+impl HandshakeSlotErr {
+    fn non_retriable(error: NtsError) -> Self {
+        Self {
+            error,
+            retry_on_android_platform_init: false,
+        }
+    }
 }
 
 /// Result returned by [`SessionTable::warm_cookies_with`] and
@@ -1914,7 +1971,7 @@ struct HandshakeSlot {
     /// `None` while the leader is mid-handshake; `Some(...)` once the
     /// leader publishes a result. Waiters block on `cv` until this is
     /// non-empty or their per-call deadline elapses.
-    result: Mutex<Option<Result<HandshakeSlotOk, NtsError>>>,
+    result: Mutex<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>>,
     cv: Condvar,
     /// Advisory live-phase the leader is currently inside, shared with
     /// the leader's handshake via a [`PhaseReporter`] clone. A waiter
@@ -1924,6 +1981,14 @@ struct HandshakeSlot {
     /// rather than a blanket `KeRecordIo`. See [`PhaseReporter`] for the
     /// `Relaxed`, monotonic, advisory semantics.
     phase: PhaseReporter,
+    /// Shared post-bootstrap retry slot linked on demand under
+    /// `SessionTable::inflight` when the first post-bootstrap Android waiter
+    /// wakes from a retriable pre-bootstrap outcome and starts (or adopts) a
+    /// successor handshake. Delayed sibling waiters waking after that
+    /// successor has already completed and been removed from `inflight` still
+    /// observe this shared slot and its outcome instead of launching duplicate
+    /// handshakes.
+    post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
 }
 
 impl HandshakeSlot {
@@ -1932,6 +1997,7 @@ impl HandshakeSlot {
             result: Mutex::new(None),
             cv: Condvar::new(),
             phase: PhaseReporter::new(),
+            post_init_successor: Mutex::new(None),
         }
     }
 
@@ -1954,7 +2020,7 @@ impl HandshakeSlot {
         &self,
         clock: &SequentialReader,
         deadline: BootInstant,
-    ) -> Result<Option<Result<HandshakeSlotOk, NtsError>>, ClockFault> {
+    ) -> Result<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>, ClockFault> {
         let mut g = lock_recover(&self.result);
         loop {
             // Sleep-aware remaining: a waiter parked across device
@@ -1983,7 +2049,7 @@ impl HandshakeSlot {
     /// a second `complete` is silently ignored so the LeaderGuard's Drop
     /// path can fire after a normal explicit completion without
     /// clobbering the published value.
-    fn complete(&self, result: Result<HandshakeSlotOk, NtsError>) {
+    fn complete(&self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.result);
         if g.is_none() {
             *g = Some(result);
@@ -2049,7 +2115,7 @@ impl<'a> LeaderGuard<'a> {
     /// site acquires both, so this is the only site that fixes the
     /// ordering and there is no deadlock risk against the waiter
     /// path (which releases `inflight` before parking on the slot).
-    fn complete(&mut self, result: Result<HandshakeSlotOk, NtsError>) {
+    fn complete(&mut self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.table.inflight);
         self.slot.complete(result);
         g.remove(&self.key);
@@ -2073,9 +2139,10 @@ impl Drop for LeaderGuard<'_> {
             // published-but-not-yet-cleared and busy-spin until the
             // remove lands.
             let mut g = lock_recover(&self.table.inflight);
-            self.slot.complete(Err(NtsError::Internal(
-                "singleflight leader aborted before publishing a result".into(),
-            )));
+            self.slot
+                .complete(Err(HandshakeSlotErr::non_retriable(NtsError::Internal(
+                    "singleflight leader aborted before publishing a result".into(),
+                ))));
             g.remove(&self.key);
         }
     }
@@ -2812,6 +2879,93 @@ fn effective_dns_concurrency_cap(dns_concurrency_cap: u32) -> usize {
     }
 }
 
+/// Whether a freshly established session should be retired once Android's
+/// JNI platform-verifier bootstrap later succeeds.
+///
+/// Only `PlatformWithFallback` sessions that started before JNI bootstrap and
+/// resolved to `TrustBackend::WebpkiRoots` qualify:
+/// - `BundledOnly` and `Custom` do not consult the platform store.
+/// - Sessions that already resolved to `Platform` /
+///   `PlatformWithHybridFallback` (e.g. JNI bootstrap completed mid-handshake)
+///   need no re-handshake.
+/// - Sessions that started *after* JNI bootstrap and still fell back to
+///   `WebpkiRoots` due to a native-verifier error must not re-handshake on
+///   every checkout.
+#[cfg(any(target_os = "android", test))]
+fn should_retire_on_android_init(
+    trust_mode: &KeTrustMode,
+    pre_handshake_android_init: bool,
+    resolved_backend: TrustBackend,
+) -> bool {
+    matches!(trust_mode, KeTrustMode::PlatformWithFallback)
+        && !pre_handshake_android_init
+        && resolved_backend == TrustBackend::WebpkiRoots
+}
+
+/// Whether a leader handshake error should trigger a post-bootstrap retry for
+/// waiters that wake after Android's JNI bootstrap succeeds.
+///
+/// Only failures under a platform-dependent trust policy that started before
+/// JNI bootstrap and surfaced an error shape attributable to missing JNI
+/// initialization qualify:
+/// - `PlatformOnly`: [`NtsError::TrustBackendUnavailable`].
+/// - `PlatformWithFallback`: [`NtsError::KeProtocol`] attributed to
+///   [`TrustBackend::WebpkiRoots`].
+/// - `BundledOnly`, `Custom`, post-bootstrap handshakes, and
+///   trust-source-independent errors (`Network`, `Timeout`, `ClockFault`,
+///   `NoCookies`, etc.) never trigger a retry.
+fn should_retry_error_on_android_init(
+    trust_mode: &KeTrustMode,
+    pre_handshake_android_init: bool,
+    err: &NtsError,
+) -> bool {
+    #[cfg(not(any(target_os = "android", test)))]
+    {
+        let _ = (trust_mode, pre_handshake_android_init, err);
+        false
+    }
+    #[cfg(any(target_os = "android", test))]
+    {
+        if pre_handshake_android_init {
+            return false;
+        }
+        match trust_mode {
+            KeTrustMode::PlatformOnly => matches!(err, NtsError::TrustBackendUnavailable(_)),
+            KeTrustMode::PlatformWithFallback => matches!(
+                err,
+                NtsError::KeProtocol {
+                    trust_backend: Some(TrustBackend::WebpkiRoots),
+                    ..
+                }
+            ),
+            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => false,
+        }
+    }
+}
+
+/// Returns whether Android's JNI platform-verifier bootstrap has succeeded
+/// (`false` on every non-Android platform).
+fn android_platform_init_ready() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Android JNI bootstrap context threaded through singleflight checkout and
+/// warm-cookies paths. Production callers bind `trust_mode` from the client's
+/// `HandshakePolicy` and `is_ready` to [`android_platform_init_ready`]; host
+/// unit tests inject synthetic readiness closures without mutating
+/// process-global `TRUST_STATE`.
+struct AndroidInitContext<'a> {
+    trust_mode: &'a KeTrustMode,
+    is_ready: &'a dyn Fn() -> bool,
+}
+
 /// Drive a complete NTS-KE handshake and convert its outcome into a [`Session`].
 ///
 /// The KE driver offers AES-256-keyed AEADs ahead of AES-128-keyed ones:
@@ -2852,6 +3006,9 @@ fn establish_session(
     verification_time_ms: Option<i64>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), NtsError> {
+    #[cfg(target_os = "android")]
+    let pre_handshake_android_init =
+        crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded();
     // Convert the optional caller-supplied epoch-ms override into the
     // `UnixTime` the TLS verifier expects. Negative values are rejected
     // upstream at both entry points — the Dart wrapper
@@ -2923,6 +3080,11 @@ fn establish_session(
             ke_warnings,
         );
     }
+    #[cfg(target_os = "android")]
+    let retire_on_android_platform_init =
+        should_retire_on_android_init(&req.trust_mode, pre_handshake_android_init, trust_backend);
+    #[cfg(not(target_os = "android"))]
+    let retire_on_android_platform_init = false;
     let session = Session {
         generation: next_session_generation(),
         aead_id: outcome.aead_id,
@@ -2945,6 +3107,7 @@ fn establish_session(
         // foreign placeholder reads nothing and, if ever aged, is
         // retired rather than served.
         atime: BootInstant::UNSTAMPED,
+        retire_on_android_platform_init,
     };
     Ok((session, outcome.phase_timings))
 }
@@ -3095,6 +3258,48 @@ impl SessionTable {
     /// installed session. Concurrent callers against *different*
     /// `host:port` keys remain fully parallel — the singleflight
     /// keys off `session_key(spec)`, not off the table itself.
+    /// Elect a singleflight leader or join an active slot for `key`.
+    ///
+    /// When `retry_from_slot` is `Some(prev)` (a post-bootstrap Android waiter
+    /// retrying after a retirable pre-bootstrap slot), first checks
+    /// `prev.post_init_successor` under `self.inflight`:
+    /// - If a sibling waiter already created (and possibly already completed)
+    ///   the shared successor slot, joins that slot directly so delayed waiters
+    ///   never launch duplicate handshakes.
+    /// - Otherwise, if an active slot is already registered under `key`, adopts
+    ///   it as `prev.post_init_successor` and joins it.
+    /// - Otherwise mints a fresh slot, stores it in both
+    ///   `prev.post_init_successor` and `inflight[key]`, and returns
+    ///   `Role::Leader`.
+    ///
+    /// Lock order is strictly `self.inflight` outer → `prev.post_init_successor`
+    /// inner (leaf lock), matching `LeaderGuard::complete`'s `self.inflight`
+    /// outer → `slot.result` inner discipline.
+    fn elect_or_join(&self, key: &str, retry_from_slot: Option<Arc<HandshakeSlot>>) -> Role {
+        let mut g = lock_recover(&self.inflight);
+        if let Some(prev) = retry_from_slot {
+            let mut succ = lock_recover(&prev.post_init_successor);
+            if let Some(successor) = succ.as_ref() {
+                return Role::Waiter(Arc::clone(successor));
+            }
+            if let Some(active) = g.get(key) {
+                *succ = Some(Arc::clone(active));
+                return Role::Waiter(Arc::clone(active));
+            }
+            let slot = Arc::new(HandshakeSlot::new());
+            *succ = Some(Arc::clone(&slot));
+            g.insert(key.to_owned(), Arc::clone(&slot));
+            return Role::Leader(slot);
+        }
+        if let Some(slot) = g.get(key) {
+            Role::Waiter(Arc::clone(slot))
+        } else {
+            let slot = Arc::new(HandshakeSlot::new());
+            g.insert(key.to_owned(), Arc::clone(&slot));
+            Role::Leader(slot)
+        }
+    }
+
     fn checkout(
         &self,
         clock: &SequentialReader,
@@ -3104,12 +3309,12 @@ impl SessionTable {
         policy: HandshakePolicy,
         verification_time_ms: Option<i64>,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
-        self.checkout_with(
+        self.checkout_with_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
-            &move |s, d, c, reporter| {
+            &|s, d, c, reporter| {
                 establish_session(
                     clock,
                     s,
@@ -3119,6 +3324,10 @@ impl SessionTable {
                     verification_time_ms,
                     reporter,
                 )
+            },
+            AndroidInitContext {
+                trust_mode: &policy.trust_mode,
+                is_ready: &android_platform_init_ready,
             },
         )
     }
@@ -3145,6 +3354,40 @@ impl SessionTable {
     /// handshake closure and to the waiter's park, so no layer
     /// re-anchors a relative remainder from a later reading and
     /// credits back the time between the two.
+    #[cfg(test)]
+    fn checkout_with(
+        &self,
+        clock: &SequentialReader,
+        spec: &NtsServerSpec,
+        deadline: BootInstant,
+        dns_concurrency_cap: usize,
+        do_handshake: &HandshakeFn<'_>,
+    ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
+        self.checkout_with_android_init(
+            clock,
+            spec,
+            deadline,
+            dns_concurrency_cap,
+            do_handshake,
+            AndroidInitContext {
+                trust_mode: &KeTrustMode::PlatformWithFallback,
+                is_ready: &android_platform_init_ready,
+            },
+        )
+    }
+
+    /// Inner implementation of [`Self::checkout`], parameterised over the
+    /// handshake callback and [`AndroidInitContext`] so host unit tests can
+    /// drive post-bootstrap singleflight behaviour without mutating the
+    /// process-global `TRUST_STATE`.
+    ///
+    /// When `(android_init.is_ready)()` is `true`, any cached session marked
+    /// `retire_on_android_platform_init` is dropped on checkout, and any
+    /// waiter that wakes from a retirable pre-bootstrap outcome (either a
+    /// `retire_on_android_platform_init` success or a policy-eligible
+    /// `retry_on_android_platform_init` error) retries within its original
+    /// `deadline` through a shared successor slot retained on the completed
+    /// slot (`post_init_successor`).
     #[expect(
         clippy::too_many_lines,
         reason = "linear singleflight role-election loop: phase A cache hit \
@@ -3158,16 +3401,18 @@ impl SessionTable {
                   body so reviewers can verify the discipline at the call \
                   site"
     )]
-    fn checkout_with(
+    fn checkout_with_android_init(
         &self,
         clock: &SequentialReader,
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
+        android_init: AndroidInitContext<'_>,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
+        let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
         loop {
             // Phase A: try the cache. Return immediately on a hit with
             // at least one cookie. Drop the `map` lock before any
@@ -3181,27 +3426,35 @@ impl SessionTable {
                 // refreshed stamp is in program order with every other
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
-                // Enforce the idle TTL before serving. `prune_sessions`
-                // runs only on installs, so without this check a table
-                // that went quiet past the TTL would serve the stale
-                // session on the next draw and refresh its `atime` —
-                // the entry would never age out and the
+                let android_init_ready = (android_init.is_ready)();
+                // Enforce the idle TTL and post-JNI-bootstrap retirement
+                // before serving. `prune_sessions` runs only on installs, so
+                // without this check a table that went quiet past the TTL
+                // would serve the stale session on the next draw and refresh
+                // its `atime` — the entry would never age out and the
                 // secret-retention bound would not hold for the
-                // query-after-long-idle shape the TTL exists for.
-                // Scoped to the looked-up key so the hot path stays
-                // O(1); the full sweep still happens on install.
-                // Removing under the `map` lock alone is the same
-                // discipline `invalidate` and `evict_session` use.
-                // With the entry gone, the cache lookup below misses
-                // and the caller falls through to a re-handshake. An
-                // entry stamped under a retired generation is foreign
-                // — its age cannot be established — and is removed the
-                // same way, never served; an `atime` ahead of `now`
-                // under the same generation is a regression and fails
+                // query-after-long-idle shape the TTL exists for. Similarly,
+                // an Android `PlatformWithFallback` session established
+                // before `PlatformInit.init` succeeded (and therefore pinned
+                // to `webpki-roots`) is retired on the first draw after
+                // `android_init_ready` flips true so cookie replenishment
+                // cannot keep it off the OS trust store indefinitely.
+                // Scoped to the looked-up key so the hot path stays O(1);
+                // the full sweep still happens on install. Removing under
+                // the `map` lock alone is the same discipline `invalidate`
+                // and `evict_session` use. With the entry gone, the cache
+                // lookup below misses and the caller falls through to a
+                // re-handshake. An entry stamped under a retired generation
+                // is foreign — its age cannot be established — and is
+                // removed the same way, never served; an `atime` ahead of
+                // `now` under the same generation is a regression and fails
                 // the checkout.
                 let retire = match g.get(&key) {
                     Some(s) => match now.checked_duration_since(s.atime) {
-                        Ok(age) => age >= SESSION_TABLE_IDLE_TTL,
+                        Ok(age) => {
+                            age >= SESSION_TABLE_IDLE_TTL
+                                || (s.retire_on_android_platform_init && android_init_ready)
+                        }
                         Err(ClockFault::GenerationChanged { .. }) => true,
                         Err(fault) => return Err(session_fault(fault)),
                     },
@@ -3246,16 +3499,7 @@ impl SessionTable {
 
             // Phase B: leader-or-waiter election. Holding only the
             // `inflight` lock; never the `map` lock at the same time.
-            let role = {
-                let mut g = lock_recover(&self.inflight);
-                if let Some(slot) = g.get(&key) {
-                    Role::Waiter(slot.clone())
-                } else {
-                    let slot = Arc::new(HandshakeSlot::new());
-                    g.insert(key.clone(), slot.clone());
-                    Role::Leader(slot)
-                }
-            };
+            let role = self.elect_or_join(&key, retry_from_slot.take());
 
             match role {
                 Role::Leader(slot) => {
@@ -3287,21 +3531,23 @@ impl SessionTable {
                     match clock.remaining_until(deadline) {
                         Ok(d) if !d.is_zero() => {}
                         Ok(_) => {
-                            guard.complete(Err(NtsError::Timeout {
+                            let err = NtsError::Timeout {
                                 phase: TimeoutPhase::DnsTimeout,
                                 trust_backend: None,
-                            }));
-                            return Err(NtsError::Timeout {
-                                phase: TimeoutPhase::DnsTimeout,
-                                trust_backend: None,
-                            });
+                            };
+                            guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
+                            return Err(err);
                         }
                         Err(fault) => {
                             let err = session_fault(fault);
-                            guard.complete(Err(err.clone()));
+                            guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
                             return Err(err);
                         }
                     }
+                    // Sample Android JNI readiness immediately before starting
+                    // the handshake so a bootstrap that completed after Phase A
+                    // is not misclassified as pre-bootstrap.
+                    let leader_android_init_ready = (android_init.is_ready)();
                     let outcome =
                         do_handshake(spec, deadline, dns_concurrency_cap, Some(&guard.slot.phase));
                     match outcome {
@@ -3330,7 +3576,7 @@ impl SessionTable {
                                 let err = NtsError::NoCookies {
                                     trust_backend: Some(session_backend),
                                 };
-                                guard.complete(Err(err.clone()));
+                                guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
                                 return Err(err);
                             }
                             // Capture the leader's freshly-harvested
@@ -3352,6 +3598,8 @@ impl SessionTable {
                             let session_warnings = session.ke_warnings.clone();
                             let session_tls_kx = session.tls_key_exchange_group;
                             let session_tls_cipher = session.tls_cipher_suite;
+                            let session_retire = session.retire_on_android_platform_init
+                                && !leader_android_init_ready;
                             // Same defensive `take`-shape as the
                             // cache-hit branch: the leader's
                             // `cookies_remaining() == 0` check above
@@ -3380,7 +3628,9 @@ impl SessionTable {
                                     Ok(now) => now,
                                     Err(fault) => {
                                         let err = install_fault(fault);
-                                        guard.complete(Err(err.clone()));
+                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                            err.clone(),
+                                        )));
                                         return Err(err);
                                     }
                                 };
@@ -3394,7 +3644,9 @@ impl SessionTable {
                                 let headroom = usize::from(!g.contains_key(&key));
                                 if let Err(fault) = prune_sessions(&mut g, now, headroom) {
                                     let err = install_fault(fault);
-                                    guard.complete(Err(err.clone()));
+                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                        err.clone(),
+                                    )));
                                     return Err(err);
                                 }
                                 let mut session = session;
@@ -3413,6 +3665,7 @@ impl SessionTable {
                                         ke_warnings: session_warnings,
                                         tls_key_exchange_group: session_tls_kx,
                                         tls_cipher_suite: session_tls_cipher,
+                                        retire_on_android_platform_init: session_retire,
                                     }));
                                     return Ok((ctx, ke_timings));
                                 }
@@ -3420,13 +3673,23 @@ impl SessionTable {
                                     let err = NtsError::NoCookies {
                                         trust_backend: Some(session_backend),
                                     };
-                                    guard.complete(Err(err.clone()));
+                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                        err.clone(),
+                                    )));
                                     return Err(err);
                                 }
                             }
                         }
                         Err(e) => {
-                            guard.complete(Err(e.clone()));
+                            let retry_on_android_platform_init = should_retry_error_on_android_init(
+                                android_init.trust_mode,
+                                leader_android_init_ready,
+                                &e,
+                            );
+                            guard.complete(Err(HandshakeSlotErr {
+                                error: e.clone(),
+                                retry_on_android_platform_init,
+                            }));
                             return Err(e);
                         }
                     }
@@ -3451,20 +3714,31 @@ impl SessionTable {
                     // leader and the other waiters are unaffected.
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
                         // Leader installed a session; loop back to phase
-                        // A and pop a cookie. The slot's `Ok` payload
-                        // carries the leader's harvested count and
-                        // trust-backend for warm-cookies waiters; on
-                        // the query path we ignore it and re-acquire
-                        // `map` for our own cookie pop. If the new
-                        // session was already drained by other
-                        // concurrently waking waiters, we fall
-                        // through to phase B again and either become
-                        // the next leader or wait on the next
-                        // leader's handshake — `ceil(waiters / N)`
-                        // handshake rounds in the worst case, where N is
-                        // the cookie-pool size per handshake.
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err(e),
+                        // A and pop a cookie (or retire the session if
+                        // it was marked `retire_on_android_platform_init`
+                        // and Android JNI bootstrap is now ready, linking
+                        // onto `slot`'s shared post-init successor so
+                        // delayed siblings share one retry outcome).
+                        Some(Ok(payload)) => {
+                            if payload.retire_on_android_platform_init && (android_init.is_ready)()
+                            {
+                                retry_from_slot = Some(slot);
+                            }
+                        }
+                        // A post-bootstrap waiter must not inherit a
+                        // policy-eligible pre-bootstrap failure (e.g.
+                        // `TrustBackendUnavailable` under `PlatformOnly`
+                        // or bundled-roots `KeProtocol` under
+                        // `PlatformWithFallback`). Link onto `slot`'s
+                        // shared successor so delayed siblings collapse
+                        // onto one retry outcome within their original
+                        // `deadline`.
+                        Some(Err(err))
+                            if err.retry_on_android_platform_init && (android_init.is_ready)() =>
+                        {
+                            retry_from_slot = Some(slot);
+                        }
+                        Some(Err(err)) => return Err(err.error),
                         None => {
                             // Our own per-call budget elapsed while the
                             // leader is still handshaking. Attribute the
@@ -3535,6 +3809,7 @@ impl SessionTable {
     /// reporting the leader's codes is the accurate answer, matching
     /// how `fresh_cookies` and `trust_backend` already cross that
     /// boundary.
+    #[cfg(test)]
     fn warm_cookies_with(
         &self,
         clock: &SequentialReader,
@@ -3543,187 +3818,255 @@ impl SessionTable {
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
     ) -> Result<WarmCookiesResult, NtsError> {
+        self.warm_cookies_with_android_init(
+            clock,
+            spec,
+            deadline,
+            dns_concurrency_cap,
+            do_handshake,
+            AndroidInitContext {
+                trust_mode: &KeTrustMode::PlatformWithFallback,
+                is_ready: &android_platform_init_ready,
+            },
+        )
+    }
+
+    /// Inner implementation of [`Self::warm_cookies`], parameterised over the
+    /// handshake callback and [`AndroidInitContext`] so host tests can exercise
+    /// post-bootstrap waiters collapsing behind an in-flight pre-bootstrap
+    /// leader without mutating process-global `TRUST_STATE`.
+    ///
+    /// A post-bootstrap waiter (`(android_init.is_ready)() == true`) that wakes
+    /// from a retirable pre-bootstrap outcome (`retire_on_android_platform_init`
+    /// on `Ok` or policy-eligible `retry_on_android_platform_init` on `Err`)
+    /// retries within its original `deadline` through the completed slot's
+    /// shared `post_init_successor`, rather than returning stale pre-bootstrap
+    /// results or rejecting valid `BundledOnly`/`Custom` outcomes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "singleflight forced-handshake role election and waiter retry \
+                  loop on pre-bootstrap Android slots; mirrors \
+                  `checkout_with_android_init` so lock ordering (`inflight` \
+                  and `map` never held simultaneously) and per-call deadline \
+                  anchoring stay auditable at one site"
+    )]
+    fn warm_cookies_with_android_init(
+        &self,
+        clock: &SequentialReader,
+        spec: &NtsServerSpec,
+        deadline: BootInstant,
+        dns_concurrency_cap: usize,
+        do_handshake: &HandshakeFn<'_>,
+        android_init: AndroidInitContext<'_>,
+    ) -> Result<WarmCookiesResult, NtsError> {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
-        // `deadline` is the caller's absolute endpoint, anchored from
-        // its admission reading (`nts_warm_cookies_inner`); as in
-        // `checkout_with` it is carried unchanged to the leader's
-        // check, the handshake closure and the waiter's park. Table
-        // work from here on is `Session`.
-        //
-        // Phase B: leader-or-waiter election. No Phase A — the
-        // contract is "force a fresh handshake," so the cache is
-        // intentionally bypassed on the leader path. Waiters
-        // receive the leader's harvested cookie count and
-        // trust-backend via the singleflight slot's `Ok` payload
-        // (`HandshakeSlotOk`), so they never re-acquire the session
-        // map and the role-election runs at most once per call.
-        let role = {
-            let mut g = lock_recover(&self.inflight);
-            if let Some(slot) = g.get(&key) {
-                Role::Waiter(slot.clone())
-            } else {
-                let slot = Arc::new(HandshakeSlot::new());
-                g.insert(key.clone(), slot.clone());
-                Role::Leader(slot)
-            }
-        };
+        let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
+        loop {
+            // `deadline` is the caller's absolute endpoint, anchored from
+            // its admission reading (`nts_warm_cookies_inner`); as in
+            // `checkout_with` it is carried unchanged to the leader's
+            // check, the handshake closure and the waiter's park. Table
+            // work from here on is `Session`.
+            //
+            // Phase B: leader-or-waiter election. No Phase A — the
+            // contract is "force a fresh handshake," so the cache is
+            // intentionally bypassed on the leader path. Waiters
+            // receive the leader's harvested cookie count and
+            // trust-backend via the singleflight slot's `Ok` payload
+            // (`HandshakeSlotOk`), so they never re-acquire the session
+            // map. The loop executes more than once only when a
+            // post-bootstrap Android waiter wakes from a retirable
+            // pre-bootstrap outcome and links onto the slot's shared
+            // `post_init_successor`.
+            let role = self.elect_or_join(&key, retry_from_slot.take());
 
-        match role {
-            Role::Leader(slot) => {
-                let mut guard = LeaderGuard::new(self, key.clone(), slot);
-                // Pre-handshake budget exhaustion surfaces `DnsTimeout`,
-                // not `KeRecordIo`: no record I/O has happened on this
-                // thread yet, and the next phase that *would* have run
-                // is DNS. Mirrors the matching site in `checkout_with`
-                // and the convention
-                // [`UdpDeadline::remaining_or_timeout`] uses for
-                // pre-DNS budget exhaustion. The waiter case below now
-                // reports the phase the leader was actually in via the
-                // slot's `PhaseReporter` (NTS-43), rather than a blanket
-                // `KeRecordIo`. Provenance: bd nts-r54, nts-tk2t. A
-                // strict clock fault on the check is published to the
-                // waiters and returned as `ClockFault { Session }`.
-                match clock.remaining_until(deadline) {
-                    Ok(d) if !d.is_zero() => {}
-                    Ok(_) => {
-                        let err = NtsError::Timeout {
-                            phase: TimeoutPhase::DnsTimeout,
-                            trust_backend: None,
-                        };
-                        guard.complete(Err(err.clone()));
-                        return Err(err);
-                    }
-                    Err(fault) => {
-                        let err = session_fault(fault);
-                        guard.complete(Err(err.clone()));
-                        return Err(err);
-                    }
-                }
-                match do_handshake(spec, deadline, dns_concurrency_cap, Some(&guard.slot.phase)) {
-                    Ok((session, ke_timings)) => {
-                        let session_backend = session.trust_backend;
-                        let install_fault =
-                            |fault| session_fault(fault).with_trust_backend(Some(session_backend));
-                        // Refuse to install a 0-cookie session;
-                        // same defensive shape as `checkout_with`.
-                        if session.cookies_remaining() == 0 {
-                            let err = NtsError::NoCookies {
-                                trust_backend: Some(session_backend),
+            match role {
+                Role::Leader(slot) => {
+                    let mut guard = LeaderGuard::new(self, key.clone(), slot);
+                    // Pre-handshake budget exhaustion surfaces `DnsTimeout`,
+                    // not `KeRecordIo`: no record I/O has happened on this
+                    // thread yet, and the next phase that *would* have run
+                    // is DNS. Mirrors the matching site in `checkout_with`
+                    // and the convention
+                    // [`UdpDeadline::remaining_or_timeout`] uses for
+                    // pre-DNS budget exhaustion. The waiter case below now
+                    // reports the phase the leader was actually in via the
+                    // slot's `PhaseReporter` (NTS-43), rather than a blanket
+                    // `KeRecordIo`. Provenance: bd nts-r54, nts-tk2t. A
+                    // strict clock fault on the check is published to the
+                    // waiters and returned as `ClockFault { Session }`.
+                    match clock.remaining_until(deadline) {
+                        Ok(d) if !d.is_zero() => {}
+                        Ok(_) => {
+                            let err = NtsError::Timeout {
+                                phase: TimeoutPhase::DnsTimeout,
+                                trust_backend: None,
                             };
-                            guard.complete(Err(err.clone()));
+                            guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
                             return Err(err);
                         }
-                        // Snapshot the freshly-handshaken cookie
-                        // count *before* the move. Deriving it
-                        // from the post-insert lookup would
-                        // either need an `expect` (the `get`
-                        // immediately following an `insert` under
-                        // the same lock cannot return `None`) or
-                        // an `unwrap_or(0)` that would silently
-                        // mask an invariant break as a misleading
-                        // "warm succeeded with 0 cookies" — the
-                        // exact shape the pre-handshake
-                        // `cookies_remaining() == 0` guard above
-                        // exists to suppress.
-                        let count = session.cookies_remaining() as u32;
-                        // Snapshot before the move, same as `count`.
-                        let session_warnings = session.ke_warnings.clone();
-                        let session_tls_kx = session.tls_key_exchange_group;
-                        let session_tls_cipher = session.tls_cipher_suite;
-                        {
-                            let mut g = lock_recover(&self.map);
-                            // Same install discipline as the
-                            // `checkout_with` leader path: one strict
-                            // reading under the `map` lock stamps the
-                            // install and bounds the prune, and a
-                            // fault aborts the install (dropping
-                            // `session`, zeroizing its keys) and is
-                            // published to the waiters carrying the
-                            // handshake's backend. Headroom included:
-                            // only a growing insert needs a slot freed
-                            // for it.
-                            let now = match clock.instant() {
-                                Ok(now) => now,
-                                Err(fault) => {
-                                    let err = install_fault(fault);
-                                    guard.complete(Err(err.clone()));
-                                    return Err(err);
-                                }
+                        Err(fault) => {
+                            let err = session_fault(fault);
+                            guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
+                            return Err(err);
+                        }
+                    }
+                    let leader_android_init_ready = (android_init.is_ready)();
+                    match do_handshake(spec, deadline, dns_concurrency_cap, Some(&guard.slot.phase))
+                    {
+                        Ok((session, ke_timings)) => {
+                            let session_backend = session.trust_backend;
+                            let install_fault = |fault| {
+                                session_fault(fault).with_trust_backend(Some(session_backend))
                             };
-                            let headroom = usize::from(!g.contains_key(&key));
-                            if let Err(fault) = prune_sessions(&mut g, now, headroom) {
-                                let err = install_fault(fault);
-                                guard.complete(Err(err.clone()));
+                            // Refuse to install a 0-cookie session;
+                            // same defensive shape as `checkout_with`.
+                            if session.cookies_remaining() == 0 {
+                                let err = NtsError::NoCookies {
+                                    trust_backend: Some(session_backend),
+                                };
+                                guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
                                 return Err(err);
                             }
-                            let mut session = session;
-                            session.atime = now;
-                            g.insert(key.clone(), session);
+                            // Snapshot the freshly-handshaken cookie
+                            // count *before* the move. Deriving it
+                            // from the post-insert lookup would
+                            // either need an `expect` (the `get`
+                            // immediately following an `insert` under
+                            // the same lock cannot return `None`) or
+                            // an `unwrap_or(0)` that would silently
+                            // mask an invariant break as a misleading
+                            // "warm succeeded with 0 cookies" — the
+                            // exact shape the pre-handshake
+                            // `cookies_remaining() == 0` guard above
+                            // exists to suppress.
+                            let count = session.cookies_remaining() as u32;
+                            // Snapshot before the move, same as `count`.
+                            let session_warnings = session.ke_warnings.clone();
+                            let session_tls_kx = session.tls_key_exchange_group;
+                            let session_tls_cipher = session.tls_cipher_suite;
+                            let session_retire = session.retire_on_android_platform_init
+                                && !leader_android_init_ready;
+                            {
+                                let mut g = lock_recover(&self.map);
+                                // Same install discipline as the
+                                // `checkout_with` leader path: one strict
+                                // reading under the `map` lock stamps the
+                                // install and bounds the prune, and a
+                                // fault aborts the install (dropping
+                                // `session`, zeroizing its keys) and is
+                                // published to the waiters carrying the
+                                // handshake's backend. Headroom included:
+                                // only a growing insert needs a slot freed
+                                // for it.
+                                let now = match clock.instant() {
+                                    Ok(now) => now,
+                                    Err(fault) => {
+                                        let err = install_fault(fault);
+                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                            err.clone(),
+                                        )));
+                                        return Err(err);
+                                    }
+                                };
+                                let headroom = usize::from(!g.contains_key(&key));
+                                if let Err(fault) = prune_sessions(&mut g, now, headroom) {
+                                    let err = install_fault(fault);
+                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                        err.clone(),
+                                    )));
+                                    return Err(err);
+                                }
+                                let mut session = session;
+                                session.atime = now;
+                                g.insert(key.clone(), session);
+                            }
+                            // Publish the leader's harvested count
+                            // and trust-backend on the singleflight
+                            // slot so warm-cookies waiters can return
+                            // the "delivered with the KE response"
+                            // value verbatim, independent of any
+                            // cookie pops a concurrent query waiter
+                            // might race in between this install and
+                            // the warm waiter's wake.
+                            let payload = HandshakeSlotOk {
+                                fresh_cookies: count,
+                                trust_backend: session_backend,
+                                ke_warnings: session_warnings,
+                                tls_key_exchange_group: session_tls_kx,
+                                tls_cipher_suite: session_tls_cipher,
+                                retire_on_android_platform_init: session_retire,
+                            };
+                            guard.complete(Ok(payload.clone()));
+                            return Ok(WarmCookiesResult::from_slot_ok(payload, ke_timings));
                         }
-                        // Publish the leader's harvested count
-                        // and trust-backend on the singleflight
-                        // slot so warm-cookies waiters can return
-                        // the "delivered with the KE response"
-                        // value verbatim, independent of any
-                        // cookie pops a concurrent query waiter
-                        // might race in between this install and
-                        // the warm waiter's wake.
-                        let payload = HandshakeSlotOk {
-                            fresh_cookies: count,
-                            trust_backend: session_backend,
-                            ke_warnings: session_warnings,
-                            tls_key_exchange_group: session_tls_kx,
-                            tls_cipher_suite: session_tls_cipher,
-                        };
-                        guard.complete(Ok(payload.clone()));
-                        Ok(WarmCookiesResult::from_slot_ok(payload, ke_timings))
-                    }
-                    Err(e) => {
-                        guard.complete(Err(e.clone()));
-                        Err(e)
+                        Err(e) => {
+                            let retry_on_android_platform_init = should_retry_error_on_android_init(
+                                android_init.trust_mode,
+                                leader_android_init_ready,
+                                &e,
+                            );
+                            guard.complete(Err(HandshakeSlotErr {
+                                error: e.clone(),
+                                retry_on_android_platform_init,
+                            }));
+                            return Err(e);
+                        }
                     }
                 }
-            }
-            Role::Waiter(slot) => {
-                match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                    Some(Ok(payload)) => {
-                        // Return the leader's harvested count
-                        // verbatim from the slot payload — never
-                        // re-snapshot from `map`, because a
-                        // concurrent query waiter that wakes from
-                        // the same slot may have already popped
-                        // a cookie between the leader's install
-                        // and our wake. `KePhaseTimings::default()`
-                        // because we did not perform KE work
-                        // ourselves (matches the convention
-                        // `checkout_with` already established for
-                        // its waiter and cache-hit paths).
-                        Ok(WarmCookiesResult::from_slot_ok(
-                            payload,
-                            KePhaseTimings::default(),
-                        ))
+                Role::Waiter(slot) => {
+                    match slot.wait_until(clock, deadline).map_err(&session_fault)? {
+                        Some(Ok(payload)) => {
+                            if payload.retire_on_android_platform_init && (android_init.is_ready)()
+                            {
+                                retry_from_slot = Some(slot);
+                                continue;
+                            }
+                            // Return the leader's harvested count
+                            // verbatim from the slot payload — never
+                            // re-snapshot from `map`, because a
+                            // concurrent query waiter that wakes from
+                            // the same slot may have already popped
+                            // a cookie between the leader's install
+                            // and our wake. `KePhaseTimings::default()`
+                            // because we did not perform KE work
+                            // ourselves (matches the convention
+                            // `checkout_with` already established for
+                            // its waiter and cache-hit paths).
+                            return Ok(WarmCookiesResult::from_slot_ok(
+                                payload,
+                                KePhaseTimings::default(),
+                            ));
+                        }
+                        Some(Err(err))
+                            if err.retry_on_android_platform_init && (android_init.is_ready)() =>
+                        {
+                            retry_from_slot = Some(slot);
+                        }
+                        Some(Err(err)) => return Err(err.error),
+                        // Parked-waiter timeout: attribute to the phase the
+                        // leader is actually in (read from the slot's
+                        // advisory `PhaseReporter`) rather than a blanket
+                        // `KeRecordIo` guess (NTS-43). Distinct from the
+                        // leader's pre-handshake budget-exhaustion path
+                        // above, which surfaces `DnsTimeout` directly because
+                        // no handshake has started on that thread. Mirrors
+                        // the matching `checkout_with` waiter site.
+                        // Provenance: bd nts-r54, nts-tk2t.
+                        None => {
+                            return Err(NtsError::Timeout {
+                                phase: slot.waiter_timeout_phase(),
+                                trust_backend: None,
+                            });
+                        }
                     }
-                    Some(Err(e)) => Err(e),
-                    // Parked-waiter timeout: attribute to the phase the
-                    // leader is actually in (read from the slot's
-                    // advisory `PhaseReporter`) rather than a blanket
-                    // `KeRecordIo` guess (NTS-43). Distinct from the
-                    // leader's pre-handshake budget-exhaustion path
-                    // above, which surfaces `DnsTimeout` directly because
-                    // no handshake has started on that thread. Mirrors
-                    // the matching `checkout_with` waiter site.
-                    // Provenance: bd nts-r54, nts-tk2t.
-                    None => Err(NtsError::Timeout {
-                        phase: slot.waiter_timeout_phase(),
-                        trust_backend: None,
-                    }),
                 }
             }
         }
     }
 
-    /// Production wrapper around [`Self::warm_cookies_with`] that
+    /// Production wrapper around [`Self::warm_cookies_with_android_init`] that
     /// binds the handshake closure to the real [`establish_session`].
     fn warm_cookies(
         &self,
@@ -3734,12 +4077,12 @@ impl SessionTable {
         policy: HandshakePolicy,
         verification_time_ms: Option<i64>,
     ) -> Result<WarmCookiesResult, NtsError> {
-        self.warm_cookies_with(
+        self.warm_cookies_with_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
-            &move |s, d, c, reporter| {
+            &|s, d, c, reporter| {
                 establish_session(
                     clock,
                     s,
@@ -3749,6 +4092,10 @@ impl SessionTable {
                     verification_time_ms,
                     reporter,
                 )
+            },
+            AndroidInitContext {
+                trust_mode: &policy.trust_mode,
+                is_ready: &android_platform_init_ready,
             },
         )
     }
