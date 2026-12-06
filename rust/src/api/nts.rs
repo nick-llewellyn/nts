@@ -1040,13 +1040,16 @@ pub enum TrustBackend {
     /// view was rejected and the static bundle was authoritative for
     /// this chain.
     PlatformWithHybridFallback,
+    /// `TrustMode::BundledOnly` was selected, or
     /// `build_with_native_verifier` failed at TLS-config construction
-    /// time and the static `webpki-roots` bundle authenticated the
-    /// chain end-to-end. Loses visibility into MDM / user-installed
-    /// roots; works against the major public NTS providers but not
-    /// against corporate TLS-inspection appliances. See
-    /// [`TrustMode::PlatformOnly`] for the opt-in that surfaces this
-    /// path as [`NtsError::TrustBackendUnavailable`] instead.
+    /// time (or, on Android, the JNI bootstrap had not succeeded) under
+    /// [`TrustMode::PlatformWithFallback`], so the static
+    /// `webpki-roots` bundle authenticated the chain end-to-end. Loses
+    /// visibility into MDM / user-installed roots; works against the
+    /// major public NTS providers but not against corporate
+    /// TLS-inspection appliances. See [`TrustMode::PlatformOnly`] for
+    /// the opt-in that surfaces build-time platform-verifier
+    /// unavailability as [`NtsError::TrustBackendUnavailable`] instead.
     WebpkiRoots,
     /// Caller-supplied custom root certificates authenticated this chain.
     Custom,
@@ -1063,10 +1066,10 @@ pub enum TrustBackend {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum TrustMode {
     /// Platform store is the primary source of truth; on
-    /// `build_with_native_verifier` failure the client silently
-    /// downgrades to the `webpki-roots` static bundle. Default mode
-    /// for the top-level convenience functions and for
-    /// [`NtsClient::new`].
+    /// `build_with_native_verifier` failure — or on Android, when the
+    /// JNI bootstrap has not succeeded — the client silently downgrades
+    /// to the `webpki-roots` static bundle. Default mode for the
+    /// top-level convenience functions and for [`NtsClient::new`].
     PlatformWithFallback,
     /// Refuses every silent fallback to the `webpki-roots` static
     /// bundle. Use when a pinned corporate CA or an MDM-installed
@@ -1077,8 +1080,10 @@ pub enum TrustMode {
     /// Two distinct surfaces are gated:
     ///
     /// 1. **Build-time** (3.0.0): `build_with_native_verifier`
-    ///    failure surfaces as [`NtsError::TrustBackendUnavailable`]
-    ///    rather than constructing a `webpki-roots` config.
+    ///    failure — or on Android, missing JNI bootstrap
+    ///    (`PlatformInit.init` has not succeeded) — surfaces as
+    ///    [`NtsError::TrustBackendUnavailable`] rather than
+    ///    constructing a `webpki-roots` config.
     /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
     ///    `HybridVerifier` no longer retries against `webpki-roots`
     ///    for the two curated fallback-eligible failure shapes
@@ -1291,7 +1296,8 @@ pub struct NtsTrustStatus {
     /// Cumulative count of default-singleton handshakes that resolved
     /// to [`TrustBackend::WebpkiRoots`] since process start. Bumped
     /// every time `build_with_native_verifier` failed at TLS-config
-    /// construction time on a [`TrustMode::PlatformWithFallback`]
+    /// construction time — or on Android, when the JNI bootstrap had
+    /// not succeeded — on a [`TrustMode::PlatformWithFallback`]
     /// singleton. Same monotonicity contract as
     /// `default_backend_platform_count`. `i64` for the same binding
     /// reason as `default_backend_platform_count`.
@@ -1413,10 +1419,11 @@ pub enum NtsError {
     NoCookies { trust_backend: Option<TrustBackend> },
     /// Caller selected [`TrustMode::PlatformOnly`] and
     /// `build_with_native_verifier` could not construct a
-    /// platform-backed `ClientConfig`. Surfaced instead of silently
+    /// platform-backed `ClientConfig` (or, on Android, the JNI
+    /// bootstrap had not succeeded). Surfaced instead of silently
     /// downgrading to the `webpki-roots` static bundle. The payload
-    /// carries the underlying construction-failure diagnostic. New
-    /// in 3.0.0; consumers using exhaustive `switch` on `NtsError`
+    /// carries the underlying setup or construction-failure diagnostic.
+    /// New in 3.0.0; consumers using exhaustive `switch` on `NtsError`
     /// must add an arm for this variant.
     TrustBackendUnavailable(String),
     /// The strict sleep-aware clock faulted while this operation was
@@ -1785,6 +1792,17 @@ struct Session {
     /// `Instant` a table populated before a long sleep would retain
     /// its keys and cookies for the sleep duration plus the TTL.
     atime: BootInstant,
+    /// `true` iff this session was established on Android under
+    /// `TrustMode::PlatformWithFallback` before the JNI bootstrap
+    /// succeeded, causing a build-time fallback to `webpki-roots`.
+    /// Once `TRUST_STATE.android_platform_init_succeeded()` latches
+    /// `true`, `checkout_with_android_init` retires any session marked
+    /// here so active pre-bootstrap sessions automatically upgrade to
+    /// the platform trust store on the next query rather than staying
+    /// pinned to bundled roots via cookie replenishment. Always `false`
+    /// for `BundledOnly`, `Custom`, non-Android targets, and sessions
+    /// established after JNI bootstrap.
+    retire_on_android_platform_init: bool,
 }
 
 impl Session {
@@ -2849,6 +2867,42 @@ fn effective_dns_concurrency_cap(dns_concurrency_cap: u32) -> usize {
 /// two separately-monotonic runs. `deadline` is the operation's
 /// absolute endpoint on that reader, passed through to the KE driver
 /// unchanged so the handshake's budget ends where the caller's does.
+/// Whether a freshly established session should be retired once Android's
+/// JNI platform-verifier bootstrap later succeeds.
+///
+/// Only `PlatformWithFallback` sessions that started before JNI bootstrap and
+/// resolved to `TrustBackend::WebpkiRoots` qualify:
+/// - `BundledOnly` and `Custom` do not consult the platform store.
+/// - Sessions that already resolved to `Platform` /
+///   `PlatformWithHybridFallback` (e.g. JNI bootstrap completed mid-handshake)
+///   need no re-handshake.
+/// - Sessions that started *after* JNI bootstrap and still fell back to
+///   `WebpkiRoots` due to a native-verifier error must not re-handshake on
+///   every checkout.
+#[cfg(any(target_os = "android", test))]
+fn should_retire_on_android_init(
+    trust_mode: &KeTrustMode,
+    pre_handshake_android_init: bool,
+    resolved_backend: TrustBackend,
+) -> bool {
+    matches!(trust_mode, KeTrustMode::PlatformWithFallback)
+        && !pre_handshake_android_init
+        && resolved_backend == TrustBackend::WebpkiRoots
+}
+
+/// Returns whether Android's JNI platform-verifier bootstrap has succeeded
+/// (`false` on every non-Android platform).
+fn android_platform_init_ready() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 fn establish_session(
     clock: &SequentialReader,
     spec: &NtsServerSpec,
@@ -2858,6 +2912,9 @@ fn establish_session(
     verification_time_ms: Option<i64>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), NtsError> {
+    #[cfg(target_os = "android")]
+    let pre_handshake_android_init =
+        crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded();
     // Convert the optional caller-supplied epoch-ms override into the
     // `UnixTime` the TLS verifier expects. Negative values are rejected
     // upstream at both entry points — the Dart wrapper
@@ -2929,6 +2986,11 @@ fn establish_session(
             ke_warnings,
         );
     }
+    #[cfg(target_os = "android")]
+    let retire_on_android_platform_init =
+        should_retire_on_android_init(&req.trust_mode, pre_handshake_android_init, trust_backend);
+    #[cfg(not(target_os = "android"))]
+    let retire_on_android_platform_init = false;
     let session = Session {
         generation: next_session_generation(),
         aead_id: outcome.aead_id,
@@ -2951,6 +3013,7 @@ fn establish_session(
         // foreign placeholder reads nothing and, if ever aged, is
         // retired rather than served.
         atime: BootInstant::UNSTAMPED,
+        retire_on_android_platform_init,
     };
     Ok((session, outcome.phase_timings))
 }
@@ -3151,6 +3214,24 @@ impl SessionTable {
     /// handshake closure and to the waiter's park, so no layer
     /// re-anchors a relative remainder from a later reading and
     /// credits back the time between the two.
+    fn checkout_with(
+        &self,
+        clock: &SequentialReader,
+        spec: &NtsServerSpec,
+        deadline: BootInstant,
+        dns_concurrency_cap: usize,
+        do_handshake: &HandshakeFn<'_>,
+    ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
+        self.checkout_with_android_init(
+            clock,
+            spec,
+            deadline,
+            dns_concurrency_cap,
+            do_handshake,
+            android_platform_init_ready(),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "linear singleflight role-election loop: phase A cache hit \
@@ -3164,13 +3245,14 @@ impl SessionTable {
                   body so reviewers can verify the discipline at the call \
                   site"
     )]
-    fn checkout_with(
+    fn checkout_with_android_init(
         &self,
         clock: &SequentialReader,
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
+        android_init_ready: bool,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
@@ -3187,27 +3269,34 @@ impl SessionTable {
                 // refreshed stamp is in program order with every other
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
-                // Enforce the idle TTL before serving. `prune_sessions`
-                // runs only on installs, so without this check a table
-                // that went quiet past the TTL would serve the stale
-                // session on the next draw and refresh its `atime` —
-                // the entry would never age out and the
+                // Enforce the idle TTL and post-JNI-bootstrap retirement
+                // before serving. `prune_sessions` runs only on installs, so
+                // without this check a table that went quiet past the TTL
+                // would serve the stale session on the next draw and refresh
+                // its `atime` — the entry would never age out and the
                 // secret-retention bound would not hold for the
-                // query-after-long-idle shape the TTL exists for.
-                // Scoped to the looked-up key so the hot path stays
-                // O(1); the full sweep still happens on install.
-                // Removing under the `map` lock alone is the same
-                // discipline `invalidate` and `evict_session` use.
-                // With the entry gone, the cache lookup below misses
-                // and the caller falls through to a re-handshake. An
-                // entry stamped under a retired generation is foreign
-                // — its age cannot be established — and is removed the
-                // same way, never served; an `atime` ahead of `now`
-                // under the same generation is a regression and fails
+                // query-after-long-idle shape the TTL exists for. Similarly,
+                // an Android `PlatformWithFallback` session established
+                // before `PlatformInit.init` succeeded (and therefore pinned
+                // to `webpki-roots`) is retired on the first draw after
+                // `android_init_ready` flips true so cookie replenishment
+                // cannot keep it off the OS trust store indefinitely.
+                // Scoped to the looked-up key so the hot path stays O(1);
+                // the full sweep still happens on install. Removing under
+                // the `map` lock alone is the same discipline `invalidate`
+                // and `evict_session` use. With the entry gone, the cache
+                // lookup below misses and the caller falls through to a
+                // re-handshake. An entry stamped under a retired generation
+                // is foreign — its age cannot be established — and is
+                // removed the same way, never served; an `atime` ahead of
+                // `now` under the same generation is a regression and fails
                 // the checkout.
                 let retire = match g.get(&key) {
                     Some(s) => match now.checked_duration_since(s.atime) {
-                        Ok(age) => age >= SESSION_TABLE_IDLE_TTL,
+                        Ok(age) => {
+                            age >= SESSION_TABLE_IDLE_TTL
+                                || (s.retire_on_android_platform_init && android_init_ready)
+                        }
                         Err(ClockFault::GenerationChanged { .. }) => true,
                         Err(fault) => return Err(session_fault(fault)),
                     },

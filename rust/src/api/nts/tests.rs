@@ -725,6 +725,7 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         tls_key_exchange_group: None,
         tls_cipher_suite: None,
         atime: BootInstant::now(),
+        retire_on_android_platform_init: false,
     }
 }
 
@@ -6655,4 +6656,138 @@ fn a_faulting_source_refuses_every_strict_read_and_leaves_the_descriptor_alone()
             assert!(nts_boottime_micros() >= 0);
         },
     );
+}
+
+#[test]
+fn should_retire_on_android_init_flags_only_pre_init_platform_with_fallback_webpki() {
+    assert!(should_retire_on_android_init(
+        &KeTrustMode::PlatformWithFallback,
+        false,
+        TrustBackend::WebpkiRoots,
+    ));
+    // Already initialized before handshake → native-verifier failure must not thrash.
+    assert!(!should_retire_on_android_init(
+        &KeTrustMode::PlatformWithFallback,
+        true,
+        TrustBackend::WebpkiRoots,
+    ));
+    // Handshake raced with init and already used platform/hybrid → no re-handshake.
+    assert!(!should_retire_on_android_init(
+        &KeTrustMode::PlatformWithFallback,
+        false,
+        TrustBackend::Platform,
+    ));
+    assert!(!should_retire_on_android_init(
+        &KeTrustMode::PlatformWithFallback,
+        false,
+        TrustBackend::PlatformWithHybridFallback,
+    ));
+    // Non-platform modes are unaffected.
+    assert!(!should_retire_on_android_init(
+        &KeTrustMode::BundledOnly,
+        false,
+        TrustBackend::WebpkiRoots,
+    ));
+    assert!(!should_retire_on_android_init(
+        &KeTrustMode::Custom(crate::nts::ke::CustomRootsBytes::new(vec![1, 2, 3])),
+        false,
+        TrustBackend::Custom,
+    ));
+}
+
+#[test]
+fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "pre-jni-bootstrap.test".into(),
+        port: 4460,
+    };
+    let pre_gen = next_session_generation();
+    let mut pre_session =
+        make_test_session_with_cookies("pre-jni-bootstrap.test", 4460, pre_gen, 4);
+    pre_session.trust_backend = TrustBackend::WebpkiRoots;
+    pre_session.retire_on_android_platform_init = true;
+    table.install(&spec, pre_session);
+
+    let clock = SequentialReader::bind();
+    let deadline = clock
+        .instant()
+        .expect("read clock")
+        .checked_add(Duration::from_secs(5))
+        .expect("deadline");
+
+    let handshake_calls = std::sync::atomic::AtomicUsize::new(0);
+    let post_gen = next_session_generation();
+    let fake_handshake = |_s: &NtsServerSpec,
+                          _d: BootInstant,
+                          _cap: usize,
+                          _r: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), NtsError> {
+        handshake_calls.fetch_add(1, Ordering::Relaxed);
+        let mut upgraded =
+            make_test_session_with_cookies("pre-jni-bootstrap.test", 4460, post_gen, 4);
+        upgraded.trust_backend = TrustBackend::Platform;
+        upgraded.retire_on_android_platform_init = false;
+        Ok((upgraded, KePhaseTimings::default()))
+    };
+
+    // Before Android JNI bootstrap completes, the cached pre-init session is served.
+    let (ctx_before, _) = table
+        .checkout_with_android_init(&clock, &spec, deadline, 4, &fake_handshake, false)
+        .expect("cache hit before JNI init");
+    assert_eq!(ctx_before.session_generation, pre_gen);
+    assert_eq!(ctx_before.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(handshake_calls.load(Ordering::Relaxed), 0);
+
+    // Once Android JNI bootstrap succeeds, the pre-init session is retired and
+    // upgraded via a fresh handshake.
+    let (ctx_after, _) = table
+        .checkout_with_android_init(&clock, &spec, deadline, 4, &fake_handshake, true)
+        .expect("re-handshake after JNI init");
+    assert_eq!(ctx_after.session_generation, post_gen);
+    assert_eq!(ctx_after.trust_backend, TrustBackend::Platform);
+    assert_eq!(handshake_calls.load(Ordering::Relaxed), 1);
+
+    // Subsequent checkouts reuse the upgraded session without re-handshaking.
+    let (ctx_cached, _) = table
+        .checkout_with_android_init(&clock, &spec, deadline, 4, &fake_handshake, true)
+        .expect("cache hit after upgrade");
+    assert_eq!(ctx_cached.session_generation, post_gen);
+    assert_eq!(handshake_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn checkout_keeps_post_init_webpki_session_when_android_init_is_ready() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "post-jni-webpki.test".into(),
+        port: 4460,
+    };
+    let gen = next_session_generation();
+    let mut session = make_test_session_with_cookies("post-jni-webpki.test", 4460, gen, 4);
+    session.trust_backend = TrustBackend::WebpkiRoots;
+    session.retire_on_android_platform_init = false;
+    table.install(&spec, session);
+
+    let clock = SequentialReader::bind();
+    let deadline = clock
+        .instant()
+        .expect("read clock")
+        .checked_add(Duration::from_secs(5))
+        .expect("deadline");
+    let unexpected_handshake = |_s: &NtsServerSpec,
+                                _d: BootInstant,
+                                _cap: usize,
+                                _r: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), NtsError> {
+        panic!("post-init webpki fallback session must not thrash handshakes");
+    };
+
+    let (ctx, _) = table
+        .checkout_with_android_init(&clock, &spec, deadline, 4, &unexpected_handshake, true)
+        .expect("cache hit must not retire post-init webpki session");
+    assert_eq!(ctx.session_generation, gen);
+    assert_eq!(ctx.trust_backend, TrustBackend::WebpkiRoots);
 }

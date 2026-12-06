@@ -54,7 +54,7 @@ mod tls_config {
     /// reports `KeTrustBackend::Platform`. On Android, a standalone test
     /// binary (`cargo dinghy test --lib`) runs without JNI bootstrap, so
     /// `PlatformOnly` intentionally returns `KeError::TrustBackendUnavailable`
-    /// there (verified by `android_build_tls_config_without_jni_init_does_not_panic`
+    /// there (verified by `android_build_tls_config_without_jni_init_falls_back_or_refuses`
     /// and `android_uninitialized_jni_returns_trust_backend_unavailable_under_platform_only`).
     #[cfg(not(target_os = "android"))]
     #[test]
@@ -498,7 +498,7 @@ q8P9uhno9+zDMKKpnQ==\n\
 
     #[cfg(target_os = "android")]
     #[test]
-    fn android_build_tls_config_without_jni_init_does_not_panic() {
+    fn android_build_tls_config_without_jni_init_falls_back_or_refuses() {
         if crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded() {
             return;
         }

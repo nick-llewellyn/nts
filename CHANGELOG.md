@@ -150,7 +150,11 @@ tarball.
   panic: `TrustMode.platformWithFallback` falls back to `webpki-roots`
   (preserving `CryptoPolicy`) and `TrustMode.platformOnly` surfaces
   `NtsError.trustBackendUnavailable`. `TrustMode.bundledOnly` and
-  `TrustMode.custom` remain unaffected.
+  `TrustMode.custom` remain unaffected. Any `TrustMode.platformWithFallback`
+  session cached before JNI bootstrap succeeded is automatically retired on
+  the next checkout once `PlatformInit.init` later succeeds so active
+  sessions upgrade to the OS trust store instead of remaining pinned to
+  bundled roots.
   ([#453](https://github.com/nick-llewellyn/nts/pull/453))
 
 ## 11.0.0

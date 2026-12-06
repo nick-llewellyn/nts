@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
+// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with_android_init`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
@@ -748,10 +748,11 @@ sealed class NtsError with _$NtsError implements FrbException {
 
   /// Caller selected [TrustMode.platformOnly] and
   /// `build_with_native_verifier` could not construct a
-  /// platform-backed `ClientConfig`. Surfaced instead of silently
+  /// platform-backed `ClientConfig` (or, on Android, the JNI
+  /// bootstrap had not succeeded). Surfaced instead of silently
   /// downgrading to the `webpki-roots` static bundle. The payload
-  /// carries the underlying construction-failure diagnostic. New
-  /// in 3.0.0; consumers using exhaustive `switch` on `NtsError`
+  /// carries the underlying setup or construction-failure diagnostic.
+  /// New in 3.0.0; consumers using exhaustive `switch` on `NtsError`
   /// must add an arm for this variant.
   const factory NtsError.trustBackendUnavailable(String field0) =
       NtsError_TrustBackendUnavailable;
@@ -1192,7 +1193,8 @@ class NtsTrustStatus {
   /// Cumulative count of default-singleton handshakes that resolved
   /// to [TrustBackend.webpkiRoots] since process start. Bumped
   /// every time `build_with_native_verifier` failed at TLS-config
-  /// construction time on a [TrustMode.platformWithFallback]
+  /// construction time — or on Android, when the JNI bootstrap had
+  /// not succeeded — on a [TrustMode.platformWithFallback]
   /// singleton. Same monotonicity contract as
   /// `default_backend_platform_count`. `i64` for the same binding
   /// reason as `default_backend_platform_count`.
@@ -1507,13 +1509,16 @@ enum TrustBackend {
   /// this chain.
   platformWithHybridFallback,
 
+  /// `TrustMode::BundledOnly` was selected, or
   /// `build_with_native_verifier` failed at TLS-config construction
-  /// time and the static `webpki-roots` bundle authenticated the
-  /// chain end-to-end. Loses visibility into MDM / user-installed
-  /// roots; works against the major public NTS providers but not
-  /// against corporate TLS-inspection appliances. See
-  /// [TrustMode.platformOnly] for the opt-in that surfaces this
-  /// path as [NtsError.trustBackendUnavailable] instead.
+  /// time (or, on Android, the JNI bootstrap had not succeeded) under
+  /// [TrustMode.platformWithFallback], so the static
+  /// `webpki-roots` bundle authenticated the chain end-to-end. Loses
+  /// visibility into MDM / user-installed roots; works against the
+  /// major public NTS providers but not against corporate
+  /// TLS-inspection appliances. See [TrustMode.platformOnly] for
+  /// the opt-in that surfaces build-time platform-verifier
+  /// unavailability as [NtsError.trustBackendUnavailable] instead.
   webpkiRoots,
 
   /// Caller-supplied custom root certificates authenticated this chain.
@@ -1525,10 +1530,10 @@ sealed class TrustMode with _$TrustMode {
   const TrustMode._();
 
   /// Platform store is the primary source of truth; on
-  /// `build_with_native_verifier` failure the client silently
-  /// downgrades to the `webpki-roots` static bundle. Default mode
-  /// for the top-level convenience functions and for
-  /// [NtsClient.new].
+  /// `build_with_native_verifier` failure — or on Android, when the
+  /// JNI bootstrap has not succeeded — the client silently downgrades
+  /// to the `webpki-roots` static bundle. Default mode for the
+  /// top-level convenience functions and for [NtsClient.new].
   const factory TrustMode.platformWithFallback() =
       TrustMode_PlatformWithFallback;
 
@@ -1541,8 +1546,10 @@ sealed class TrustMode with _$TrustMode {
   /// Two distinct surfaces are gated:
   ///
   /// 1. **Build-time** (3.0.0): `build_with_native_verifier`
-  ///    failure surfaces as [NtsError.trustBackendUnavailable]
-  ///    rather than constructing a `webpki-roots` config.
+  ///    failure — or on Android, missing JNI bootstrap
+  ///    (`PlatformInit.init` has not succeeded) — surfaces as
+  ///    [NtsError.trustBackendUnavailable] rather than
+  ///    constructing a `webpki-roots` config.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    `HybridVerifier` no longer retries against `webpki-roots`
   ///    for the two curated fallback-eligible failure shapes

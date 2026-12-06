@@ -543,12 +543,13 @@ final class NtsErrorNoCookies extends NtsError {
 }
 
 /// Variant: caller selected `TrustMode.platformOnly` and the
-/// platform trust-anchor backend could not be constructed.
+/// platform trust-anchor backend could not be constructed (or, on
+/// Android, the JNI bootstrap has not succeeded).
 /// New in 3.0.0; see [NtsError.trustBackendUnavailable].
 final class NtsErrorTrustBackendUnavailable extends NtsError {
-  /// Underlying construction-failure diagnostic from
-  /// `build_with_native_verifier` (typically a `rustls::Error`
-  /// rendered as a string).
+  /// Underlying setup or construction-failure diagnostic from
+  /// `build_with_native_verifier` (a `rustls::Error` rendered as a
+  /// string, or an Android uninitialized-JNI diagnostic).
   final String message;
 
   /// Construct a `TrustBackendUnavailable` variant.

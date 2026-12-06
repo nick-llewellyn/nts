@@ -66,7 +66,10 @@ object PlatformInit {
      * surfaces at handshake time as `NtsError.trustBackendUnavailable`
      * instead of falling back. Failed attempts do not latch the no-op
      * gate, so a later call with a valid application `Context` will
-     * retry the JNI bootstrap.
+     * retry the JNI bootstrap; once that retry succeeds, any cached
+     * `PlatformWithFallback` sessions established earlier on bundled
+     * roots are automatically retired on their next checkout so
+     * subsequent queries re-handshake against the OS trust store.
      */
     @JvmStatic
     fun init(context: Context) {

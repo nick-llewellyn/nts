@@ -607,13 +607,15 @@ enum TrustBackend {
   /// rejected and the static bundle was authoritative for this chain.
   platformWithHybridFallback,
 
-  /// `build_with_native_verifier` failed at TLS-config construction
-  /// time and the static `webpki-roots` bundle authenticated the
-  /// chain end-to-end. Loses visibility into MDM / user-installed
-  /// roots; works against the major public NTS providers but not
-  /// against corporate TLS-inspection appliances. See
-  /// [TrustMode.platformOnly] for the opt-in that surfaces this
-  /// path as `NtsErrorTrustBackendUnavailable` instead.
+  /// [TrustMode.bundledOnly] was selected, or `build_with_native_verifier`
+  /// failed at TLS-config construction time (or, on Android, the JNI
+  /// bootstrap had not succeeded) under [TrustMode.platformWithFallback],
+  /// so the static `webpki-roots` bundle authenticated the chain
+  /// end-to-end. Loses visibility into MDM / user-installed roots; works
+  /// against the major public NTS providers but not against corporate
+  /// TLS-inspection appliances. See [TrustMode.platformOnly] for the opt-in
+  /// that surfaces build-time platform-verifier unavailability as
+  /// `NtsErrorTrustBackendUnavailable` instead.
   webpkiRoots,
 
   /// Caller-supplied custom root certificates authenticated this chain.
@@ -648,10 +650,11 @@ enum TrustBackend {
 /// [TrustMode.platformWithFallback] is exposed only when the
 /// platform backend is successfully constructed (the resolved
 /// [TrustBackend] for that handshake is [TrustBackend.platform]); if
-/// `build_with_native_verifier` fails at TLS-config construction
-/// and the client falls back to the bundled `webpki-roots` set, the
-/// platform store is not consulted on that handshake and the
-/// inspection-CA exposure does not apply.
+/// `build_with_native_verifier` fails at TLS-config construction — or on
+/// Android, if the JNI bootstrap has not succeeded — and the client falls
+/// back to the bundled `webpki-roots` set, the platform store is not
+/// consulted on that handshake and the inspection-CA exposure does not
+/// apply.
 ///
 /// High-security callers who must preserve end-to-end integrity
 /// against TLS inspection should use [TrustMode.bundledOnly], which
@@ -694,9 +697,10 @@ enum TrustBackend {
 /// domains" section of the README for a worked two-client example.
 enum TrustMode {
   /// Consults the platform trust store first; if
-  /// `build_with_native_verifier` fails at TLS-config construction,
-  /// silently falls back to the bundled `webpki-roots` static set.
-  /// Default behaviour preserved across all releases prior to 3.0.0.
+  /// `build_with_native_verifier` fails at TLS-config construction — or on
+  /// Android, if the JNI bootstrap has not succeeded — silently falls back
+  /// to the bundled `webpki-roots` static set. Default behaviour preserved
+  /// across all releases prior to 3.0.0.
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
@@ -716,8 +720,10 @@ enum TrustMode {
   /// Two distinct surfaces are gated:
   ///
   /// 1. **Build-time** (3.0.0): `build_with_native_verifier`
-  ///    failure surfaces as [NtsErrorTrustBackendUnavailable]
-  ///    rather than downgrading to the static bundle.
+  ///    failure — or on Android, missing JNI bootstrap
+  ///    (`PlatformInit.init` has not succeeded) — surfaces as
+  ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to the
+  ///    static bundle.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
@@ -872,7 +878,8 @@ class NtsTrustStatus {
 
   /// Cumulative count of default-singleton handshakes that resolved
   /// to [TrustBackend.webpkiRoots] since process start. Bumped every
-  /// time platform-verifier configuration failed at build time on a
+  /// time platform-verifier configuration failed at build time — or on
+  /// Android, when the JNI bootstrap had not succeeded — on a
   /// [TrustMode.platformWithFallback] singleton. Same monotonicity
   /// contract as [defaultBackendPlatformCount].
   final int defaultBackendWebpkiCount;
