@@ -805,11 +805,17 @@ The role-election loop in `checkout_with` (delegating to
    remove the slot and signal waiters. Waiters park on the slot's
    `Condvar` bounded by their own per-call wall-clock budget; on
    wake they loop back to phase 1 and pop a cookie of their own. A
-   post-bootstrap Android waiter that joins an in-flight
-   pre-bootstrap slot retries within its original deadline (even if
-   that pre-bootstrap leader failed, and on `warm_cookies_with` if it
-   returned a bundled-roots payload) rather than inheriting the
-   pre-bootstrap outcome, collapsing onto one post-bootstrap leader.
+   post-bootstrap Android waiter that wakes from a retirable
+   pre-bootstrap outcome — a `retire_on_android_platform_init`
+   session under `PlatformWithFallback`, or a policy-eligible
+   pre-bootstrap failure (`TrustBackendUnavailable` under
+   `PlatformOnly`, or `KeProtocol` attributed to `WebpkiRoots` under
+   `PlatformWithFallback`) — retries within its original deadline
+   through a shared `post_init_successor` slot retained on the
+   completed slot, so even delayed siblings that wake after the
+   retry completes share one post-bootstrap outcome instead of
+   launching duplicate handshakes. `BundledOnly`, `Custom`, and
+   trust-source-independent failures never trigger this retry.
 
 Three invariants make the loop converge:
 
@@ -904,7 +910,9 @@ construction):
   to the `webpki-roots` static bundle and surface the resolution as
   `TrustBackend.webpkiRoots` on the next handshake. Once Android's JNI
   bootstrap later succeeds, cached pre-bootstrap sessions are retired on
-  their next checkout so active callers retry platform trust. No new
+  their next checkout — even when cookies remain — triggering a fresh
+  KE handshake that retries platform verification (and may still fall
+  back to bundled roots if native-verifier construction fails). No new
   error variant is reachable. Appropriate for the broadest connectivity,
   including corporate/MDM networks where the platform store contains
   privately-installed roots.

@@ -260,9 +260,11 @@ sealed class NtsError implements Exception {
       NtsErrorNoCookies;
 
   /// Caller selected `TrustMode.platformOnly` and the platform
-  /// trust-anchor backend could not be constructed. Surfaced
-  /// instead of silently downgrading to the `webpki-roots` static
-  /// bundle. The payload carries the underlying construction-failure
+  /// trust-anchor backend could not be initialised or constructed (for
+  /// example, native-verifier construction failed, or starting in 12.0.0
+  /// Android JNI bootstrap has not succeeded yet). Surfaced instead of
+  /// silently downgrading to the `webpki-roots` static bundle. The
+  /// payload carries the underlying setup or construction-failure
   /// diagnostic. New in 3.0.0; consumers using exhaustive
   /// `switch (err) { ... }` on `NtsError` must add an arm for this
   /// variant.
@@ -547,9 +549,10 @@ final class NtsErrorNoCookies extends NtsError {
 /// Android, the JNI bootstrap has not succeeded).
 /// New in 3.0.0; see [NtsError.trustBackendUnavailable].
 final class NtsErrorTrustBackendUnavailable extends NtsError {
-  /// Underlying setup or construction-failure diagnostic from
-  /// `build_with_native_verifier` (a `rustls::Error` rendered as a
-  /// string, or an Android uninitialized-JNI diagnostic).
+  /// Underlying setup or construction-failure diagnostic: an Android
+  /// uninitialized-JNI diagnostic (before native-verifier construction
+  /// runs) or a `rustls::Error` from `build_with_native_verifier`
+  /// rendered as a string.
   final String message;
 
   /// Construct a `TrustBackendUnavailable` variant.
