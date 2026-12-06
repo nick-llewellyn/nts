@@ -84,18 +84,21 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
     // `init_with_env` now requires `&mut Env`. Upgrade the unowned handle to
     // an owned `Env` via `with_env`. The closure maps every outcome to
     // `Ok(bool)`, so the `ThrowRuntimeExAndDefault` error policy below is
-    // inert: a failed bootstrap must reach Kotlin as `false` (non-fatal,
-    // downgrades to the `webpki-roots` fallback) rather than throwing a Java
-    // exception.
+    // inert: a failed bootstrap must reach Kotlin as `false` (non-fatal;
+    // `nts/ke.rs::build_tls_config_with_policy` then applies the caller's
+    // `TrustMode` — `webpki-roots` fallback under `PlatformWithFallback`, or
+    // `NtsError::TrustBackendUnavailable` under `PlatformOnly`) rather than
+    // throwing a Java exception.
     env.with_env(|env| -> jni::errors::Result<bool> {
         match rustls_platform_verifier::android::init_with_env(env, context) {
             Ok(()) => {
-                // Latch the process-wide diagnostic flag so
-                // `nts_trust_status()` reports the JNI bootstrap as
-                // successful for the rest of the process lifetime. The
-                // underlying `init_with_env` is itself `OnceCell`-guarded, so
-                // re-entry from a second JNI call after a successful first
-                // call is idempotent on both sides.
+                // Latch the process-wide flag (with `Release` ordering) so
+                // `nts/ke.rs::build_tls_config_inner` knows the platform
+                // verifier is initialized and `nts_trust_status()` reports
+                // the JNI bootstrap as successful for the rest of the process
+                // lifetime. The underlying `init_with_env` is itself
+                // `OnceCell`-guarded, so re-entry from a second JNI call after
+                // a successful first call is idempotent on both sides.
                 TRUST_STATE.record_android_init_success();
                 Ok(true)
             }

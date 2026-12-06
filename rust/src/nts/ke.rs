@@ -1663,13 +1663,15 @@ where
     // unset `TRUST_STATE.android_platform_init_succeeded()` flag identically
     // to a platform-verifier construction error so `PlatformWithFallback`
     // falls back to `webpki-roots` and `PlatformOnly` returns
-    // `KeError::TrustBackendUnavailable` with no panic.
-    let native_result = if android_init_succeeded {
+    // `KeError::TrustBackendUnavailable` with no panic. Pass the diagnostic
+    // as a plain `String` rather than wrapping it in `rustls::Error::General`
+    // so `PlatformOnly` callers do not see a spurious `"unexpected error: "`
+    // prefix for an expected initialization refusal.
+    let native_result: Result<(ClientConfig, H), String> = if android_init_succeeded {
         build_native(trust_mode, crypto_policy, verification_time_override)
+            .map_err(|e| e.to_string())
     } else {
-        Err(rustls::Error::General(
-            ANDROID_JNI_UNINITIALIZED_REASON.to_owned(),
-        ))
+        Err(ANDROID_JNI_UNINITIALIZED_REASON.to_owned())
     };
     match native_result {
         Ok((mut cfg, hybrid)) => {

@@ -59,8 +59,11 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 /// 6. `android_platform_init_succeeded` — `true` iff
 ///    `com.nllewellyn.nts.PlatformInit.nativeInit` reported success
 ///    at least once. `false` on every other platform. A `false` value
-///    on Android implies subsequent handshakes will run against the
-///    `webpki-roots` static bundle regardless of [TrustMode].
+///    on Android means the platform verifier is unavailable:
+///    [TrustMode.platformWithFallback] falls back to `webpki-roots`,
+///    [TrustMode.platformOnly] fails with
+///    [NtsError.trustBackendUnavailable], and
+///    [TrustMode.bundledOnly] / [TrustMode.custom] are unaffected.
 /// 7. `android_hybrid_fallback_count` — cumulative count of TLS
 ///    chains the Android `HybridVerifier` has accepted via the
 ///    `webpki-roots` fallback path. Always zero on non-Android
@@ -1205,9 +1208,12 @@ class NtsTrustStatus {
   /// `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
   /// invoked at least once and reported success. `false` on every
   /// other platform (no JNI bootstrap step exists). A `false`
-  /// value on Android implies the process is currently running
-  /// against the `webpki-roots` static bundle for any subsequent
-  /// handshake, regardless of the caller's [TrustMode].
+  /// value on Android means the platform verifier is unavailable:
+  /// [TrustMode.platformWithFallback] falls back to the
+  /// `webpki-roots` static bundle, [TrustMode.platformOnly]
+  /// fails with [NtsError.trustBackendUnavailable], and
+  /// [TrustMode.bundledOnly] / [TrustMode.custom] are
+  /// unaffected.
   final bool androidPlatformInitSucceeded;
 
   /// Cumulative count of TLS chains the Android `HybridVerifier`

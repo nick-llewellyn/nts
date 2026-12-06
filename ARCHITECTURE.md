@@ -870,8 +870,10 @@ The four resolutions (`TrustBackend`):
   are documented at the call site there. Indicates the platform
   verifier's view was rejected and the static bundle was
   authoritative for this chain.
-- **`webpkiRoots`** — `build_with_native_verifier` failed at
-  TLS-config construction time and the static bundle authenticated
+- **`webpkiRoots`** — `TrustMode.bundledOnly` was selected, or
+  `build_with_native_verifier` failed at TLS-config construction time
+  (including on Android when the JNI bootstrap has not succeeded) under
+  `TrustMode.platformWithFallback`, so the static bundle authenticated
   the chain end-to-end. Loses visibility into MDM / user-installed
   roots; works against the major public NTS providers but not
   against corporate TLS-inspection appliances.
@@ -884,19 +886,21 @@ The four trust-mode policies (`TrustMode`, set at `NtsClient`
 construction):
 
 - **`platformWithFallback`** (default) — pre-3.0 behaviour. If
-  `build_with_native_verifier` fails at TLS-config construction,
-  fall back silently to the `webpki-roots` static bundle and
-  surface the resolution as `TrustBackend.webpkiRoots` on the
-  next handshake. No new error variant is reachable. Appropriate
-  for the broadest connectivity, including corporate/MDM networks
-  where the platform store contains privately-installed roots.
+  `build_with_native_verifier` fails at TLS-config construction (or, on
+  Android, if the JNI bootstrap has not succeeded), fall back silently
+  to the `webpki-roots` static bundle and surface the resolution as
+  `TrustBackend.webpkiRoots` on the next handshake. No new error variant
+  is reachable. Appropriate for the broadest connectivity, including
+  corporate/MDM networks where the platform store contains
+  privately-installed roots.
   **Security note:** the platform store is also the vector through
   which TLS-inspection appliances present intercepting
   certificates; see the trust-anchor selection guidance below.
 - **`platformOnly`** — refuses the silent fallback. If
-  `build_with_native_verifier` fails at TLS-config construction,
-  the handshake is aborted with `NtsError::TrustBackendUnavailable`
-  carrying the underlying `rustls::Error` text. Appropriate when
+  `build_with_native_verifier` fails at TLS-config construction (or, on
+  Android, if the JNI bootstrap has not succeeded), the handshake is
+  aborted with `NtsError::TrustBackendUnavailable` carrying the
+  underlying diagnostic text. Appropriate when
   a pinned corporate CA or MDM-installed root is the load-bearing
   trust anchor and a silent downgrade to the public-CA bundle
   would defeat the deployment intent. The Android hybrid-fallback
@@ -952,8 +956,11 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
   `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
   invoked at least once and reported success. `false` on every
   other platform (no JNI bootstrap step exists). A `false` value
-  on Android implies subsequent handshakes will run against the
-  static bundle regardless of `TrustMode`.
+  on Android means the platform verifier is unavailable:
+  `TrustMode.platformWithFallback` falls back to the static bundle,
+  `TrustMode.platformOnly` fails with
+  `NtsError.trustBackendUnavailable`, and `TrustMode.bundledOnly` /
+  `TrustMode.custom` are unaffected.
 - `androidHybridFallbackCount` — cumulative count of TLS chains
   the Android `HybridVerifier` has accepted via the `webpki-roots`
   fallback path since process start. Always zero on non-Android
@@ -961,10 +968,13 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
   arrived whose only platform-side failure was a curated
   fallback-eligible shape.
 
-State tracking lives in `rust/src/nts/trust_state.rs` behind
-`Relaxed` atomics. The snapshot is intended for human / dashboard
-consumption, not for cross-thread happens-before ordering
-decisions; reads are wait-free.
+State tracking lives in `rust/src/nts/trust_state.rs`. Diagnostic
+counters use `Relaxed` atomics, while `android_platform_init_succeeded`
+uses `Release` on store and `Acquire` on the Android TLS-config gate so
+`build_tls_config_inner` establishes a happens-before edge with
+`rustls_platform_verifier::android::init_with_env`. The snapshot itself
+is intended for human / dashboard consumption, not for cross-thread
+synchronisation; reads are wait-free.
 
 ## Public API stability layer
 

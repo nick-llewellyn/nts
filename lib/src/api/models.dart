@@ -884,10 +884,12 @@ class NtsTrustStatus {
 
   /// On Android: `true` iff the JNI bootstrap has reported success
   /// at least once. `false` on every other platform (no JNI
-  /// bootstrap step exists). A `false` value on Android implies the
-  /// process is currently running against the `webpki-roots` static
-  /// bundle for any subsequent handshake, regardless of the caller's
-  /// [TrustMode].
+  /// bootstrap step exists). A `false` value on Android means the
+  /// platform verifier is unavailable: [TrustMode.platformWithFallback]
+  /// falls back to the `webpki-roots` static bundle,
+  /// [TrustMode.platformOnly] fails with
+  /// [NtsError.trustBackendUnavailable], and [TrustMode.bundledOnly] /
+  /// [TrustMode.custom] are unaffected.
   final bool androidPlatformInitSucceeded;
 
   /// Cumulative count of TLS chains the Android hybrid verifier has
