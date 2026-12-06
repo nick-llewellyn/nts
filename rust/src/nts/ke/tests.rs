@@ -49,14 +49,14 @@ mod tls_config {
 
     /// `PlatformOnly` and `PlatformWithFallback` differ only on the
     /// `build_with_native_verifier` failure path: when the verifier
-    /// constructs successfully (the host's normal case), both modes
-    /// must produce a config that advertises the `ntske/1` ALPN and
-    /// reports `KeTrustBackend::Platform`. The failure-path divergence
-    /// (`PlatformOnly` → `KeError::TrustBackendUnavailable` vs
-    /// `PlatformWithFallback` → `KeTrustBackend::WebpkiRoots`) is not
-    /// reachable from a unit test on the host because
-    /// `build_with_native_verifier` does not fail there; it requires
-    /// the faux-responder fixture tracked separately.
+    /// constructs successfully (the non-Android host's normal case), both
+    /// modes must produce a config that advertises the `ntske/1` ALPN and
+    /// reports `KeTrustBackend::Platform`. On Android, a standalone test
+    /// binary (`cargo dinghy test --lib`) runs without JNI bootstrap, so
+    /// `PlatformOnly` intentionally returns `KeError::TrustBackendUnavailable`
+    /// there (verified by `android_build_tls_config_without_jni_init_does_not_panic`
+    /// and `android_uninitialized_jni_returns_trust_backend_unavailable_under_platform_only`).
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn build_tls_config_platform_only_succeeds_when_verifier_constructs() {
         let build = build_tls_config(KeTrustMode::PlatformOnly, None).expect("config builds");
