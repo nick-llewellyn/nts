@@ -150,6 +150,7 @@ tarball.
   (preserving `CryptoPolicy`) and `TrustMode.platformOnly` surfaces
   `NtsError.trustBackendUnavailable`. `TrustMode.bundledOnly` and
   `TrustMode.custom` remain unaffected.
+  ([#453](https://github.com/nick-llewellyn/nts/pull/453))
 
 ## 11.0.0
 
