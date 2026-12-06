@@ -800,11 +800,12 @@ runs three phases per iteration:
    waiter. For a waiter waking from a retirable pre-bootstrap slot,
    `elect_or_join` first checks the completed slot's
    `post_init_successor` (joining any in-flight successor, adopting an
-   already-active slot, or — once Android JNI bootstrap is ready —
-   reusing a completed retry outcome while replacing any successor
-   that timed out before attempting a handshake; a never-ready process
-   does not reuse a completed sibling error and instead attempts its
-   own handshake). The `map` and
+   already-active slot, or — rechecking Android JNI readiness under
+   `inflight` if Phase 1 sampled `false` — reusing a completed genuine
+   post-bootstrap outcome while replacing any completed pre-bootstrap
+   outcome or `no_attempt_deadline` timeout; a never-ready process does
+   not reuse a completed sibling error and instead attempts its own
+   handshake). The `map` and
    `inflight` mutexes are deliberately *not* held simultaneously to
    avoid lock-order discipline.
 3. **Lock-free body.** The leader runs `establish_session` (with no
