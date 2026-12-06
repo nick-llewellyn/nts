@@ -153,8 +153,10 @@ tarball.
   `TrustMode.custom` remain unaffected. Any `TrustMode.platformWithFallback`
   session cached before JNI bootstrap succeeded is automatically retired on
   the next checkout once `PlatformInit.init` later succeeds so active
-  sessions upgrade to the OS trust store instead of remaining pinned to
-  bundled roots.
+  sessions retry platform trust instead of remaining pinned to bundled roots
+  (and post-bootstrap singleflight waiters retry within their original
+  deadline rather than inheriting a pre-bootstrap leader's bundled-root
+  outcome).
   ([#453](https://github.com/nick-llewellyn/nts/pull/453))
 
 - **iOS / macOS: forward Apple deployment targets to Cargo in

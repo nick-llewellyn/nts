@@ -697,10 +697,12 @@ enum TrustBackend {
 /// domains" section of the README for a worked two-client example.
 enum TrustMode {
   /// Consults the platform trust store first; if
-  /// `build_with_native_verifier` fails at TLS-config construction — or on
-  /// Android, if the JNI bootstrap has not succeeded — silently falls back
-  /// to the bundled `webpki-roots` static set. Default behaviour preserved
-  /// across all releases prior to 3.0.0.
+  /// `build_with_native_verifier` fails at TLS-config construction — or,
+  /// starting in 12.0.0 on Android, if the JNI bootstrap has not
+  /// succeeded — silently falls back to the bundled `webpki-roots`
+  /// static set. Default behaviour (build-time construction fallback
+  /// preserved across all releases prior to 3.0.0; Android missing-JNI
+  /// fallback added in 12.0.0).
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
@@ -719,9 +721,10 @@ enum TrustMode {
   ///
   /// Two distinct surfaces are gated:
   ///
-  /// 1. **Build-time** (3.0.0): `build_with_native_verifier`
-  ///    failure — or on Android, missing JNI bootstrap
-  ///    (`PlatformInit.init` has not succeeded) — surfaces as
+  /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android to also
+  ///    cover missing JNI bootstrap when `PlatformInit.init` has not
+  ///    succeeded): `build_with_native_verifier` failure or missing
+  ///    Android JNI bootstrap surfaces as
   ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to the
   ///    static bundle.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the

@@ -69,7 +69,7 @@ object PlatformInit {
      * retry the JNI bootstrap; once that retry succeeds, any cached
      * `PlatformWithFallback` sessions established earlier on bundled
      * roots are automatically retired on their next checkout so
-     * subsequent queries re-handshake against the OS trust store.
+     * subsequent queries retry platform trust.
      */
     @JvmStatic
     fun init(context: Context) {

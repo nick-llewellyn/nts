@@ -754,7 +754,12 @@ one comparison against the entry already looked up. Without that
 second check the TTL would not bind the case it exists for: a
 process that goes quiet past the TTL and then queries the same host
 performs no install, so it would draw from the stale session and
-refresh its `atime`, and the entry would never age out.
+refresh its `atime`, and the entry would never age out. On Android,
+the same cache-hit check also retires any `PlatformWithFallback`
+session that was established on `webpki-roots` before `PlatformInit.init`
+succeeded once the JNI bootstrap latch flips `true`, so cookie
+replenishment cannot keep an active pre-bootstrap session pinned to
+bundled roots indefinitely.
 
 Eviction drops the `Session`, which releases its AEAD keys
 (`ZeroizeOnDrop`) and its cookie jar — so this is a
@@ -779,25 +784,32 @@ the session map. The registry guarantees that concurrent
 onto exactly one in-flight `establish_session` call rather than
 each running their own duplicate KE handshake.
 
-The role-election loop in `checkout_with` runs three phases per
-iteration:
+The role-election loop in `checkout_with` (delegating to
+`checkout_with_android_init`) runs three phases per iteration:
 
 1. **Cache hit (`map` lock briefly).** If the table holds a session
-   for `host:port` with at least one cookie remaining, pop a cookie
-   and return immediately. The `map` lock is dropped before any
-   singleflight bookkeeping so a slow leader on another key cannot
-   serialise unrelated cache hits behind itself.
+   for `host:port` with at least one cookie remaining (and neither
+   expired by the idle TTL nor retired by late Android JNI
+   bootstrap), pop a cookie and return immediately. The `map` lock
+   is dropped before any singleflight bookkeeping so a slow leader on
+   another key cannot serialise unrelated cache hits behind itself.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
-   a fresh `Arc<HandshakeSlot>` keyed by `host:port` to become the
-   leader; on a colliding key, clone the existing slot and become a
-   waiter. The `map` and `inflight` mutexes are deliberately *not*
-   held simultaneously to avoid lock-order discipline.
+   a fresh `Arc<HandshakeSlot>` keyed by `host:port` (recording the
+   leader's Android JNI-bootstrap snapshot) to become the leader; on
+   a colliding key, clone the existing slot and become a waiter. The
+   `map` and `inflight` mutexes are deliberately *not* held
+   simultaneously to avoid lock-order discipline.
 3. **Lock-free body.** The leader runs `establish_session` with no
    locks held, then re-takes `map` to install the session, then
    re-takes `inflight` (via the `LeaderGuard` RAII handle) to
    remove the slot and signal waiters. Waiters park on the slot's
    `Condvar` bounded by their own per-call wall-clock budget; on
-   wake they loop back to phase 1 and pop a cookie of their own.
+   wake they loop back to phase 1 and pop a cookie of their own. A
+   post-bootstrap Android waiter that joins an in-flight
+   pre-bootstrap slot retries within its original deadline (even if
+   that pre-bootstrap leader failed, and on `warm_cookies_with` if it
+   returned a bundled-roots payload) rather than inheriting the
+   pre-bootstrap outcome, collapsing onto one post-bootstrap leader.
 
 Three invariants make the loop converge:
 
@@ -885,13 +897,16 @@ The four resolutions (`TrustBackend`):
 The four trust-mode policies (`TrustMode`, set at `NtsClient`
 construction):
 
-- **`platformWithFallback`** (default) — pre-3.0 behaviour. If
+- **`platformWithFallback`** (default) — pre-3.0 behaviour (extended
+  in 12.0.0 on Android to cover missing JNI bootstrap). If
   `build_with_native_verifier` fails at TLS-config construction (or, on
   Android, if the JNI bootstrap has not succeeded), fall back silently
   to the `webpki-roots` static bundle and surface the resolution as
-  `TrustBackend.webpkiRoots` on the next handshake. No new error variant
-  is reachable. Appropriate for the broadest connectivity, including
-  corporate/MDM networks where the platform store contains
+  `TrustBackend.webpkiRoots` on the next handshake. Once Android's JNI
+  bootstrap later succeeds, cached pre-bootstrap sessions are retired on
+  their next checkout so active callers retry platform trust. No new
+  error variant is reachable. Appropriate for the broadest connectivity,
+  including corporate/MDM networks where the platform store contains
   privately-installed roots.
   **Security note:** the platform store is also the vector through
   which TLS-inspection appliances present intercepting
