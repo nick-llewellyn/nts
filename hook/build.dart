@@ -115,10 +115,55 @@ Future<void> main(List<String> args) async {
       // about the production-vs-development trade-off.
       buildMode: verboseLogs ? BuildMode.debug : BuildMode.release,
       enableDefaultFeatures: !verboseLogs,
+      extraCargoEnvironmentVariables: appleDeploymentTargetEnv(
+        input.config.code,
+      ),
     );
     await builder.run(input: input, output: output);
   });
 }
+
+/// Deployment-target environment variables for Apple Cargo targets, derived
+/// from [codeConfig] when not already set in [environment].
+///
+/// `native_toolchain_rust` does not forward `codeConfig.iOS.deploymentVersion`
+/// or `codeConfig.macOS.deploymentVersion` to `cargo build`. Without
+/// `IPHONEOS_DEPLOYMENT_TARGET`, `rustc` defaults `aarch64-apple-ios` to
+/// iOS 10.0 while `cc-rs` / `aws-lc-sys` compile C and assembly objects
+/// against the installed Xcode SDK (emitting `___chkstk_darwin`, which does
+/// not exist in iOS 10.0's `libSystem`), causing iOS builds to fail at link
+/// time.
+///
+/// Respects an explicit non-empty value already present in [environment]
+/// (for example a minor version override) rather than overwriting it.
+@visibleForTesting
+Map<String, String> appleDeploymentTargetEnv(
+  CodeConfig codeConfig, {
+  Map<String, String>? environment,
+}) {
+  final env = environment ?? Platform.environment;
+  if (codeConfig.targetOS == OS.iOS) {
+    final existing = env['IPHONEOS_DEPLOYMENT_TARGET'];
+    if (existing != null && existing.isNotEmpty) return const {};
+    final version = codeConfig.iOS.deploymentVersion;
+    if (version.major <= 0) return const {};
+    return {
+      'IPHONEOS_DEPLOYMENT_TARGET': _formatAppleDeploymentVersion(version),
+    };
+  }
+  if (codeConfig.targetOS == OS.macOS) {
+    final existing = env['MACOSX_DEPLOYMENT_TARGET'];
+    if (existing != null && existing.isNotEmpty) return const {};
+    final version = codeConfig.macOS.deploymentVersion;
+    if (version.major <= 0) return const {};
+    return {'MACOSX_DEPLOYMENT_TARGET': _formatAppleDeploymentVersion(version)};
+  }
+  return const {};
+}
+
+String _formatAppleDeploymentVersion(AppleVersion version) => version.patch > 0
+    ? '${version.major}.${version.minor}.${version.patch}'
+    : '${version.major}.${version.minor}';
 
 /// Resolves the NDK revision behind [compiler] and throws when it is
 /// below [minimumAndroidNdkMajor].

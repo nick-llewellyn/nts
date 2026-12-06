@@ -19,9 +19,21 @@ library;
 
 import 'dart:io';
 
-import 'package:code_assets/code_assets.dart' show HookConfigCodeConfig;
+import 'package:code_assets/code_assets.dart'
+    show
+        AndroidCodeConfig,
+        AppleVersion,
+        Architecture,
+        CodeAssetExtension,
+        CodeConfig,
+        HookConfigCodeConfig,
+        IOSCodeConfig,
+        IOSSdk,
+        LinkModePreference,
+        MacOSCodeConfig,
+        OS;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hooks/hooks.dart' show testBuildHook;
+import 'package:hooks/hooks.dart' show BuildInputBuilder, testBuildHook;
 
 import '../hook/build.dart';
 import '../hook/build.dart' as hook show main;
@@ -194,6 +206,164 @@ void main() {
         () => checkAndroidNdkFloor(Uri.file('/usr/bin/clang')),
         returnsNormally,
         reason: 'not an NDK layout',
+      );
+    });
+  });
+
+  group('appleDeploymentTargetEnv', () {
+    CodeConfig buildCodeConfig({
+      required OS targetOS,
+      Architecture targetArchitecture = Architecture.arm64,
+      IOSCodeConfig? iOS,
+      MacOSCodeConfig? macOS,
+      AndroidCodeConfig? android,
+    }) {
+      final builder = BuildInputBuilder()
+        ..setupShared(
+          packageName: 'nts',
+          packageRoot: Uri.directory('/tmp/nts/'),
+          outputFile: Uri.file('/tmp/nts/out.json'),
+          outputDirectoryShared: Uri.directory('/tmp/nts/shared/'),
+        )
+        ..setupBuildInput()
+        ..addExtension(
+          CodeAssetExtension(
+            targetArchitecture: targetArchitecture,
+            targetOS: targetOS,
+            linkModePreference: LinkModePreference.dynamic,
+            iOS: iOS,
+            macOS: macOS,
+            android: android,
+          ),
+        );
+      return builder.build().config.code;
+    }
+
+    test(
+      'forwards IPHONEOS_DEPLOYMENT_TARGET for iOS device and simulator',
+      () {
+        for (final sdk in [IOSSdk.iPhoneOS, IOSSdk.iPhoneSimulator]) {
+          final config = buildCodeConfig(
+            targetOS: OS.iOS,
+            iOS: IOSCodeConfig(
+              targetSdk: sdk,
+              deploymentVersion: AppleVersion(15),
+            ),
+          );
+          expect(
+            appleDeploymentTargetEnv(config, environment: const {}),
+            const {'IPHONEOS_DEPLOYMENT_TARGET': '15.0'},
+          );
+        }
+      },
+    );
+
+    test('preserves minor and patch components of AppleVersion', () {
+      final minorConfig = buildCodeConfig(
+        targetOS: OS.iOS,
+        iOS: IOSCodeConfig(
+          targetSdk: IOSSdk.iPhoneOS,
+          deploymentVersion: AppleVersion(16, minor: 4),
+        ),
+      );
+      expect(
+        appleDeploymentTargetEnv(minorConfig, environment: const {}),
+        const {'IPHONEOS_DEPLOYMENT_TARGET': '16.4'},
+      );
+
+      final patchConfig = buildCodeConfig(
+        targetOS: OS.macOS,
+        macOS: MacOSCodeConfig(
+          deploymentVersion: AppleVersion(14, minor: 2, patch: 1),
+        ),
+      );
+      expect(
+        appleDeploymentTargetEnv(patchConfig, environment: const {}),
+        const {'MACOSX_DEPLOYMENT_TARGET': '14.2.1'},
+      );
+    });
+
+    test('forwards MACOSX_DEPLOYMENT_TARGET for macOS', () {
+      final config = buildCodeConfig(
+        targetOS: OS.macOS,
+        macOS: MacOSCodeConfig(deploymentVersion: AppleVersion(14)),
+      );
+      expect(appleDeploymentTargetEnv(config, environment: const {}), const {
+        'MACOSX_DEPLOYMENT_TARGET': '14.0',
+      });
+    });
+
+    test('respects non-empty caller-supplied deployment target env vars', () {
+      final iosConfig = buildCodeConfig(
+        targetOS: OS.iOS,
+        iOS: IOSCodeConfig(
+          targetSdk: IOSSdk.iPhoneOS,
+          deploymentVersion: AppleVersion(15),
+        ),
+      );
+      expect(
+        appleDeploymentTargetEnv(
+          iosConfig,
+          environment: const {'IPHONEOS_DEPLOYMENT_TARGET': '16.2'},
+        ),
+        isEmpty,
+      );
+      // Empty string is treated as unset.
+      expect(
+        appleDeploymentTargetEnv(
+          iosConfig,
+          environment: const {'IPHONEOS_DEPLOYMENT_TARGET': ''},
+        ),
+        const {'IPHONEOS_DEPLOYMENT_TARGET': '15.0'},
+      );
+
+      final macConfig = buildCodeConfig(
+        targetOS: OS.macOS,
+        macOS: MacOSCodeConfig(deploymentVersion: AppleVersion(14)),
+      );
+      expect(
+        appleDeploymentTargetEnv(
+          macConfig,
+          environment: const {'MACOSX_DEPLOYMENT_TARGET': '15.1'},
+        ),
+        isEmpty,
+      );
+    });
+
+    test('fails open when deploymentVersion major is zero', () {
+      final iosZero = buildCodeConfig(
+        targetOS: OS.iOS,
+        iOS: IOSCodeConfig(
+          targetSdk: IOSSdk.iPhoneOS,
+          deploymentVersion: AppleVersion(0),
+        ),
+      );
+      expect(appleDeploymentTargetEnv(iosZero, environment: const {}), isEmpty);
+
+      final macZero = buildCodeConfig(
+        targetOS: OS.macOS,
+        macOS: MacOSCodeConfig(deploymentVersion: AppleVersion(0)),
+      );
+      expect(appleDeploymentTargetEnv(macZero, environment: const {}), isEmpty);
+    });
+
+    test('returns empty map for non-Apple targets', () {
+      final androidConfig = buildCodeConfig(
+        targetOS: OS.android,
+        android: AndroidCodeConfig(targetNdkApi: 24),
+      );
+      expect(
+        appleDeploymentTargetEnv(androidConfig, environment: const {}),
+        isEmpty,
+      );
+
+      final linuxConfig = buildCodeConfig(
+        targetArchitecture: Architecture.x64,
+        targetOS: OS.linux,
+      );
+      expect(
+        appleDeploymentTargetEnv(linuxConfig, environment: const {}),
+        isEmpty,
       );
     });
   });
