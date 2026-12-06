@@ -149,6 +149,7 @@ tarball.
   `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` via
   `RustBuilder.extraCargoEnvironmentVariables` unless already set in the
   environment.
+  ([#454](https://github.com/nick-llewellyn/nts/pull/454))
 
 ## 11.0.0
 
