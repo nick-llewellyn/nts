@@ -30,7 +30,7 @@ import 'package:nts/nts.dart'
 import 'package:signals/signals.dart'
     show Computed, ReadonlySignal, Signal, computed, signal;
 
-import '../data/post_quantum_hosts.dart' show kKnownPostQuantumHosts;
+import '../data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
 import '../data/server_entry.dart';
 import 'favorites_store.dart';
 import 'log_buffer.dart';
@@ -257,8 +257,7 @@ class AppState {
   /// prefers any live observation recorded this session, falling back to
   /// the [kKnownPostQuantumHosts] catalog probe seed.
   bool isPostQuantumServer(String hostname) =>
-      observedPostQuantum.value[hostname] ??
-      kKnownPostQuantumHosts.contains(hostname);
+      observedPostQuantum.value[hostname] ?? isKnownPostQuantumHost(hostname);
 
   /// Whether [hostname]'s PQ badge reflects a live handshake observed
   /// during this app session rather than the static catalog probe seed.
@@ -310,7 +309,7 @@ class AppState {
 
     bool matchesPqOnly(NtsServerEntry e) =>
         !onlyPq ||
-        (observedPq[e.hostname] ?? kKnownPostQuantumHosts.contains(e.hostname));
+        (observedPq[e.hostname] ?? isKnownPostQuantumHost(e.hostname));
 
     final visible = catalog
         .where(matchesQuery)

@@ -331,7 +331,7 @@ void main() {
       final pqYaml = File('${dir.path}/pq.yml')
         ..writeAsStringSync(
           'servers:\n'
-          '  - hostname: time.xargs.org\n'
+          '  - hostname: TIME.XARGS.ORG\n'
           '    location: US\n'
           '    owner: Michael Driscoll\n'
           '  - hostname: time.cloudflare.com\n'
@@ -361,9 +361,10 @@ void main() {
       expect(api.mintedCryptoPolicies, [ffi.CryptoPolicy.strictPostQuantum]);
 
       final byHost = {for (final h in outcome.report) h.hostname: h};
-      expect(byHost['time.xargs.org']!.verdict, HealthVerdict.healthy);
-      expect(byHost['time.xargs.org']!.aeadId, 17);
-      expect(byHost['time.xargs.org']!.tlsKeyExchangeGroup, 0x11ec);
+      // Mixed-case DNS name matches case-insensitively while preserving spec.
+      expect(byHost['TIME.XARGS.ORG']!.verdict, HealthVerdict.healthy);
+      expect(byHost['TIME.XARGS.ORG']!.aeadId, 17);
+      expect(byHost['TIME.XARGS.ORG']!.tlsKeyExchangeGroup, 0x11ec);
       expect(byHost['time.cloudflare.com']!.verdict, HealthVerdict.notReplying);
     });
   });

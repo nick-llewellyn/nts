@@ -144,6 +144,11 @@ class _ClientTabState extends State<_ClientTab> {
   /// to ~160dp to the stacked panels.
   static const double _strictClockPanelAllowanceDp = 160.0;
 
+  /// Extra body height the roomy layout needs on narrow phone widths
+  /// (< 420dp), where `ActionPanel`'s `Wrap` and `ServerListView`'s
+  /// filter bar stack onto additional rows.
+  static const double _narrowWidthAllowanceDp = 160.0;
+
   /// Fixed height the server list claims in compact mode. Tuned so
   /// the filter bar (~120dp) plus a few list rows (~50dp each)
   /// stays useful without crowding out the action / status /
@@ -192,7 +197,10 @@ class _ClientTabState extends State<_ClientTab> {
             LatestResultPanel(state: state),
           ],
         );
-        if (constraints.maxHeight < floor) {
+        final effectiveFloor =
+            floor +
+            (constraints.maxWidth < 420 ? _narrowWidthAllowanceDp : 0.0);
+        if (constraints.maxHeight < effectiveFloor) {
           // `primary: false` is load-bearing here: ServerListView's
           // inner ListView.builder default-attaches to the ambient
           // PrimaryScrollController, and a SingleChildScrollView in

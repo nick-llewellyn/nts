@@ -101,9 +101,12 @@ class _LastHandshakeCryptoRow extends StatelessWidget {
     return SignalBuilder(
       builder: (context) {
         final summary = state.lastHandshakeCrypto.value;
-        final body = summary == null
+        final backend = state.lastHandshakeBackend.value;
+        final body = summary != null
+            ? 'last-handshake-crypto: ${formatHandshakeCrypto(tlsKeyExchangeGroup: summary.tlsKeyExchangeGroup, tlsCipherSuite: summary.tlsCipherSuite, aeadId: summary.aeadId)}'
+            : backend == null
             ? 'last-handshake-crypto: (no per-client handshake yet)'
-            : 'last-handshake-crypto: ${formatHandshakeCrypto(tlsKeyExchangeGroup: summary.tlsKeyExchangeGroup, tlsCipherSuite: summary.tlsCipherSuite, aeadId: summary.aeadId)}';
+            : 'last-handshake-crypto: (not reported for last handshake)';
         return Text(
           body,
           style: theme.textTheme.bodySmall?.copyWith(

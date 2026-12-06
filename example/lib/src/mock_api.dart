@@ -41,7 +41,7 @@ import 'package:nts/src/ffi/api/nts.dart'
         TrustMode_PlatformWithFallback;
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib, NtsRustLibApi;
 
-import 'data/post_quantum_hosts.dart' show kKnownPostQuantumHosts;
+import 'data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
 
 /// In-memory `NtsRustLibApi` implementation used by the example app and the
 /// widget smoke test as an explicit alternative to the bundled Rust dylib.
@@ -184,7 +184,7 @@ class MockNtsApi implements NtsRustLibApi {
     return _mockSample(
       rttMs: rttMs,
       backend: TrustBackend.platform,
-      postQuantum: kKnownPostQuantumHosts.contains(spec.host),
+      postQuantum: isKnownPostQuantumHost(spec.host),
     );
   }
 
@@ -199,7 +199,7 @@ class MockNtsApi implements NtsRustLibApi {
     _recordSingletonBackend(TrustBackend.platform);
     return _mockWarm(
       backend: TrustBackend.platform,
-      postQuantum: kKnownPostQuantumHosts.contains(spec.host),
+      postQuantum: isKnownPostQuantumHost(spec.host),
     );
   }
 
@@ -388,7 +388,7 @@ class MockNtsApi implements NtsRustLibApi {
     required TrustBackend backend,
   }) {
     final policy = _clientCryptoPolicies[that] ?? CryptoPolicy.standard;
-    final supportsPq = kKnownPostQuantumHosts.contains(host);
+    final supportsPq = isKnownPostQuantumHost(host);
     if (policy == CryptoPolicy.strictPostQuantum && !supportsPq) {
       throw NtsError.network(
         message:

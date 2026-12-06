@@ -1473,6 +1473,81 @@ void main() {
         findsOneWidget,
       );
       expect(h.state.observedPostQuantum.value['time.xargs.org'], isTrue);
+
+      // 5. Running Get Time populates last-handshake-backend while showing
+      // neutral crypto wording (never "no per-client handshake yet").
+      await tester.tap(find.text('Get Time'));
+      await tester.pump(const Duration(milliseconds: 2000));
+      await tester.pump();
+      expect(h.state.lastHandshakeBackend.value, isNotNull);
+      expect(h.state.lastHandshakeCrypto.value, isNull);
+      expect(
+        find.textContaining(
+          'last-handshake-crypto: (not reported for last handshake)',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('narrow 320dp phone viewport renders filter bar without '
+        'overflow', (tester) async {
+      final view = tester.binding.platformDispatcher.views.first;
+      final previousSize = view.physicalSize;
+      final previousDpr = view.devicePixelRatio;
+      view.physicalSize = const Size(320, 640);
+      view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        view.physicalSize = previousSize;
+        view.devicePixelRatio = previousDpr;
+      });
+
+      final favorites = await FavoritesStore.load();
+      final state = AppState(
+        bridgeMode: 'mock',
+        bridgeLoadError: null,
+        catalog: const [
+          NtsServerEntry(
+            hostname: 'time.xargs.org',
+            location: 'United States of America',
+            owner: 'Michael Driscoll',
+          ),
+          NtsServerEntry(
+            hostname: 'time.cloudflare.com',
+            location: 'All',
+            owner: 'Cloudflare',
+          ),
+        ],
+        favorites: favorites,
+        log: NtsLogBuffer(),
+      );
+      final controller = NtsController(state);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: state, controller: controller),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.widgetWithText(FilterChip, 'Favourites'), findsOneWidget);
+      expect(find.widgetWithText(FilterChip, 'PQ'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    test('proven PQ capability is preserved after a weaker Standard '
+        'negotiation', () async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+
+      // Mark classical mock host as previously proven PQ (e.g. a server that
+      // prefers classical under Standard yet supports Strict PQ).
+      h.state.observedPostQuantum.value = const {'time.cloudflare.com': true};
+      await h.controller.runQuery(pqCatalog.first);
+      await h.controller.warmCookies(pqCatalog.first);
+
+      // Neither Standard query nor warm should revoke proven PQ capability.
+      expect(h.state.observedPostQuantum.value['time.cloudflare.com'], isTrue);
+      expect(h.state.isPostQuantumServer('time.cloudflare.com'), isTrue);
     });
   });
 }

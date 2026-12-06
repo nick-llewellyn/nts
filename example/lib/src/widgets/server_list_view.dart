@@ -88,31 +88,32 @@ class _FilterBar extends StatelessWidget {
             onChanged: (v) => state.searchQuery.value = v,
           ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: SignalBuilder(
-                  builder: (context) {
-                    return DropdownButtonFormField<String>(
-                      initialValue: state.regionFilter.value,
-                      isDense: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Region',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: [
-                        for (final r in state.regions)
-                          DropdownMenuItem<String>(value: r, child: Text(r)),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) state.regionFilter.value = v;
-                      },
-                    );
-                  },
-                ),
-              ),
-              const SizedBox(width: 8),
-              SignalBuilder(
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final regionField = SignalBuilder(
+                builder: (context) {
+                  return DropdownButtonFormField<String>(
+                    initialValue: state.regionFilter.value,
+                    isDense: true,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Region',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: [
+                      for (final r in state.regions)
+                        DropdownMenuItem<String>(
+                          value: r,
+                          child: Text(r, overflow: TextOverflow.ellipsis),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) state.regionFilter.value = v;
+                    },
+                  );
+                },
+              );
+              final favChip = SignalBuilder(
                 builder: (context) {
                   final active = state.favoritesOnly.value;
                   return FilterChip(
@@ -127,9 +128,8 @@ class _FilterBar extends StatelessWidget {
                     label: const Text('Favourites'),
                   );
                 },
-              ),
-              const SizedBox(width: 8),
-              SignalBuilder(
+              );
+              final pqChip = SignalBuilder(
                 builder: (context) {
                   final active = state.postQuantumOnly.value;
                   final colors = NtsColors.of(context);
@@ -145,8 +145,34 @@ class _FilterBar extends StatelessWidget {
                     label: const Text('PQ'),
                   );
                 },
-              ),
-            ],
+              );
+              // On narrow phone widths (< 420dp), stack the filter chips
+              // in a wrapping row below a full-width Region field so the
+              // dropdown label and arrow never overflow.
+              if (constraints.maxWidth < 420) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    regionField,
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [favChip, pqChip],
+                    ),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: regionField),
+                  const SizedBox(width: 8),
+                  favChip,
+                  const SizedBox(width: 8),
+                  pqChip,
+                ],
+              );
+            },
           ),
         ],
       ),

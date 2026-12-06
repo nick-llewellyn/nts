@@ -91,6 +91,7 @@ tarball.
   changing the YAML schema). The example CLIs (`bin/nts_cli.dart`,
   `bin/nts_health.dart`, `bin/nts_manifest.dart`) now accept
   `--crypto-policy standard|strict-post-quantum`.
+  ([#452](https://github.com/nick-llewellyn/nts/pull/452))
 
 - **Opt-in `CryptoPolicy.strictPostQuantum` for `NtsClient`,
   `ntsGetTime`, and `ntsGetTimeStrict`.** Added `CryptoPolicy`

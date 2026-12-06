@@ -355,20 +355,24 @@ class NtsController {
       tlsCipherSuite: tlsCipherSuite,
       aeadId: aeadId,
     );
-    if (tlsKeyExchangeGroup == null) return;
-    final hasPqKx = isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup);
-    final has256Cipher =
-        tlsCipherSuite == null || is256BitTlsCipherSuite(tlsCipherSuite);
-    if (aeadId != null) {
-      _recordObservedPostQuantum(
-        host,
-        hasPqKx && has256Cipher && is256BitAead(aeadId),
-      );
-    } else if (!hasPqKx || !has256Cipher) {
-      _recordObservedPostQuantum(host, false);
-    } else if (clientPolicy == CryptoPolicy.strictPostQuantum) {
-      // Under strictPostQuantum, a successful warm handshake guarantees
-      // the server negotiated one of the strict 256-bit AEADs ([17, 31]).
+    // A successful `strictPostQuantum` handshake guarantees ML-KEM key
+    // exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD.
+    if (clientPolicy == CryptoPolicy.strictPostQuantum) {
+      _recordObservedPostQuantum(host, true);
+      return;
+    }
+    // Under `standard`, promote to verified PQ only when every required
+    // dimension is explicitly reported and meets strict-PQ strength.
+    // Missing telemetry (null cipher/KX/AEAD) or a weaker `standard`
+    // negotiation (e.g. a server preferring AES-128 under Standard that
+    // still accepts AES-256 under Strict PQ) must not revoke previously
+    // proven capability.
+    if (tlsKeyExchangeGroup != null &&
+        tlsCipherSuite != null &&
+        aeadId != null &&
+        isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup) &&
+        is256BitTlsCipherSuite(tlsCipherSuite) &&
+        is256BitAead(aeadId)) {
       _recordObservedPostQuantum(host, true);
     }
   }

@@ -29,3 +29,9 @@ const Set<String> kKnownPostQuantumHosts = {
   'sysadmin.wiki',
   'time.xargs.org',
 };
+
+/// Case-insensitive lookup against [kKnownPostQuantumHosts]. DNS names are
+/// case-insensitive, so callers passing mixed-case hostnames (e.g. from the
+/// CLI) get the same capability verdict without mutating the supplied spec.
+bool isKnownPostQuantumHost(String host) =>
+    kKnownPostQuantumHosts.contains(host.toLowerCase());
