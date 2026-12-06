@@ -10,6 +10,7 @@ import 'package:nts/nts.dart'
         ClockBackend,
         ClockFaultStage,
         ClockSourceDescriptor,
+        CryptoPolicy,
         NtsClient,
         NtsDnsPoolStats,
         NtsError,
@@ -92,6 +93,79 @@ void main() {
     });
     test('webpkiRoots → short label', () {
       expect(formatTrustBackend(TrustBackend.webpkiRoots), 'webpki-roots');
+    });
+  });
+
+  group('formatCryptoPolicy / parseCryptoPolicy', () {
+    test('round-trips every CryptoPolicy variant', () {
+      for (final policy in CryptoPolicy.values) {
+        expect(parseCryptoPolicy(formatCryptoPolicy(policy)), policy);
+      }
+      expect(kCryptoPolicyFlagValues, ['standard', 'strict-post-quantum']);
+      expect(parseCryptoPolicy('invalid'), isNull);
+    });
+  });
+
+  group('post-quantum classification & formatHandshakeCrypto', () {
+    test(
+      'identifies ML-KEM KX groups, 256-bit TLS ciphers, and 256-bit AEADs',
+      () {
+        for (final pqGroup in [
+          0x0200,
+          0x0201,
+          0x0202,
+          0x11eb,
+          0x11ec,
+          0x11ed,
+        ]) {
+          expect(isPostQuantumKeyExchangeGroup(pqGroup), isTrue);
+        }
+        for (final classical in [null, 0x0017, 0x0018, 0x001d, 0x001e]) {
+          expect(isPostQuantumKeyExchangeGroup(classical), isFalse);
+        }
+        expect(is256BitTlsCipherSuite(0x1302), isTrue);
+        expect(is256BitTlsCipherSuite(0x1303), isTrue);
+        expect(is256BitTlsCipherSuite(0x1301), isFalse);
+        expect(is256BitTlsCipherSuite(null), isFalse);
+        expect(is256BitAead(17), isTrue);
+        expect(is256BitAead(31), isTrue);
+        expect(is256BitAead(15), isFalse);
+        expect(is256BitAead(30), isFalse);
+        expect(is256BitAead(null), isFalse);
+      },
+    );
+
+    test('formats PQ, classical, warm-only, and absent telemetry', () {
+      expect(
+        formatHandshakeCrypto(
+          tlsKeyExchangeGroup: 0x11ec,
+          tlsCipherSuite: 0x1302,
+          aeadId: 17,
+        ),
+        'PQ · X25519MLKEM768(0x11ec) · TLS_AES_256_GCM_SHA384(0x1302) · '
+        'AES-SIV-CMAC-512(17)',
+      );
+      expect(
+        formatHandshakeCrypto(
+          tlsKeyExchangeGroup: 0x001d,
+          tlsCipherSuite: 0x1302,
+          aeadId: 15,
+        ),
+        'Classical · X25519(0x001d) · TLS_AES_256_GCM_SHA384(0x1302) · '
+        'AES-SIV-CMAC-256(15)',
+      );
+      expect(
+        formatHandshakeCrypto(
+          tlsKeyExchangeGroup: 0x11ec,
+          tlsCipherSuite: 0x1303,
+        ),
+        'PQ · X25519MLKEM768(0x11ec) · '
+        'TLS_CHACHA20_POLY1305_SHA256(0x1303)',
+      );
+      expect(
+        formatHandshakeCrypto(),
+        '(negotiated crypto telemetry unavailable)',
+      );
     });
   });
 

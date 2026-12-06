@@ -41,6 +41,8 @@ import 'package:nts/src/ffi/api/nts.dart'
         TrustMode_PlatformWithFallback;
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib, NtsRustLibApi;
 
+import 'data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
+
 /// In-memory `NtsRustLibApi` implementation used by the example app and the
 /// widget smoke test as an explicit alternative to the bundled Rust dylib.
 ///
@@ -179,7 +181,11 @@ class MockNtsApi implements NtsRustLibApi {
     // (singleton-only attribution; pointer + counter updated in
     // lock-step).
     _recordSingletonBackend(TrustBackend.platform);
-    return _mockSample(rttMs: rttMs, backend: TrustBackend.platform);
+    return _mockSample(
+      rttMs: rttMs,
+      backend: TrustBackend.platform,
+      postQuantum: isKnownPostQuantumHost(spec.host),
+    );
   }
 
   @override
@@ -191,7 +197,10 @@ class MockNtsApi implements NtsRustLibApi {
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 80));
     _recordSingletonBackend(TrustBackend.platform);
-    return _mockWarm(backend: TrustBackend.platform);
+    return _mockWarm(
+      backend: TrustBackend.platform,
+      postQuantum: isKnownPostQuantumHost(spec.host),
+    );
   }
 
   @override
@@ -252,7 +261,16 @@ class MockNtsApi implements NtsRustLibApi {
     final rttMs = 25 + _random.nextInt(40);
     await Future<void>.delayed(Duration(milliseconds: rttMs));
     final backend = _resolveBackendForClient(that);
-    return _mockSample(rttMs: rttMs, backend: backend);
+    final postQuantum = _resolveCryptoForClient(
+      that,
+      host: spec.host,
+      backend: backend,
+    );
+    return _mockSample(
+      rttMs: rttMs,
+      backend: backend,
+      postQuantum: postQuantum,
+    );
   }
 
   @override
@@ -265,7 +283,12 @@ class MockNtsApi implements NtsRustLibApi {
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 80));
     final backend = _resolveBackendForClient(that);
-    return _mockWarm(backend: backend);
+    final postQuantum = _resolveCryptoForClient(
+      that,
+      host: spec.host,
+      backend: backend,
+    );
+    return _mockWarm(backend: backend, postQuantum: postQuantum);
   }
 
   @override
@@ -355,6 +378,28 @@ class MockNtsApi implements NtsRustLibApi {
         : TrustBackend.platform;
   }
 
+  /// Enforce the client's [CryptoPolicy] against [kKnownPostQuantumHosts]
+  /// so mock-mode demos and widget tests can exercise both Standard
+  /// (PQ negotiated when supported, classical fallback otherwise) and
+  /// StrictPostQuantum (fails closed on classical-only hosts).
+  bool _resolveCryptoForClient(
+    NtsClient that, {
+    required String host,
+    required TrustBackend backend,
+  }) {
+    final policy = _clientCryptoPolicies[that] ?? CryptoPolicy.standard;
+    final supportsPq = isKnownPostQuantumHost(host);
+    if (policy == CryptoPolicy.strictPostQuantum && !supportsPq) {
+      throw NtsError.network(
+        message:
+            'mock: peer $host does not support strict post-quantum ML-KEM / '
+            '256-bit policy',
+        trustBackend: backend,
+      );
+    }
+    return supportsPq;
+  }
+
   // Pure DTO factories: these are shared by both the singleton and
   // per-client paths and intentionally do NOT touch
   // `_lastResolvedBackend`. Singleton callers must record the
@@ -364,13 +409,14 @@ class MockNtsApi implements NtsRustLibApi {
   NtsTimeSample _mockSample({
     required int rttMs,
     required TrustBackend backend,
+    bool postQuantum = false,
   }) {
     final nowMicros = DateTime.now().toUtc().microsecondsSinceEpoch;
     return NtsTimeSample(
       utcUnixMicros: PlatformInt64Util.from(nowMicros),
       roundTripMicros: PlatformInt64Util.from(rttMs * 1000),
       serverStratum: 1,
-      aeadId: 15,
+      aeadId: postQuantum ? 17 : 15,
       freshCookies: 1,
       phaseTimings: _mockPhaseTimings(),
       trustBackend: backend,
@@ -399,20 +445,22 @@ class MockNtsApi implements NtsRustLibApi {
       // the IANA NTS-KE warning registry has no assignments as of
       // RFC 8915.
       keWarnings: Uint16List(0),
-      tlsKeyExchangeGroup: 0x001d,
+      tlsKeyExchangeGroup: postQuantum ? 0x11ec : 0x001d,
       tlsCipherSuite: 0x1302,
     );
   }
 
-  NtsWarmCookiesOutcome _mockWarm({required TrustBackend backend}) =>
-      NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _mockPhaseTimings(),
-        trustBackend: backend,
-        keWarnings: Uint16List(0),
-        tlsKeyExchangeGroup: 0x001d,
-        tlsCipherSuite: 0x1302,
-      );
+  NtsWarmCookiesOutcome _mockWarm({
+    required TrustBackend backend,
+    bool postQuantum = false,
+  }) => NtsWarmCookiesOutcome(
+    freshCookies: 8,
+    phaseTimings: _mockPhaseTimings(),
+    trustBackend: backend,
+    keWarnings: Uint16List(0),
+    tlsKeyExchangeGroup: postQuantum ? 0x11ec : 0x001d,
+    tlsCipherSuite: 0x1302,
+  );
 
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnsupportedError(

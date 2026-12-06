@@ -101,7 +101,7 @@ class HomePage extends StatelessWidget {
 ///
 /// Switches between two layouts based on the body height:
 ///
-/// * **Roomy** (≥ 400dp tall, or ≥ 560dp in strict and compare modes,
+/// * **Roomy** (≥ 440dp tall, or ≥ 600dp in strict and compare modes,
 ///   where the strict clock panel also shows) —
 ///   `Expanded(ServerListView)` plus the intrinsic-height panels in a
 ///   `Column`. This is the normal phone-portrait and tablet path.
@@ -136,13 +136,18 @@ class _ClientTabState extends State<_ClientTab> {
   /// phone-portrait and tablet-landscape body heights (each
   /// ~450dp+ after AppBar + TabBar + SafeArea), and well above the
   /// 255dp surface the original overflow report measured.
-  static const double _tightHeightFloorDp = 400.0;
+  static const double _tightHeightFloorDp = 440.0;
 
   /// Extra body height the roomy layout needs in strict and compare
   /// modes, where [StrictClockPanel] shows below the trust status. The
   /// panel's status line and buttons wrap at phone widths, adding up
   /// to ~160dp to the stacked panels.
   static const double _strictClockPanelAllowanceDp = 160.0;
+
+  /// Extra body height the roomy layout needs on narrow phone widths
+  /// (< 420dp), where `ActionPanel`'s `Wrap` and `ServerListView`'s
+  /// filter bar stack onto additional rows.
+  static const double _narrowWidthAllowanceDp = 160.0;
 
   /// Fixed height the server list claims in compact mode. Tuned so
   /// the filter bar (~120dp) plus a few list rows (~50dp each)
@@ -192,7 +197,10 @@ class _ClientTabState extends State<_ClientTab> {
             LatestResultPanel(state: state),
           ],
         );
-        if (constraints.maxHeight < floor) {
+        final effectiveFloor =
+            floor +
+            (constraints.maxWidth < 420 ? _narrowWidthAllowanceDp : 0.0);
+        if (constraints.maxHeight < effectiveFloor) {
           // `primary: false` is load-bearing here: ServerListView's
           // inner ListView.builder default-attaches to the ambient
           // PrimaryScrollController, and a SingleChildScrollView in

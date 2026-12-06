@@ -21,6 +21,7 @@ import 'dart:typed_data' show Uint8List;
 import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
+        CryptoPolicy,
         StrictClockError,
         StrictClockInvalidationReason,
         StrictClockProvenance,
@@ -29,9 +30,11 @@ import 'package:nts/nts.dart'
 import 'package:signals/signals.dart'
     show Computed, ReadonlySignal, Signal, computed, signal;
 
+import '../data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
 import '../data/server_entry.dart';
 import 'favorites_store.dart';
 import 'log_buffer.dart';
+import 'nts_format.dart' show isPostQuantumKeyExchangeGroup;
 
 /// Sentinel value used by [regionFilter] to represent "no filter".
 const String kAllRegions = 'All regions';
@@ -105,6 +108,24 @@ final class StrictClockUnavailable extends StrictClockSnapshot {
   };
 }
 
+/// Negotiated cryptographic parameters from the active client's most recent
+/// successful `NTS Query` or `Warm Cookies` handshake.
+final class HandshakeCryptoSummary {
+  const HandshakeCryptoSummary({
+    required this.host,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
+    this.aeadId,
+  });
+
+  final String host;
+  final int? tlsKeyExchangeGroup;
+  final int? tlsCipherSuite;
+  final int? aeadId;
+
+  bool get isPostQuantum => isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup);
+}
+
 /// Aggregate state container injected once at startup. Held by the
 /// top-level widget tree so children can read individual signals
 /// without dragging around a half-dozen parameters.
@@ -122,8 +143,12 @@ class AppState {
        searchQuery = signal<String>(''),
        regionFilter = signal<String>(kAllRegions),
        favoritesOnly = signal<bool>(false),
+       postQuantumOnly = signal<bool>(false),
        trustMode = signal<TrustMode>(TrustMode.platformWithFallback),
+       cryptoPolicy = signal<CryptoPolicy>(CryptoPolicy.standard),
        lastHandshakeBackend = signal<TrustBackend?>(null),
+       lastHandshakeCrypto = signal<HandshakeCryptoSummary?>(null),
+       observedPostQuantum = signal<Map<String, bool>>(const {}),
        customRoots = signal<Uint8List?>(null),
        customRootsLabel = signal<String>(''),
        clockMode = signal<ClockMode>(ClockMode.legacy),
@@ -179,12 +204,22 @@ class AppState {
   /// When `true`, hides every non-favourited server.
   final Signal<bool> favoritesOnly;
 
+  /// When `true`, shows only servers known or observed to negotiate
+  /// post-quantum ML-KEM key exchange and 256-bit symmetric crypto.
+  final Signal<bool> postQuantumOnly;
+
   /// Trust-anchor policy applied to subsequent NTS-KE handshakes.
   /// Construction-time on the Rust side, so [NtsController] mints a
   /// fresh `NtsClient` whenever this signal changes value. Defaults
   /// to [TrustMode.platformWithFallback] to mirror the package's
   /// pre-3.0.0 behaviour.
   final Signal<TrustMode> trustMode;
+
+  /// Cryptographic policy applied to subsequent NTS-KE handshakes
+  /// ([CryptoPolicy.standard] vs. [CryptoPolicy.strictPostQuantum]).
+  /// Construction-time on the Rust side, so [NtsController] mints a
+  /// fresh `NtsClient` whenever this signal changes value.
+  final Signal<CryptoPolicy> cryptoPolicy;
 
   /// Raw PEM or DER bytes for the custom trust anchor, or `null` when
   /// [TrustMode.custom] is not yet configured with a root certificate.
@@ -207,6 +242,28 @@ class AppState {
   /// trust-anchor attribution in the example app.
   final Signal<TrustBackend?> lastHandshakeBackend;
 
+  /// Negotiated TLS KX group, cipher suite, and AEAD from the active
+  /// client's most recent successful query or warm. Cleared whenever the
+  /// client is re-minted or a `getTime` call (which does not carry KX/AEAD
+  /// telemetry) supersedes the handshake.
+  final Signal<HandshakeCryptoSummary?> lastHandshakeCrypto;
+
+  /// Runtime per-host post-quantum observations recorded by
+  /// [NtsController] from live handshakes. Entries here override the
+  /// point-in-time [kKnownPostQuantumHosts] seed for badges and filtering.
+  final Signal<Map<String, bool>> observedPostQuantum;
+
+  /// Whether [hostname] should carry the PQ badge and pass the PQ filter:
+  /// prefers any live observation recorded this session, falling back to
+  /// the [kKnownPostQuantumHosts] catalog probe seed.
+  bool isPostQuantumServer(String hostname) =>
+      observedPostQuantum.value[hostname] ?? isKnownPostQuantumHost(hostname);
+
+  /// Whether [hostname]'s PQ badge reflects a live handshake observed
+  /// during this app session rather than the static catalog probe seed.
+  bool isObservedPostQuantum(String hostname) =>
+      observedPostQuantum.value.containsKey(hostname);
+
   /// Clock the Get Time action runs on. Defaults to
   /// [ClockMode.legacy], the behaviour the app had before the strict
   /// clock existed.
@@ -228,7 +285,9 @@ class AppState {
     final query = searchQuery.value.trim().toLowerCase();
     final region = regionFilter.value;
     final onlyFav = favoritesOnly.value;
+    final onlyPq = postQuantumOnly.value;
     final favs = favorites.favorites.value;
+    final observedPq = observedPostQuantum.value;
 
     bool matchesQuery(NtsServerEntry e) {
       if (query.isEmpty) return true;
@@ -248,10 +307,15 @@ class AppState {
     bool matchesFavOnly(NtsServerEntry e) =>
         !onlyFav || favs.contains(e.hostname);
 
+    bool matchesPqOnly(NtsServerEntry e) =>
+        !onlyPq ||
+        (observedPq[e.hostname] ?? isKnownPostQuantumHost(e.hostname));
+
     final visible = catalog
         .where(matchesQuery)
         .where(matchesRegion)
         .where(matchesFavOnly)
+        .where(matchesPqOnly)
         .toList(growable: false);
 
     // Stable sort: favourited rows float to the top, otherwise the

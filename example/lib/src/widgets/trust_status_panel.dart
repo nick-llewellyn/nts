@@ -29,6 +29,7 @@ import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
 import '../state/nts_format.dart';
+import '../theme/nts_colors.dart';
 
 class TrustStatusPanel extends StatelessWidget {
   const TrustStatusPanel({super.key, required this.state});
@@ -52,6 +53,8 @@ class TrustStatusPanel extends StatelessWidget {
                 Text('Trust status', style: theme.textTheme.titleSmall),
                 const SizedBox(height: 4),
                 _LastHandshakeRow(state: state, theme: theme),
+                const SizedBox(height: 2),
+                _LastHandshakeCryptoRow(state: state, theme: theme),
               ],
             ),
           ),
@@ -78,6 +81,38 @@ class _LastHandshakeRow extends StatelessWidget {
         return Text(
           body,
           style: theme.textTheme.bodySmall?.copyWith(
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _LastHandshakeCryptoRow extends StatelessWidget {
+  const _LastHandshakeCryptoRow({required this.state, required this.theme});
+
+  final AppState state;
+  final ThemeData theme;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = NtsColors.of(context);
+    return SignalBuilder(
+      builder: (context) {
+        final summary = state.lastHandshakeCrypto.value;
+        final backend = state.lastHandshakeBackend.value;
+        final body = summary != null
+            ? 'last-handshake-crypto: ${formatHandshakeCrypto(tlsKeyExchangeGroup: summary.tlsKeyExchangeGroup, tlsCipherSuite: summary.tlsCipherSuite, aeadId: summary.aeadId)}'
+            : backend == null
+            ? 'last-handshake-crypto: (no per-client handshake yet)'
+            : 'last-handshake-crypto: (not reported for last handshake)';
+        return Text(
+          body,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: summary != null && summary.isPostQuantum
+                ? colors.ntsSuccess
+                : null,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
         );

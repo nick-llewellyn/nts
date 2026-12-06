@@ -17,10 +17,11 @@ import 'dart:typed_data';
 
 import 'package:args/args.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:nts/nts.dart' as nts show TrustBackend, TrustMode;
+import 'package:nts/nts.dart' as nts show CryptoPolicy, TrustBackend, TrustMode;
 import 'package:nts/src/ffi/api/nts.dart'
     as ffi
     show
+        CryptoPolicy,
         NtsClient,
         NtsServerSpec,
         NtsTimeSample,
@@ -44,6 +45,7 @@ class _CountingApi extends MockNtsApi {
   int singletonQueries = 0;
   int clientQueries = 0;
   final List<ffi.TrustMode> mintedModes = [];
+  final List<ffi.CryptoPolicy> mintedCryptoPolicies = [];
 
   /// Snapshot of the bytes a `TrustMode.custom` arrived with. Taken at
   /// mint time because `NtsClient` wipes its own FFI-side copy in a
@@ -75,6 +77,22 @@ class _CountingApi extends MockNtsApi {
       mintedCustomRoots.add(List<int>.of(trustMode.field0));
     }
     return super.crateApiNtsNtsClientWithTrustMode(trustMode: trustMode);
+  }
+
+  @override
+  ffi.NtsClient crateApiNtsNtsClientWithPolicy({
+    required ffi.TrustMode trustMode,
+    required ffi.CryptoPolicy cryptoPolicy,
+  }) {
+    mintedModes.add(trustMode);
+    mintedCryptoPolicies.add(cryptoPolicy);
+    if (trustMode is ffi.TrustMode_Custom) {
+      mintedCustomRoots.add(List<int>.of(trustMode.field0));
+    }
+    return super.crateApiNtsNtsClientWithPolicy(
+      trustMode: trustMode,
+      cryptoPolicy: cryptoPolicy,
+    );
   }
 
   @override
@@ -306,6 +324,48 @@ void main() {
       final mismatched = await run('platform');
       expect(mismatched.verdict, HealthVerdict.nonConforming);
       expect(mismatched.dominantErrorType, 'ke:TrustBackendMismatch');
+    });
+
+    test('--crypto-policy strict-post-quantum mints a strict client and '
+        'enforces PQ on the catalog probe', () async {
+      final pqYaml = File('${dir.path}/pq.yml')
+        ..writeAsStringSync(
+          'servers:\n'
+          '  - hostname: TIME.XARGS.ORG\n'
+          '    location: US\n'
+          '    owner: Michael Driscoll\n'
+          '  - hostname: time.cloudflare.com\n'
+          '    location: All\n'
+          '    owner: Cloudflare\n',
+        );
+      final parser = ArgParser();
+      addCommonProbeOptions(parser);
+      addBridgeAndHelpFlags(parser);
+      final parsed = parseCommonProbeArgs(
+        parser.parse([
+          '--mock',
+          '--crypto-policy',
+          'strict-post-quantum',
+          '-c',
+          '1',
+          '-n',
+          '1',
+          pqYaml.path,
+        ]),
+        usage: parser.usage,
+      );
+      expect(parsed.cryptoPolicy, nts.CryptoPolicy.strictPostQuantum);
+
+      final outcome = await loadAndProbeCatalog(parsed);
+      expect(api.singletonQueries, 0);
+      expect(api.mintedCryptoPolicies, [ffi.CryptoPolicy.strictPostQuantum]);
+
+      final byHost = {for (final h in outcome.report) h.hostname: h};
+      // Mixed-case DNS name matches case-insensitively while preserving spec.
+      expect(byHost['TIME.XARGS.ORG']!.verdict, HealthVerdict.healthy);
+      expect(byHost['TIME.XARGS.ORG']!.aeadId, 17);
+      expect(byHost['TIME.XARGS.ORG']!.tlsKeyExchangeGroup, 0x11ec);
+      expect(byHost['time.cloudflare.com']!.verdict, HealthVerdict.notReplying);
     });
   });
 }

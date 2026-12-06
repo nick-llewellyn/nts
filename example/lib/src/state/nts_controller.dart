@@ -24,6 +24,7 @@ import 'package:nts/nts.dart'
         BootScope,
         BootScopeProvider,
         BootScopeUnavailableReason,
+        CryptoPolicy,
         NtsClient,
         NtsError,
         NtsErrorAbiMismatch,
@@ -99,17 +100,21 @@ class NtsController {
        // a non-default trust mode (e.g. a future deeplink that pre-
        // populates `state.trustMode` to `platformOnly` before the
        // controller is constructed).
-       _activeMode = state.trustMode.value {
+       _activeMode = state.trustMode.value,
+       _activeCryptoPolicy = state.cryptoPolicy.value {
     _client = _mintClient();
     // Re-mint the per-instance NtsClient whenever the user toggles
-    // the trust-mode signal. TrustMode is a construction-time
-    // parameter on the Rust side; replacing the handle is the only
-    // way to switch policies without restarting the app. Losing the
-    // previous client's cached cookie pool is intentional — the
+    // the trust-mode or crypto-policy signal. Both are construction-
+    // time parameters on the Rust side; replacing the handle is the
+    // only way to switch policies without restarting the app. Losing
+    // the previous client's cached cookie pool is intentional — the
     // demo's whole point is to make the cold-start cost of each
     // policy visible.
     _unsubscribeTrustMode = state.trustMode.subscribe(
       (_) => _onTrustModeChanged(),
+    );
+    _unsubscribeCryptoPolicy = state.cryptoPolicy.subscribe(
+      (_) => _onCryptoPolicyChanged(),
     );
     // Re-mint whenever custom roots change so the new roots take
     // effect on the next handshake without requiring a trust-mode
@@ -129,6 +134,7 @@ class NtsController {
   /// callbacks cannot fire against a torn-down controller and re-mint
   /// a client nobody will ever release.
   late final void Function() _unsubscribeTrustMode;
+  late final void Function() _unsubscribeCryptoPolicy;
   late final void Function() _unsubscribeCustomRoots;
 
   /// Set once [dispose] has run. Guards the re-mint paths so a
@@ -154,6 +160,7 @@ class NtsController {
   /// listener attachment). Initialized from [AppState.trustMode] so
   /// the two stay in lockstep from construction onward.
   TrustMode _activeMode;
+  CryptoPolicy _activeCryptoPolicy;
 
   final StrictClockContext Function() _resolveStrictClock;
 
@@ -173,14 +180,19 @@ class NtsController {
   /// [AppState.customRoots] has not yet been populated.
   NtsClient? _mintClient() {
     final mode = state.trustMode.value;
+    final policy = state.cryptoPolicy.value;
     if (mode == TrustMode.custom) {
       final roots = state.customRoots.value;
       if (roots == null) return null;
-      return NtsClient(trustMode: mode, customRoots: roots);
+      return NtsClient(
+        trustMode: mode,
+        customRoots: roots,
+        cryptoPolicy: policy,
+      );
     }
     // customRoots must NOT be passed for non-custom modes — the
     // NtsClient factory throws NtsError.invalidSpec if it is.
-    return NtsClient(trustMode: mode);
+    return NtsClient(trustMode: mode, cryptoPolicy: policy);
   }
 
   /// Swap [_client] for a freshly-minted one, releasing the native
@@ -206,7 +218,8 @@ class NtsController {
   String get _staleNote {
     final cause = _disposed
         ? 'controller disposed'
-        : 'from a client superseded by a trust-mode / custom-roots change';
+        : 'from a client superseded by a trust-mode / crypto-policy / '
+              'custom-roots change';
     return '\n    \u2514\u2500 ($cause; state intentionally not updated)';
   }
 
@@ -216,21 +229,12 @@ class NtsController {
     if (next == _activeMode) return;
     _activeMode = next;
     _replaceClient();
-    // The previous client's last-handshake backend belongs to a
-    // policy that no longer applies; clearing the signal puts the
-    // panel back to its "no per-client handshake yet" sentinel
-    // until the new client completes a query / warm. Anything else
-    // would let the panel display a backend attribution from a
-    // session table that has just been dropped. The clear is routed
-    // through `_setLastHandshakeBackend` so the console-side
-    // correlation log records the reset alongside the new mode,
-    // matching the host-tagged trace shape used by query / warm
-    // success paths.
     _setLastHandshakeBackend(
       host: null,
       backend: null,
       source: 'trust_mode_toggle',
     );
+    state.lastHandshakeCrypto.value = null;
     final clientCreated = _client != null;
     final suffix = clientCreated
         ? '(new NtsClient minted; cached sessions dropped)'
@@ -242,6 +246,32 @@ class NtsController {
     );
     developer.log(
       'TrustMode toggled → ${next.name} $suffix',
+      name: _kDeveloperLogName,
+    );
+  }
+
+  void _onCryptoPolicyChanged() {
+    if (_disposed) return;
+    final next = state.cryptoPolicy.value;
+    if (next == _activeCryptoPolicy) return;
+    _activeCryptoPolicy = next;
+    _replaceClient();
+    _setLastHandshakeBackend(
+      host: null,
+      backend: null,
+      source: 'crypto_policy_toggle',
+    );
+    state.lastHandshakeCrypto.value = null;
+    final clientCreated = _client != null;
+    final suffix = clientCreated
+        ? '(new NtsClient minted; cached sessions dropped)'
+        : '(no roots loaded — actions will no-op until roots are applied)';
+    state.log.info(
+      'system',
+      'CryptoPolicy → ${formatCryptoPolicy(next)} $suffix',
+    );
+    developer.log(
+      'CryptoPolicy toggled → ${next.name} $suffix',
       name: _kDeveloperLogName,
     );
   }
@@ -261,6 +291,7 @@ class NtsController {
       backend: null,
       source: 'custom_roots_changed',
     );
+    state.lastHandshakeCrypto.value = null;
     final roots = state.customRoots.value;
     if (roots == null) {
       state.log.info(
@@ -303,6 +334,47 @@ class NtsController {
       '[host=${host ?? '(reset)'}] [source=$source]',
       name: _kDeveloperLogName,
     );
+  }
+
+  void _recordObservedPostQuantum(String host, bool supported) {
+    final current = state.observedPostQuantum.value;
+    if (current[host] == supported) return;
+    state.observedPostQuantum.value = {...current, host: supported};
+  }
+
+  void _recordHandshakeCrypto({
+    required String host,
+    required int? tlsKeyExchangeGroup,
+    required int? tlsCipherSuite,
+    int? aeadId,
+    required CryptoPolicy clientPolicy,
+  }) {
+    state.lastHandshakeCrypto.value = HandshakeCryptoSummary(
+      host: host,
+      tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+      tlsCipherSuite: tlsCipherSuite,
+      aeadId: aeadId,
+    );
+    // A successful `strictPostQuantum` handshake guarantees ML-KEM key
+    // exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD.
+    if (clientPolicy == CryptoPolicy.strictPostQuantum) {
+      _recordObservedPostQuantum(host, true);
+      return;
+    }
+    // Under `standard`, promote to verified PQ only when every required
+    // dimension is explicitly reported and meets strict-PQ strength.
+    // Missing telemetry (null cipher/KX/AEAD) or a weaker `standard`
+    // negotiation (e.g. a server preferring AES-128 under Standard that
+    // still accepts AES-256 under Strict PQ) must not revoke previously
+    // proven capability.
+    if (tlsKeyExchangeGroup != null &&
+        tlsCipherSuite != null &&
+        aeadId != null &&
+        isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup) &&
+        is256BitTlsCipherSuite(tlsCipherSuite) &&
+        is256BitAead(aeadId)) {
+      _recordObservedPostQuantum(host, true);
+    }
   }
 
   /// Run a single authenticated NTPv4 query against `entry`.
@@ -398,6 +470,13 @@ class NtsController {
           backend: sample.trustBackend,
           source: 'nts_query',
         );
+        _recordHandshakeCrypto(
+          host: entry.hostname,
+          tlsKeyExchangeGroup: sample.tlsKeyExchangeGroup,
+          tlsCipherSuite: sample.tlsCipherSuite,
+          aeadId: sample.aeadId,
+          clientPolicy: _activeCryptoPolicy,
+        );
       }
     } on NtsError catch (err) {
       _logError('nts_query', err, entry.hostname);
@@ -454,6 +533,12 @@ class NtsController {
           host: entry.hostname,
           backend: outcome.trustBackend,
           source: 'nts_warm_cookies',
+        );
+        _recordHandshakeCrypto(
+          host: entry.hostname,
+          tlsKeyExchangeGroup: outcome.tlsKeyExchangeGroup,
+          tlsCipherSuite: outcome.tlsCipherSuite,
+          clientPolicy: _activeCryptoPolicy,
         );
       }
     } on NtsError catch (err) {
@@ -521,6 +606,10 @@ class NtsController {
           backend: synced.trustBackend,
           source: 'nts_get_time',
         );
+        state.lastHandshakeCrypto.value = null;
+        if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
+          _recordObservedPostQuantum(entry.hostname, true);
+        }
       }
       return synced;
     } on NtsError catch (err) {
@@ -787,6 +876,10 @@ class NtsController {
           backend: synced.trustBackend,
           source: source,
         );
+        state.lastHandshakeCrypto.value = null;
+        if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
+          _recordObservedPostQuantum(entry.hostname, true);
+        }
         if (identical(context, _strictContext)) {
           _lastStrict = (time: synced, context: context);
         }
@@ -918,8 +1011,8 @@ class NtsController {
     state.log.warn(
       source,
       'Call refused — its NtsClient was disposed (superseded by a '
-      'trust-mode / custom-roots change, or the controller was torn '
-      'down) before the call reached the native side: $err',
+      'trust-mode / crypto-policy / custom-roots change, or the controller '
+      'was torn down) before the call reached the native side: $err',
       host: host,
     );
   }
@@ -944,6 +1037,7 @@ class NtsController {
     if (_disposed) return;
     _disposed = true;
     _unsubscribeTrustMode();
+    _unsubscribeCryptoPolicy();
     _unsubscribeCustomRoots();
     _client?.dispose();
   }

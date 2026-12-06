@@ -14,6 +14,7 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:nts/nts.dart'
     show
+        CryptoPolicy,
         NtsClient,
         NtsError,
         TrustBackend,
@@ -28,8 +29,10 @@ import '../health/server_health.dart' show HealthThresholds, ServerHealth;
 import '../state/nts_format.dart'
     show
         describeError,
+        kCryptoPolicyFlagValues,
         kTrustBackendFlagValues,
         kTrustModeFlagValues,
+        parseCryptoPolicy,
         parseTrustBackend,
         parseTrustMode,
         registerCustomRootsForWipe,
@@ -106,6 +109,15 @@ void addCommonProbeOptions(ArgParser parser) {
           'Path to a PEM certificate bundle or a single DER-encoded '
           'certificate. Required by --trust-mode=custom, and rejected '
           'with every other mode.',
+    )
+    ..addOption(
+      'crypto-policy',
+      allowed: kCryptoPolicyFlagValues,
+      help:
+          'Cryptographic policy for every handshake this run initiates '
+          '(standard: hybrid PQ preferred with classical fallback; '
+          'strict-post-quantum: ML-KEM key exchange, 256-bit TLS 1.3 '
+          'cipher suites, and 256-bit NTS AEADs [17, 31] only).',
     )
     ..addOption(
       'require-trust-backend',
@@ -194,6 +206,10 @@ class CommonProbeArgs {
   /// them.
   final List<int>? customRoots;
 
+  /// Resolved `--crypto-policy`, defaulting to [CryptoPolicy.standard]
+  /// when the flag is omitted.
+  final CryptoPolicy cryptoPolicy;
+
   /// Resolved `--require-trust-backend`, or null for no assertion.
   final TrustBackend? requiredBackend;
   const CommonProbeArgs({
@@ -208,6 +224,7 @@ class CommonProbeArgs {
     required this.path,
     this.trustMode = TrustMode.platformWithFallback,
     this.customRoots,
+    this.cryptoPolicy = CryptoPolicy.standard,
     this.requiredBackend,
   });
 }
@@ -255,6 +272,10 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   final trustMode = trustModeRaw == null
       ? TrustMode.platformWithFallback
       : parseTrustMode(trustModeRaw) ?? TrustMode.platformWithFallback;
+  final cryptoPolicyRaw = args['crypto-policy'] as String?;
+  final cryptoPolicy = cryptoPolicyRaw == null
+      ? CryptoPolicy.standard
+      : parseCryptoPolicy(cryptoPolicyRaw) ?? CryptoPolicy.standard;
   final requiredBackendRaw = args['require-trust-backend'] as String?;
   final requiredBackend = requiredBackendRaw == null
       ? null
@@ -303,6 +324,7 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
     path: args.rest.single,
     trustMode: trustMode,
     customRoots: customRoots,
+    cryptoPolicy: cryptoPolicy,
     requiredBackend: requiredBackend,
   );
 }
@@ -390,12 +412,14 @@ Future<CatalogProbeOutcome> loadAndProbeCatalog(CommonProbeArgs common) async {
   // only fires if the two ever drift.
   NtsClient? client;
   if (common.trustMode != TrustMode.platformWithFallback ||
-      common.customRoots != null) {
+      common.customRoots != null ||
+      common.cryptoPolicy != CryptoPolicy.standard) {
     NtsError? constructionError;
     try {
       client = NtsClient(
         trustMode: common.trustMode,
         customRoots: common.customRoots,
+        cryptoPolicy: common.cryptoPolicy,
       );
     } on NtsError catch (err) {
       constructionError = err;
