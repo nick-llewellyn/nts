@@ -137,6 +137,19 @@ tarball.
   AEADs.
   ([#441](https://github.com/nick-llewellyn/nts/pull/441))
 
+### Fixed
+
+- **iOS / macOS: forward Apple deployment targets to Cargo in
+  `hook/build.dart`.** `native_toolchain_rust` does not propagate
+  `CodeConfig.iOS.deploymentVersion` or `CodeConfig.macOS.deploymentVersion`
+  to `cargo build`. Without `IPHONEOS_DEPLOYMENT_TARGET`, `rustc` linked
+  `aarch64-apple-ios` against iOS 10.0 while `aws-lc-sys` compiled against
+  the installed Xcode SDK and referenced `___chkstk_darwin`, failing iOS
+  device builds at link time. The build hook now passes
+  `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` via
+  `RustBuilder.extraCargoEnvironmentVariables` unless already set in the
+  environment.
+  ([#454](https://github.com/nick-llewellyn/nts/pull/454))
 
 ## 11.0.0
 
