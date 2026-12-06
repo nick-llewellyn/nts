@@ -784,8 +784,9 @@ the session map. The registry guarantees that concurrent
 onto exactly one in-flight `establish_session` call rather than
 each running their own duplicate KE handshake.
 
-The role-election loop in `checkout_with` (delegating to
-`checkout_with_android_init`) runs three phases per iteration:
+The role-election loop in `checkout_with_android_init` (the production
+loop invoked by `checkout`, with `checkout_with` as a test-only wrapper)
+runs three phases per iteration:
 
 1. **Cache hit (`map` lock briefly).** If the table holds a session
    for `host:port` with at least one cookie remaining (and neither
@@ -794,28 +795,39 @@ The role-election loop in `checkout_with` (delegating to
    is dropped before any singleflight bookkeeping so a slow leader on
    another key cannot serialise unrelated cache hits behind itself.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
-   a fresh `Arc<HandshakeSlot>` keyed by `host:port` (recording the
-   leader's Android JNI-bootstrap snapshot) to become the leader; on
-   a colliding key, clone the existing slot and become a waiter. The
-   `map` and `inflight` mutexes are deliberately *not* held
-   simultaneously to avoid lock-order discipline.
-3. **Lock-free body.** The leader runs `establish_session` with no
-   locks held, then re-takes `map` to install the session, then
-   re-takes `inflight` (via the `LeaderGuard` RAII handle) to
-   remove the slot and signal waiters. Waiters park on the slot's
-   `Condvar` bounded by their own per-call wall-clock budget; on
-   wake they loop back to phase 1 and pop a cookie of their own. A
-   post-bootstrap Android waiter that wakes from a retirable
-   pre-bootstrap outcome — a `retire_on_android_platform_init`
-   session under `PlatformWithFallback`, or a policy-eligible
-   pre-bootstrap failure (`TrustBackendUnavailable` under
-   `PlatformOnly`, or `KeProtocol` attributed to `WebpkiRoots` under
-   `PlatformWithFallback`) — retries within its original deadline
-   through a shared `post_init_successor` slot retained on the
-   completed slot, so even delayed siblings that wake after the
-   retry completes share one post-bootstrap outcome instead of
-   launching duplicate handshakes. `BundledOnly`, `Custom`, and
-   trust-source-independent failures never trigger this retry.
+   a fresh `Arc<HandshakeSlot>` keyed by `host:port` to become the
+   leader; on a colliding key, clone the existing slot and become a
+   waiter. For a post-bootstrap Android waiter retrying a retirable
+   pre-bootstrap slot, `elect_or_join` first checks the completed
+   slot's `post_init_successor` (adopting an already-active slot or
+   reusing a completed retry outcome, while replacing any successor
+   that timed out before attempting a handshake). The `map` and
+   `inflight` mutexes are deliberately *not* held simultaneously to
+   avoid lock-order discipline.
+3. **Lock-free body.** The leader samples Android JNI readiness
+   immediately before calling `establish_session` (with no locks
+   held), installs the session under `map`, then re-takes `inflight`
+   (via the `LeaderGuard` RAII handle) to remove the slot and publish
+   the outcome along with its `retire_on_android_platform_init` /
+   `retry_on_android_platform_init` / `no_attempt_deadline` flags.
+   Waiters park on the slot's `Condvar` bounded by their own per-call
+   wall-clock budget; on wake they loop back to phase 1 and pop a
+   cookie of their own. A post-bootstrap Android waiter that wakes
+   from a retirable pre-bootstrap outcome — a
+   `retire_on_android_platform_init` session under
+   `PlatformWithFallback`, or a policy-eligible pre-bootstrap failure
+   classified from the typed `KeFailure` before `NtsError` conversion
+   (`KeError::TrustBackendUnavailable` under `PlatformOnly`, or a
+   certificate-verification rejection attributed to `WebpkiRoots`
+   under `PlatformWithFallback`) — retries within its original
+   deadline through `post_init_successor`, so even delayed siblings
+   that wake after the retry completes share one post-bootstrap
+   outcome instead of launching duplicate handshakes. If a retry
+   leader exhausts its own deadline before attempting a handshake
+   (`no_attempt_deadline`), eligible waiters with remaining budget
+   replace that successor rather than inheriting the expired caller's
+   timeout. `BundledOnly`, `Custom`, and trust-source-independent
+   failures never trigger this retry.
 
 Three invariants make the loop converge:
 

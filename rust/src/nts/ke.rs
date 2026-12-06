@@ -964,6 +964,27 @@ pub enum KeError {
     },
 }
 
+impl KeError {
+    /// Returns `true` when this failure is a TLS certificate verification
+    /// rejection (`rustls::Error::InvalidCertificate(_)`), whether surfaced
+    /// directly as [`KeError::Tls`] or wrapped inside a `rustls::Stream`
+    /// [`KeError::Io`] error (which is how `rustls::Stream` reports
+    /// `UnknownIssuer` and other verifier rejections during handshake I/O).
+    #[must_use]
+    pub fn is_certificate_verification_error(&self) -> bool {
+        match self {
+            Self::Tls(rustls::Error::InvalidCertificate(_)) => true,
+            Self::Io(io_err) => matches!(
+                io_err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(_))
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// A [`KeError`] paired with the trust-anchor backend resolved by
 /// [`build_tls_config`] before the failure fired.
 ///
