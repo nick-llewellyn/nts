@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 32425462;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -179750661;
 
 // Section: executor
 
@@ -91,6 +91,53 @@ fn wire__crate__api__nts__NtsClient_clear_impl(
                 let output_ok = Ok::<_, ()>({
                     crate::api::nts::NtsClient::clear(&*api_that_guard);
                 })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__nts__NtsClient_crypto_policy_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "NtsClient_crypto_policy",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NtsClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok =
+                    Ok::<_, ()>(crate::api::nts::NtsClient::crypto_policy(&*api_that_guard))?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -337,6 +384,40 @@ fn wire__crate__api__nts__NtsClient_warm_cookies_impl(
                     std::result::Result::Ok(output_ok)
                 })())
             }
+        },
+    )
+}
+fn wire__crate__api__nts__NtsClient_with_policy_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "NtsClient_with_policy",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_trust_mode = <crate::api::nts::TrustMode>::sse_decode(&mut deserializer);
+            let api_crypto_policy = <crate::api::nts::CryptoPolicy>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::nts::NtsClient::with_policy(
+                    api_trust_mode,
+                    api_crypto_policy,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -752,6 +833,18 @@ impl SseDecode for crate::api::nts::ClockFaultStage {
             6 => crate::api::nts::ClockFaultStage::Return,
             7 => crate::api::nts::ClockFaultStage::Projection,
             _ => unreachable!("Invalid variant for ClockFaultStage: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::nts::CryptoPolicy {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::nts::CryptoPolicy::Standard,
+            1 => crate::api::nts::CryptoPolicy::StrictPostQuantum,
+            _ => unreachable!("Invalid variant for CryptoPolicy: {}", inner),
         };
     }
 }
@@ -1254,12 +1347,12 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        4 => wire__crate__api__nts__NtsClient_query_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__nts__NtsClient_warm_cookies_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__simple__init_app_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__nts__nts_query_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__nts__nts_warm_cookies_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__nts__phase_timings_default_impl(port, ptr, rust_vec_len, data_len),
+        5 => wire__crate__api__nts__NtsClient_query_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__nts__NtsClient_warm_cookies_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__simple__init_app_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__nts__nts_query_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__nts__nts_warm_cookies_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__nts__phase_timings_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1273,16 +1366,18 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         1 => wire__crate__api__nts__NtsClient_clear_impl(ptr, rust_vec_len, data_len),
-        2 => wire__crate__api__nts__NtsClient_invalidate_impl(ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__nts__NtsClient_new_impl(ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__nts__NtsClient_trust_mode_impl(ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__nts__NtsClient_with_trust_mode_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__nts__nts_boottime_micros_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__nts__nts_clock_descriptor_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__nts__nts_clock_invalidate_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__nts__nts_dns_pool_stats_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__nts__nts_strict_clock_read_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__nts__nts_trust_status_impl(ptr, rust_vec_len, data_len),
+        2 => wire__crate__api__nts__NtsClient_crypto_policy_impl(ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__nts__NtsClient_invalidate_impl(ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__nts__NtsClient_new_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__nts__NtsClient_trust_mode_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__nts__NtsClient_with_policy_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__nts__NtsClient_with_trust_mode_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__nts__nts_boottime_micros_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__nts__nts_clock_descriptor_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__nts__nts_clock_invalidate_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__nts__nts_dns_pool_stats_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__nts__nts_strict_clock_read_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__nts__nts_trust_status_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1328,6 +1423,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::nts::ClockFaultStage>
     for crate::api::nts::ClockFaultStage
 {
     fn into_into_dart(self) -> crate::api::nts::ClockFaultStage {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::nts::CryptoPolicy {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Standard => 0.into_dart(),
+            Self::StrictPostQuantum => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::nts::CryptoPolicy {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::nts::CryptoPolicy>
+    for crate::api::nts::CryptoPolicy
+{
+    fn into_into_dart(self) -> crate::api::nts::CryptoPolicy {
         self
     }
 }
@@ -1818,6 +1931,22 @@ impl SseEncode for crate::api::nts::ClockFaultStage {
                 crate::api::nts::ClockFaultStage::Await => 5,
                 crate::api::nts::ClockFaultStage::Return => 6,
                 crate::api::nts::ClockFaultStage::Projection => 7,
+                _ => {
+                    unimplemented!("flutter_rust_bridge generated codec: unexpected enum variant tag in SSE wire format");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::nts::CryptoPolicy {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::nts::CryptoPolicy::Standard => 0,
+                crate::api::nts::CryptoPolicy::StrictPostQuantum => 1,
                 _ => {
                     unimplemented!("flutter_rust_bridge generated codec: unexpected enum variant tag in SSE wire format");
                 }

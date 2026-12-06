@@ -237,6 +237,20 @@ void main() {
             'NtsErrorNetwork or NtsErrorTimeout; got $caught',
       );
     });
+
+    // (7) Native FFI round-trip of CryptoPolicy on NtsClient.
+    test(
+      'NtsClient(strictPostQuantum) round-trips policy over native bridge',
+      () {
+        final client = NtsClient(
+          trustMode: TrustMode.bundledOnly,
+          cryptoPolicy: CryptoPolicy.strictPostQuantum,
+        );
+        addTearDown(client.dispose);
+        expect(client.trustMode, TrustMode.bundledOnly);
+        expect(client.cryptoPolicy, CryptoPolicy.strictPostQuantum);
+      },
+    );
   });
 }
 

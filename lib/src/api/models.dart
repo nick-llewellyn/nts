@@ -772,6 +772,62 @@ enum TrustMode {
   custom,
 }
 
+/// Caller-selected cryptographic posture applied to every NTS-KE
+/// handshake an [NtsClient] (or a call-scoped [ntsGetTime] /
+/// [ntsGetTimeStrict] invocation) initiates.
+///
+/// The choice is immutable for the life of an [NtsClient]; inspect it
+/// via [NtsClient.cryptoPolicy]. The process-wide default singleton used
+/// by top-level [ntsQuery] and [ntsWarmCookies] always runs with
+/// [CryptoPolicy.standard].
+enum CryptoPolicy {
+  /// Default interoperability posture.
+  ///
+  /// - **TLS 1.3 key exchange:** offers `X25519MLKEM768` (`0x11ec`)
+  ///   first, with automatic fallback to classical `X25519`,
+  ///   `secp256r1`, and `secp384r1` when the server does not negotiate
+  ///   hybrid ML-KEM.
+  /// - **TLS 1.3 cipher suites:** admits all TLS 1.3 suites
+  ///   (`TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`,
+  ///   `TLS_CHACHA20_POLY1305_SHA256`).
+  /// - **NTS-KE AEADs:** offers `[17, 31, 15, 30]`
+  ///   (`AEAD_AES_SIV_CMAC_512` and `AEAD_AES_256_GCM_SIV` preferred
+  ///   ahead of the RFC 8915 128-bit baseline `AEAD_AES_SIV_CMAC_256`
+  ///   and `AEAD_AES_128_GCM_SIV`).
+  standard,
+
+  /// Fail-closed opt-in policy for deployments that refuse classical
+  /// key-exchange or 128-bit symmetric downgrades at handshake time.
+  ///
+  /// - **TLS 1.3 key exchange:** restricts offered groups to ML-KEM
+  ///   only (`X25519MLKEM768`, `SECP256R1MLKEM768`, `MLKEM1024`,
+  ///   `MLKEM768`), omitting classical `X25519`, `secp256r1`, and
+  ///   `secp384r1`. Servers that do not negotiate ML-KEM fail during
+  ///   the TLS 1.3 handshake.
+  /// - **TLS 1.3 cipher suites:** restricts offered suites to 256-bit
+  ///   ciphers (`TLS_AES_256_GCM_SHA384` and
+  ///   `TLS_CHACHA20_POLY1305_SHA256`), omitting
+  ///   `TLS_AES_128_GCM_SHA256`.
+  /// - **NTS-KE AEADs:** offers only the 256-bit AEADs `[17, 31]`
+  ///   (`AEAD_AES_SIV_CMAC_512` and `AEAD_AES_256_GCM_SIV`), omitting
+  ///   both 128-bit AEADs (`15` and `30`). Servers that support only
+  ///   the RFC 8915 baseline fail with [NtsError.keProtocol].
+  ///
+  /// **Certificate signature scope:** TLS 1.3 `CertificateVerify` and
+  /// provider-backed `rustls-webpki` chain validation
+  /// ([TrustMode.bundledOnly], [TrustMode.custom], and Linux platform
+  /// modes) continue to accept classical WebPKI signature schemes
+  /// alongside `ML-DSA-{44,65,87}`; on Android, Apple, and Windows
+  /// platform trust modes, X.509 certificate-chain validation remains
+  /// delegated to the OS verifier and depends on host-OS algorithm
+  /// support. This mode enforces post-quantum key exchange and 256-bit
+  /// symmetric cryptography so it interoperates with current
+  /// ML-KEM-capable NTS servers presenting classically signed
+  /// certificates, rather than requiring ML-DSA-only certificate
+  /// chains.
+  strictPostQuantum,
+}
+
 /// Process-global trust-anchor diagnostic snapshot returned by
 /// `ntsTrustStatus()`.
 ///

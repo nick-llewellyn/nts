@@ -90,7 +90,8 @@ mod tls_config {
     fn build_tls_config_bundled_only_matches_webpki_only_protocol_options() {
         let build_bundled =
             build_tls_config(KeTrustMode::BundledOnly, None).expect("config builds");
-        let expected_cfg = build_webpki_only_config(None).expect("webpki config builds");
+        let expected_cfg =
+            build_webpki_only_config(KeCryptoPolicy::Standard, None).expect("webpki config builds");
         assert_eq!(
             build_bundled.config.alpn_protocols,
             expected_cfg.alpn_protocols
@@ -1800,6 +1801,7 @@ mod live_integration {
             deadline: Some(deadline),
             dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
             trust_mode: KeTrustMode::PlatformWithFallback,
+            crypto_policy: KeCryptoPolicy::Standard,
             verification_time_override: None,
             phase_reporter: None,
         };
@@ -2207,7 +2209,7 @@ mod ke_outcome_partial {
     }
 }
 
-mod loopback_preferred_aeads {
+pub(crate) mod loopback_preferred_aeads {
     use super::*;
     use crate::nts::aead::{
         AeadKey, IdentityAead, KEY_LEN_GCM_SIV_256, KEY_LEN_SIV_512, NONCE_LEN_GCM_SIV,
@@ -2231,6 +2233,7 @@ mod loopback_preferred_aeads {
     // (2027-01-15T08:00:00Z) via `verification_time_override` so the test
     // remains deterministic forever and never depends on wall-clock time.
     const TEST_VERIFY_TIME_SECS: u64 = 1_800_000_000;
+    pub(crate) const TEST_VERIFY_TIME_MS: i64 = 1_800_000_000_000;
     const TEST_CA_DER_HEX: &str = "\
         308201323081e5a003020102021452e59f9b42e644a6baa8a0fa909694333dc0\
         39e6300506032b657030163114301206035504030c0b6e74732d746573742d63\
@@ -2271,11 +2274,34 @@ mod loopback_preferred_aeads {
             .collect()
     }
 
-    struct ServerHandshakeResult {
-        c2s: Zeroizing<Vec<u8>>,
-        s2c: Zeroizing<Vec<u8>>,
-        tls_key_exchange_group: Option<u16>,
-        tls_cipher_suite: Option<u16>,
+    pub(crate) fn test_ca_der() -> Vec<u8> {
+        decode_hex(TEST_CA_DER_HEX)
+    }
+
+    pub(crate) fn test_leaf_der() -> Vec<u8> {
+        decode_hex(TEST_LEAF_DER_HEX)
+    }
+
+    pub(crate) fn test_leaf_key_der() -> Vec<u8> {
+        decode_hex(TEST_LEAF_KEY_DER_HEX)
+    }
+
+    pub(crate) struct ServerHandshakeResult {
+        pub(crate) c2s: Zeroizing<Vec<u8>>,
+        pub(crate) s2c: Zeroizing<Vec<u8>>,
+        pub(crate) tls_key_exchange_group: Option<u16>,
+        pub(crate) tls_cipher_suite: Option<u16>,
+    }
+
+    pub(crate) struct TestKeServerConfig {
+        pub(crate) provider: Arc<rustls::crypto::CryptoProvider>,
+        pub(crate) leaf_der_bytes: Vec<u8>,
+        pub(crate) leaf_key_bytes: Vec<u8>,
+        pub(crate) expected_offered_aeads: &'static [u16],
+        pub(crate) selected_aead_id: u16,
+        pub(crate) expected_key_len: usize,
+        pub(crate) server_cookie: Vec<u8>,
+        pub(crate) ntp_port: Option<u16>,
     }
 
     fn spawn_ke_server(
@@ -2315,10 +2341,62 @@ mod loopback_preferred_aeads {
         expected_key_len: usize,
         server_cookie: Vec<u8>,
     ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        let leaf_der = CertificateDer::from(leaf_der_bytes);
-        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_bytes));
+        spawn_ke_server_full(
+            provider,
+            leaf_der_bytes,
+            leaf_key_bytes,
+            OFFERED_AEAD_IDS,
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+        )
+    }
 
-        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+    fn spawn_ke_server_full(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        leaf_der_bytes: Vec<u8>,
+        leaf_key_bytes: Vec<u8>,
+        expected_offered_aeads: &'static [u16],
+        selected_aead_id: u16,
+        expected_key_len: usize,
+        server_cookie: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        spawn_ke_server_with_config(TestKeServerConfig {
+            provider,
+            leaf_der_bytes,
+            leaf_key_bytes,
+            expected_offered_aeads,
+            selected_aead_id,
+            expected_key_len,
+            server_cookie,
+            ntp_port: None,
+        })
+    }
+
+    fn build_test_ke_reply(
+        selected_aead_id: u16,
+        server_cookie: Vec<u8>,
+        ntp_port: Option<u16>,
+    ) -> Vec<u8> {
+        let mut records = vec![
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::AeadAlgorithm(vec![selected_aead_id])),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(server_cookie))),
+        ];
+        if let Some(port) = ntp_port {
+            records.push(Record::new(false, RecordKind::Port(port)));
+        }
+        records.push(Record::new(true, RecordKind::EndOfMessage));
+        serialize_message(&records)
+    }
+
+    pub(crate) fn spawn_ke_server_with_config(
+        cfg: TestKeServerConfig,
+    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        let leaf_der = CertificateDer::from(cfg.leaf_der_bytes);
+        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cfg.leaf_key_bytes));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(cfg.provider)
             .with_protocol_versions(&[&TLS13])
             .expect("TLS 1.3 server config")
             .with_no_client_auth()
@@ -2357,36 +2435,19 @@ mod loopback_preferred_aeads {
                     _ => None,
                 })
                 .expect("client must send AeadAlgorithm record");
-            assert_eq!(offered, OFFERED_AEAD_IDS);
+            assert_eq!(offered, cfg.expected_offered_aeads);
 
-            let reply = serialize_message(&[
-                Record {
-                    critical: true,
-                    kind: RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]),
-                },
-                Record {
-                    critical: true,
-                    kind: RecordKind::AeadAlgorithm(vec![selected_aead_id]),
-                },
-                Record {
-                    critical: false,
-                    kind: RecordKind::NewCookie(Zeroizing::new(server_cookie)),
-                },
-                Record {
-                    critical: true,
-                    kind: RecordKind::EndOfMessage,
-                },
-            ]);
+            let reply = build_test_ke_reply(cfg.selected_aead_id, cfg.server_cookie, cfg.ntp_port);
             stream.write_all(&reply).expect("write server KE reply");
             stream.flush().expect("flush server KE reply");
 
-            let c2s_ctx = exporter_context(selected_aead_id, false);
-            let s2c_ctx = exporter_context(selected_aead_id, true);
+            let c2s_ctx = exporter_context(cfg.selected_aead_id, false);
+            let s2c_ctx = exporter_context(cfg.selected_aead_id, true);
             let server_c2s = Zeroizing::new(
                 stream
                     .conn
                     .export_keying_material(
-                        vec![0u8; expected_key_len],
+                        vec![0u8; cfg.expected_key_len],
                         EXPORTER_LABEL,
                         Some(&c2s_ctx),
                     )
@@ -2396,7 +2457,7 @@ mod loopback_preferred_aeads {
                 stream
                     .conn
                     .export_keying_material(
-                        vec![0u8; expected_key_len],
+                        vec![0u8; cfg.expected_key_len],
                         EXPORTER_LABEL,
                         Some(&s2c_ctx),
                     )
@@ -2440,6 +2501,7 @@ mod loopback_preferred_aeads {
             deadline: None,
             dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
             trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
+            crypto_policy: KeCryptoPolicy::Standard,
             verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
                 TEST_VERIFY_TIME_SECS,
             ))),
@@ -2975,6 +3037,191 @@ mod loopback_preferred_aeads {
         assert_eq!(
             outcome.tls_key_exchange_group,
             server_result.tls_key_exchange_group,
+        );
+    }
+
+    pub(crate) fn spawn_rejecting_tls_server(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn strict_pq_policy_restricts_kx_groups_cipher_suites_and_aeads() {
+        let provider = KeCryptoPolicy::StrictPostQuantum.crypto_provider();
+        let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp256r1MLKEM768,
+                rustls::NamedGroup::MLKEM1024,
+                rustls::NamedGroup::MLKEM768,
+            ],
+            "StrictPostQuantum must offer only ML-KEM groups",
+        );
+
+        let suites: Vec<rustls::CipherSuite> = provider
+            .cipher_suites
+            .iter()
+            .map(rustls::SupportedCipherSuite::suite)
+            .collect();
+        assert_eq!(
+            suites,
+            vec![
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            "StrictPostQuantum must omit TLS13_AES_128_GCM_SHA256",
+        );
+
+        assert_eq!(
+            KeCryptoPolicy::StrictPostQuantum.offered_aead_ids(),
+            &[aead::AES_SIV_CMAC_512, aead::AES_256_GCM_SIV],
+        );
+    }
+
+    #[test]
+    fn strict_pq_loopback_succeeds_with_pq_256bit_server() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let (port, server_thread) = spawn_ke_server_full(
+            nts_crypto_provider(),
+            decode_hex(TEST_LEAF_DER_HEX),
+            decode_hex(TEST_LEAF_KEY_DER_HEX),
+            STRICT_256BIT_AEAD_IDS,
+            aead::AES_SIV_CMAC_512,
+            KEY_LEN_SIV_512,
+            vec![0xC5u8; 64],
+        );
+
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(port, ca_der);
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        req.aead_algorithms = STRICT_256BIT_AEAD_IDS.to_vec();
+
+        let outcome = perform_handshake(&req, &clock).expect("StrictPostQuantum loopback KE");
+        let server_result = server_thread.join().expect("server thread");
+
+        assert_eq!(outcome.aead_id, aead::AES_SIV_CMAC_512);
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+        );
+        assert_eq!(
+            outcome.tls_cipher_suite,
+            Some(u16::from(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)),
+        );
+        assert_eq!(
+            outcome.tls_key_exchange_group,
+            server_result.tls_key_exchange_group,
+        );
+    }
+
+    #[test]
+    fn strict_pq_loopback_rejects_classical_only_server() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
+        classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let (port, server_thread) = spawn_rejecting_tls_server(Arc::new(classical_only));
+
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(port, ca_der);
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        req.aead_algorithms = STRICT_256BIT_AEAD_IDS.to_vec();
+
+        let err = perform_handshake(&req, &clock)
+            .expect_err("StrictPostQuantum must reject classical-only X25519 server");
+        assert!(
+            matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
+            "expected TLS handshake failure, got {err:?}",
+        );
+        server_thread.join().expect("reject server thread");
+    }
+
+    #[test]
+    fn strict_pq_loopback_rejects_aes128_only_tls_cipher_suite_server() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let mut aes128_only = rustls::crypto::aws_lc_rs::default_provider();
+        aes128_only.cipher_suites =
+            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
+        let (port, server_thread) = spawn_rejecting_tls_server(Arc::new(aes128_only));
+
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(port, ca_der);
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        req.aead_algorithms = STRICT_256BIT_AEAD_IDS.to_vec();
+
+        let err = perform_handshake(&req, &clock)
+            .expect_err("StrictPostQuantum must reject TLS_AES_128_GCM_SHA256-only server");
+        assert!(
+            matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
+            "expected TLS handshake failure, got {err:?}",
+        );
+        server_thread.join().expect("reject server thread");
+    }
+
+    #[test]
+    fn strict_pq_loopback_rejects_128bit_aead_only_server() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let (port, server_thread) = spawn_ke_server_full(
+            nts_crypto_provider(),
+            decode_hex(TEST_LEAF_DER_HEX),
+            decode_hex(TEST_LEAF_KEY_DER_HEX),
+            STRICT_256BIT_AEAD_IDS,
+            aead::AES_SIV_CMAC_256,
+            32,
+            vec![0xC6u8; 64],
+        );
+
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(port, ca_der);
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        // Intentionally pass full OFFERED_AEAD_IDS to also prove
+        // `perform_handshake` filters out 128-bit IDs before sending.
+        req.aead_algorithms = OFFERED_AEAD_IDS.to_vec();
+
+        let err = perform_handshake(&req, &clock)
+            .expect_err("StrictPostQuantum must reject 128-bit AEAD selection");
+        assert!(
+            matches!(err.error, KeError::UnsupportedAead(aead::AES_SIV_CMAC_256)),
+            "expected UnsupportedAead(15), got {err:?}",
+        );
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn strict_pq_rejects_request_with_only_128bit_aeads_before_connecting() {
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(1, decode_hex(TEST_CA_DER_HEX));
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        req.aead_algorithms = vec![aead::AES_SIV_CMAC_256, aead::AES_128_GCM_SIV];
+
+        let err = perform_handshake(&req, &clock)
+            .expect_err("StrictPostQuantum with only 128-bit AEADs must fail before connecting");
+        assert!(
+            matches!(err.error, KeError::MissingAead),
+            "expected KeError::MissingAead, got {err:?}",
         );
     }
 }

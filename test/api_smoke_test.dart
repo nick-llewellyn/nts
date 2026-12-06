@@ -133,14 +133,17 @@ class _RecordingApi implements NtsRustLibApi {
   // started" shape.
   int clientWithTrustModeCalls = 0;
   ffi.TrustMode? lastClientWithTrustModeMode;
-  // Snapshot of the `custom` payload taken *during* the call, before the
-  // wrapper wipes the intermediate copy it owns. `lastClientWithTrustModeMode`
-  // holds the live object, so reading its bytes after the constructor
-  // returns observes the zeros rather than what was encoded.
   Uint8List? lastClientWithTrustModeRootsAtCall;
   Object? nextWithTrustModeThrow;
+  int clientWithPolicyCalls = 0;
+  ffi.TrustMode? lastClientWithPolicyTrustMode;
+  ffi.CryptoPolicy? lastClientWithPolicyCryptoPolicy;
+  Uint8List? lastClientWithPolicyRootsAtCall;
+  Object? nextWithPolicyThrow;
   final Map<ffi.NtsClient, ffi.TrustMode> clientTrustModes =
       <ffi.NtsClient, ffi.TrustMode>{};
+  final Map<ffi.NtsClient, ffi.CryptoPolicy> clientCryptoPolicies =
+      <ffi.NtsClient, ffi.CryptoPolicy>{};
   int trustStatusCalls = 0;
   ffi.NtsTrustStatus nextTrustStatus = _zeroFfiTrustStatus();
 
@@ -183,7 +186,13 @@ class _RecordingApi implements NtsRustLibApi {
     lastClientWithTrustModeMode = null;
     lastClientWithTrustModeRootsAtCall = null;
     nextWithTrustModeThrow = null;
+    clientWithPolicyCalls = 0;
+    lastClientWithPolicyTrustMode = null;
+    lastClientWithPolicyCryptoPolicy = null;
+    lastClientWithPolicyRootsAtCall = null;
+    nextWithPolicyThrow = null;
     clientTrustModes.clear();
+    clientCryptoPolicies.clear();
     trustStatusCalls = 0;
     nextTrustStatus = _zeroFfiTrustStatus();
     onBoottimeRead = null;
@@ -423,6 +432,7 @@ class _RecordingApi implements NtsRustLibApi {
     // `client.trustMode` getter forwards through and reads back the
     // documented default rather than tripping the noSuchMethod guard.
     clientTrustModes[fake] = const ffi.TrustMode.platformWithFallback();
+    clientCryptoPolicies[fake] = ffi.CryptoPolicy.standard;
     return fake;
   }
 
@@ -443,6 +453,26 @@ class _RecordingApi implements NtsRustLibApi {
     if (t != null) throw t;
     final fake = _FakeFfiNtsClient();
     clientTrustModes[fake] = trustMode;
+    clientCryptoPolicies[fake] = ffi.CryptoPolicy.standard;
+    return fake;
+  }
+
+  @override
+  ffi.NtsClient crateApiNtsNtsClientWithPolicy({
+    required ffi.TrustMode trustMode,
+    required ffi.CryptoPolicy cryptoPolicy,
+  }) {
+    clientWithPolicyCalls++;
+    lastClientWithPolicyTrustMode = trustMode;
+    lastClientWithPolicyCryptoPolicy = cryptoPolicy;
+    if (trustMode is ffi.TrustMode_Custom) {
+      lastClientWithPolicyRootsAtCall = Uint8List.fromList(trustMode.field0);
+    }
+    final t = nextWithPolicyThrow;
+    if (t != null) throw t;
+    final fake = _FakeFfiNtsClient();
+    clientTrustModes[fake] = trustMode;
+    clientCryptoPolicies[fake] = cryptoPolicy;
     return fake;
   }
 
@@ -451,6 +481,15 @@ class _RecordingApi implements NtsRustLibApi {
     final t = nextSyncThrow;
     if (t != null) throw t;
     return clientTrustModes[that] ?? const ffi.TrustMode.platformWithFallback();
+  }
+
+  @override
+  ffi.CryptoPolicy crateApiNtsNtsClientCryptoPolicy({
+    required ffi.NtsClient that,
+  }) {
+    final t = nextSyncThrow;
+    if (t != null) throw t;
+    return clientCryptoPolicies[that] ?? ffi.CryptoPolicy.standard;
   }
 
   @override
@@ -546,6 +585,10 @@ class _FakeFfiNtsClient implements ffi.NtsClient {
   @override
   ffi.TrustMode trustMode() =>
       NtsRustLib.instance.api.crateApiNtsNtsClientTrustMode(that: this);
+
+  @override
+  ffi.CryptoPolicy cryptoPolicy() =>
+      NtsRustLib.instance.api.crateApiNtsNtsClientCryptoPolicy(that: this);
 
   @override
   Future<ffi.NtsTimeSample> query({
@@ -1550,18 +1593,76 @@ void main() {
     test('every synchronous endpoint is guarded', () {
       api.nextSyncThrow = RangeError.range(9, 0, 4, 'byteOffset');
       final client = NtsClient();
-      // Constructing the client consumed no sync mock (the factory is
-      // not guarded — a failure there predates any decode), so all
-      // five guarded call sites are still armed.
+      // `crateApiNtsNtsClientNew` does not consult `nextSyncThrow` in
+      // `_RecordingApi`, so all six guarded instance/top-level call
+      // sites below are still armed. Constructor guards are tested
+      // separately below.
       expect(ntsDnsPoolStats, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(ntsTrustStatus, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(() => client.trustMode, throwsA(isA<NtsErrorAbiMismatch>()));
+      expect(() => client.cryptoPolicy, throwsA(isA<NtsErrorAbiMismatch>()));
       expect(
         () => client.invalidate(spec),
         throwsA(isA<NtsErrorAbiMismatch>()),
       );
       expect(client.clear, throwsA(isA<NtsErrorAbiMismatch>()));
     });
+
+    test(
+      'NtsClient.withPolicy and withTrustMode convert ABI decode failures '
+      'to abiMismatch while wiping customRoots and preserving StateError',
+      () async {
+        // Truncated response from `withPolicy` converts to `abiMismatch`
+        // and still wipes the custom-roots buffer in `finally`.
+        final roots = [4, 5, 6];
+        api.nextWithPolicyThrow = RangeError.range(9, 0, 4, 'byteOffset');
+        expect(
+          () => NtsClient(
+            trustMode: TrustMode.custom,
+            customRoots: roots,
+            cryptoPolicy: CryptoPolicy.strictPostQuantum,
+          ),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+        expect(
+          (api.lastClientWithPolicyTrustMode as ffi.TrustMode_Custom).field0,
+          Uint8List.fromList([0, 0, 0]),
+        );
+        expect(roots, [4, 5, 6]);
+
+        // `ntsGetTime` / `ntsGetTimeStrict` on the strict-policy path
+        // propagate `NtsErrorAbiMismatch` rather than leaking `RangeError`.
+        await expectLater(
+          ntsGetTime(spec: spec, cryptoPolicy: CryptoPolicy.strictPostQuantum),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+        final ctx = StrictClockContext.resolveForTesting();
+        await expectLater(
+          ntsGetTimeStrict(
+            spec: spec,
+            context: ctx,
+            cryptoPolicy: CryptoPolicy.strictPostQuantum,
+          ),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+
+        // `withTrustMode` also converts decode failures to `abiMismatch`.
+        api.nextWithTrustModeThrow = UnimplementedError('unreachable tag 9');
+        expect(
+          () => NtsClient(trustMode: TrustMode.bundledOnly),
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+
+        // An uninitialized-bridge `StateError` passes through unconverted.
+        api.nextWithPolicyThrow = StateError(
+          'Please call NtsRustLib.init() first.',
+        );
+        expect(
+          () => NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum),
+          throwsA(isA<StateError>()),
+        );
+      },
+    );
 
     group('failures produced by the real generated codec', () {
       // The tests above arm the mock with hand-written `RangeError` /
@@ -2596,6 +2697,107 @@ void main() {
       final handed = api.lastClientWithTrustModeMode as ffi.TrustMode_Custom;
       expect(handed.field0, Uint8List.fromList([0, 0, 0]));
       expect(roots, [1, 2, 3]);
+    });
+
+    test('cryptoPolicy defaults to standard and routes strictPostQuantum '
+        'through withPolicy', () {
+      final standard = NtsClient();
+      expect(api.clientNewCalls, 1);
+      expect(api.clientWithPolicyCalls, 0);
+      expect(standard.cryptoPolicy, CryptoPolicy.standard);
+
+      final strict = NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum);
+      expect(api.clientWithPolicyCalls, 1);
+      expect(
+        api.lastClientWithPolicyTrustMode,
+        const ffi.TrustMode.platformWithFallback(),
+      );
+      expect(
+        api.lastClientWithPolicyCryptoPolicy,
+        ffi.CryptoPolicy.strictPostQuantum,
+      );
+      expect(strict.trustMode, TrustMode.platformWithFallback);
+      expect(strict.cryptoPolicy, CryptoPolicy.strictPostQuantum);
+    });
+
+    test(
+      'withPolicy wipes intermediate customRoots copy on success and throw',
+      () {
+        final roots = [9, 8, 7];
+        final client = NtsClient(
+          trustMode: TrustMode.custom,
+          customRoots: roots,
+          cryptoPolicy: CryptoPolicy.strictPostQuantum,
+        );
+        expect(api.clientWithPolicyCalls, 1);
+        expect(api.lastClientWithPolicyRootsAtCall, Uint8List.fromList(roots));
+        expect(
+          (api.lastClientWithPolicyTrustMode as ffi.TrustMode_Custom).field0,
+          Uint8List.fromList([0, 0, 0]),
+        );
+        expect(client.trustMode, TrustMode.custom);
+        expect(client.cryptoPolicy, CryptoPolicy.strictPostQuantum);
+        expect(roots, [9, 8, 7]);
+
+        api.nextWithPolicyThrow = StateError('withPolicy blew up');
+        expect(
+          () => NtsClient(
+            trustMode: TrustMode.custom,
+            customRoots: roots,
+            cryptoPolicy: CryptoPolicy.strictPostQuantum,
+          ),
+          throwsA(isA<StateError>()),
+        );
+        expect(
+          (api.lastClientWithPolicyTrustMode as ffi.TrustMode_Custom).field0,
+          Uint8List.fromList([0, 0, 0]),
+        );
+        expect(roots, [9, 8, 7]);
+      },
+    );
+
+    test('ntsGetTime routes non-default cryptoPolicy through a call-scoped '
+        'client and disposes it eagerly', () async {
+      api.nextWarm = _ffiWarm(2);
+      api.nextSample = _ffiSample();
+      final synced = await ntsGetTime(
+        spec: const NtsServerSpec(host: 'pq.example.test', port: 4460),
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+      expect(synced.samplesUsed, greaterThan(0));
+      expect(api.clientWithPolicyCalls, 1);
+      expect(
+        api.lastClientWithPolicyCryptoPolicy,
+        ffi.CryptoPolicy.strictPostQuantum,
+      );
+      final minted = api.clientCryptoPolicies.keys.single as _FakeFfiNtsClient;
+      expect(minted.isDisposed, isTrue);
+    });
+
+    test('ntsGetTimeStrict routes non-default cryptoPolicy through a '
+        'call-scoped client and disposes it eagerly', () async {
+      final ctx = StrictClockContext.resolveForTesting();
+      api.nextWarm = _ffiWarm(1);
+      api.queryScript = [
+        () => _ffiSample(
+          recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+          recvClockGeneration: api.strictGeneration,
+          recvClockBackend: _RecordingApi.strictBackend,
+        ),
+      ];
+      final synced = await ntsGetTimeStrict(
+        spec: const NtsServerSpec(host: 'pq.example.test', port: 4460),
+        context: ctx,
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+      expect(synced.samplesUsed, 1);
+      expect(api.clientWithPolicyCalls, 1);
+      expect(
+        api.lastClientWithPolicyCryptoPolicy,
+        ffi.CryptoPolicy.strictPostQuantum,
+      );
+      final minted = api.clientCryptoPolicies.keys.single as _FakeFfiNtsClient;
+      expect(minted.isDisposed, isTrue);
     });
 
     test('trustMode validation throws NtsError.invalidSpec on mismatched '

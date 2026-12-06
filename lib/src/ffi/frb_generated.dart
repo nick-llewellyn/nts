@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 32425462;
+  int get rustContentHash => -179750661;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -83,6 +83,8 @@ class NtsRustLib
 
 abstract class NtsRustLibApi extends BaseApi {
   void crateApiNtsNtsClientClear({required NtsClient that});
+
+  CryptoPolicy crateApiNtsNtsClientCryptoPolicy({required NtsClient that});
 
   bool crateApiNtsNtsClientInvalidate({
     required NtsClient that,
@@ -107,6 +109,11 @@ abstract class NtsRustLibApi extends BaseApi {
     required int timeoutMs,
     required int dnsConcurrencyCap,
     PlatformInt64? verificationTimeMs,
+  });
+
+  NtsClient crateApiNtsNtsClientWithPolicy({
+    required TrustMode trustMode,
+    required CryptoPolicy cryptoPolicy,
   });
 
   NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode});
@@ -188,6 +195,35 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       const TaskConstMeta(debugName: 'NtsClient_clear', argNames: ['that']);
 
   @override
+  CryptoPolicy crateApiNtsNtsClientCryptoPolicy({required NtsClient that}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_crypto_policy,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiNtsNtsClientCryptoPolicyConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsClientCryptoPolicyConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsClient_crypto_policy',
+        argNames: ['that'],
+      );
+
+  @override
   bool crateApiNtsNtsClientInvalidate({
     required NtsClient that,
     required NtsServerSpec spec,
@@ -201,7 +237,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_nts_server_spec(spec, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -226,7 +262,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -266,7 +302,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 4,
+            funcId: 5,
             port: port_,
           );
         },
@@ -308,7 +344,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_trust_mode,
@@ -350,7 +386,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 7,
             port: port_,
           );
         },
@@ -384,13 +420,44 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       );
 
   @override
+  NtsClient crateApiNtsNtsClientWithPolicy({
+    required TrustMode trustMode,
+    required CryptoPolicy cryptoPolicy,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_trust_mode(trustMode, serializer);
+          sse_encode_crypto_policy(cryptoPolicy, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiNtsNtsClientWithPolicyConstMeta,
+        argValues: [trustMode, cryptoPolicy],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsClientWithPolicyConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsClient_with_policy',
+        argNames: ['trustMode', 'cryptoPolicy'],
+      );
+
+  @override
   NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_box_autoadd_trust_mode(trustMode, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -419,7 +486,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 10,
             port: port_,
           );
         },
@@ -443,7 +510,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_i_64,
@@ -465,7 +532,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_clock_descriptor,
@@ -487,7 +554,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_i_64,
@@ -509,7 +576,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_dns_pool_stats,
@@ -543,7 +610,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 15,
             port: port_,
           );
         },
@@ -572,7 +639,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_opt_box_autoadd_i_64(boundGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_strict_clock_reading,
@@ -597,7 +664,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_trust_status,
@@ -631,7 +698,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 18,
             port: port_,
           );
         },
@@ -660,7 +727,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 19,
             port: port_,
           );
         },
@@ -765,6 +832,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return ClockFaultStage.values[raw as int];
+  }
+
+  @protected
+  CryptoPolicy dco_decode_crypto_policy(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return CryptoPolicy.values[raw as int];
   }
 
   @protected
@@ -1199,6 +1272,13 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     final inner = sse_decode_i_32(deserializer);
     return ClockFaultStage.values[inner];
+  }
+
+  @protected
+  CryptoPolicy sse_decode_crypto_policy(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    final inner = sse_decode_i_32(deserializer);
+    return CryptoPolicy.values[inner];
   }
 
   @protected
@@ -1750,6 +1830,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_crypto_policy(CryptoPolicy self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putInt32(self);
@@ -2149,6 +2235,10 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
   /// reason as `invalidate`: one mutex acquisition and one
   /// `HashMap::clear`.
   void clear() => NtsRustLib.instance.api.crateApiNtsNtsClientClear(that: this);
+
+  /// Cryptographic policy this client was constructed with.
+  CryptoPolicy cryptoPolicy() =>
+      NtsRustLib.instance.api.crateApiNtsNtsClientCryptoPolicy(that: this);
 
   /// Drop the cached session for `spec`'s `host:port`, if any.
   /// Returns `true` if an entry was removed, `false` if no session

@@ -391,6 +391,74 @@ pub enum KeTrustBackend {
     Custom,
 }
 
+/// Cryptographic posture enforced during an NTS-KE handshake.
+///
+/// Mirrors the public `CryptoPolicy` enum in `crate::api::nts`.
+///
+/// - [`Self::Standard`] (default): offers `X25519MLKEM768` first with
+///   classical fallback groups (`X25519`, `secp256r1`, `secp384r1`),
+///   all TLS 1.3 cipher suites, and [`OFFERED_AEAD_IDS`]
+///   (`[17, 31, 15, 30]`).
+/// - [`Self::StrictPostQuantum`]: fail-closed opt-in policy requiring
+///   post-quantum ML-KEM key exchange (`X25519MLKEM768`,
+///   `SECP256R1MLKEM768`, `MLKEM1024`, `MLKEM768`; no classical-only
+///   fallback), 256-bit TLS 1.3 cipher suites
+///   (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`; no
+///   `TLS_AES_128_GCM_SHA256`), and 256-bit NTS AEADs
+///   ([`STRICT_256BIT_AEAD_IDS`] = `[17, 31]`). Certificate signature
+///   verification remains classical + `ML-DSA-{44,65,87}` for WebPKI
+///   interoperability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum KeCryptoPolicy {
+    #[default]
+    Standard,
+    StrictPostQuantum,
+}
+
+impl KeCryptoPolicy {
+    /// AEAD algorithm IDs offered on the wire under this policy.
+    #[must_use]
+    pub(crate) const fn offered_aead_ids(self) -> &'static [u16] {
+        match self {
+            Self::Standard => OFFERED_AEAD_IDS,
+            Self::StrictPostQuantum => STRICT_256BIT_AEAD_IDS,
+        }
+    }
+
+    /// Returns the shared `aws-lc-rs` [`rustls::crypto::CryptoProvider`]
+    /// configured for this policy.
+    pub(crate) fn crypto_provider(self) -> Arc<rustls::crypto::CryptoProvider> {
+        match self {
+            Self::Standard => {
+                static STANDARD: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+                STANDARD
+                    .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                    .clone()
+            }
+            Self::StrictPostQuantum => {
+                static STRICT_PQ: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+                STRICT_PQ
+                    .get_or_init(|| {
+                        use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+                        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+                        provider.kx_groups = vec![
+                            kx_group::X25519MLKEM768,
+                            kx_group::SECP256R1MLKEM768,
+                            kx_group::MLKEM1024,
+                            kx_group::MLKEM768,
+                        ];
+                        provider.cipher_suites = vec![
+                            cipher_suite::TLS13_AES_256_GCM_SHA384,
+                            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                        ];
+                        Arc::new(provider)
+                    })
+                    .clone()
+            }
+        }
+    }
+}
+
 /// Inputs for a single NTS-KE handshake.
 #[derive(Debug, Clone)]
 pub struct KeRequest {
@@ -423,6 +491,10 @@ pub struct KeRequest {
     /// should add `trust_mode: KeTrustMode::PlatformWithFallback`
     /// to preserve existing behaviour.
     pub trust_mode: KeTrustMode,
+    /// Cryptographic policy applied to TLS 1.3 key exchange, TLS 1.3
+    /// cipher suites, and NTS-KE AEAD negotiation. Defaults to
+    /// [`KeCryptoPolicy::Standard`].
+    pub crypto_policy: KeCryptoPolicy,
     /// Optional override for the timestamp used by the TLS server-cert
     /// validity-window (`notBefore`/`notAfter`) check, plumbed from the
     /// public `verificationTimeMs` parameter. When `Some`, every TLS
@@ -1075,6 +1147,11 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
     aead::AES_128_GCM_SIV,
 ];
 
+/// Strict 256-bit AEAD subset offered under
+/// [`KeCryptoPolicy::StrictPostQuantum`]. Omits both 128-bit AEADs
+/// (`AEAD_AES_SIV_CMAC_256` ID 15 and `AEAD_AES_128_GCM_SIV` ID 30).
+pub(crate) const STRICT_256BIT_AEAD_IDS: &[u16] = &[aead::AES_SIV_CMAC_512, aead::AES_256_GCM_SIV];
+
 /// AEAD key length in octets per RFC 8915 §5.1 (SIV-CMAC family) and
 /// RFC 8452 §4 (GCM-SIV).
 ///
@@ -1435,10 +1512,7 @@ pub(crate) struct TlsConfigBuild {
 /// provider cannot silently downgrade NTS-KE key exchange or signature
 /// verification.
 pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .clone()
+    KeCryptoPolicy::Standard.crypto_provider()
 }
 
 /// Build a `ClientConfig` with the configured trust store (either platform or
@@ -1480,11 +1554,26 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// `pub(crate)` because every caller — [`perform_handshake`] and the
 /// in-module test fixture — lives inside this module; the function
 /// is not part of the public Rust API surface.
+#[cfg(test)]
 pub(crate) fn build_tls_config(
     trust_mode: KeTrustMode,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
-    build_tls_config_inner(trust_mode, verification_time_override)
+    build_tls_config_with_policy(
+        trust_mode,
+        KeCryptoPolicy::Standard,
+        verification_time_override,
+    )
+}
+
+/// Build a `ClientConfig` with both [`KeTrustMode`] and
+/// [`KeCryptoPolicy`] applied.
+pub(crate) fn build_tls_config_with_policy(
+    trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
+    verification_time_override: Option<UnixTime>,
+) -> Result<TlsConfigBuild, KeError> {
+    build_tls_config_inner(trust_mode, crypto_policy, verification_time_override)
 }
 
 /// Constructs a [`KeError::TrustBackendUnavailable`] for the `PlatformOnly`
@@ -1520,11 +1609,15 @@ fn maybe_wrap_time_override(
 #[cfg(target_os = "android")]
 fn build_tls_config_inner(
     trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
     if trust_mode == KeTrustMode::BundledOnly {
         return Ok(TlsConfigBuild {
-            config: Arc::new(build_webpki_only_config(verification_time_override)?),
+            config: Arc::new(build_webpki_only_config(
+                crypto_policy,
+                verification_time_override,
+            )?),
             initial_backend: KeTrustBackend::WebpkiRoots,
             hybrid: None,
         });
@@ -1533,6 +1626,7 @@ fn build_tls_config_inner(
         return Ok(TlsConfigBuild {
             config: Arc::new(build_with_custom_roots(
                 bytes.as_slice(),
+                crypto_policy,
                 verification_time_override,
             )?),
             initial_backend: KeTrustBackend::Custom,
@@ -1545,7 +1639,8 @@ fn build_tls_config_inner(
     // exhaustive match below. The clone is O(1) regardless of
     // payload size (see `KeTrustMode::Custom` rustdoc).
     let mode_for_fallback = trust_mode.clone();
-    match build_with_native_verifier_android(trust_mode, verification_time_override) {
+    match build_with_native_verifier_android(trust_mode, crypto_policy, verification_time_override)
+    {
         Ok((mut cfg, hybrid)) => {
             cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
             Ok(TlsConfigBuild {
@@ -1563,7 +1658,10 @@ fn build_tls_config_inner(
         Err(e) => match mode_for_fallback {
             KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
             KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
-                config: Arc::new(build_webpki_only_config(verification_time_override)?),
+                config: Arc::new(build_webpki_only_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
                 initial_backend: KeTrustBackend::WebpkiRoots,
                 hybrid: None,
             }),
@@ -1579,11 +1677,15 @@ fn build_tls_config_inner(
 #[cfg(not(target_os = "android"))]
 fn build_tls_config_inner(
     trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<TlsConfigBuild, KeError> {
     if trust_mode == KeTrustMode::BundledOnly {
         return Ok(TlsConfigBuild {
-            config: Arc::new(build_webpki_only_config(verification_time_override)?),
+            config: Arc::new(build_webpki_only_config(
+                crypto_policy,
+                verification_time_override,
+            )?),
             initial_backend: KeTrustBackend::WebpkiRoots,
         });
     }
@@ -1591,12 +1693,13 @@ fn build_tls_config_inner(
         return Ok(TlsConfigBuild {
             config: Arc::new(build_with_custom_roots(
                 bytes.as_slice(),
+                crypto_policy,
                 verification_time_override,
             )?),
             initial_backend: KeTrustBackend::Custom,
         });
     }
-    match build_with_native_verifier(verification_time_override) {
+    match build_with_native_verifier(crypto_policy, verification_time_override) {
         Ok(mut cfg) => {
             cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
             Ok(TlsConfigBuild {
@@ -1613,7 +1716,10 @@ fn build_tls_config_inner(
         Err(e) => match trust_mode {
             KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
             KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
-                config: Arc::new(build_webpki_only_config(verification_time_override)?),
+                config: Arc::new(build_webpki_only_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
                 initial_backend: KeTrustBackend::WebpkiRoots,
             }),
             KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
@@ -1628,6 +1734,7 @@ fn build_tls_config_inner(
 #[cfg(target_os = "android")]
 fn build_with_native_verifier_android(
     trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<
     (
@@ -1637,7 +1744,7 @@ fn build_with_native_verifier_android(
     rustls::Error,
 > {
     use crate::nts::hybrid_verifier::HybridVerifier;
-    let provider = nts_crypto_provider();
+    let provider = crypto_policy.crypto_provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let hybrid = Arc::new(HybridVerifier::new(trust_mode, provider)?);
@@ -1655,6 +1762,7 @@ fn build_with_native_verifier_android(
 
 #[cfg(not(target_os = "android"))]
 fn build_with_native_verifier(
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<ClientConfig, rustls::Error> {
     // We deliberately bypass `rustls_platform_verifier::ConfigVerifierExt`
@@ -1666,7 +1774,7 @@ fn build_with_native_verifier(
     // protocol-version-pinned builder keeps both the TLS 1.3-only and
     // explicit `aws-lc-rs` provider invariants intact.
     use rustls_platform_verifier::Verifier as PlatformVerifier;
-    let provider = nts_crypto_provider();
+    let provider = crypto_policy.crypto_provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
@@ -1678,22 +1786,24 @@ fn build_with_native_verifier(
 }
 
 fn build_webpki_only_config(
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<ClientConfig, KeError> {
-    let mut cfg = build_with_webpki_roots(verification_time_override)?;
+    let mut cfg = build_with_webpki_roots(crypto_policy, verification_time_override)?;
     cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
     Ok(cfg)
 }
 
 fn build_with_webpki_roots(
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Build the webpki verifier explicitly with `nts_crypto_provider()`
+    // Build the webpki verifier explicitly with `crypto_policy.crypto_provider()`
     // so it can be wrapped by `maybe_wrap_time_override` and never falls
     // back to a host-installed default `CryptoProvider`.
-    let provider = nts_crypto_provider();
+    let provider = crypto_policy.crypto_provider();
     let verifier: Arc<dyn ServerCertVerifier> =
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
@@ -1714,6 +1824,7 @@ fn build_with_webpki_roots(
 
 fn build_with_custom_roots(
     bytes: &[u8],
+    crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
 ) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
@@ -1786,10 +1897,10 @@ fn build_with_custom_roots(
         ));
     }
 
-    // Build the verifier explicitly with `nts_crypto_provider()` so it
+    // Build the verifier explicitly with `crypto_policy.crypto_provider()` so it
     // can be wrapped by `maybe_wrap_time_override` and never falls back
     // to a host-installed default `CryptoProvider`.
-    let provider = nts_crypto_provider();
+    let provider = crypto_policy.crypto_provider();
     let verifier: Arc<dyn ServerCertVerifier> =
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
@@ -1844,10 +1955,23 @@ pub fn perform_handshake(
     req: &KeRequest,
     clock: &SequentialReader,
 ) -> Result<KeOutcome, KeFailure> {
-    if req.aead_algorithms.is_empty() {
+    let offered_aeads: Vec<u16> = match req.crypto_policy {
+        KeCryptoPolicy::Standard => req.aead_algorithms.clone(),
+        KeCryptoPolicy::StrictPostQuantum => req
+            .aead_algorithms
+            .iter()
+            .copied()
+            .filter(|id| STRICT_256BIT_AEAD_IDS.contains(id))
+            .collect(),
+    };
+    if offered_aeads.is_empty() {
         return Err(KeError::MissingAead.into());
     }
-    let build = build_tls_config(req.trust_mode.clone(), req.verification_time_override)?;
+    let build = build_tls_config_with_policy(
+        req.trust_mode.clone(),
+        req.crypto_policy,
+        req.verification_time_override,
+    )?;
     // Snapshot the per-instance hybrid-fallback counter *before* the
     // handshake so we can detect a fallback firing on this specific
     // chain. Only meaningful on Android with the platform path; `None`
@@ -1937,7 +2061,7 @@ pub fn perform_handshake(
             .map_err(attribute)?;
     }
 
-    let request = build_request(&req.aead_algorithms);
+    let request = build_request(&offered_aeads);
     // Time the TLS handshake + initial request write. In TLS 1.3,
     // rustls drives the ClientHello/ServerHello/Finished round-trip
     // lazily on the first `write_all`, so the wall-clock cost of the
@@ -1992,8 +2116,7 @@ pub fn perform_handshake(
     let records = parse_message(&response)
         .map_err(KeError::from)
         .map_err(attribute)?;
-    let partial =
-        validate_response(&req.host, &req.aead_algorithms, &records).map_err(attribute)?;
+    let partial = validate_response(&req.host, &offered_aeads, &records).map_err(attribute)?;
 
     let key_len = aead_key_len(partial.aead_id).expect("validated above");
     let c2s_ctx = exporter_context(partial.aead_id, false);
@@ -2380,4 +2503,4 @@ const _ASSERT_HASH_DERIVES: fn() = || {
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

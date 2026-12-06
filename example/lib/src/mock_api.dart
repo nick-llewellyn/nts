@@ -20,6 +20,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show PlatformInt64, PlatformInt64Util;
 import 'package:nts/src/ffi/api/nts.dart'
     show
+        CryptoPolicy,
         NtsClient,
         NtsClockBackend,
         NtsClockDescriptor,
@@ -105,6 +106,10 @@ class MockNtsApi implements NtsRustLibApi {
   /// and warrants the weak-key form.
   final Expando<TrustMode> _clientTrustModes = Expando<TrustMode>(
     'MockNtsApi._clientTrustModes',
+  );
+
+  final Expando<CryptoPolicy> _clientCryptoPolicies = Expando<CryptoPolicy>(
+    'MockNtsApi._clientCryptoPolicies',
   );
 
   /// Most-recent backend resolved by the *singleton* path
@@ -205,6 +210,7 @@ class MockNtsApi implements NtsRustLibApi {
   NtsClient crateApiNtsNtsClientNew() {
     final fake = _FakeMockNtsClient();
     _clientTrustModes[fake] = const TrustMode.platformWithFallback();
+    _clientCryptoPolicies[fake] = CryptoPolicy.standard;
     return fake;
   }
 
@@ -212,12 +218,28 @@ class MockNtsApi implements NtsRustLibApi {
   NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode}) {
     final fake = _FakeMockNtsClient();
     _clientTrustModes[fake] = trustMode;
+    _clientCryptoPolicies[fake] = CryptoPolicy.standard;
+    return fake;
+  }
+
+  @override
+  NtsClient crateApiNtsNtsClientWithPolicy({
+    required TrustMode trustMode,
+    required CryptoPolicy cryptoPolicy,
+  }) {
+    final fake = _FakeMockNtsClient();
+    _clientTrustModes[fake] = trustMode;
+    _clientCryptoPolicies[fake] = cryptoPolicy;
     return fake;
   }
 
   @override
   TrustMode crateApiNtsNtsClientTrustMode({required NtsClient that}) =>
       _clientTrustModes[that] ?? const TrustMode.platformWithFallback();
+
+  @override
+  CryptoPolicy crateApiNtsNtsClientCryptoPolicy({required NtsClient that}) =>
+      _clientCryptoPolicies[that] ?? CryptoPolicy.standard;
 
   @override
   Future<NtsTimeSample> crateApiNtsNtsClientQuery({
@@ -414,6 +436,10 @@ class _FakeMockNtsClient implements NtsClient {
   @override
   TrustMode trustMode() =>
       NtsRustLib.instance.api.crateApiNtsNtsClientTrustMode(that: this);
+
+  @override
+  CryptoPolicy cryptoPolicy() =>
+      NtsRustLib.instance.api.crateApiNtsNtsClientCryptoPolicy(that: this);
 
   @override
   Future<NtsTimeSample> query({

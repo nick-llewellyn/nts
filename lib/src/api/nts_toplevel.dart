@@ -301,10 +301,17 @@ Future<NtsTimeSample> ntsQuery({
 /// non-default policy the session lives in the call-scoped client's
 /// table instead and is discarded with it; the default client's table
 /// is left untouched.
+///
+/// `cryptoPolicy` selects the cryptographic posture applied to the
+/// warming handshake and defaults to [CryptoPolicy.standard]. Passing
+/// any non-default policy routes the warm+burst through a private,
+/// call-scoped [NtsClient] on the same terms as a non-default
+/// `trustMode`.
 Future<NtsSyncedTime> ntsGetTime({
   required NtsServerSpec spec,
   TrustMode trustMode = TrustMode.platformWithFallback,
   List<int>? customRoots,
+  CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   DateTime? verificationTime,
 }) async {
   // Validate ahead of the branch below so an out-of-range spec is
@@ -314,7 +321,9 @@ Future<NtsSyncedTime> ntsGetTime({
     spec: spec,
     verificationTimeMs: _verificationMs(verificationTime),
   );
-  if (trustMode != TrustMode.platformWithFallback || customRoots != null) {
+  if (trustMode != TrustMode.platformWithFallback ||
+      customRoots != null ||
+      cryptoPolicy != CryptoPolicy.standard) {
     // Non-default policy: run the whole warm+burst against a private,
     // call-scoped client so the singleton's session table (and its
     // construction-time policy invariant) is never touched. The
@@ -322,7 +331,11 @@ Future<NtsSyncedTime> ntsGetTime({
     // validation, so the two surfaces cannot drift. Disposing the
     // native handle eagerly releases the throwaway session table
     // rather than waiting for the GC finalizer.
-    final client = NtsClient(trustMode: trustMode, customRoots: customRoots);
+    final client = NtsClient(
+      trustMode: trustMode,
+      customRoots: customRoots,
+      cryptoPolicy: cryptoPolicy,
+    );
     try {
       return await _getTimeFor(
         spec: spec,
@@ -385,14 +398,21 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
   required StrictClockContext context,
   TrustMode trustMode = TrustMode.platformWithFallback,
   List<int>? customRoots,
+  CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   DateTime? verificationTime,
 }) async {
   _validateGetTime(
     spec: spec,
     verificationTimeMs: _verificationMs(verificationTime),
   );
-  if (trustMode != TrustMode.platformWithFallback || customRoots != null) {
-    final client = NtsClient(trustMode: trustMode, customRoots: customRoots);
+  if (trustMode != TrustMode.platformWithFallback ||
+      customRoots != null ||
+      cryptoPolicy != CryptoPolicy.standard) {
+    final client = NtsClient(
+      trustMode: trustMode,
+      customRoots: customRoots,
+      cryptoPolicy: cryptoPolicy,
+    );
     try {
       return await _getTimeStrictFor(
         spec: spec,

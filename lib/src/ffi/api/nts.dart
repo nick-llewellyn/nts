@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These functions are ignored because they are not marked as `pub`: `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `checkout_with`, `checkout`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with`, `warm_cookies`, `with_trust_backend`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
 /// Snapshot the bounded DNS resolver pool counters. Reads four atomics
 /// with `Relaxed` ordering; the snapshot is intended for
@@ -276,6 +276,9 @@ abstract class NtsClient implements RustOpaqueInterface {
   /// `HashMap::clear`.
   void clear();
 
+  /// Cryptographic policy this client was constructed with.
+  CryptoPolicy cryptoPolicy();
+
   /// Drop the cached session for `spec`'s `host:port`, if any.
   /// Returns `true` if an entry was removed, `false` if no session
   /// was cached for that key. The next `query` or `warm_cookies`
@@ -292,19 +295,19 @@ abstract class NtsClient implements RustOpaqueInterface {
   bool invalidate({required NtsServerSpec spec});
 
   /// Construct a fresh client with an empty session table and the
-  /// default trust-anchor policy ([TrustMode.platformWithFallback]).
+  /// default trust-anchor policy ([TrustMode.platformWithFallback])
+  /// and cryptographic policy ([CryptoPolicy.standard]).
   ///
   /// Marked `#[flutter_rust_bridge::frb(sync)]` so the generated
   /// Dart side exposes this as the `NtsClient()` default
   /// constructor (synchronous; no isolate hop) rather than as an
   /// `await NtsClient.newInstance()` static factory.
   ///
-  /// Use [NtsClient.withTrustMode] to opt into
-  /// [TrustMode.platformOnly] strict mode for clients that
-  /// pin a corporate CA or otherwise refuse to downgrade to the
-  /// `webpki-roots` static bundle. The top-level convenience
-  /// functions ([ntsQuery], [ntsWarmCookies]) always go
-  /// through a default-mode singleton and are unaffected.
+  /// Use [NtsClient.withTrustMode] or [NtsClient.withPolicy]
+  /// to opt into stricter trust or cryptographic policies. The
+  /// top-level convenience functions ([ntsQuery],
+  /// [ntsWarmCookies]) always go through a default-mode singleton
+  /// and are unaffected.
   factory NtsClient() => NtsRustLib.instance.api.crateApiNtsNtsClientNew();
 
   /// Per-client equivalent of the top-level `nts_query`
@@ -338,8 +341,20 @@ abstract class NtsClient implements RustOpaqueInterface {
     PlatformInt64? verificationTimeMs,
   });
 
+  /// Construct a fresh client with caller-selected [TrustMode] and
+  /// [CryptoPolicy]. Both choices are immutable for the life of the
+  /// client.
+  static NtsClient withPolicy({
+    required TrustMode trustMode,
+    required CryptoPolicy cryptoPolicy,
+  }) => NtsRustLib.instance.api.crateApiNtsNtsClientWithPolicy(
+    trustMode: trustMode,
+    cryptoPolicy: cryptoPolicy,
+  );
+
   /// Construct a fresh client with the caller-selected
-  /// [TrustMode] policy. Equivalent to [NtsClient.new] when
+  /// [TrustMode] policy and [CryptoPolicy.standard]. Equivalent
+  /// to [NtsClient.new] when
   /// `trust_mode == TrustMode::PlatformWithFallback`; produces a
   /// strict-mode client when `trust_mode ==
   /// TrustMode::PlatformOnly`.
@@ -393,6 +408,29 @@ enum ClockFaultStage {
 
   /// Dart: projecting a synced time from a strict anchor.
   projection,
+}
+
+/// Caller-selected cryptographic posture applied to every NTS-KE
+/// handshake an [NtsClient] initiates. Set immutably at client
+/// construction via [NtsClient.withPolicy]; the default singleton
+/// client and [NtsClient.new] / [NtsClient.withTrustMode] use
+/// [CryptoPolicy.standard].
+enum CryptoPolicy {
+  /// Default interoperability posture: prefers hybrid post-quantum
+  /// `X25519MLKEM768` with classical fallback (`X25519`, `secp256r1`,
+  /// `secp384r1`), admits all TLS 1.3 cipher suites, and offers
+  /// 256-bit NTS AEADs ahead of the RFC 8915 128-bit baseline
+  /// (`[17, 31, 15, 30]`).
+  standard,
+
+  /// Fail-closed opt-in policy requiring ML-KEM key exchange
+  /// (`X25519MLKEM768`, `SECP256R1MLKEM768`, `MLKEM1024`, `MLKEM768`;
+  /// no classical fallback), 256-bit TLS 1.3 cipher suites
+  /// (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`; no
+  /// `TLS_AES_128_GCM_SHA256`), and 256-bit NTS AEADs (`[17, 31]`).
+  /// Certificate signature verification continues to accept classical
+  /// WebPKI schemes alongside `ML-DSA-{44,65,87}`.
+  strictPostQuantum,
 }
 
 /// Native suspend-inclusive clock source family, as reported on a

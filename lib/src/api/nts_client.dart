@@ -92,6 +92,15 @@ class NtsClient {
   /// case; the caution matters for deployments where the anchor set
   /// itself is confidential.
   ///
+  /// `cryptoPolicy` selects the cryptographic posture applied to every
+  /// handshake this client initiates; defaults to
+  /// [CryptoPolicy.standard] (hybrid `X25519MLKEM768` preferred with
+  /// classical fallback, all TLS 1.3 suites, and `[17, 31, 15, 30]`).
+  /// Pass [CryptoPolicy.strictPostQuantum] to fail closed if a server
+  /// cannot negotiate ML-KEM key exchange, a 256-bit TLS 1.3 cipher
+  /// suite, and a 256-bit NTS AEAD (`[17, 31]`). The choice is
+  /// immutable for the life of the client.
+  ///
   /// Synchronous: dispatches through the FRB bridge to mint the
   /// underlying Rust handle in-line. `await
   /// NtsBridge.ensureInitialized()` must
@@ -104,19 +113,33 @@ class NtsClient {
   factory NtsClient({
     TrustMode trustMode = TrustMode.platformWithFallback,
     List<int>? customRoots,
+    CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   }) {
     _validateTrustPolicy(trustMode: trustMode, customRoots: customRoots);
-    if (trustMode == TrustMode.platformWithFallback) {
-      return NtsClient._(ffi.NtsClient());
+    if (trustMode == TrustMode.platformWithFallback &&
+        cryptoPolicy == CryptoPolicy.standard) {
+      return NtsClient._(_syncGuard(ffi.NtsClient.new));
     }
     // `_ffiTrustMode` copies `customRoots` into the `Uint8List` the FFI
     // encoder needs. The encode is synchronous and complete when
-    // `withTrustMode` returns, so the copy is wiped in a `finally` —
-    // including on a throw, when the bytes would otherwise be
-    // unreachable and unwipeable.
+    // `withTrustMode` / `withPolicy` returns, so the copy is wiped in a
+    // `finally` — including on a throw, when the bytes would otherwise
+    // be unreachable and unwipeable.
     final ffiMode = _ffiTrustMode(trustMode, customRoots);
     try {
-      return NtsClient._(ffi.NtsClient.withTrustMode(trustMode: ffiMode));
+      if (cryptoPolicy == CryptoPolicy.standard) {
+        return NtsClient._(
+          _syncGuard(() => ffi.NtsClient.withTrustMode(trustMode: ffiMode)),
+        );
+      }
+      return NtsClient._(
+        _syncGuard(
+          () => ffi.NtsClient.withPolicy(
+            trustMode: ffiMode,
+            cryptoPolicy: _ffiCryptoPolicy(cryptoPolicy),
+          ),
+        ),
+      );
     } finally {
       _wipeCustomRoots(ffiMode);
     }
@@ -135,6 +158,12 @@ class NtsClient {
   /// section of `README.md` for the full bootstrap contract.
   TrustMode get trustMode =>
       _syncGuard(() => _publicTrustMode(_inner.trustMode()));
+
+  /// Cryptographic policy this client was constructed with.
+  /// Synchronous: backed by a one-byte read on the Rust side, with the
+  /// same initialization contract as [trustMode].
+  CryptoPolicy get cryptoPolicy =>
+      _syncGuard(() => _publicCryptoPolicy(_inner.cryptoPolicy()));
 
   /// Per-client equivalent of the top-level [ntsQuery]. The cookie
   /// pool, AEAD keys, and KE session live in this client's table; on

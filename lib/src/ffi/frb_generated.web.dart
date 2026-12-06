@@ -73,6 +73,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw);
 
   @protected
+  CryptoPolicy dco_decode_crypto_policy(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -203,6 +206,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   ClockFaultStage sse_decode_clock_fault_stage(SseDeserializer deserializer);
+
+  @protected
+  CryptoPolicy sse_decode_crypto_policy(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -358,6 +364,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
     ClockFaultStage self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_crypto_policy(CryptoPolicy self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);

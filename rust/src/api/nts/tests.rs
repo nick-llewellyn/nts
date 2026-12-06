@@ -388,7 +388,7 @@ fn t1_is_stamped_after_the_udp_bind_on_the_production_path() {
         spec,
         5_000,
         64,
-        KeTrustMode::BundledOnly,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
         false,
         None,
         move |_host, _port| {
@@ -3633,7 +3633,7 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
             &spec,
             deadline_after(&clock, Duration::from_secs(5)),
             4,
-            crate::nts::ke::KeTrustMode::PlatformWithFallback,
+            HandshakePolicy::standard(crate::nts::ke::KeTrustMode::PlatformWithFallback),
             None,
         )
         .expect("cache hit");
@@ -4433,7 +4433,7 @@ fn warm_cookies_entry_read_fault_is_admission_before_any_handshake() {
                 spec.clone(),
                 10_000,
                 4,
-                crate::nts::ke::KeTrustMode::PlatformWithFallback,
+                HandshakePolicy::standard(crate::nts::ke::KeTrustMode::PlatformWithFallback),
                 false,
                 None,
             )
@@ -4946,7 +4946,15 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     // is non-resolvable, but the counter bump happens immediately after
     // `checkout` returns `Ok(ctx)`, before the NTP attempt. A 1 ms
     // timeout keeps the test fast without affecting correctness.
-    let _ = super::nts_query_inner(&table, spec, 1, 1, KeTrustMode::BundledOnly, true, None);
+    let _ = super::nts_query_inner(
+        &table,
+        spec,
+        1,
+        1,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
+        true,
+        None,
+    );
 
     let final_status = nts_trust_status();
     assert!(
@@ -4973,7 +4981,15 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     table.install(&spec2, session2);
 
     let before_custom_client = nts_trust_status();
-    let _ = super::nts_query_inner(&table, spec2, 1, 1, KeTrustMode::BundledOnly, false, None);
+    let _ = super::nts_query_inner(
+        &table,
+        spec2,
+        1,
+        1,
+        HandshakePolicy::standard(KeTrustMode::BundledOnly),
+        false,
+        None,
+    );
     let after_custom_client = nts_trust_status();
     assert_eq!(
         after_custom_client.default_backend_custom_count,
@@ -5006,6 +5022,406 @@ fn nts_client_trust_mode_round_trips_construction_choice() {
         NtsClient::with_trust_mode(TrustMode::BundledOnly).trust_mode(),
         TrustMode::BundledOnly,
     );
+}
+
+#[test]
+fn nts_client_crypto_policy_round_trips_construction_choice() {
+    assert_eq!(NtsClient::new().crypto_policy(), CryptoPolicy::Standard);
+    assert_eq!(
+        NtsClient::with_trust_mode(TrustMode::BundledOnly).crypto_policy(),
+        CryptoPolicy::Standard,
+    );
+
+    let strict = NtsClient::with_policy(TrustMode::PlatformOnly, CryptoPolicy::StrictPostQuantum);
+    assert_eq!(strict.trust_mode(), TrustMode::PlatformOnly);
+    assert_eq!(strict.crypto_policy(), CryptoPolicy::StrictPostQuantum);
+
+    let custom_bytes = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n".to_vec();
+    let custom_strict = NtsClient::with_policy(
+        TrustMode::Custom(custom_bytes.clone()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    assert_eq!(custom_strict.trust_mode(), TrustMode::Custom(custom_bytes));
+    assert_eq!(
+        custom_strict.crypto_policy(),
+        CryptoPolicy::StrictPostQuantum
+    );
+}
+
+#[test]
+fn nts_client_strict_pq_warm_cookies_succeeds_with_pq_256bit_peer() {
+    use crate::nts::aead::KEY_LEN_SIV_512;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+
+    // Public `NtsClient::with_policy` → `warm_cookies` succeeds when the peer
+    // negotiates ML-KEM + 256-bit TLS 1.3 + 256-bit NTS AEAD and verifies the
+    // wire KE request offered only `STRICT_256BIT_AEAD_IDS`.
+    let (warm_port, warm_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: KeCryptoPolicy::Standard.crypto_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: vec![0xD1u8; 64],
+        ntp_port: None,
+    });
+    let warm_client = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let outcome = warm_client
+        .warm_cookies(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: warm_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect("StrictPostQuantum NtsClient::warm_cookies must succeed with PQ + 256-bit peer");
+    let warm_server_res = warm_server.join().expect("warm KE server thread");
+    assert_eq!(outcome.fresh_cookies, 1);
+    assert_eq!(
+        outcome.tls_key_exchange_group,
+        Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+    );
+    assert_eq!(
+        outcome.tls_cipher_suite,
+        Some(u16::from(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)),
+    );
+    assert_eq!(
+        outcome.tls_key_exchange_group,
+        warm_server_res.tls_key_exchange_group,
+    );
+}
+
+#[test]
+fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
+    use crate::nts::aead::{AeadKey, KEY_LEN_SIV_512};
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+    use crate::nts::ntp::{
+        ext_type, parse_authenticator_body, parse_extensions, NtpHeader, EXT_HEADER_LEN, HEADER_LEN,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+    use crate::nts::test_helpers::craft_response_with;
+
+    // Public `NtsClient::with_policy` → empty-cache `query` runs a fresh
+    // strict KE handshake and completes the authenticated AEAD-NTPv4 exchange.
+    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
+    udp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP read timeout");
+    let udp_port = udp.local_addr().expect("UDP local addr").port();
+
+    let (query_port, ke_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: KeCryptoPolicy::Standard.crypto_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: vec![0xD2u8; 64],
+        ntp_port: Some(udp_port),
+    });
+
+    let ntp_server = std::thread::spawn(move || {
+        let ke = ke_server.join().expect("query KE server thread");
+        let server_c2s =
+            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
+        let server_s2c =
+            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.s2c).expect("server S2C key");
+
+        let mut buf = [0u8; 2048];
+        let (n, src) = udp.recv_from(&mut buf).expect("UDP server recv");
+        let req = &buf[..n];
+        let hdr: [u8; HEADER_LEN] = req[..HEADER_LEN].try_into().expect("NTP header");
+        let client_tx = NtpHeader::from_bytes(&hdr).transmit_timestamp;
+        let exts = parse_extensions(&req[HEADER_LEN..]).expect("NTP extensions");
+        let uid = exts
+            .iter()
+            .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
+            .expect("UID extension")
+            .body
+            .to_vec();
+        let auth_ext = exts.last().expect("authenticator extension");
+        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
+        let auth_offset = req.len() - (EXT_HEADER_LEN + auth_ext.body.len());
+        let parsed_auth = parse_authenticator_body(&auth_ext.body).expect("parse auth");
+        let opened = server_c2s
+            .open_packet(
+                &req[..auth_offset],
+                parsed_auth.nonce,
+                parsed_auth.ciphertext,
+            )
+            .expect("server verifies client NTP request under exported C2S key");
+        assert!(opened.is_empty());
+
+        let fresh_cookie = [0xD3u8; 64];
+        let reply = craft_response_with(&uid, &[&fresh_cookie], &server_s2c, &[], |h| {
+            h.origin_timestamp = client_tx;
+        });
+        udp.send_to(&reply, src).expect("UDP server send");
+        ke
+    });
+
+    let query_client = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let sample = query_client
+        .query(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: query_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect("StrictPostQuantum NtsClient::query must succeed with PQ + 256-bit peer");
+    let query_server_res = ntp_server.join().expect("NTP server thread");
+
+    assert_eq!(sample.aead_id, AES_SIV_CMAC_512);
+    assert_eq!(sample.fresh_cookies, 1);
+    assert_eq!(
+        sample.tls_key_exchange_group,
+        Some(u16::from(rustls::NamedGroup::X25519MLKEM768)),
+    );
+    assert_eq!(
+        sample.tls_cipher_suite,
+        Some(u16::from(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)),
+    );
+    assert_eq!(
+        sample.tls_key_exchange_group,
+        query_server_res.tls_key_exchange_group,
+    );
+}
+
+#[test]
+fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
+    use crate::nts::aead::KEY_LEN_SIV_512;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, spawn_rejecting_tls_server, test_ca_der, test_leaf_der,
+        test_leaf_key_der, TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::OFFERED_AEAD_IDS;
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+
+    let classical_provider = || {
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        Arc::new(p)
+    };
+
+    // Strict client rejects classical-only peer on `warm_cookies`.
+    let (warm_port, warm_server) = spawn_rejecting_tls_server(classical_provider());
+    let strict_warm = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_warm
+        .warm_cookies(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: warm_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum warm_cookies must reject classical-only server");
+    assert!(
+        matches!(err, NtsError::Network { .. }),
+        "expected NtsError::Network on TLS KEX rejection, got {err:?}",
+    );
+    warm_server.join().expect("warm reject server");
+
+    // Strict client rejects classical-only peer on empty-cache `query`.
+    let (query_port, query_server) = spawn_rejecting_tls_server(classical_provider());
+    let strict_query = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_query
+        .query(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: query_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum empty-cache query must reject classical-only server");
+    assert!(
+        matches!(err, NtsError::Network { .. }),
+        "expected NtsError::Network on TLS KEX rejection, got {err:?}",
+    );
+    query_server.join().expect("query reject server");
+
+    // Control: `CryptoPolicy::Standard` accepts the same classical-only server.
+    let (std_port, std_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: classical_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: OFFERED_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: vec![0xD4u8; 64],
+        ntp_port: None,
+    });
+    let standard_client =
+        NtsClient::with_policy(TrustMode::Custom(test_ca_der()), CryptoPolicy::Standard);
+    let outcome = standard_client
+        .warm_cookies(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: std_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect("Standard policy must accept classical-only X25519 server");
+    std_server.join().expect("standard control server");
+    assert_eq!(
+        outcome.tls_key_exchange_group,
+        Some(u16::from(rustls::NamedGroup::X25519)),
+    );
+}
+
+#[test]
+fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_rejecting_tls_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+
+    let aes128_provider = || {
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.cipher_suites = vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
+        Arc::new(p)
+    };
+
+    let (warm_port, warm_server) = spawn_rejecting_tls_server(aes128_provider());
+    let strict_warm = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_warm
+        .warm_cookies(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: warm_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum warm_cookies must reject AES-128-only TLS server");
+    assert!(
+        matches!(err, NtsError::Network { .. }),
+        "expected NtsError::Network on TLS cipher rejection, got {err:?}",
+    );
+    warm_server.join().expect("warm AES-128 reject server");
+
+    let (query_port, query_server) = spawn_rejecting_tls_server(aes128_provider());
+    let strict_query = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_query
+        .query(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: query_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum empty-cache query must reject AES-128-only TLS server");
+    assert!(
+        matches!(err, NtsError::Network { .. }),
+        "expected NtsError::Network on TLS cipher rejection, got {err:?}",
+    );
+    query_server.join().expect("query AES-128 reject server");
+}
+
+#[test]
+fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+
+    let spawn_128bit_aead_server = || {
+        spawn_ke_server_with_config(TestKeServerConfig {
+            provider: KeCryptoPolicy::Standard.crypto_provider(),
+            leaf_der_bytes: test_leaf_der(),
+            leaf_key_bytes: test_leaf_key_der(),
+            expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+            selected_aead_id: AES_SIV_CMAC_256,
+            expected_key_len: 32,
+            server_cookie: vec![0xD5u8; 64],
+            ntp_port: None,
+        })
+    };
+
+    let (warm_port, warm_server) = spawn_128bit_aead_server();
+    let strict_warm = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_warm
+        .warm_cookies(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: warm_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum warm_cookies must reject 128-bit AEAD selection");
+    assert!(
+        matches!(err, NtsError::KeProtocol { .. }),
+        "expected NtsError::KeProtocol on 128-bit AEAD rejection, got {err:?}",
+    );
+    let _ = warm_server.join();
+
+    let (query_port, query_server) = spawn_128bit_aead_server();
+    let strict_query = NtsClient::with_policy(
+        TrustMode::Custom(test_ca_der()),
+        CryptoPolicy::StrictPostQuantum,
+    );
+    let err = strict_query
+        .query(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port: query_port,
+            },
+            5_000,
+            64,
+            Some(TEST_VERIFY_TIME_MS),
+        )
+        .expect_err("StrictPostQuantum empty-cache query must reject 128-bit AEAD selection");
+    assert!(
+        matches!(err, NtsError::KeProtocol { .. }),
+        "expected NtsError::KeProtocol on 128-bit AEAD rejection, got {err:?}",
+    );
+    let _ = query_server.join();
 }
 
 /// `TrustMode::Custom(bytes)` round-trips byte-for-byte through
