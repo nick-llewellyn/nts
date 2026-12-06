@@ -163,7 +163,7 @@ tracing-log = "0.2"
 # monotonic source (interrupt time includes sleep/hibernation; 100 ns
 # units). The feature gates just the WindowsProgramming API subset.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_WindowsProgramming"] }
 
 # Android/Linux: raw `clock_gettime(CLOCK_BOOTTIME)` for the
 # sleep-aware monotonic source in `nts::boottime`.
