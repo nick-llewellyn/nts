@@ -80,6 +80,18 @@ tarball.
 
 ### Added
 
+- **Example app & CLI post-quantum policy selector, handshake crypto
+  status, and PQ server badges.** The example Flutter app now exposes
+  a `CryptoPolicy` selector (`Standard (PQ preferred)` vs.
+  `Strict PQ (256-bit)`) in `ActionPanel`, shows the last handshake's
+  negotiated key-exchange posture, TLS 1.3 cipher suite, and AEAD in
+  `TrustStatusPanel`, and highlights post-quantum-capable servers in
+  the catalog with a live-updatable `PQ` badge and `PQ` filter chip
+  (seeded from the 10 verified PQ servers in `nts-sources.yml` without
+  changing the YAML schema). The example CLIs (`bin/nts_cli.dart`,
+  `bin/nts_health.dart`, `bin/nts_manifest.dart`) now accept
+  `--crypto-policy standard|strict-post-quantum`.
+
 - **Opt-in `CryptoPolicy.strictPostQuantum` for `NtsClient`,
   `ntsGetTime`, and `ntsGetTimeStrict`.** Added `CryptoPolicy`
   (`standard`, `strictPostQuantum`), `NtsClient(cryptoPolicy:)` /

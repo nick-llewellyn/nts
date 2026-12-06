@@ -22,6 +22,7 @@ import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../data/server_entry.dart';
 import '../state/app_state.dart';
+import '../theme/nts_colors.dart';
 
 class ServerListView extends StatelessWidget {
   const ServerListView({super.key, required this.state});
@@ -127,6 +128,24 @@ class _FilterBar extends StatelessWidget {
                   );
                 },
               ),
+              const SizedBox(width: 8),
+              SignalBuilder(
+                builder: (context) {
+                  final active = state.postQuantumOnly.value;
+                  final colors = NtsColors.of(context);
+                  return FilterChip(
+                    selected: active,
+                    onSelected: (v) => state.postQuantumOnly.value = v,
+                    showCheckmark: false,
+                    avatar: Icon(
+                      Icons.enhanced_encryption_outlined,
+                      size: 16,
+                      color: active ? colors.ntsSuccess : null,
+                    ),
+                    label: const Text('PQ'),
+                  );
+                },
+              ),
             ],
           ),
         ],
@@ -150,6 +169,8 @@ class _ServerTile extends StatelessWidget {
           entry.hostname,
         );
         final isSelected = state.selected.value?.hostname == entry.hostname;
+        final isPq = state.isPostQuantumServer(entry.hostname);
+        final isLivePq = state.isObservedPostQuantum(entry.hostname);
         return ListTile(
           dense: true,
           selected: isSelected,
@@ -170,9 +191,49 @@ class _ServerTile extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
+          trailing: isPq ? _PostQuantumBadge(verifiedLive: isLivePq) : null,
           onTap: () => state.selected.value = entry,
         );
       },
+    );
+  }
+}
+
+class _PostQuantumBadge extends StatelessWidget {
+  const _PostQuantumBadge({required this.verifiedLive});
+
+  final bool verifiedLive;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = NtsColors.of(context);
+    final tooltip = verifiedLive
+        ? 'Post-quantum ML-KEM + 256-bit (verified live)'
+        : 'Post-quantum ML-KEM + 256-bit (catalog probe)';
+    return Semantics(
+      label: 'Post-quantum supported',
+      container: true,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: tooltip,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          decoration: BoxDecoration(
+            color: colors.ntsSuccess.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: colors.ntsSuccess.withValues(alpha: 0.4)),
+          ),
+          child: Text(
+            'PQ',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: colors.ntsSuccess,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.4,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

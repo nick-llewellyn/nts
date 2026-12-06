@@ -22,7 +22,7 @@
 // that wasted ~70dp of vertical space on wide viewports.
 
 import 'package:material_ui/material_ui.dart';
-import 'package:nts/nts.dart' show TrustMode;
+import 'package:nts/nts.dart' show CryptoPolicy, TrustMode;
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
@@ -84,6 +84,7 @@ class ActionPanel extends StatelessWidget {
             },
           ),
           _TrustModeDropdown(state: state),
+          _CryptoPolicyDropdown(state: state),
           _ClockModeDropdown(state: state),
         ],
       ),
@@ -156,6 +157,63 @@ class _TrustModeDropdown extends StatelessWidget {
                   DropdownMenuItem<TrustMode>(
                     value: TrustMode.custom,
                     child: Text('Custom roots'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Compact dropdown that picks the [CryptoPolicy] applied to subsequent
+/// handshakes (`standard` vs. `strictPostQuantum`). Flipping the
+/// selection prompts [NtsController] to mint a fresh `NtsClient` and
+/// drop the previous policy's cached sessions, mirroring
+/// [_TrustModeDropdown].
+class _CryptoPolicyDropdown extends StatelessWidget {
+  const _CryptoPolicyDropdown({required this.state});
+
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SignalBuilder(
+      builder: (context) {
+        final policy = state.cryptoPolicy.value;
+        return Semantics(
+          label: 'Crypto policy',
+          container: true,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Tooltip(
+                message: 'Crypto policy',
+                child: Icon(
+                  Icons.enhanced_encryption_outlined,
+                  size: 18,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 6),
+              DropdownButton<CryptoPolicy>(
+                value: policy,
+                isDense: true,
+                underline: const SizedBox.shrink(),
+                onChanged: (v) {
+                  if (v != null) state.cryptoPolicy.value = v;
+                },
+                items: const [
+                  DropdownMenuItem<CryptoPolicy>(
+                    value: CryptoPolicy.standard,
+                    child: Text('Standard (PQ preferred)'),
+                  ),
+                  DropdownMenuItem<CryptoPolicy>(
+                    value: CryptoPolicy.strictPostQuantum,
+                    child: Text('Strict PQ (256-bit)'),
                   ),
                 ],
               ),

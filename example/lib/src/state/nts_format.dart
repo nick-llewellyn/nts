@@ -12,6 +12,7 @@
 import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
+        CryptoPolicy,
         NtsDnsPoolStats,
         NtsError,
         NtsErrorAbiMismatch,
@@ -68,6 +69,54 @@ String tlsCipherSuiteLabel(int id) => switch (id) {
   _ => 'unknown(0x${id.toRadixString(16).padLeft(4, '0')})',
 };
 
+/// Whether [id] is a post-quantum (ML-KEM or hybrid ML-KEM) IANA TLS 1.3
+/// key-exchange group code point.
+bool isPostQuantumKeyExchangeGroup(int? id) => switch (id) {
+  0x0200 || 0x0201 || 0x0202 || 0x11eb || 0x11ec || 0x11ed => true,
+  _ => false,
+};
+
+/// Whether [id] is a 256-bit IANA TLS 1.3 cipher suite code point admitted by
+/// [CryptoPolicy.strictPostQuantum].
+bool is256BitTlsCipherSuite(int? id) => switch (id) {
+  0x1302 || 0x1303 => true,
+  _ => false,
+};
+
+/// Whether [id] is a 256-bit-keyed NTS AEAD algorithm admitted by
+/// [CryptoPolicy.strictPostQuantum] (`AEAD_AES_SIV_CMAC_512` ID 17 or
+/// `AEAD_AES_256_GCM_SIV` ID 31).
+bool is256BitAead(int? id) => switch (id) {
+  17 || 31 => true,
+  _ => false,
+};
+
+/// Human-readable summary of the cryptographic parameters negotiated during
+/// an NTS-KE handshake, rendered in the status panel below the backend line.
+String formatHandshakeCrypto({
+  int? tlsKeyExchangeGroup,
+  int? tlsCipherSuite,
+  int? aeadId,
+}) {
+  final parts = <String>[];
+  if (tlsKeyExchangeGroup != null) {
+    final posture = isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup)
+        ? 'PQ'
+        : 'Classical';
+    parts.add('$posture · ${tlsKeyExchangeGroupLabel(tlsKeyExchangeGroup)}');
+  }
+  if (tlsCipherSuite != null) {
+    parts.add(tlsCipherSuiteLabel(tlsCipherSuite));
+  }
+  if (aeadId != null) {
+    parts.add(aeadLabel(aeadId));
+  }
+  if (parts.isEmpty) {
+    return '(negotiated crypto telemetry unavailable)';
+  }
+  return parts.join(' · ');
+}
+
 /// Round-trip time as a human-friendly string with auto-selected
 /// units. The width is bounded (≤ 8 chars) so callers can right-pad
 /// for column alignment in monospaced renderings.
@@ -109,6 +158,25 @@ String formatTrustMode(TrustMode mode) => switch (mode) {
   TrustMode.platformOnly => 'platform-only',
   TrustMode.bundledOnly => 'bundled-only',
   TrustMode.custom => 'custom',
+};
+
+/// Human label for a [CryptoPolicy] used in toggles, logs, and CLI flags.
+String formatCryptoPolicy(CryptoPolicy policy) => switch (policy) {
+  CryptoPolicy.standard => 'standard',
+  CryptoPolicy.strictPostQuantum => 'strict-post-quantum',
+};
+
+/// Accepted `--crypto-policy` values, in [CryptoPolicy] declaration order.
+const List<String> kCryptoPolicyFlagValues = [
+  'standard',
+  'strict-post-quantum',
+];
+
+/// Inverse of [formatCryptoPolicy]; `null` for an unrecognised value.
+CryptoPolicy? parseCryptoPolicy(String value) => switch (value) {
+  'standard' => CryptoPolicy.standard,
+  'strict-post-quantum' => CryptoPolicy.strictPostQuantum,
+  _ => null,
 };
 
 /// Accepted `--trust-mode` values, in [TrustMode] declaration order.

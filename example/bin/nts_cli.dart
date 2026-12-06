@@ -60,6 +60,7 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:nts/nts.dart'
     show
+        CryptoPolicy,
         NtsClient,
         NtsDnsPoolStats,
         NtsError,
@@ -129,6 +130,15 @@ ArgParser _buildParser() => ArgParser()
         'Path to a PEM certificate bundle or a single DER-encoded '
         'certificate. Required by --trust-mode=custom, and rejected '
         'with every other mode.',
+  )
+  ..addOption(
+    'crypto-policy',
+    allowed: kCryptoPolicyFlagValues,
+    help:
+        'Cryptographic policy for every handshake this run initiates '
+        '(standard: hybrid PQ preferred with classical fallback; '
+        'strict-post-quantum: ML-KEM key exchange, 256-bit TLS 1.3 '
+        'cipher suites, and 256-bit NTS AEADs [17, 31] only).',
   )
   ..addOption(
     'require-trust-backend',
@@ -214,6 +224,10 @@ Future<void> main(List<String> argv) async {
   final trustMode = trustModeRaw == null
       ? TrustMode.platformWithFallback
       : parseTrustMode(trustModeRaw) ?? TrustMode.platformWithFallback;
+  final cryptoPolicyRaw = args['crypto-policy'] as String?;
+  final cryptoPolicy = cryptoPolicyRaw == null
+      ? CryptoPolicy.standard
+      : parseCryptoPolicy(cryptoPolicyRaw) ?? CryptoPolicy.standard;
   final requiredBackendRaw = args['require-trust-backend'] as String?;
   final requiredBackend = requiredBackendRaw == null
       ? null
@@ -269,10 +283,16 @@ Future<void> main(List<String> argv) async {
   // already rejects every combination the constructor validates, so it
   // only fires if the two ever drift.
   NtsClient? client;
-  if (trustMode != TrustMode.platformWithFallback || customRoots != null) {
+  if (trustMode != TrustMode.platformWithFallback ||
+      customRoots != null ||
+      cryptoPolicy != CryptoPolicy.standard) {
     NtsError? constructionError;
     try {
-      client = NtsClient(trustMode: trustMode, customRoots: customRoots);
+      client = NtsClient(
+        trustMode: trustMode,
+        customRoots: customRoots,
+        cryptoPolicy: cryptoPolicy,
+      );
     } on NtsError catch (err) {
       constructionError = err;
     } finally {
@@ -299,6 +319,7 @@ Future<void> main(List<String> argv) async {
     json: args['json'] as bool,
     trustFields: {
       if (trustModeRaw != null) 'trust_mode': trustMode.name,
+      if (cryptoPolicyRaw != null) 'crypto_policy': cryptoPolicy.name,
       if (requiredBackend != null)
         'required_trust_backend': requiredBackend.name,
     },

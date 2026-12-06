@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nts/nts.dart'
     show
+        CryptoPolicy,
         NtsRustLib,
         StrictClockContext,
         StrictClockInvalidationReason,
@@ -454,7 +455,8 @@ void main() {
     expect(
       logs.any(
         (e) => e.message.contains(
-          'from a client superseded by a trust-mode / custom-roots change',
+          'from a client superseded by a trust-mode / crypto-policy / '
+          'custom-roots change',
         ),
       ),
       isTrue,
@@ -871,10 +873,10 @@ void main() {
       await tester.pump();
       expect(compactBranch, findsNothing);
 
-      tester.view.physicalSize = const Size(865, 674);
+      tester.view.physicalSize = const Size(865, 714);
       h.state.clockMode.value = ClockMode.strict;
       await tester.pump();
-      expect(tester.getSize(body).height, 570);
+      expect(tester.getSize(body).height, 610);
       expect(compactBranch, findsNothing);
       await tester.tap(resolveButton);
       await tester.pump();
@@ -1252,7 +1254,8 @@ void main() {
       expect(
         messages(h.state, 'nts_get_time').any(
           (m) => m.contains(
-            'from a client superseded by a trust-mode / custom-roots change',
+            'from a client superseded by a trust-mode / crypto-policy / '
+            'custom-roots change',
           ),
         ),
         isTrue,
@@ -1328,6 +1331,148 @@ void main() {
       // there dispatches through the bridge that just failed.
       expect(find.byType(HomePage), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('post-quantum policy, badges, and handshake crypto status', () {
+    const pqCatalog = <NtsServerEntry>[
+      NtsServerEntry(
+        hostname: 'time.cloudflare.com',
+        location: 'All',
+        owner: 'Cloudflare',
+      ),
+      NtsServerEntry(
+        hostname: 'time.xargs.org',
+        location: 'US',
+        owner: 'Michael Driscoll',
+      ),
+    ];
+
+    Future<({AppState state, NtsController controller})> bootPqHarness() async {
+      final favorites = await FavoritesStore.load();
+      final state = AppState(
+        bridgeMode: 'mock',
+        bridgeLoadError: null,
+        catalog: pqCatalog,
+        favorites: favorites,
+        log: NtsLogBuffer(),
+      );
+      final controller = NtsController(state);
+      return (state: state, controller: controller);
+    }
+
+    testWidgets('PQ badge renders on PQ-capable hosts and PQ filter chip '
+        'narrows the catalog', (tester) async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: h.state, controller: h.controller),
+        ),
+      );
+      await tester.pump();
+
+      // Both rows visible initially; only the PQ-capable server has the badge.
+      expect(find.text('time.cloudflare.com'), findsOneWidget);
+      expect(find.text('time.xargs.org'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(RegExp('Post-quantum supported')),
+        findsOneWidget,
+      );
+
+      // Tap the PQ filter chip: classical-only server disappears.
+      await tester.tap(find.widgetWithText(FilterChip, 'PQ'));
+      await tester.pump();
+      expect(find.text('time.cloudflare.com'), findsNothing);
+      expect(find.text('time.xargs.org'), findsOneWidget);
+
+      // Live observation overrides the static seed in either direction.
+      h.state.observedPostQuantum.value = {
+        'time.cloudflare.com': true,
+        'time.xargs.org': false,
+      };
+      await tester.pump();
+      expect(find.text('time.cloudflare.com'), findsOneWidget);
+      expect(find.text('time.xargs.org'), findsNothing);
+    });
+
+    testWidgets('CryptoPolicy dropdown toggles standard vs strictPostQuantum, '
+        'resets handshake status, and enforces strict PQ in mock mode', (
+      tester,
+    ) async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: h.state, controller: h.controller),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.textContaining('last-handshake-crypto: (no per-client'),
+        findsOneWidget,
+      );
+
+      // 1. Query classical host under Standard → succeeds with Classical KX.
+      h.state.selected.value = pqCatalog.first; // time.cloudflare.com
+      await tester.tap(find.text('NTS Query'));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(
+        find.textContaining(
+          'last-handshake-crypto: Classical · X25519(0x001d)',
+        ),
+        findsOneWidget,
+      );
+
+      // 2. Flip dropdown to Strict PQ → resets handshake rows & logs toggle.
+      await tester.tap(find.text('Standard (PQ preferred)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Strict PQ (256-bit)').last);
+      await tester.pumpAndSettle();
+
+      expect(h.state.cryptoPolicy.value, CryptoPolicy.strictPostQuantum);
+      expect(h.state.lastHandshakeBackend.value, isNull);
+      expect(h.state.lastHandshakeCrypto.value, isNull);
+      expect(
+        h.state.log.entries.value.any(
+          (e) =>
+              e.source == 'system' &&
+              e.message.contains('CryptoPolicy → strict-post-quantum'),
+        ),
+        isTrue,
+      );
+
+      // 3. Query classical host under Strict PQ → rejected (warn/error logged).
+      await tester.tap(find.text('NTS Query'));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(h.state.lastHandshakeCrypto.value, isNull);
+      expect(
+        h.state.log.entries.value.any(
+          (e) =>
+              e.source == 'nts_query' &&
+              e.host == 'time.cloudflare.com' &&
+              e.message.contains('strict post-quantum'),
+        ),
+        isTrue,
+      );
+
+      // 4. Select PQ host under Strict PQ → succeeds with PQ KX + 256-bit AEAD.
+      h.state.selected.value = pqCatalog.last; // time.xargs.org
+      await tester.pump();
+      await tester.tap(find.text('NTS Query'));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(
+        find.textContaining(
+          'last-handshake-crypto: PQ · X25519MLKEM768(0x11ec) · '
+          'TLS_AES_256_GCM_SHA384(0x1302) · AES-SIV-CMAC-512(17)',
+        ),
+        findsOneWidget,
+      );
+      expect(h.state.observedPostQuantum.value['time.xargs.org'], isTrue);
     });
   });
 }

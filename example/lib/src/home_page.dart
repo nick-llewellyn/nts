@@ -101,7 +101,7 @@ class HomePage extends StatelessWidget {
 ///
 /// Switches between two layouts based on the body height:
 ///
-/// * **Roomy** (≥ 400dp tall, or ≥ 560dp in strict and compare modes,
+/// * **Roomy** (≥ 440dp tall, or ≥ 600dp in strict and compare modes,
 ///   where the strict clock panel also shows) —
 ///   `Expanded(ServerListView)` plus the intrinsic-height panels in a
 ///   `Column`. This is the normal phone-portrait and tablet path.
@@ -136,7 +136,7 @@ class _ClientTabState extends State<_ClientTab> {
   /// phone-portrait and tablet-landscape body heights (each
   /// ~450dp+ after AppBar + TabBar + SafeArea), and well above the
   /// 255dp surface the original overflow report measured.
-  static const double _tightHeightFloorDp = 400.0;
+  static const double _tightHeightFloorDp = 440.0;
 
   /// Extra body height the roomy layout needs in strict and compare
   /// modes, where [StrictClockPanel] shows below the trust status. The
