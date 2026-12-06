@@ -8724,3 +8724,179 @@ fn checkout_rechecks_readiness_in_election_to_share_completed_post_init_retry() 
     }
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
 }
+
+fn spawn_pre_init_one_cookie_leader(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    host: &'static str,
+    generation: u64,
+    gate: ReleaseHandle,
+) -> std::thread::JoinHandle<Result<(QueryContext, KePhaseTimings), NtsError>> {
+    std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            assert!(gate.wait_release(Duration::from_secs(5)).is_ok());
+            Ok((
+                pre_init_webpki_session(host, generation, 1),
+                KePhaseTimings::default(),
+            ))
+        };
+        table.checkout_with_android_init(&clock, &spec, test_deadline_5s(&clock), 4, &hs, &|| false)
+    })
+}
+
+fn spawn_delayed_chain_waiter(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    post_calls: Arc<AtomicUsize>,
+    init_ready: Arc<std::sync::atomic::AtomicBool>,
+    gate: ReleaseHandle,
+    is_warm: bool,
+) -> std::thread::JoinHandle<Result<TrustBackend, NtsError>> {
+    std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let calls = AtomicUsize::new(0);
+        let gate_idx = usize::from(!is_warm);
+        let gated = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == gate_idx {
+                assert!(gate.wait_release(Duration::from_secs(5)).is_ok());
+            }
+            init_ready.load(Ordering::SeqCst)
+        };
+        let panic_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            post_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("delayed waiter from S0/S1 chain must share completed S2 failure");
+        };
+        run_sf_op_with_dl(
+            &table,
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            is_warm,
+            &panic_hs,
+            &gated,
+        )
+    })
+}
+
+fn spawn_failing_post_init_retry_waiter(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    post_calls: Arc<AtomicUsize>,
+    init_ready: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<Result<TrustBackend, NtsError>> {
+    std::thread::spawn(move || {
+        let clock = SequentialReader::bind();
+        let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+            post_calls.fetch_add(1, Ordering::SeqCst);
+            Err(platform_retry_error())
+        };
+        table
+            .checkout_with_android_init(&clock, &spec, test_deadline_5s(&clock), 4, &hs, &|| {
+                init_ready.load(Ordering::SeqCst)
+            })
+            .map(|(c, _)| c.trust_backend)
+    })
+}
+
+fn run_multi_hop_chain_case(delayed_is_warm: bool) {
+    let table = Arc::new(SessionTable::new());
+    let host = if delayed_is_warm {
+        "sf-chain-warm.test"
+    } else {
+        "sf-chain-co.test"
+    };
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (s0_rel, s1_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (s0_waiter_rel, s1_waiter_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let init_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let l0 = spawn_pre_init_one_cookie_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        1,
+        s0_rel.handle(),
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+    let s0_ptr = Arc::as_ptr(lock_recover(&table.inflight).get(&key).expect("s0")) as usize;
+
+    // L1 wakes from S0 while init_ready == false, misses the drained cache,
+    // and links pre-bootstrap round S1 onto S0.post_init_successor.
+    let l1 = spawn_pre_init_one_cookie_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        2,
+        s1_rel.handle(),
+    );
+    let delayed_s0 = spawn_delayed_chain_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&post_calls),
+        Arc::clone(&init_ready),
+        s0_waiter_rel.handle(),
+        delayed_is_warm,
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
+    });
+    s0_rel.release();
+    assert!(l0.join().expect("l0").is_ok());
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != s0_ptr)
+    });
+    let s1_retrying = spawn_failing_post_init_retry_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&post_calls),
+        Arc::clone(&init_ready),
+    );
+    let delayed_s1 = spawn_delayed_chain_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&post_calls),
+        Arc::clone(&init_ready),
+        s1_waiter_rel.handle(),
+        delayed_is_warm,
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != s0_ptr && Arc::strong_count(s) >= 5)
+    });
+
+    init_ready.store(true, Ordering::SeqCst);
+    s1_rel.release();
+    assert!(l1.join().expect("l1").is_ok());
+    let s2_res = s1_retrying.join().expect("s1_retrying");
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+
+    s0_waiter_rel.release();
+    s1_waiter_rel.release();
+    for res in [
+        s2_res,
+        delayed_s0.join().expect("delayed_s0"),
+        delayed_s1.join().expect("delayed_s1"),
+    ] {
+        assert!(matches!(
+            res,
+            Err(NtsError::KeProtocol {
+                trust_backend: Some(TrustBackend::Platform),
+                ..
+            })
+        ));
+    }
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn delayed_waiters_from_multi_hop_pre_init_chain_share_post_init_failure() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    run_multi_hop_chain_case(false);
+    run_multi_hop_chain_case(true);
+}

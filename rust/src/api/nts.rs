@@ -3325,45 +3325,69 @@ impl SessionTable {
     ///
     /// When `retry_origin` is `Some(prev)` (a waiter waking from a retirable
     /// pre-bootstrap slot, either for post-bootstrap recovery or after a
-    /// drained pre-bootstrap cache miss), first checks
-    /// `prev.post_init_successor` under `self.inflight`:
-    /// - If a sibling waiter already created a successor slot that is still
-    ///   in-flight — or already completed with a genuine post-bootstrap
-    ///   outcome (not `retire_on_android_platform_init`, `pre_android_init`,
-    ///   or `no_attempt_deadline`) and `can_reuse_completed()` reports that
-    ///   Android JNI bootstrap is ready — joins that slot directly so delayed
-    ///   post-bootstrap waiters never launch duplicate handshakes.
-    /// - Otherwise (no successor yet, a completed pre-bootstrap or
-    ///   `no_attempt_deadline` successor, or a not-yet-ready process), adopts
-    ///   an already-active `inflight[key]` slot if present or mints a fresh
-    ///   slot as `Role::Leader` and installs it into both
-    ///   `prev.post_init_successor` and `inflight[key]`.
+    /// drained pre-bootstrap cache miss), walks the `post_init_successor`
+    /// chain starting from `prev` under `self.inflight`:
+    /// - If any slot along the chain is still in-flight — or already completed
+    ///   with a genuine post-bootstrap outcome (not
+    ///   `retire_on_android_platform_init`, `pre_android_init`, or
+    ///   `no_attempt_deadline`) and `can_reuse_completed()` reports that
+    ///   Android JNI bootstrap is ready — flattens every visited node onto
+    ///   that slot and joins it directly, so delayed waiters from earlier
+    ///   pre-bootstrap rounds (`S0 → S1 → S2`) still share `S2` instead of
+    ///   launching duplicate handshakes.
+    /// - Otherwise (no joinable successor along the chain), adopts an
+    ///   already-active `inflight[key]` slot if present or mints a fresh slot
+    ///   as `Role::Leader` in `inflight[key]`, and flattens every visited node
+    ///   onto that resolved target.
     ///
-    /// Lock order is strictly `self.inflight` outer → `prev.post_init_successor`
-    /// → `successor.result` (leaf lock), consistent with
-    /// `LeaderGuard::complete`'s `self.inflight` → `slot.result`.
+    /// Lock order is strictly `self.inflight` outer → at most one leaf lock at
+    /// a time (`node.post_init_successor` or `successor.result`, never two
+    /// node locks simultaneously), consistent with `LeaderGuard::complete`'s
+    /// `self.inflight` → `slot.result`.
     fn elect_or_join(
         &self,
         key: &str,
         retry_origin: Option<&Arc<HandshakeSlot>>,
-        can_reuse_completed: impl FnOnce() -> bool,
+        mut can_reuse_completed: impl FnMut() -> bool,
     ) -> Role {
         let mut g = lock_recover(&self.inflight);
         if let Some(prev) = retry_origin {
-            let mut succ = lock_recover(&prev.post_init_successor);
-            if let Some(successor) = succ.as_ref() {
-                if successor.can_join_as_successor(can_reuse_completed) {
-                    return Role::Waiter(Arc::clone(successor));
+            let mut visited: Vec<Arc<HandshakeSlot>> = vec![Arc::clone(prev)];
+            let mut cursor = Arc::clone(prev);
+            let mut reusable: Option<Arc<HandshakeSlot>> = None;
+            let mut init_ready: Option<bool> = None;
+            loop {
+                let next = lock_recover(&cursor.post_init_successor).clone();
+                let Some(successor) = next else {
+                    break;
+                };
+                if successor.can_join_as_successor(|| {
+                    *init_ready.get_or_insert_with(&mut can_reuse_completed)
+                }) {
+                    reusable = Some(successor);
+                    break;
+                }
+                if visited.iter().any(|v| Arc::ptr_eq(v, &successor)) {
+                    break;
+                }
+                visited.push(Arc::clone(&successor));
+                cursor = successor;
+            }
+            let (target, role) = if let Some(successor) = reusable {
+                (Arc::clone(&successor), Role::Waiter(successor))
+            } else if let Some(active) = g.get(key) {
+                (Arc::clone(active), Role::Waiter(Arc::clone(active)))
+            } else {
+                let slot = Arc::new(HandshakeSlot::new());
+                g.insert(key.to_owned(), Arc::clone(&slot));
+                (Arc::clone(&slot), Role::Leader(slot))
+            };
+            for node in visited {
+                if !Arc::ptr_eq(&node, &target) {
+                    *lock_recover(&node.post_init_successor) = Some(Arc::clone(&target));
                 }
             }
-            if let Some(active) = g.get(key) {
-                *succ = Some(Arc::clone(active));
-                return Role::Waiter(Arc::clone(active));
-            }
-            let slot = Arc::new(HandshakeSlot::new());
-            *succ = Some(Arc::clone(&slot));
-            g.insert(key.to_owned(), Arc::clone(&slot));
-            return Role::Leader(slot);
+            return role;
         }
         if let Some(slot) = g.get(key) {
             Role::Waiter(Arc::clone(slot))
