@@ -1000,11 +1000,20 @@ Per-handshake reporting:
 
 Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
 
-- `defaultClientBackend` — the trust backend the *default
-  singleton* `NtsClient` last observed. `null` until that client
-  performs its first handshake. Caller-minted `NtsClient`
-  instances are intentionally not reflected here; the snapshot is
-  for callers using the top-level convenience functions.
+- `defaultClientBackend` — the resolved session trust backend the
+  *default singleton* `NtsClient` most recently recorded on a
+  successful checkout (including cache hits) or warm-cookies call
+  (including singleflight waiters). `null` until that client completes
+  its first successful checkout or warm-cookies call. Caller-minted
+  `NtsClient` instances are intentionally not reflected here; the
+  snapshot is for callers using the top-level convenience functions.
+- `defaultBackendPlatformCount`, `defaultBackendHybridCount`,
+  `defaultBackendWebpkiCount`, `defaultBackendCustomCount` — four
+  cumulative per-backend counters incremented in lock-step with
+  `defaultClientBackend` on every successful default-singleton checkout
+  (including cache hits) and warm-cookies call (including waiters), and
+  not incremented on failed KE attempts. Per-counter monotonic across
+  consecutive snapshots.
 - `androidPlatformInitSucceeded` — `true` once
   `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
   invoked at least once and reported success. `false` on every

@@ -1,29 +1,31 @@
 //! Process-global trust-anchor diagnostic state.
 //!
-//! Records six observables that callers cannot recover from a
-//! per-query [`crate::api::nts::NtsTimeSample`] alone:
+//! Records seven observables (in four groups below) that callers cannot
+//! recover from a per-query [`crate::api::nts::NtsTimeSample`] alone:
 //!
-//! 1. The trust backend the *default singleton* [`crate::api::nts::NtsClient`]
-//!    most recently resolved to. Custom-client callers read the
-//!    per-handshake `trust_backend` field on `NtsTimeSample` /
-//!    `NtsWarmCookiesOutcome` for accurate per-client attribution; this
-//!    pointer exists for the singleton-path callers exposed via
-//!    [`crate::api::nts::nts_query`] / [`crate::api::nts::nts_warm_cookies`]
-//!    who never construct an `NtsClient` themselves. The pointer is an
-//!    overwrite-on-store event marker, not a steady-state signal: a
-//!    failed `build_with_native_verifier` later in the process latches
-//!    `WebpkiRoots` permanently until the next `Platform` success, so
-//!    consumers that want trend visibility should read the four
+//! 1. The resolved session trust backend most recently recorded by a
+//!    successful *default singleton* [`crate::api::nts::NtsClient`]
+//!    checkout (including cache hits) or warm-cookies call (including
+//!    waiters). Custom-client callers read the per-handshake
+//!    `trust_backend` field on `NtsTimeSample` / `NtsWarmCookiesOutcome`
+//!    for accurate per-client attribution; this pointer exists for the
+//!    singleton-path callers exposed via [`crate::api::nts::nts_query`] /
+//!    [`crate::api::nts::nts_warm_cookies`] who never construct an
+//!    `NtsClient` themselves. The pointer is an overwrite-on-store event
+//!    marker, not a steady-state signal: a `WebpkiRoots`-backed call later
+//!    in the process latches `WebpkiRoots` until the next `Platform`-backed
+//!    one, so consumers that want trend visibility should read the four
 //!    cumulative counters in (2) rather than this field.
 //!
 //! 2. Four cumulative counters — one per [`InternalTrustBackend`]
-//!    variant — bumped on every `record_default_backend` call. A
-//!    dashboard can render `"P platform / H hybrid / W webpki / C
-//!    custom of P+H+W+C total singleton handshakes"` without losing
-//!    history when one backend transiently overrides another. The
-//!    per-counter monotonicity contract matches the hybrid-fallback
-//!    counter in (5); the four counters never decrease and never reset
-//!    within a process lifetime.
+//!    variant — bumped on every `record_default_backend` call (every
+//!    successful default-singleton checkout or warm-cookies call; failed
+//!    KE attempts do not call it). A dashboard can render `"P platform /
+//!    H hybrid / W webpki / C custom of P+H+W+C total singleton calls"`
+//!    without losing history when one backend transiently overrides
+//!    another. The per-counter monotonicity contract matches the
+//!    hybrid-fallback counter in (5); the four counters never decrease and
+//!    never reset within a process lifetime.
 //!
 //! 3. Whether `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
 //!    invoked at least once and reported success on Android. The flag
@@ -118,12 +120,15 @@ impl ProcessTrustState {
         }
     }
 
-    /// Record the trust backend resolved by the *default singleton*
-    /// `NtsClient`'s most recent handshake. Called from the public-API
-    /// `nts_query_inner` / `nts_warm_cookies_inner` paths only when
-    /// the calling client is the process-wide default; custom-client
-    /// handshakes do not touch these counters so a multi-client
-    /// deployment can distinguish singleton vs non-singleton attribution.
+    /// Record the resolved session trust backend from a successful
+    /// *default singleton* `NtsClient` checkout (including cache hits)
+    /// or warm-cookies call (including waiters). Called from the
+    /// public-API `nts_query_inner_using` / `nts_warm_cookies_inner`
+    /// paths only when the calling client is the process-wide default
+    /// and checkout / warm succeeded; failed KE attempts and
+    /// custom-client calls do not touch these counters so a
+    /// multi-client deployment can distinguish singleton vs
+    /// non-singleton attribution.
     ///
     /// Two writes happen in lock-step:
     ///
@@ -276,9 +281,10 @@ mod tests {
     /// matching the variant being stored, and never any of the other
     /// three. This is the trend-visibility guarantee documented on
     /// `NtsTrustStatus::default_backend_*_count`: a dashboard reading
-    /// the four numbers can attribute every singleton handshake to
-    /// the backend that resolved it, even after subsequent handshakes
-    /// overwrite the `default_backend` pointer.
+    /// the four numbers can attribute every successful singleton
+    /// checkout / warm-cookies call to its resolved session backend,
+    /// even after subsequent calls overwrite the `default_backend`
+    /// pointer.
     #[test]
     fn record_default_backend_bumps_only_the_matching_counter() {
         for (variant, expected_platform, expected_hybrid, expected_webpki, expected_custom) in [
@@ -380,7 +386,7 @@ mod tests {
     fn snapshot_carries_every_independent_counter() {
         let state = ProcessTrustState::new();
         // Hybrid-fallback variant on the default-backend pointer
-        // bumps `default_backend_hybrid_count`; the other two
+        // bumps `default_backend_hybrid_count`; the other three
         // per-backend counters must stay zero, and the Android
         // hybrid-verifier counter (5) is touched independently below.
         state.record_default_backend(InternalTrustBackend::PlatformWithHybridFallback);

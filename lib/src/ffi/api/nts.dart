@@ -32,30 +32,43 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 /// Returns seven observables that callers cannot recover from a
 /// per-query [NtsTimeSample] alone:
 ///
-/// 1. `default_client_backend` — backend the *default singleton*
-///    [NtsClient] (the one used by [ntsQuery] and
-///    [ntsWarmCookies]) most recently resolved to. `None` when
-///    no handshake has run yet against the singleton (process just
-///    started, or all queries so far went through caller-minted
-///    clients). This is an overwrite-on-store event marker, not a
-///    steady-state signal: callers that want trend visibility
-///    should read the four counters in (2)–(5) instead, since a
-///    transient `WebpkiRoots`-resolving handshake will latch this
-///    field permanently until the next `Platform`-resolving one.
-///    Custom-client callers should read the per-handshake
-///    `trust_backend` field on [NtsTimeSample] /
+/// 1. `default_client_backend` — resolved session trust backend most
+///    recently recorded by a successful *default singleton* [NtsClient]
+///    checkout (via [ntsQuery], including cache hits) or warm-cookies
+///    call (via [ntsWarmCookies], including singleflight waiters).
+///    `None` until the first successful default-singleton checkout or
+///    warm-cookies call completes (process just started, or all calls so
+///    far went through caller-minted clients or failed before checkout /
+///    warm succeeded). This is an overwrite-on-store event marker, not a
+///    steady-state signal: callers that want trend visibility should read
+///    the four counters in (2)–(5) instead, since a transient
+///    `WebpkiRoots`-backed call will latch this field until the next
+///    `Platform`-backed one. Custom-client callers should read the
+///    per-handshake `trust_backend` field on [NtsTimeSample] /
 ///    [NtsWarmCookiesOutcome] for accurate per-client attribution
 ///    instead.
-/// 2. `default_backend_platform_count` — cumulative count of
-///    singleton handshakes that resolved to [TrustBackend.platform].
-/// 3. `default_backend_hybrid_count` — cumulative count of
-///    singleton handshakes that resolved to
-///    [TrustBackend.platformWithHybridFallback]. Always zero on
-///    non-Android platforms (the fallback path only exists on Android).
-/// 4. `default_backend_webpki_count` — cumulative count of
-///    singleton handshakes that resolved to [TrustBackend.webpkiRoots].
-/// 5. `default_backend_custom_count` — cumulative count of
-///    singleton handshakes that resolved to [TrustBackend.custom].
+/// 2. `default_backend_platform_count` — cumulative count of successful
+///    default-singleton checkouts (including cache hits) and warm-cookies
+///    results (including waiters) whose resolved session backend was
+///    [TrustBackend.platform]; failed KE attempts do not increment it.
+/// 3. `default_backend_hybrid_count` — cumulative count of successful
+///    default-singleton checkouts (including cache hits) and warm-cookies
+///    results (including waiters) whose resolved session backend was
+///    [TrustBackend.platformWithHybridFallback]; failed KE attempts do
+///    not increment it. Always zero on non-Android platforms (the fallback
+///    path only exists on Android).
+/// 4. `default_backend_webpki_count` — cumulative count of successful
+///    default-singleton checkouts (including cache hits) and warm-cookies
+///    results (including waiters) whose resolved session backend was
+///    [TrustBackend.webpkiRoots]; failed KE attempts do not increment it.
+/// 5. `default_backend_custom_count` — cumulative count of successful
+///    default-singleton checkouts (including cache hits) and warm-cookies
+///    results (including waiters) whose resolved session backend was
+///    [TrustBackend.custom]; failed KE attempts do not increment it. The
+///    default singleton is constructed with
+///    [TrustMode.platformWithFallback] and never resolves to `Custom`,
+///    so in practice this stays zero; it completes the per-backend
+///    partition for symmetry.
 /// 6. `android_platform_init_succeeded` — `true` iff
 ///    `com.nllewellyn.nts.PlatformInit.nativeInit` reported success
 ///    at least once. `false` on every other platform. A `false` value
@@ -1140,9 +1153,10 @@ class NtsTimeSample {
 /// [ntsTrustStatus] (Dart: `ntsTrustStatus`).
 ///
 /// The fields combine one overwrite-on-store event marker (which
-/// backend the default singleton client *most recently* resolved
-/// to), four cumulative counters that partition the singleton's
-/// resolution history by backend
+/// resolved session backend the default singleton client *most recently*
+/// recorded on a successful checkout or warm-cookies call), four
+/// cumulative counters that partition the singleton's successful
+/// checkouts and warm-cookies results by resolved session backend
 /// (`default_backend_platform_count`,
 /// `default_backend_hybrid_count`, `default_backend_webpki_count`,
 /// `default_backend_custom_count`), a static flag indicating
@@ -1152,23 +1166,29 @@ class NtsTimeSample {
 /// sentinel rather than omitted, so the snapshot has the same
 /// shape on every host.
 class NtsTrustStatus {
-  /// Backend the default singleton client most recently resolved to
-  /// at handshake time. `None` when no handshake has run yet
-  /// against the singleton (e.g. process just started, or all
-  /// queries so far went through caller-minted [NtsClient]
-  /// instances). This is an overwrite-on-store event marker, not
-  /// a steady-state signal: prefer the four `default_backend_*_count`
-  /// fields below for dashboard panels that need trend visibility
-  /// across the singleton's resolution history. Custom-client
-  /// callers should read the per-handshake `trust_backend` field
-  /// on [NtsTimeSample] / [NtsWarmCookiesOutcome] for accurate
-  /// per-client attribution.
+  /// Resolved session trust backend most recently recorded by a
+  /// successful default-singleton checkout (via [ntsQuery],
+  /// including cache hits) or warm-cookies call (via
+  /// [ntsWarmCookies], including singleflight waiters). `None`
+  /// until the first successful default-singleton checkout or
+  /// warm-cookies call completes (e.g. process just started, or all
+  /// calls so far went through caller-minted [NtsClient] instances
+  /// or failed before checkout / warm succeeded). This is an
+  /// overwrite-on-store event marker, not a steady-state signal:
+  /// prefer the four `default_backend_*_count` fields below for
+  /// dashboard panels that need trend visibility across the
+  /// singleton's successful calls. Custom-client callers should read
+  /// the per-handshake `trust_backend` field on [NtsTimeSample] /
+  /// [NtsWarmCookiesOutcome] for accurate per-client attribution.
   final TrustBackend? defaultClientBackend;
 
-  /// Cumulative count of default-singleton handshakes that resolved
-  /// to [TrustBackend.platform] since process start. Bumped
-  /// in lock-step with each `Platform` store on
-  /// `default_client_backend`. Never reset; weakly monotonic
+  /// Cumulative count of successful default-singleton checkouts and
+  /// warm-cookies results whose resolved session backend was
+  /// [TrustBackend.platform] since process start. Incremented in
+  /// lock-step with each `Platform` store on `default_client_backend`
+  /// on every successful default-client checkout (including cache
+  /// hits) and warm-cookies call (including waiters), and not
+  /// incremented on failed KE attempts. Never reset; weakly monotonic
   /// across consecutive snapshots, with the same per-counter
   /// monotonicity contract as `android_hybrid_fallback_count`.
   ///
@@ -1178,12 +1198,16 @@ class NtsTrustStatus {
   /// backing store is an `AtomicU64`, so the projection is
   /// range-narrowing and saturates at `i64::MAX`; see
   /// `counter_to_i64`. The clamp is unreachable in practice,
-  /// since reaching it needs 2^63 handshakes.
+  /// since reaching it needs 2^63 calls.
   final PlatformInt64 defaultBackendPlatformCount;
 
-  /// Cumulative count of default-singleton handshakes that resolved
-  /// to [TrustBackend.platformWithHybridFallback] since process
-  /// start. Always zero on non-Android platforms (the
+  /// Cumulative count of successful default-singleton checkouts and
+  /// warm-cookies results whose resolved session backend was
+  /// [TrustBackend.platformWithHybridFallback] since process
+  /// start. Incremented on every successful default-client checkout
+  /// (including cache hits) and warm-cookies call (including waiters)
+  /// backed by `PlatformWithHybridFallback`, and not incremented on
+  /// failed KE attempts. Always zero on non-Android platforms (the
   /// platform-verifier-with-`webpki-roots`-fallback path only
   /// exists on Android). Same monotonicity contract as
   /// `default_backend_platform_count`. `i64` for the same binding
@@ -1204,10 +1228,16 @@ class NtsTrustStatus {
   /// reason as `default_backend_platform_count`.
   final PlatformInt64 defaultBackendWebpkiCount;
 
-  /// Cumulative count of default-singleton handshakes that resolved
-  /// to [TrustBackend.custom] since process start. Same monotonicity
-  /// contract as `default_backend_platform_count`, and `i64` for the
-  /// same binding reason.
+  /// Cumulative count of successful default-singleton checkouts and
+  /// warm-cookies results whose resolved session backend was
+  /// [TrustBackend.custom] since process start. Incremented on
+  /// every successful default-client checkout (including cache hits)
+  /// and warm-cookies call (including waiters) backed by `Custom`,
+  /// and not incremented on failed KE attempts. The default singleton
+  /// uses [TrustMode.platformWithFallback], so this stays zero in
+  /// practice; it completes the per-backend partition for symmetry.
+  /// Same monotonicity contract as `default_backend_platform_count`,
+  /// and `i64` for the same binding reason.
   final PlatformInt64 defaultBackendCustomCount;
 
   /// On Android: `true` iff
