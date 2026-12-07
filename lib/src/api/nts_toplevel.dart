@@ -577,7 +577,7 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 ///    `null` until the first successful default-singleton checkout or
 ///    warm-cookies call completes. This is an overwrite-on-store event
 ///    marker, not a steady-state signal: a transient `webpkiRoots`-backed
-///    call latches this field until the next `platform`-backed one. Use
+///    call latches this field until a different backend is recorded. Use
 ///    the four counters in (2)–(5) for dashboard panels that need trend
 ///    visibility. Custom-client callers should read
 ///    [NtsTimeSample.trustBackend] / [NtsWarmCookiesOutcome.trustBackend]

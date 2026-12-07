@@ -13,8 +13,8 @@
 //!    [`crate::api::nts::nts_warm_cookies`] who never construct an
 //!    `NtsClient` themselves. The pointer is an overwrite-on-store event
 //!    marker, not a steady-state signal: a `WebpkiRoots`-backed call later
-//!    in the process latches `WebpkiRoots` until the next `Platform`-backed
-//!    one, so consumers that want trend visibility should read the four
+//!    in the process latches `WebpkiRoots` until a different backend is
+//!    recorded, so consumers that want trend visibility should read the four
 //!    cumulative counters in (2) rather than this field.
 //!
 //! 2. Four cumulative counters — one per [`InternalTrustBackend`]

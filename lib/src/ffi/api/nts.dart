@@ -42,8 +42,8 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 ///    warm succeeded). This is an overwrite-on-store event marker, not a
 ///    steady-state signal: callers that want trend visibility should read
 ///    the four counters in (2)–(5) instead, since a transient
-///    `WebpkiRoots`-backed call will latch this field until the next
-///    `Platform`-backed one. Custom-client callers should read the
+///    `WebpkiRoots`-backed call will latch this field until a different
+///    backend is recorded. Custom-client callers should read the
 ///    per-handshake `trust_backend` field on [NtsTimeSample] /
 ///    [NtsWarmCookiesOutcome] for accurate per-client attribution
 ///    instead.
