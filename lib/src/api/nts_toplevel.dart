@@ -571,38 +571,45 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 /// per-query [NtsTimeSample] alone:
 ///
 /// 1. `defaultClientBackend` — resolved session trust backend most
-///    recently recorded by a successful *default singleton* [NtsClient]
-///    checkout (via [ntsQuery], including cache hits) or warm-cookies
-///    call (via [ntsWarmCookies], including singleflight waiters).
-///    `null` until the first successful default-singleton checkout or
-///    warm-cookies call completes. This is an overwrite-on-store event
-///    marker, not a steady-state signal: a transient `webpkiRoots`-backed
-///    call latches this field until a different backend is recorded. Use
-///    the four counters in (2)–(5) for dashboard panels that need trend
+///    recently recorded by a *default singleton* [NtsClient] session
+///    checkout (session acquisition in [ntsQuery], including cache hits)
+///    or warm-cookies result (via [ntsWarmCookies], including
+///    singleflight waiters). Checkout finishes before the UDP NTP
+///    exchange, so a query that later fails in NTP still updates this
+///    marker and its counter below, and default-singleton [ntsGetTime] /
+///    [ntsGetTimeStrict] calls can contribute multiple recorded events
+///    via their warm + burst sequence; these are recorded backend events,
+///    not successful-query counts. `null` until the first
+///    default-singleton session checkout or warm-cookies result
+///    completes. This is an overwrite-on-store event marker, not a
+///    steady-state signal: a transient `webpkiRoots`-backed event latches
+///    this field until a different backend is recorded. Use the four
+///    counters in (2)–(5) for dashboard panels that need trend
 ///    visibility. Custom-client callers should read
 ///    [NtsTimeSample.trustBackend] / [NtsWarmCookiesOutcome.trustBackend]
 ///    for accurate per-client attribution.
-/// 2. `defaultBackendPlatformCount` — cumulative count of successful
-///    default-singleton checkouts (including cache hits) and warm-cookies
-///    results (including waiters) whose resolved session backend was
-///    [TrustBackend.platform]; failed KE attempts do not increment it.
-/// 3. `defaultBackendHybridCount` — cumulative count of successful
-///    default-singleton checkouts (including cache hits) and warm-cookies
-///    results (including waiters) whose resolved session backend was
-///    [TrustBackend.platformWithHybridFallback]; failed KE attempts do
-///    not increment it. Always zero on non-Android platforms.
-/// 4. `defaultBackendWebpkiCount` — cumulative count of successful
-///    default-singleton checkouts (including cache hits) and warm-cookies
-///    results (including waiters) whose resolved session backend was
-///    [TrustBackend.webpkiRoots]; failed KE attempts do not increment it.
-/// 5. `defaultBackendCustomCount` — cumulative count of successful
-///    default-singleton checkouts (including cache hits) and warm-cookies
-///    results (including waiters) whose resolved session backend was
-///    [TrustBackend.custom]; failed KE attempts do not increment it. The
-///    default singleton is constructed with
-///    [TrustMode.platformWithFallback] and never resolves to
-///    `custom`, so in practice this stays zero; it completes the
-///    per-backend partition for symmetry.
+/// 2. `defaultBackendPlatformCount` — cumulative count of recorded
+///    default-singleton backend events (completed session checkouts
+///    before NTP, including cache hits, plus warm-cookies results,
+///    including waiters) whose resolved session backend was
+///    [TrustBackend.platform]; failed KE attempts do not increment it,
+///    and queries that fail after checkout still do.
+/// 3. `defaultBackendHybridCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
+///    [TrustBackend.platformWithHybridFallback]. Always zero on
+///    non-Android platforms.
+/// 4. `defaultBackendWebpkiCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
+///    [TrustBackend.webpkiRoots].
+/// 5. `defaultBackendCustomCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
+///    [TrustBackend.custom]. The default singleton is constructed with
+///    [TrustMode.platformWithFallback] and never resolves to `custom`,
+///    so in practice this stays zero; it completes the per-backend
+///    partition for symmetry.
 /// 6. `androidPlatformInitSucceeded` — `true` iff the Android JNI
 ///    bootstrap reported success at least once. `false` on every
 ///    other platform.

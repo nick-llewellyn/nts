@@ -4,28 +4,32 @@
 //! recover from a per-query [`crate::api::nts::NtsTimeSample`] alone:
 //!
 //! 1. The resolved session trust backend most recently recorded by a
-//!    successful *default singleton* [`crate::api::nts::NtsClient`]
-//!    checkout (including cache hits) or warm-cookies call (including
-//!    waiters). Custom-client callers read the per-handshake
-//!    `trust_backend` field on `NtsTimeSample` / `NtsWarmCookiesOutcome`
-//!    for accurate per-client attribution; this pointer exists for the
-//!    singleton-path callers exposed via [`crate::api::nts::nts_query`] /
+//!    *default singleton* [`crate::api::nts::NtsClient`] session checkout
+//!    (session acquisition before the UDP NTP exchange, including cache
+//!    hits) or warm-cookies result (including waiters). Custom-client
+//!    callers read the per-handshake `trust_backend` field on
+//!    `NtsTimeSample` / `NtsWarmCookiesOutcome` for accurate per-client
+//!    attribution; this pointer exists for the singleton-path callers
+//!    exposed via [`crate::api::nts::nts_query`] /
 //!    [`crate::api::nts::nts_warm_cookies`] who never construct an
 //!    `NtsClient` themselves. The pointer is an overwrite-on-store event
-//!    marker, not a steady-state signal: a `WebpkiRoots`-backed call later
-//!    in the process latches `WebpkiRoots` until a different backend is
-//!    recorded, so consumers that want trend visibility should read the four
-//!    cumulative counters in (2) rather than this field.
+//!    marker, not a steady-state signal: a `WebpkiRoots`-backed event
+//!    later in the process latches `WebpkiRoots` until a different
+//!    backend is recorded, so consumers that want trend visibility should
+//!    read the four cumulative counters in (2) rather than this field.
 //!
 //! 2. Four cumulative counters — one per [`InternalTrustBackend`]
 //!    variant — bumped on every `record_default_backend` call (every
-//!    successful default-singleton checkout or warm-cookies call; failed
-//!    KE attempts do not call it). A dashboard can render `"P platform /
-//!    H hybrid / W webpki / C custom of P+H+W+C total singleton calls"`
-//!    without losing history when one backend transiently overrides
-//!    another. The per-counter monotonicity contract matches the
-//!    hybrid-fallback counter in (5); the four counters never decrease and
-//!    never reset within a process lifetime.
+//!    completed default-singleton session checkout before NTP, or
+//!    warm-cookies result; calls that fail before checkout or warm-up do
+//!    not call it, while queries that fail after checkout still do). A
+//!    dashboard can render `"P platform / H hybrid / W webpki / C custom
+//!    of P+H+W+C recorded backend events"` without losing history when
+//!    one backend transiently overrides another, and without treating the
+//!    sum as a total-call or successful-query denominator. The
+//!    per-counter monotonicity contract matches the hybrid-fallback
+//!    counter in (5); the four counters never decrease and never reset
+//!    within a process lifetime.
 //!
 //! 3. Whether `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
 //!    invoked at least once and reported success on Android. The flag
@@ -120,13 +124,15 @@ impl ProcessTrustState {
         }
     }
 
-    /// Record the resolved session trust backend from a successful
-    /// *default singleton* `NtsClient` checkout (including cache hits)
-    /// or warm-cookies call (including waiters). Called from the
+    /// Record the resolved session trust backend from a completed
+    /// *default singleton* `NtsClient` session checkout (session
+    /// acquisition before the UDP NTP exchange, including cache hits)
+    /// or warm-cookies result (including waiters). Called from the
     /// public-API `nts_query_inner_using` / `nts_warm_cookies_inner`
     /// paths only when the calling client is the process-wide default
     /// and checkout / warm succeeded; failed KE attempts and
-    /// custom-client calls do not touch these counters so a
+    /// custom-client calls do not touch these counters (while queries
+    /// that fail after checkout still record their event), so a
     /// multi-client deployment can distinguish singleton vs
     /// non-singleton attribution.
     ///

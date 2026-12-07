@@ -1002,18 +1002,25 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
 
 - `defaultClientBackend` — the resolved session trust backend the
   *default singleton* `NtsClient` most recently recorded on a
-  successful checkout (including cache hits) or warm-cookies call
-  (including singleflight waiters). `null` until that client completes
-  its first successful checkout or warm-cookies call. Caller-minted
-  `NtsClient` instances are intentionally not reflected here; the
-  snapshot is for callers using the top-level convenience functions.
+  completed session checkout (session acquisition before the UDP NTP
+  exchange, including cache hits) or warm-cookies result (including
+  singleflight waiters). `null` until that client completes its first
+  session checkout or warm-cookies result. Because checkout finishes
+  before NTP, a query that later fails in NTP still updates this
+  marker (and the matching counter below), and default-singleton
+  `ntsGetTime` / `ntsGetTimeStrict` calls can contribute multiple
+  events via their warm + burst sequence. Caller-minted `NtsClient`
+  instances are intentionally not reflected here; the snapshot is for
+  callers using the top-level convenience functions.
 - `defaultBackendPlatformCount`, `defaultBackendHybridCount`,
   `defaultBackendWebpkiCount`, `defaultBackendCustomCount` — four
-  cumulative per-backend counters incremented in lock-step with
-  `defaultClientBackend` on every successful default-singleton checkout
-  (including cache hits) and warm-cookies call (including waiters), and
-  not incremented on failed KE attempts. Per-counter monotonic across
-  consecutive snapshots.
+  cumulative per-backend counters of recorded default-singleton
+  backend events incremented in lock-step with `defaultClientBackend`
+  on every completed session checkout (before NTP, including cache
+  hits) and warm-cookies result (including waiters), and not
+  incremented on failed KE attempts. These count recorded backend
+  events, not successful queries or total calls. Per-counter monotonic
+  across consecutive snapshots.
 - `androidPlatformInitSucceeded` — `true` once
   `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
   invoked at least once and reported success. `false` on every
