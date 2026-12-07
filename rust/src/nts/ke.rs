@@ -801,7 +801,8 @@ impl std::fmt::Debug for KeOutcome {
     /// underlying material. Non-secret fields (`ntpv4_host`,
     /// `ntpv4_port`, `ntpv4_server_record`, `ke_peer`, `aead_id`,
     /// `warnings`, `phase_timings`, `trust_backend`,
-    /// `tls_key_exchange_group`, `tls_cipher_suite`) pass through
+    /// `tls_key_exchange_group`, `tls_cipher_suite`,
+    /// `fallback_due_to_uninit_android_jni`) pass through
     /// verbatim. See the type-level rustdoc on [`KeOutcome`] for the
     /// threat model.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -828,6 +829,10 @@ impl std::fmt::Debug for KeOutcome {
             .field("trust_backend", &self.trust_backend)
             .field("tls_key_exchange_group", &self.tls_key_exchange_group)
             .field("tls_cipher_suite", &self.tls_cipher_suite)
+            .field(
+                "fallback_due_to_uninit_android_jni",
+                &self.fallback_due_to_uninit_android_jni,
+            )
             .finish()
     }
 }

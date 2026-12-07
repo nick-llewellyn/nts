@@ -8900,3 +8900,235 @@ fn delayed_waiters_from_multi_hop_pre_init_chain_share_post_init_failure() {
     run_multi_hop_chain_case(false);
     run_multi_hop_chain_case(true);
 }
+
+fn spawn_direct_post_init_caller(
+    table: Arc<SessionTable>,
+    spec: NtsServerSpec,
+    host: &'static str,
+    now_sec: Arc<std::sync::atomic::AtomicI64>,
+    post_calls: Arc<AtomicUsize>,
+    is_warm: bool,
+) -> std::thread::JoinHandle<Result<TrustBackend, NtsError>> {
+    std::thread::spawn(move || {
+        crate::nts::boottime::test_sync::adopt_exclusive();
+        with_scripted_sec_clock(&now_sec, |clock| {
+            let dl = clock
+                .instant()
+                .unwrap()
+                .checked_add(Duration::from_secs(60))
+                .unwrap();
+            let post_hs =
+                |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                    post_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((platform_session(host, 2, 6), KePhaseTimings::default()))
+                };
+            run_sf_op_with_dl(&table, clock, &spec, dl, is_warm, &post_hs, &|| true)
+        })
+    })
+}
+
+fn run_direct_joined_retry_slot_expiry_case(is_warm: bool) {
+    let host = if is_warm {
+        "sf-direct-retry-exp-warm.test"
+    } else {
+        "sf-direct-retry-exp-co.test"
+    };
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    let (pre_rel, expire_rel, w3_rel) = (
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+    );
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let leader = spawn_scripted_pre_init_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        pre_rel.handle(),
+        is_warm,
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+    let pre_slot_ptr = {
+        let g = lock_recover(&table.inflight);
+        Arc::as_ptr(g.get(&key).expect("pre slot")) as usize
+    };
+
+    let w1 = spawn_gated_expiring_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        Arc::clone(&now_sec),
+        expire_rel.handle(),
+        is_warm,
+    );
+    let w3 = spawn_delayed_replacement_waiter(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        Arc::clone(&post_calls),
+        w3_rel.handle(),
+        is_warm,
+        false,
+    );
+
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
+    });
+    pre_rel.release();
+    assert!(leader.join().expect("leader").is_ok());
+
+    // Wait until W1 has registered the retry successor slot `S1` (blocked in `remaining_until`),
+    // then spawn a fresh post-bootstrap caller with NO `retry_origin` that joins `S1` directly.
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr)
+    });
+    let direct_caller = spawn_direct_post_init_caller(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        Arc::clone(&post_calls),
+        is_warm,
+    );
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr && Arc::strong_count(s) >= 4)
+    });
+
+    // Release W1 so it publishes `no_attempt_deadline` on `S1`; the direct caller must use
+    // `S1` as its retry origin, replace it with `S2`, and share `S2` with delayed sibling `W3`.
+    expire_rel.release();
+    assert!(matches!(
+        w1.join().expect("w1"),
+        Err(NtsError::Timeout {
+            phase: TimeoutPhase::DnsTimeout,
+            trust_backend: None,
+        })
+    ));
+    assert_eq!(
+        direct_caller
+            .join()
+            .expect("direct_caller")
+            .expect("direct caller joining retry slot must recover from no-attempt timeout"),
+        TrustBackend::Platform
+    );
+    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    w3_rel.release();
+    assert_eq!(
+        w3.join()
+            .expect("w3")
+            .expect("delayed sibling shares direct caller's replacement"),
+        TrustBackend::Platform
+    );
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn direct_caller_recovers_when_joined_retry_slot_expires_before_handshake() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    run_direct_joined_retry_slot_expiry_case(false);
+    run_direct_joined_retry_slot_expiry_case(true);
+}
+
+fn run_unrelated_non_retry_no_attempt_case(is_warm: bool) {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+
+    let host = if is_warm {
+        "sf-non-retry-exp-warm.test"
+    } else {
+        "sf-non-retry-exp-co.test"
+    };
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    let expire_rel = BoundedRelease::new();
+    let expire_h = expire_rel.handle();
+
+    let (lt, ls, lsec) = (Arc::clone(&table), spec.clone(), Arc::clone(&now_sec));
+    let leader = std::thread::spawn(move || {
+        test_sync::adopt_exclusive();
+        let reads = AtomicUsize::new(0);
+        // Checkout reads: 0 = deadline anchor, 1 = Phase A `now`, 2 = leader `remaining_until`.
+        // Warm reads: 0 = deadline anchor, 1 = leader `remaining_until`.
+        let gate_read_idx = if is_warm { 1 } else { 2 };
+        let clk_sec = Arc::clone(&lsec);
+        with_raw_override(
+            move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == gate_read_idx {
+                    assert!(expire_h.wait_release(Duration::from_secs(5)).is_ok());
+                    clk_sec.store(1_005, Ordering::SeqCst);
+                }
+                Ok(RawSample::Linux {
+                    sec: clk_sec.load(Ordering::SeqCst),
+                    nsec: 0,
+                })
+            },
+            move || {
+                let clock = SequentialReader::bind();
+                let dl = clock
+                    .instant()
+                    .unwrap()
+                    .checked_add(Duration::from_secs(2))
+                    .unwrap();
+                let panic_hs =
+                    |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                        panic!("expired non-retry leader must not invoke handshake");
+                    };
+                run_sf_op_with_dl(&lt, &clock, &ls, dl, is_warm, &panic_hs, &|| true)
+            },
+        )
+    });
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+
+    let (wt, ws, wsec) = (Arc::clone(&table), spec.clone(), Arc::clone(&now_sec));
+    let waiter = std::thread::spawn(move || {
+        test_sync::adopt_exclusive();
+        with_scripted_sec_clock(&wsec, |clock| {
+            let dl = clock
+                .instant()
+                .unwrap()
+                .checked_add(Duration::from_secs(60))
+                .unwrap();
+            let panic_hs =
+                |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                    panic!("waiter on unrelated non-retry slot must not retry");
+                };
+            run_sf_op_with_dl(&wt, clock, &ws, dl, is_warm, &panic_hs, &|| true)
+        })
+    });
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 3)
+    });
+
+    expire_rel.release();
+    for res in [
+        leader.join().expect("leader"),
+        waiter.join().expect("waiter"),
+    ] {
+        assert!(matches!(
+            res,
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                trust_backend: None,
+            })
+        ));
+    }
+}
+
+#[test]
+fn unrelated_waiter_does_not_retry_non_retry_slot_no_attempt_deadline() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    run_unrelated_non_retry_no_attempt_case(false);
+    run_unrelated_non_retry_no_attempt_case(true);
+}

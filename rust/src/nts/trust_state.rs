@@ -45,10 +45,12 @@
 //! snapshot returned by [`crate::api::nts::nts_trust_status`] is
 //! intended for human / dashboard consumption, not for cross-thread
 //! synchronisation. The `android_platform_init_succeeded` flag uses
-//! `Release` on store and `Acquire` on [`ProcessTrustState::android_platform_init_succeeded`]
-//! so Android's `build_tls_config_inner` establishes a happens-before
-//! edge with `rustls_platform_verifier::android::init_with_env` before
-//! invoking the platform verifier.
+//! `Release` on store and `Acquire` on
+//! `ProcessTrustState::android_platform_init_succeeded` (Android/test-only;
+//! intra-doc link omitted to keep private-item rustdoc warning-free on
+//! non-Android targets) so Android's `build_tls_config_inner` establishes a
+//! happens-before edge with `rustls_platform_verifier::android::init_with_env`
+//! before invoking the platform verifier.
 //! Per-counter monotonicity holds (the platform-init flag never
 //! re-clears, every cumulative counter never decreases), but
 //! cross-counter invariants within a single snapshot do not — e.g.
@@ -163,7 +165,8 @@ impl ProcessTrustState {
     /// `rustls_platform_verifier::android::init_with_env` call.
     ///
     /// Uses `Release` ordering paired with the `Acquire` load in
-    /// [`Self::android_platform_init_succeeded`] so any thread that
+    /// `Self::android_platform_init_succeeded` (Android/test-only; intra-doc
+    /// link omitted for non-Android private-item rustdoc) so any thread that
     /// observes `true` in `ke.rs::build_tls_config_inner` also observes
     /// the upstream `OnceCell` initialized by `init_with_env`.
     pub(crate) fn record_android_init_success(&self) {

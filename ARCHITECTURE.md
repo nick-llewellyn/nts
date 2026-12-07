@@ -837,9 +837,12 @@ runs three phases per iteration:
    that wake after the retry completes share one post-bootstrap
    outcome instead of launching duplicate handshakes. If a retry
    leader exhausts its own deadline before attempting a handshake
-   (`no_attempt_deadline`), eligible waiters with remaining budget
-   replace that successor rather than inheriting the expired caller's
-   timeout. `BundledOnly`, `Custom`, post-bootstrap native-verifier
+   (`no_attempt_deadline`), eligible waiters with remaining budget —
+   including fresh callers that joined the retry-successor slot directly
+   via `inflight` with no prior `retry_origin`, using the joined slot's
+   retry-successor provenance as their retry origin without broadening
+   unrelated non-retry slots — replace that successor rather than
+   inheriting the expired caller's timeout. `BundledOnly`, `Custom`, post-bootstrap native-verifier
    failures, and trust-source-independent failures (including
    non-issuer certificate errors such as `Expired` or
    `NotValidForName`) never trigger this retry.

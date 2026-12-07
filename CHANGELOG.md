@@ -155,9 +155,12 @@ tarball.
   the next checkout once `PlatformInit.init` later succeeds so active
   sessions retry platform trust instead of remaining pinned to bundled roots
   (and post-bootstrap singleflight waiters retry within their original
-  deadline rather than inheriting a pre-bootstrap leader's bundled-root
-  outcome under `TrustMode.platformWithFallback` or its
-  `NtsError.trustBackendUnavailable` refusal under `TrustMode.platformOnly`).
+  deadline rather than inheriting a pre-bootstrap leader's retirable
+  `webpki-roots` session or `UnknownIssuer` certificate rejection under
+  `TrustMode.platformWithFallback`, or its
+  `NtsError.trustBackendUnavailable` refusal under `TrustMode.platformOnly`;
+  trust-source-independent failures such as timeouts or expired certificates
+  are still shared with waiters).
   ([#453](https://github.com/nick-llewellyn/nts/pull/453))
 
 - **iOS / macOS: forward Apple deployment targets to Cargo in

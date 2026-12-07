@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_android_init`, `warm_cookies`, `with_pre_android_init`, `with_trust_backend`
+// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_retry_successor`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new_retry_successor`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_android_init`, `warm_cookies`, `with_pre_android_init`, `with_retry_successor`, `with_trust_backend`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
@@ -1190,12 +1190,16 @@ class NtsTrustStatus {
   /// reason as `default_backend_platform_count`.
   final PlatformInt64 defaultBackendHybridCount;
 
-  /// Cumulative count of default-singleton handshakes that resolved
-  /// to [TrustBackend.webpkiRoots] since process start. Bumped
-  /// every time `build_with_native_verifier` failed at TLS-config
-  /// construction time — or on Android, when the JNI bootstrap had
-  /// not succeeded — on a [TrustMode.platformWithFallback]
-  /// singleton. Same monotonicity contract as
+  /// Cumulative count of successful default-singleton checkouts and
+  /// warm-cookies results whose resolved session backend was
+  /// [TrustBackend.webpkiRoots] since process start. Incremented on
+  /// every successful default-client checkout (including cache hits)
+  /// and warm-cookies call (including waiters) backed by
+  /// `webpki-roots` — for example after `build_with_native_verifier`
+  /// failed at TLS-config construction time or, on Android, when the
+  /// JNI bootstrap had not succeeded on a
+  /// [TrustMode.platformWithFallback] singleton — and not
+  /// incremented on failed KE attempts. Same monotonicity contract as
   /// `default_backend_platform_count`. `i64` for the same binding
   /// reason as `default_backend_platform_count`.
   final PlatformInt64 defaultBackendWebpkiCount;

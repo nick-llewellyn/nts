@@ -2322,6 +2322,18 @@ mod ke_outcome {
             rendered.contains("tls_cipher_suite: Some(4866)"),
             "non-secret TLS cipher suite must remain visible: {rendered}",
         );
+        assert!(
+            rendered.contains("fallback_due_to_uninit_android_jni: false"),
+            "non-secret uninit-JNI provenance flag must remain visible: {rendered}",
+        );
+        let fallback_outcome = KeOutcome {
+            fallback_due_to_uninit_android_jni: true,
+            ..outcome
+        };
+        assert!(
+            format!("{fallback_outcome:?}").contains("fallback_due_to_uninit_android_jni: true"),
+            "fallback provenance flag must reflect true in Debug output",
+        );
     }
 }
 

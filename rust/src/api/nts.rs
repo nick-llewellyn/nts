@@ -1295,12 +1295,16 @@ pub struct NtsTrustStatus {
     /// `default_backend_platform_count`. `i64` for the same binding
     /// reason as `default_backend_platform_count`.
     pub default_backend_hybrid_count: i64,
-    /// Cumulative count of default-singleton handshakes that resolved
-    /// to [`TrustBackend::WebpkiRoots`] since process start. Bumped
-    /// every time `build_with_native_verifier` failed at TLS-config
-    /// construction time — or on Android, when the JNI bootstrap had
-    /// not succeeded — on a [`TrustMode::PlatformWithFallback`]
-    /// singleton. Same monotonicity contract as
+    /// Cumulative count of successful default-singleton checkouts and
+    /// warm-cookies results whose resolved session backend was
+    /// [`TrustBackend::WebpkiRoots`] since process start. Incremented on
+    /// every successful default-client checkout (including cache hits)
+    /// and warm-cookies call (including waiters) backed by
+    /// `webpki-roots` — for example after `build_with_native_verifier`
+    /// failed at TLS-config construction time or, on Android, when the
+    /// JNI bootstrap had not succeeded on a
+    /// [`TrustMode::PlatformWithFallback`] singleton — and not
+    /// incremented on failed KE attempts. Same monotonicity contract as
     /// `default_backend_platform_count`. `i64` for the same binding
     /// reason as `default_backend_platform_count`.
     pub default_backend_webpki_count: i64,
@@ -2019,22 +2023,46 @@ struct HandshakeSlot {
     /// (or adopts) a follow-up handshake — either for post-bootstrap Android
     /// recovery or across a drained pre-bootstrap cache miss in case JNI
     /// initialization completes after Phase A. In-flight successors are always
-    /// joined; already-completed successors are reused only once Android JNI
-    /// bootstrap is ready (`reuse_completed_successor == true`, excluding
-    /// `no_attempt_deadline` failures) so delayed post-bootstrap siblings share
-    /// one outcome without a never-ready process inheriting a shorter-deadline
+    /// joined; already-completed successors are reused only when
+    /// `can_reuse_completed()` reports that Android JNI bootstrap is ready and
+    /// the completed result is a genuine post-bootstrap outcome — excluding
+    /// `retire_on_android_platform_init` successes, `pre_android_init`
+    /// failures, and `no_attempt_deadline` failures (see
+    /// [`Self::can_join_as_successor`]) — so delayed post-bootstrap siblings
+    /// share one outcome without inheriting pre-bootstrap outcomes, expired
+    /// no-attempt timeouts, or (in a never-ready process) a shorter-deadline
     /// sibling's completed error.
     post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
+    /// Whether this slot was minted as a retry successor (from a
+    /// `retry_origin` in `SessionTable::elect_or_join`). Preserving this
+    /// provenance lets a caller that joined this slot directly via
+    /// `inflight[key]` (with no `retry_origin` of its own) use the slot as its
+    /// retry origin if the retry leader hits `no_attempt_deadline`, without
+    /// broadening retry eligibility to unrelated non-retry slots.
+    retry_successor: bool,
 }
 
 impl HandshakeSlot {
     fn new() -> Self {
+        Self::with_retry_successor(false)
+    }
+
+    fn new_retry_successor() -> Self {
+        Self::with_retry_successor(true)
+    }
+
+    fn with_retry_successor(retry_successor: bool) -> Self {
         Self {
             result: Mutex::new(None),
             cv: Condvar::new(),
             phase: PhaseReporter::new(),
             post_init_successor: Mutex::new(None),
+            retry_successor,
         }
+    }
+
+    fn is_retry_successor(&self) -> bool {
+        self.retry_successor
     }
 
     /// Park until the leader publishes a result or `deadline` elapses.
@@ -3250,12 +3278,19 @@ enum Role {
     Waiter(Arc<HandshakeSlot>),
 }
 
-/// The handshake callback `checkout_with` invokes from the leader path.
-/// Mirrors `establish_session`'s signature; production callers pass
-/// `establish_session`, cache-layer unit tests pass a controllable
-/// closure (count invocations, block until released, fail
-/// deterministically) so the singleflight role-election state machine
-/// is exercisable without a faux NTS-KE responder.
+/// Classified handshake callback invoked from the leader path of
+/// [`SessionTable::checkout_with_android_init`] and
+/// [`SessionTable::warm_cookies_with_android_init`]. Mirrors
+/// [`establish_session`]'s signature: production callers
+/// ([`SessionTable::checkout`] and [`SessionTable::warm_cookies`]) bind it to
+/// [`establish_session`], while cache-layer unit tests pass a controllable
+/// closure (count invocations, block until released, fail deterministically)
+/// so the singleflight role-election state machine is exercisable without a
+/// faux NTS-KE responder.
+///
+/// Returning [`HandshakeSlotErr`] preserves typed `KeFailure` provenance
+/// (such as pre-bootstrap Android JNI fallback classification) across the
+/// singleflight slot before `NtsError` conversion.
 ///
 /// The trailing `Option<&PhaseReporter>` is the leader's live-phase
 /// channel to its parked waiters: the leader path passes
@@ -3273,9 +3308,6 @@ enum Role {
 /// the production closure captures it so the handshake deadline reads
 /// in the operation's sequence, and a `'static` object type would
 /// refuse that capture.
-/// Production and Android-init-aware handshake callback returning classified
-/// [`HandshakeSlotErr`] outcomes so typed `KeFailure` provenance survives
-/// into the singleflight slot before `NtsError` conversion.
 type ClassifiedHandshakeFn<'a> = dyn Fn(
         &NtsServerSpec,
         BootInstant,
@@ -3284,6 +3316,10 @@ type ClassifiedHandshakeFn<'a> = dyn Fn(
     ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr>
     + 'a;
 
+/// Test-only adapter callback returning plain [`NtsError`], wrapped into
+/// [`HandshakeSlotErr::non_retriable`] by [`SessionTable::checkout_with`] and
+/// [`SessionTable::warm_cookies_with`]. Carries the same deadline, phase, and
+/// reader-lifetime contract as [`ClassifiedHandshakeFn`].
 #[cfg(test)]
 type HandshakeFn<'a> = dyn Fn(
         &NtsServerSpec,
@@ -3378,7 +3414,7 @@ impl SessionTable {
             } else if let Some(active) = g.get(key) {
                 (Arc::clone(active), Role::Waiter(Arc::clone(active)))
             } else {
-                let slot = Arc::new(HandshakeSlot::new());
+                let slot = Arc::new(HandshakeSlot::new_retry_successor());
                 g.insert(key.to_owned(), Arc::clone(&slot));
                 (Arc::clone(&slot), Role::Leader(slot))
             };
@@ -3849,9 +3885,14 @@ impl SessionTable {
                         // A retry successor expired before attempting a
                         // handshake; because `wait_until` verified our own
                         // deadline has not expired, loop back to replace
-                        // that successor on `retry_origin`.
-                        Some(Err(err)) if err.no_attempt_deadline && retry_origin.is_some() => {
-                            retry_from_slot = retry_origin;
+                        // that successor on `retry_origin` (or on `slot`
+                        // itself when we joined a retry successor directly
+                        // via `inflight[key]` with no prior `retry_origin`).
+                        Some(Err(err))
+                            if err.no_attempt_deadline
+                                && (retry_origin.is_some() || slot.is_retry_successor()) =>
+                        {
+                            retry_from_slot = retry_origin.or(Some(slot));
                         }
                         // A post-bootstrap waiter must not inherit a
                         // policy-eligible pre-bootstrap failure (e.g.
@@ -3991,6 +4032,7 @@ impl SessionTable {
         let key = session_key(spec);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
+        let mut observed_android_init_ready = false;
         loop {
             // `deadline` is the caller's absolute endpoint, anchored from
             // its admission reading (`nts_warm_cookies_inner`); as in
@@ -4008,9 +4050,12 @@ impl SessionTable {
             // post-bootstrap Android waiter wakes from a retirable
             // pre-bootstrap outcome and links onto the slot's shared
             // `post_init_successor` (or replaces a `no_attempt_deadline`
-            // successor).
+            // successor, including when a caller joined a retry successor
+            // directly via `inflight[key]`).
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&key, retry_origin.as_ref(), || true);
+            let role = self.elect_or_join(&key, retry_origin.as_ref(), || {
+                observed_android_init_ready || is_android_init_ready()
+            });
 
             match role {
                 Role::Leader(slot) => {
@@ -4145,6 +4190,7 @@ impl SessionTable {
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
                         Some(Ok(payload)) => {
                             if payload.retire_on_android_platform_init && is_android_init_ready() {
+                                observed_android_init_ready = true;
                                 retry_from_slot = Some(slot);
                                 continue;
                             }
@@ -4164,12 +4210,16 @@ impl SessionTable {
                                 KePhaseTimings::default(),
                             ));
                         }
-                        Some(Err(err)) if err.no_attempt_deadline && retry_origin.is_some() => {
-                            retry_from_slot = retry_origin;
+                        Some(Err(err))
+                            if err.no_attempt_deadline
+                                && (retry_origin.is_some() || slot.is_retry_successor()) =>
+                        {
+                            retry_from_slot = retry_origin.or(Some(slot));
                         }
                         Some(Err(err))
                             if err.retry_on_android_platform_init && is_android_init_ready() =>
                         {
+                            observed_android_init_ready = true;
                             retry_from_slot = Some(slot);
                         }
                         Some(Err(err)) => return Err(err.error),

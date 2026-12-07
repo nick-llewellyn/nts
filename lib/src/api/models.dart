@@ -879,11 +879,15 @@ class NtsTrustStatus {
   /// [defaultBackendPlatformCount].
   final int defaultBackendHybridCount;
 
-  /// Cumulative count of default-singleton handshakes that resolved
-  /// to [TrustBackend.webpkiRoots] since process start. Bumped every
-  /// time platform-verifier configuration failed at build time — or on
-  /// Android, when the JNI bootstrap had not succeeded — on a
-  /// [TrustMode.platformWithFallback] singleton. Same monotonicity
+  /// Cumulative count of successful default-singleton checkouts and
+  /// warm-cookies results whose resolved session backend was
+  /// [TrustBackend.webpkiRoots] since process start. Incremented on
+  /// every successful default-client checkout (including cache hits)
+  /// and warm-cookies call (including waiters) backed by
+  /// `webpki-roots` — for example after platform-verifier configuration
+  /// failed at build time or, on Android, when the JNI bootstrap had
+  /// not succeeded on a [TrustMode.platformWithFallback] singleton —
+  /// and not incremented on failed KE attempts. Same monotonicity
   /// contract as [defaultBackendPlatformCount].
   final int defaultBackendWebpkiCount;
 
