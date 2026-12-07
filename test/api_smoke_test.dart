@@ -1701,7 +1701,8 @@ void main() {
             probe.dnsPoolStatsFailure(List.filled(8, 0)),
         // The extreme case: a symbol that returns nothing at all.
         'empty buffer': () => probe.dnsPoolStatsFailure(const []),
-        // `NtsTrustStatus` leads with three `u64` counters.
+        // `NtsTrustStatus` carries an `Option<TrustBackend>`, four
+        // `i64` counters, a `bool`, and one more `i64` counter.
         'second struct shorter than its layout': () =>
             probe.trustStatusFailure(List.filled(3, 0)),
         // A variant appended to `TrustMode` on the Rust side lands

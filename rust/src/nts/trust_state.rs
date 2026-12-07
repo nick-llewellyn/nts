@@ -285,10 +285,10 @@ mod tests {
     /// matching the variant being stored, and never any of the other
     /// three. This is the trend-visibility guarantee documented on
     /// `NtsTrustStatus::default_backend_*_count`: a dashboard reading
-    /// the four numbers can attribute every successful singleton
-    /// checkout / warm-cookies call to its resolved session backend,
-    /// even after subsequent calls overwrite the `default_backend`
-    /// pointer.
+    /// the four numbers can attribute every recorded default-singleton
+    /// backend event (completed session checkout before NTP, or
+    /// warm-cookies result) to its resolved session backend, even after
+    /// subsequent events overwrite the `default_backend` pointer.
     #[test]
     fn record_default_backend_bumps_only_the_matching_counter() {
         for (variant, expected_platform, expected_hybrid, expected_webpki, expected_custom) in [
