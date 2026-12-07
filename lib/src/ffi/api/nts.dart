@@ -60,7 +60,9 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 ///    default-singleton backend events (same accounting as
 ///    `default_backend_platform_count`) whose resolved session backend was
 ///    [TrustBackend.platformWithHybridFallback]. Always zero on
-///    non-Android platforms (the fallback path only exists on Android).
+///    non-Android platforms (the per-chain `HybridVerifier` fallback path
+///    only exists on Android; build-time fallback to
+///    [TrustBackend.webpkiRoots] exists on all platforms).
 /// 4. `default_backend_webpki_count` — cumulative count of recorded
 ///    default-singleton backend events (same accounting as
 ///    `default_backend_platform_count`) whose resolved session backend was
@@ -1218,9 +1220,10 @@ class NtsTrustStatus {
   /// checkout (including cache hits, before NTP) and warm-cookies
   /// result (including waiters) backed by
   /// `PlatformWithHybridFallback`, and not incremented on failed KE
-  /// attempts. Always zero on non-Android platforms (the
-  /// platform-verifier-with-`webpki-roots`-fallback path only
-  /// exists on Android). Same monotonicity contract as
+  /// attempts. Always zero on non-Android platforms (the per-chain
+  /// `HybridVerifier` fallback path only exists on Android; build-time
+  /// fallback to [TrustBackend.webpkiRoots] exists on all platforms).
+  /// Same monotonicity contract as
   /// `default_backend_platform_count`. `i64` for the same binding
   /// reason as `default_backend_platform_count`.
   final PlatformInt64 defaultBackendHybridCount;

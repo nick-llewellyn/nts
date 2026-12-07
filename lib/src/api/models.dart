@@ -899,8 +899,9 @@ class NtsTrustStatus {
   /// (including cache hits, before NTP) and warm-cookies result (including
   /// waiters) backed by [TrustBackend.platformWithHybridFallback], and not
   /// incremented on failed KE attempts. Always zero on non-Android
-  /// platforms (the platform-verifier-with-`webpki-roots`-fallback path
-  /// only exists on Android). Same accounting and monotonicity contract as
+  /// platforms (the per-chain `HybridVerifier` fallback only exists on
+  /// Android; build-time fallback to [TrustBackend.webpkiRoots] exists on
+  /// all platforms). Same accounting and monotonicity contract as
   /// [defaultBackendPlatformCount].
   final int defaultBackendHybridCount;
 

@@ -28,7 +28,7 @@
 //!    one backend transiently overrides another, and without treating the
 //!    sum as a total-call or successful-query denominator. The
 //!    per-counter monotonicity contract matches the hybrid-fallback
-//!    counter in (5); the four counters never decrease and never reset
+//!    counter in (4); the four counters never decrease and never reset
 //!    within a process lifetime.
 //!
 //! 3. Whether `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
@@ -37,9 +37,7 @@
 //!    the process lifetime, matching the latched `OnceCell` semantics
 //!    of `rustls_platform_verifier::android::init_with_env`.
 //!
-//! 4. (Reserved — see (5) for the Android-fallback counter.)
-//!
-//! 5. Cumulative count of TLS chains the Android
+//! 4. Cumulative count of TLS chains the Android
 //!    `crate::nts::hybrid_verifier::HybridVerifier` (Android-only;
 //!    intra-doc link omitted to keep rustdoc warning-free on
 //!    non-Android targets) has accepted via its `webpki-roots`
@@ -394,7 +392,7 @@ mod tests {
         // Hybrid-fallback variant on the default-backend pointer
         // bumps `default_backend_hybrid_count`; the other three
         // per-backend counters must stay zero, and the Android
-        // hybrid-verifier counter (5) is touched independently below.
+        // hybrid-verifier counter (4) is touched independently below.
         state.record_default_backend(InternalTrustBackend::PlatformWithHybridFallback);
         state.record_android_init_success();
         state.bump_hybrid_fallback();
