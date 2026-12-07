@@ -139,6 +139,30 @@ tarball.
 
 ### Fixed
 
+- **Android: fall back instead of panicking when JNI bootstrap did not run.**
+  On Android, `rustls_platform_verifier::Verifier::new` succeeds even when
+  `PlatformInit.init` never ran or its `nativeInit` returned `false`, and the
+  first certificate check then panicked inside upstream
+  `rustls-platform-verifier`.
+  `nts/ke.rs::build_tls_config_with_policy` now checks the `Release`/`Acquire`
+  `TRUST_STATE.android_platform_init_succeeded()` flag before constructing
+  the Android platform verifier, honouring the documented contract with no
+  panic: `TrustMode.platformWithFallback` falls back to `webpki-roots`
+  (preserving `CryptoPolicy`) and `TrustMode.platformOnly` surfaces
+  `NtsError.trustBackendUnavailable`. `TrustMode.bundledOnly` and
+  `TrustMode.custom` remain unaffected. Any `TrustMode.platformWithFallback`
+  session cached before JNI bootstrap succeeded is automatically retired on
+  the next checkout once `PlatformInit.init` later succeeds so active
+  sessions retry platform trust instead of remaining pinned to bundled roots
+  (and post-bootstrap singleflight waiters retry within their original
+  deadline rather than inheriting a pre-bootstrap leader's retirable
+  `webpki-roots` session or `UnknownIssuer` certificate rejection under
+  `TrustMode.platformWithFallback`, or its
+  `NtsError.trustBackendUnavailable` refusal under `TrustMode.platformOnly`;
+  trust-source-independent failures such as timeouts or expired certificates
+  are still shared with waiters).
+  ([#453](https://github.com/nick-llewellyn/nts/pull/453))
+
 - **iOS / macOS: forward Apple deployment targets to Cargo in
   `hook/build.dart`.** `native_toolchain_rust` does not propagate
   `CodeConfig.iOS.deploymentVersion` or `CodeConfig.macOS.deploymentVersion`

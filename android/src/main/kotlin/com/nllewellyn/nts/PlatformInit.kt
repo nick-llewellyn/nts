@@ -55,18 +55,23 @@ object PlatformInit {
      * subsequent calls are no-ops. Safe to call from any thread; a
      * `synchronized` block guards the one-shot initialization.
      *
-     * Failures are logged and swallowed: the handshake-time consequence
-     * then depends on the caller's `TrustMode`. With the default
-     * `TrustMode.platformWithFallback`, the `nts` Rust code falls back to
-     * the `webpki-roots` static trust bundle (see
-     * `nts/ke.rs::build_tls_config`), which still produces a working
+     * Failures are logged and swallowed: starting in 12.0.0, the handshake-time
+     * consequence then depends on the caller's `TrustMode` (earlier releases
+     * could panic on the first certificate check when JNI initialization had
+     * not run). With the default `TrustMode.platformWithFallback`, the `nts`
+     * Rust code falls back to the `webpki-roots` static trust bundle (see
+     * `nts/ke.rs::build_tls_config_with_policy`), which still produces a working
      * NTS-KE handshake against the major public NTS providers but loses
      * enterprise/MDM-managed root visibility. With the strict
      * `TrustMode.platformOnly` (added in 4.0.0), the same failure
      * surfaces at handshake time as `NtsError.trustBackendUnavailable`
      * instead of falling back. Failed attempts do not latch the no-op
      * gate, so a later call with a valid application `Context` will
-     * retry the JNI bootstrap.
+     * retry the JNI bootstrap; starting in 12.0.0, once that retry succeeds,
+     * any cached `TrustMode.platformWithFallback` sessions established earlier
+     * on bundled roots are automatically retired on their next checkout so
+     * subsequent queries retry platform verification (still falling back to
+     * bundled roots if native-verifier construction fails).
      */
     @JvmStatic
     fun init(context: Context) {

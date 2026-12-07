@@ -357,11 +357,18 @@ impl std::hash::Hash for CustomRootsBytes {
 /// definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeTrustMode {
-    /// Platform store first, `webpki-roots` static bundle on
-    /// `build_with_native_verifier` failure. Default behaviour
-    /// preserved across all releases prior to 3.0.0.
+    /// Platform store first, falling back at setup time to the
+    /// `webpki-roots` static bundle if `build_with_native_verifier` fails
+    /// or — on Android — if `PlatformInit.init` JNI bootstrap has not
+    /// succeeded yet (bypassing the native verifier builder before any
+    /// handshake bytes go on the wire). Distinct from Android's per-chain
+    /// [`HybridVerifier`](crate::nts::hybrid_verifier::HybridVerifier)
+    /// fallback, which only runs after native-verifier construction
+    /// succeeds. Default behaviour preserved across all releases prior to
+    /// 3.0.0.
     PlatformWithFallback,
-    /// Platform store only; `build_with_native_verifier` failure
+    /// Platform store only; setup-time failure (`build_with_native_verifier`
+    /// error, or missing Android JNI bootstrap before builder invocation)
     /// surfaces as [`KeError::TrustBackendUnavailable`] rather than
     /// downgrading to the static bundle.
     PlatformOnly,
@@ -778,6 +785,12 @@ pub struct KeOutcome {
     /// `ClientConnection::negotiated_cipher_suite` after the TLS 1.3
     /// handshake completes.
     pub tls_cipher_suite: Option<u16>,
+    /// Whether this handshake fell back to `webpki-roots` specifically
+    /// because Android's JNI platform-verifier bootstrap had not succeeded
+    /// when `build_tls_config_with_policy` ran (`false` on non-Android
+    /// targets, for `BundledOnly`/`Custom`, for `Platform` outcomes, and
+    /// for post-bootstrap native-verifier construction errors).
+    pub fallback_due_to_uninit_android_jni: bool,
 }
 
 impl std::fmt::Debug for KeOutcome {
@@ -788,7 +801,8 @@ impl std::fmt::Debug for KeOutcome {
     /// underlying material. Non-secret fields (`ntpv4_host`,
     /// `ntpv4_port`, `ntpv4_server_record`, `ke_peer`, `aead_id`,
     /// `warnings`, `phase_timings`, `trust_backend`,
-    /// `tls_key_exchange_group`, `tls_cipher_suite`) pass through
+    /// `tls_key_exchange_group`, `tls_cipher_suite`,
+    /// `fallback_due_to_uninit_android_jni`) pass through
     /// verbatim. See the type-level rustdoc on [`KeOutcome`] for the
     /// threat model.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -815,6 +829,10 @@ impl std::fmt::Debug for KeOutcome {
             .field("trust_backend", &self.trust_backend)
             .field("tls_key_exchange_group", &self.tls_key_exchange_group)
             .field("tls_cipher_suite", &self.tls_cipher_suite)
+            .field(
+                "fallback_due_to_uninit_android_jni",
+                &self.fallback_due_to_uninit_android_jni,
+            )
             .finish()
     }
 }
@@ -854,15 +872,19 @@ pub enum KeError {
     /// A critical record we don't recognize was received (RFC 8915 §4.1.4).
     UnknownCritical(u16),
     MissingNextProtocol,
-    /// `TrustMode::PlatformOnly` was selected and
-    /// `build_with_native_verifier` failed. The payload carries the
-    /// underlying `rustls::Error` rendered as a string so the API
-    /// layer can preserve the diagnostic on the typed
-    /// `NtsError::TrustBackendUnavailable` mapping. Distinct from
-    /// `Tls` because the error happens during `ClientConfig`
-    /// construction, before any TLS handshake bytes go on the wire,
-    /// and reflects a deployment-policy decision rather than a
-    /// protocol failure.
+    /// `TrustMode::PlatformOnly` was selected and the platform trust
+    /// backend was unavailable at setup time — either because
+    /// `build_with_native_verifier` failed (carrying the rendered
+    /// `rustls::Error`) or, on Android, because `PlatformInit.init` JNI
+    /// bootstrap had not succeeded yet (bypassing the native verifier
+    /// builder and supplying a plain diagnostic string). Also used for
+    /// setup-time `Custom` root-bundle configuration errors. The payload
+    /// preserves the diagnostic on the typed
+    /// `NtsError::TrustBackendUnavailable` mapping. Distinct from `Tls`
+    /// (and from Android's per-chain `HybridVerifier` fallback) because
+    /// the error happens during `ClientConfig` setup, before any TLS
+    /// handshake bytes go on the wire, and reflects a deployment-policy
+    /// decision rather than a protocol failure.
     TrustBackendUnavailable(String),
     /// RFC 8915 §4.1.2 — "The NTS Next Protocol Negotiation record [...]
     /// MUST be sent with the Critical Bit set." A server that ships this
@@ -964,6 +986,36 @@ pub enum KeError {
     },
 }
 
+impl KeError {
+    /// Returns `true` when this failure is a trust-anchor certificate
+    /// rejection (`rustls::CertificateError::UnknownIssuer`), whether
+    /// surfaced directly as [`KeError::Tls`] or wrapped inside a
+    /// `rustls::Stream` [`KeError::Io`] error (which is how
+    /// `rustls::Stream` reports `UnknownIssuer` during handshake I/O).
+    ///
+    /// Trust-source-independent certificate errors (such as `Expired`,
+    /// `NotValidYet`, `NotValidForName`, or `BadSignature`) return `false`
+    /// because switching from `webpki-roots` to the OS/MDM trust store does
+    /// not cure them.
+    #[must_use]
+    pub fn is_unknown_issuer_error(&self) -> bool {
+        match self {
+            Self::Tls(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )) => true,
+            Self::Io(io_err) => matches!(
+                io_err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// A [`KeError`] paired with the trust-anchor backend resolved by
 /// [`build_tls_config`] before the failure fired.
 ///
@@ -986,12 +1038,20 @@ pub enum KeError {
 /// happen *before* `build_tls_config` succeeds auto-convert with
 /// `trust_backend: None` (which is the only correct attribution at
 /// that point); post-build sites in `perform_handshake` use
-/// [`KeFailure::with_backend`] explicitly so the resolved backend is
+/// [`KeFailure::with_backend`] / [`KeFailure::with_backend_and_uninit_jni`]
+/// explicitly so the resolved backend and Android-bootstrap provenance are
 /// attached.
 #[derive(Debug)]
 pub struct KeFailure {
     pub error: KeError,
     pub trust_backend: Option<KeTrustBackend>,
+    /// `true` when this failure came from an uninitialized-Android-JNI
+    /// refusal (`PlatformOnly`) or from a handshake whose TLS configuration
+    /// fell back to `webpki-roots` specifically because Android JNI
+    /// bootstrap had not succeeded yet. Carried directly from
+    /// `build_tls_config_with_policy` so post-bootstrap retry decisions do
+    /// not race against an earlier readiness sample.
+    pub due_to_uninit_android_jni: bool,
 }
 
 impl KeFailure {
@@ -1000,9 +1060,21 @@ impl KeFailure {
     /// after `build_tls_config` has succeeded.
     #[must_use]
     pub fn with_backend(error: KeError, trust_backend: Option<KeTrustBackend>) -> Self {
+        Self::with_backend_and_uninit_jni(error, trust_backend, false)
+    }
+
+    /// Construct a failure with both the resolved trust-backend and exact
+    /// uninitialized-Android-JNI provenance attached.
+    #[must_use]
+    pub fn with_backend_and_uninit_jni(
+        error: KeError,
+        trust_backend: Option<KeTrustBackend>,
+        due_to_uninit_android_jni: bool,
+    ) -> Self {
         Self {
             error,
             trust_backend,
+            due_to_uninit_android_jni,
         }
     }
 }
@@ -1015,6 +1087,7 @@ impl From<KeError> for KeFailure {
         Self {
             error,
             trust_backend: None,
+            due_to_uninit_android_jni: false,
         }
     }
 }
@@ -1491,6 +1564,12 @@ impl std::fmt::Debug for KeOutcomePartial {
 pub(crate) struct TlsConfigBuild {
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) initial_backend: KeTrustBackend,
+    /// `true` only on Android when `PlatformWithFallback` fell back to
+    /// `webpki-roots` specifically because `TRUST_STATE` reported JNI
+    /// bootstrap had not succeeded yet (never `true` for post-bootstrap
+    /// native-verifier construction errors, `BundledOnly`, `Custom`, or
+    /// non-Android targets).
+    pub(crate) fallback_due_to_uninit_android_jni: bool,
     /// `Some` only on Android and only when the platform path resolved
     /// successfully; `None` on every other platform and on the
     /// `WebpkiRoots` hard-fallback path. `perform_handshake` uses
@@ -1545,10 +1624,12 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// - **BundledOnly**: routes directly to a static `webpki-roots` config,
 ///   bypassing the platform verifier entirely.
 /// - **Fallback path**: a static `webpki-roots` config is also used as a
-///   fallback when platform verifier construction fails under
-///   `PlatformWithFallback`. Under `PlatformOnly`, this fallback path is
-///   disabled, and platform verifier construction failure surfaces as
-///   [`KeError::TrustBackendUnavailable`] so callers who pinned a corporate CA
+///   fallback when platform verifier construction fails — or on Android,
+///   when the JNI bootstrap (`PlatformInit.init`) has not succeeded —
+///   under `PlatformWithFallback`. Under `PlatformOnly`, this fallback
+///   path is disabled, and either condition surfaces as
+///   [`KeError::TrustBackendUnavailable`] rather than panicking inside
+///   `rustls-platform-verifier`, so callers who pinned a corporate CA
 ///   see a typed failure.
 ///
 /// `pub(crate)` because every caller — [`perform_handshake`] and the
@@ -1564,15 +1645,18 @@ pub(crate) fn build_tls_config(
         KeCryptoPolicy::Standard,
         verification_time_override,
     )
+    .map_err(|f| f.error)
 }
 
 /// Build a `ClientConfig` with both [`KeTrustMode`] and
-/// [`KeCryptoPolicy`] applied.
+/// [`KeCryptoPolicy`] applied, returning [`KeFailure`] on error so
+/// uninitialized-Android-JNI provenance is preserved directly from the
+/// config-build decision.
 pub(crate) fn build_tls_config_with_policy(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
-) -> Result<TlsConfigBuild, KeError> {
+) -> Result<TlsConfigBuild, KeFailure> {
     build_tls_config_inner(trust_mode, crypto_policy, verification_time_override)
 }
 
@@ -1606,72 +1690,128 @@ fn maybe_wrap_time_override(
     }
 }
 
-#[cfg(target_os = "android")]
-fn build_tls_config_inner(
+#[cfg(any(target_os = "android", test))]
+const ANDROID_JNI_UNINITIALIZED_REASON: &str =
+    "Android JNI platform verifier was not initialized (PlatformInit.init did not run or failed)";
+
+/// Core of Android's [`build_tls_config_inner`], parameterised over the
+/// JNI-bootstrap flag and native verifier builder so the exact uninitialized-
+/// JNI fallback and `PlatformOnly` refusal paths are unit-tested on non-Android
+/// hosts as well as compiled verbatim into the Android target.
+#[cfg(any(target_os = "android", test))]
+fn build_tls_config_android_with<F, H>(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
-) -> Result<TlsConfigBuild, KeError> {
+    android_init_succeeded: bool,
+    build_native: F,
+) -> Result<(Arc<ClientConfig>, KeTrustBackend, Option<H>, bool), KeFailure>
+where
+    F: FnOnce(
+        KeTrustMode,
+        KeCryptoPolicy,
+        Option<UnixTime>,
+    ) -> Result<(ClientConfig, H), rustls::Error>,
+{
     if trust_mode == KeTrustMode::BundledOnly {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_webpki_only_config(
+        return Ok((
+            Arc::new(build_webpki_only_config(
                 crypto_policy,
                 verification_time_override,
             )?),
-            initial_backend: KeTrustBackend::WebpkiRoots,
-            hybrid: None,
-        });
+            KeTrustBackend::WebpkiRoots,
+            None,
+            false,
+        ));
     }
     if let KeTrustMode::Custom(ref bytes) = trust_mode {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_with_custom_roots(
+        return Ok((
+            Arc::new(build_with_custom_roots(
                 bytes.as_slice(),
                 crypto_policy,
                 verification_time_override,
             )?),
-            initial_backend: KeTrustBackend::Custom,
-            hybrid: None,
-        });
+            KeTrustBackend::Custom,
+            None,
+            false,
+        ));
     }
-    // `build_with_native_verifier_android` consumes `trust_mode` (the
-    // hybrid verifier stores it for per-handshake fallback gating),
-    // so capture a cheap `Arc`-refcount clone here for the post-call
-    // exhaustive match below. The clone is O(1) regardless of
-    // payload size (see `KeTrustMode::Custom` rustdoc).
+    // `build_native` consumes `trust_mode` (the hybrid verifier stores it for
+    // per-handshake fallback gating), so capture a cheap `Arc`-refcount clone
+    // here for the post-call exhaustive match below. The clone is O(1)
+    // regardless of payload size (see `KeTrustMode::Custom` rustdoc).
     let mode_for_fallback = trust_mode.clone();
-    match build_with_native_verifier_android(trust_mode, crypto_policy, verification_time_override)
-    {
+    // On Android, `rustls_platform_verifier::Verifier::new` succeeds even
+    // when the JNI bootstrap never ran, and the first `verify_server_cert`
+    // then panics inside upstream `android::global().expect(...)`. Treat an
+    // unset `TRUST_STATE.android_platform_init_succeeded()` flag identically
+    // to a platform-verifier construction error so `PlatformWithFallback`
+    // falls back to `webpki-roots` and `PlatformOnly` returns
+    // `KeError::TrustBackendUnavailable` with no panic. Pass the diagnostic
+    // as a plain `String` rather than wrapping it in `rustls::Error::General`
+    // so `PlatformOnly` callers do not see a spurious `"unexpected error: "`
+    // prefix for an expected initialization refusal.
+    let native_result: Result<(ClientConfig, H), String> = if android_init_succeeded {
+        build_native(trust_mode, crypto_policy, verification_time_override)
+            .map_err(|e| e.to_string())
+    } else {
+        Err(ANDROID_JNI_UNINITIALIZED_REASON.to_owned())
+    };
+    match native_result {
         Ok((mut cfg, hybrid)) => {
             cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-            Ok(TlsConfigBuild {
-                config: Arc::new(cfg),
-                initial_backend: KeTrustBackend::Platform,
-                hybrid: Some(hybrid),
-            })
+            Ok((Arc::new(cfg), KeTrustBackend::Platform, Some(hybrid), false))
         }
         // Exhaustive over `KeTrustMode` so any new variant forces a
         // compile-time decision here rather than silently inheriting
         // the `PlatformWithFallback` arm. `BundledOnly` / `Custom`
         // are already short-circuited above before any call to
-        // `build_with_native_verifier_android`, so the corresponding
-        // arms are `unreachable!` rather than fabricating a behaviour.
+        // `build_native`, so the corresponding arms are `unreachable!`
+        // rather than fabricating a behaviour.
         Err(e) => match mode_for_fallback {
-            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
-            KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
-                config: Arc::new(build_webpki_only_config(
+            KeTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
+                platform_only_unavailable(e),
+                None,
+                !android_init_succeeded,
+            )),
+            KeTrustMode::PlatformWithFallback => Ok((
+                Arc::new(build_webpki_only_config(
                     crypto_policy,
                     verification_time_override,
                 )?),
-                initial_backend: KeTrustBackend::WebpkiRoots,
-                hybrid: None,
-            }),
+                KeTrustBackend::WebpkiRoots,
+                None,
+                !android_init_succeeded,
+            )),
             KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
                 "BundledOnly and Custom are handled by early returns above; \
-                 build_with_native_verifier_android is only reached for \
-                 PlatformOnly and PlatformWithFallback"
+                 build_native is only reached for PlatformOnly and \
+                 PlatformWithFallback"
             ),
         },
     }
+}
+
+#[cfg(target_os = "android")]
+fn build_tls_config_inner(
+    trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
+    verification_time_override: Option<UnixTime>,
+) -> Result<TlsConfigBuild, KeFailure> {
+    let (config, initial_backend, hybrid, fallback_due_to_uninit_android_jni) =
+        build_tls_config_android_with(
+            trust_mode,
+            crypto_policy,
+            verification_time_override,
+            crate::nts::trust_state::TRUST_STATE.android_platform_init_succeeded(),
+            build_with_native_verifier_android,
+        )?;
+    Ok(TlsConfigBuild {
+        config,
+        initial_backend,
+        fallback_due_to_uninit_android_jni,
+        hybrid,
+    })
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1679,7 +1819,7 @@ fn build_tls_config_inner(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<UnixTime>,
-) -> Result<TlsConfigBuild, KeError> {
+) -> Result<TlsConfigBuild, KeFailure> {
     if trust_mode == KeTrustMode::BundledOnly {
         return Ok(TlsConfigBuild {
             config: Arc::new(build_webpki_only_config(
@@ -1687,6 +1827,7 @@ fn build_tls_config_inner(
                 verification_time_override,
             )?),
             initial_backend: KeTrustBackend::WebpkiRoots,
+            fallback_due_to_uninit_android_jni: false,
         });
     }
     if let KeTrustMode::Custom(ref bytes) = trust_mode {
@@ -1697,6 +1838,7 @@ fn build_tls_config_inner(
                 verification_time_override,
             )?),
             initial_backend: KeTrustBackend::Custom,
+            fallback_due_to_uninit_android_jni: false,
         });
     }
     match build_with_native_verifier(crypto_policy, verification_time_override) {
@@ -1705,6 +1847,7 @@ fn build_tls_config_inner(
             Ok(TlsConfigBuild {
                 config: Arc::new(cfg),
                 initial_backend: KeTrustBackend::Platform,
+                fallback_due_to_uninit_android_jni: false,
             })
         }
         // Exhaustive over `KeTrustMode` so any new variant forces a
@@ -1714,13 +1857,14 @@ fn build_tls_config_inner(
         // `build_with_native_verifier`, so the corresponding arms
         // are `unreachable!` rather than fabricating a behaviour.
         Err(e) => match trust_mode {
-            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e)),
+            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e).into()),
             KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
                 config: Arc::new(build_webpki_only_config(
                     crypto_policy,
                     verification_time_override,
                 )?),
                 initial_backend: KeTrustBackend::WebpkiRoots,
+                fallback_due_to_uninit_android_jni: false,
             }),
             KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
                 "BundledOnly and Custom are handled by early returns above; \
@@ -1939,6 +2083,13 @@ fn build_with_custom_roots(
 /// deadline reads through it rather than binding a reader of its own,
 /// so the handshake's readings sit in the caller's sequence and a
 /// regression across the boundary is detected (see [`Deadline`]).
+pub fn perform_handshake(
+    req: &KeRequest,
+    clock: &SequentialReader,
+) -> Result<KeOutcome, KeFailure> {
+    perform_handshake_with_tls_builder(req, clock, build_tls_config_with_policy)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "linear handshake driver: deadline construction, TLS config build, \
@@ -1951,10 +2102,14 @@ fn build_with_custom_roots(
               invariants are visible at the call site rather than scattered \
               across helpers"
 )]
-pub fn perform_handshake(
+pub(crate) fn perform_handshake_with_tls_builder<F>(
     req: &KeRequest,
     clock: &SequentialReader,
-) -> Result<KeOutcome, KeFailure> {
+    build_tls: F,
+) -> Result<KeOutcome, KeFailure>
+where
+    F: FnOnce(KeTrustMode, KeCryptoPolicy, Option<UnixTime>) -> Result<TlsConfigBuild, KeFailure>,
+{
     let offered_aeads: Vec<u16> = match req.crypto_policy {
         KeCryptoPolicy::Standard => req.aead_algorithms.clone(),
         KeCryptoPolicy::StrictPostQuantum => req
@@ -1967,7 +2122,7 @@ pub fn perform_handshake(
     if offered_aeads.is_empty() {
         return Err(KeError::MissingAead.into());
     }
-    let build = build_tls_config_with_policy(
+    let build = build_tls(
         req.trust_mode.clone(),
         req.crypto_policy,
         req.verification_time_override,
@@ -2023,8 +2178,13 @@ pub fn perform_handshake(
     // Closure that attaches the resolved backend to a `KeError`. Used
     // at every `map_err` site below so post-build failures carry the
     // same attribution a successful handshake would have produced.
-    let attribute =
-        |error: KeError| -> KeFailure { KeFailure::with_backend(error, Some(resolve_backend())) };
+    let attribute = |error: KeError| -> KeFailure {
+        KeFailure::with_backend_and_uninit_jni(
+            error,
+            Some(resolve_backend()),
+            build.fallback_due_to_uninit_android_jni,
+        )
+    };
 
     let server_name = ServerName::try_from(req.host.as_str())
         .map_err(|_| KeError::InvalidServerName)
@@ -2190,6 +2350,7 @@ pub fn perform_handshake(
         trust_backend,
         tls_key_exchange_group,
         tls_cipher_suite,
+        fallback_due_to_uninit_android_jni: build.fallback_due_to_uninit_android_jni,
     })
 }
 

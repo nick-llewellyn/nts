@@ -754,7 +754,12 @@ one comparison against the entry already looked up. Without that
 second check the TTL would not bind the case it exists for: a
 process that goes quiet past the TTL and then queries the same host
 performs no install, so it would draw from the stale session and
-refresh its `atime`, and the entry would never age out.
+refresh its `atime`, and the entry would never age out. On Android,
+the same cache-hit check also retires any `PlatformWithFallback`
+session that was established on `webpki-roots` before `PlatformInit.init`
+succeeded once the JNI bootstrap latch flips `true`, so cookie
+replenishment cannot keep an active pre-bootstrap session pinned to
+bundled roots indefinitely.
 
 Eviction drops the `Session`, which releases its AEAD keys
 (`ZeroizeOnDrop`) and its cookie jar — so this is a
@@ -779,25 +784,68 @@ the session map. The registry guarantees that concurrent
 onto exactly one in-flight `establish_session` call rather than
 each running their own duplicate KE handshake.
 
-The role-election loop in `checkout_with` runs three phases per
-iteration:
+The role-election loop in `checkout_with_android_init` (the production
+loop invoked by `checkout`, with `checkout_with` as a test-only wrapper)
+runs three phases per iteration:
 
 1. **Cache hit (`map` lock briefly).** If the table holds a session
-   for `host:port` with at least one cookie remaining, pop a cookie
-   and return immediately. The `map` lock is dropped before any
-   singleflight bookkeeping so a slow leader on another key cannot
-   serialise unrelated cache hits behind itself.
+   for `host:port` with at least one cookie remaining (and neither
+   expired by the idle TTL nor retired by late Android JNI
+   bootstrap), pop a cookie and return immediately. The `map` lock
+   is dropped before any singleflight bookkeeping so a slow leader on
+   another key cannot serialise unrelated cache hits behind itself.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `host:port` to become the
    leader; on a colliding key, clone the existing slot and become a
-   waiter. The `map` and `inflight` mutexes are deliberately *not*
-   held simultaneously to avoid lock-order discipline.
-3. **Lock-free body.** The leader runs `establish_session` with no
-   locks held, then re-takes `map` to install the session, then
-   re-takes `inflight` (via the `LeaderGuard` RAII handle) to
-   remove the slot and signal waiters. Waiters park on the slot's
-   `Condvar` bounded by their own per-call wall-clock budget; on
-   wake they loop back to phase 1 and pop a cookie of their own.
+   waiter. For a waiter waking from a retirable pre-bootstrap slot,
+   `elect_or_join` walks and path-compresses the `post_init_successor`
+   chain under `inflight` (joining any in-flight successor, adopting an
+   already-active slot, or — rechecking Android JNI readiness under
+   `inflight` if Phase 1 sampled `false` — reusing a completed genuine
+   post-bootstrap outcome while traversing past and flattening any
+   completed pre-bootstrap outcomes or `no_attempt_deadline` timeouts so
+   delayed waiters from earlier pre-bootstrap rounds share the latest
+   post-bootstrap retry; a never-ready process does not reuse a
+   completed sibling error and instead attempts its own handshake). The
+   `map` and
+   `inflight` mutexes are deliberately *not* held simultaneously to
+   avoid lock-order discipline.
+3. **Lock-free body.** The leader runs `establish_session` (with no
+   locks held) — whose TLS-config builder (`build_tls_config_with_policy`)
+   records exact uninitialized-Android-JNI provenance on both
+   `KeOutcome.fallback_due_to_uninit_android_jni` and
+   `KeFailure.due_to_uninit_android_jni` — installs the session under
+   `map`, then re-takes `inflight` (via the `LeaderGuard` RAII handle)
+   to remove the slot and publish the outcome along with its
+   `retire_on_android_platform_init` / `retry_on_android_platform_init`
+   / `no_attempt_deadline` flags. Waiters park on the slot's `Condvar`
+   bounded by their own per-call wall-clock budget; on wake they loop
+   back to phase 1 and pop a cookie of their own (preserving any
+   retirable pre-bootstrap slot across phase 1 on every cache miss —
+   even if readiness is still `false` during phase 1 — so a subsequent
+   `false -> true` bootstrap flip before the next handshake still links
+   the attempt onto `post_init_successor`). A post-bootstrap Android
+   waiter that wakes
+   from a retirable pre-bootstrap outcome — a
+   `retire_on_android_platform_init` session under
+   `PlatformWithFallback`, or a policy-eligible pre-bootstrap failure
+   classified from the typed `KeFailure` before `NtsError` conversion
+   (`KeError::TrustBackendUnavailable` under `PlatformOnly`, or an
+   `UnknownIssuer` certificate rejection attributed to `WebpkiRoots`
+   under `PlatformWithFallback`) — retries within its original
+   deadline through `post_init_successor`, so even delayed siblings
+   that wake after the retry completes share one post-bootstrap
+   outcome instead of launching duplicate handshakes. If a retry
+   leader exhausts its own deadline before attempting a handshake
+   (`no_attempt_deadline`), eligible waiters with remaining budget —
+   including fresh callers that joined the retry-successor slot directly
+   via `inflight` with no prior `retry_origin`, using the joined slot's
+   retry-successor provenance as their retry origin without broadening
+   unrelated non-retry slots — replace that successor rather than
+   inheriting the expired caller's timeout. `BundledOnly`, `Custom`, post-bootstrap native-verifier
+   failures, and trust-source-independent failures (including
+   non-issuer certificate errors such as `Expired` or
+   `NotValidForName`) never trigger this retry.
 
 Three invariants make the loop converge:
 
@@ -870,8 +918,10 @@ The four resolutions (`TrustBackend`):
   are documented at the call site there. Indicates the platform
   verifier's view was rejected and the static bundle was
   authoritative for this chain.
-- **`webpkiRoots`** — `build_with_native_verifier` failed at
-  TLS-config construction time and the static bundle authenticated
+- **`webpkiRoots`** — `TrustMode.bundledOnly` was selected, or
+  `build_with_native_verifier` failed at TLS-config construction time
+  (including on Android when the JNI bootstrap has not succeeded) under
+  `TrustMode.platformWithFallback`, so the static bundle authenticated
   the chain end-to-end. Loses visibility into MDM / user-installed
   roots; works against the major public NTS providers but not
   against corporate TLS-inspection appliances.
@@ -883,20 +933,27 @@ The four resolutions (`TrustBackend`):
 The four trust-mode policies (`TrustMode`, set at `NtsClient`
 construction):
 
-- **`platformWithFallback`** (default) — pre-3.0 behaviour. If
-  `build_with_native_verifier` fails at TLS-config construction,
-  fall back silently to the `webpki-roots` static bundle and
-  surface the resolution as `TrustBackend.webpkiRoots` on the
-  next handshake. No new error variant is reachable. Appropriate
-  for the broadest connectivity, including corporate/MDM networks
-  where the platform store contains privately-installed roots.
+- **`platformWithFallback`** (default) — pre-3.0 behaviour (extended
+  in 12.0.0 on Android to cover missing JNI bootstrap). If
+  `build_with_native_verifier` fails at TLS-config construction (or, on
+  Android, if the JNI bootstrap has not succeeded), fall back silently
+  to the `webpki-roots` static bundle and surface the resolution as
+  `TrustBackend.webpkiRoots` on the next handshake. Once Android's JNI
+  bootstrap later succeeds, cached pre-bootstrap sessions are retired on
+  their next checkout — even when cookies remain — triggering a fresh
+  KE handshake that retries platform verification (and may still fall
+  back to bundled roots if native-verifier construction fails). No new
+  error variant is reachable. Appropriate for the broadest connectivity,
+  including corporate/MDM networks where the platform store contains
+  privately-installed roots.
   **Security note:** the platform store is also the vector through
   which TLS-inspection appliances present intercepting
   certificates; see the trust-anchor selection guidance below.
 - **`platformOnly`** — refuses the silent fallback. If
-  `build_with_native_verifier` fails at TLS-config construction,
-  the handshake is aborted with `NtsError::TrustBackendUnavailable`
-  carrying the underlying `rustls::Error` text. Appropriate when
+  `build_with_native_verifier` fails at TLS-config construction (or, on
+  Android, if the JNI bootstrap has not succeeded), the handshake is
+  aborted with `NtsError::TrustBackendUnavailable` carrying the
+  underlying diagnostic text. Appropriate when
   a pinned corporate CA or MDM-installed root is the load-bearing
   trust anchor and a silent downgrade to the public-CA bundle
   would defeat the deployment intent. The Android hybrid-fallback
@@ -952,8 +1009,11 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
   `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
   invoked at least once and reported success. `false` on every
   other platform (no JNI bootstrap step exists). A `false` value
-  on Android implies subsequent handshakes will run against the
-  static bundle regardless of `TrustMode`.
+  on Android means the platform verifier is unavailable:
+  `TrustMode.platformWithFallback` falls back to the static bundle,
+  `TrustMode.platformOnly` fails with
+  `NtsError.trustBackendUnavailable`, and `TrustMode.bundledOnly` /
+  `TrustMode.custom` are unaffected.
 - `androidHybridFallbackCount` — cumulative count of TLS chains
   the Android `HybridVerifier` has accepted via the `webpki-roots`
   fallback path since process start. Always zero on non-Android
@@ -961,10 +1021,13 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
   arrived whose only platform-side failure was a curated
   fallback-eligible shape.
 
-State tracking lives in `rust/src/nts/trust_state.rs` behind
-`Relaxed` atomics. The snapshot is intended for human / dashboard
-consumption, not for cross-thread happens-before ordering
-decisions; reads are wait-free.
+State tracking lives in `rust/src/nts/trust_state.rs`. Diagnostic
+counters use `Relaxed` atomics, while `android_platform_init_succeeded`
+uses `Release` on store and `Acquire` on the Android TLS-config gate so
+`build_tls_config_inner` establishes a happens-before edge with
+`rustls_platform_verifier::android::init_with_env`. The snapshot itself
+is intended for human / dashboard consumption, not for cross-thread
+synchronisation; reads are wait-free.
 
 ## Public API stability layer
 
