@@ -175,6 +175,22 @@ tarball.
   environment.
   ([#454](https://github.com/nick-llewellyn/nts/pull/454))
 
+### Documentation
+
+- **Clarify `NtsTrustStatus` backend counter and marker accounting.**
+  Aligned the Rust, Dart, `ARCHITECTURE.md`, and `README.md` docs for
+  `NtsTrustStatus.defaultClientBackend` and the four
+  `defaultBackend*Count` fields (`platform`, `hybrid`, `webpki`,
+  `custom`) to state that they record default-singleton backend events —
+  completed session checkouts (before the UDP NTP exchange, including
+  cache hits and queries that later fail in NTP) and warm-cookies results
+  (including singleflight waiters) — rather than handshakes or successful
+  queries, that failed KE attempts do not increment them, and that a
+  default-singleton `ntsGetTime` / `ntsGetTimeStrict` call can contribute
+  multiple events via its warm + burst sequence. Documentation only —
+  runtime behaviour is unchanged.
+  ([#455](https://github.com/nick-llewellyn/nts/pull/455))
+
 ## 11.0.0
 
 ### Security

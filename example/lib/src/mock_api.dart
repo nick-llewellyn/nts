@@ -124,11 +124,11 @@ class MockNtsApi implements NtsRustLibApi {
   /// `NtsWarmCookiesOutcome`.
   TrustBackend? _lastResolvedBackend;
 
-  /// Cumulative singleton-path resolution counts, one per
+  /// Cumulative recorded default-singleton backend events, one per
   /// [TrustBackend] variant. Bumped in lock-step with
   /// [_lastResolvedBackend] by [_recordSingletonBackend] so the
   /// trust-status panel's trend numbers grow as the mock runs,
-  /// matching the real-bridge contract on the three
+  /// matching the real-bridge contract on the four
   /// `defaultBackend*Count` fields of [NtsTrustStatus].
   int _singletonPlatformCount = 0;
   int _singletonHybridCount = 0;
@@ -167,6 +167,13 @@ class MockNtsApi implements NtsRustLibApi {
     final rttMs = 25 + _random.nextInt(40);
     await Future<void>.delayed(Duration(milliseconds: rttMs));
 
+    // Singleton path -- record the backend before the simulated NTP
+    // exchange (and its synthetic AEAD failure below), matching the
+    // real Rust path where session checkout updates
+    // `defaultClientBackend` and the matching per-backend counter
+    // before UDP NTP runs.
+    _recordSingletonBackend(TrustBackend.platform);
+
     // 0.5% of mock calls fail with an authentication error so devs can
     // exercise the NtsError rendering path without a real server.
     if (_random.nextInt(200) == 0) {
@@ -175,12 +182,6 @@ class MockNtsApi implements NtsRustLibApi {
       );
     }
 
-    // Singleton path -- record the backend on the snapshot so
-    // `crateApiNtsNtsTrustStatus().defaultClientBackend` and the
-    // matching per-backend counter match real Rust-side semantics
-    // (singleton-only attribution; pointer + counter updated in
-    // lock-step).
-    _recordSingletonBackend(TrustBackend.platform);
     return _mockSample(
       rttMs: rttMs,
       backend: TrustBackend.platform,

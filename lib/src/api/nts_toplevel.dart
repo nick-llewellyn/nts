@@ -570,31 +570,46 @@ NtsDnsPoolStats ntsDnsPoolStats() =>
 /// Returns seven observables that callers cannot recover from a
 /// per-query [NtsTimeSample] alone:
 ///
-/// 1. `defaultClientBackend` — backend the *default singleton*
-///    [NtsClient] (used by [ntsQuery] and [ntsWarmCookies]) most
-///    recently resolved to. `null` when no handshake has run yet
-///    against the singleton. This is an overwrite-on-store event
-///    marker, not a steady-state signal: a transient
-///    `webpkiRoots`-resolving handshake latches this field
-///    permanently until the next `platform`-resolving one. Use the
-///    four counters in (2)–(5) for dashboard panels that need
-///    trend visibility. Custom-client callers should read
+/// 1. `defaultClientBackend` — resolved session trust backend most
+///    recently recorded by a *default singleton* [NtsClient] session
+///    checkout (session acquisition in [ntsQuery], including cache hits)
+///    or warm-cookies result (via [ntsWarmCookies], including
+///    singleflight waiters). Checkout finishes before the UDP NTP
+///    exchange, so a query that later fails in NTP still updates this
+///    marker and its counter below, and default-singleton [ntsGetTime] /
+///    [ntsGetTimeStrict] calls can contribute multiple recorded events
+///    via their warm + burst sequence; these are recorded backend events,
+///    not successful-query counts. `null` until the first
+///    default-singleton session checkout or warm-cookies result
+///    completes. This is an overwrite-on-store event marker, not a
+///    steady-state signal: a transient `webpkiRoots`-backed event latches
+///    this field until a different backend is recorded. Use the four
+///    counters in (2)–(5) for dashboard panels that need trend
+///    visibility. Custom-client callers should read
 ///    [NtsTimeSample.trustBackend] / [NtsWarmCookiesOutcome.trustBackend]
 ///    for accurate per-client attribution.
-/// 2. `defaultBackendPlatformCount` — cumulative count of singleton
-///    handshakes that resolved to [TrustBackend.platform].
-/// 3. `defaultBackendHybridCount` — cumulative count of singleton
-///    handshakes that resolved to
+/// 2. `defaultBackendPlatformCount` — cumulative count of recorded
+///    default-singleton backend events (completed session checkouts
+///    before NTP, including cache hits, plus warm-cookies results,
+///    including waiters) whose resolved session backend was
+///    [TrustBackend.platform]; failed KE attempts do not increment it,
+///    and queries that fail after checkout still do.
+/// 3. `defaultBackendHybridCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
 ///    [TrustBackend.platformWithHybridFallback]. Always zero on
 ///    non-Android platforms.
-/// 4. `defaultBackendWebpkiCount` — cumulative count of singleton
-///    handshakes that resolved to [TrustBackend.webpkiRoots].
-/// 5. `defaultBackendCustomCount` — cumulative count of singleton
-///    handshakes that resolved to [TrustBackend.custom]. The
-///    default singleton is constructed with
-///    [TrustMode.platformWithFallback] and never resolves to
-///    `custom`, so in practice this stays zero; it completes the
-///    per-backend partition for symmetry.
+/// 4. `defaultBackendWebpkiCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
+///    [TrustBackend.webpkiRoots].
+/// 5. `defaultBackendCustomCount` — cumulative count of recorded
+///    default-singleton backend events (same accounting as
+///    `defaultBackendPlatformCount`) whose resolved session backend was
+///    [TrustBackend.custom]. The default singleton is constructed with
+///    [TrustMode.platformWithFallback] and never resolves to `custom`,
+///    so in practice this stays zero; it completes the per-backend
+///    partition for symmetry.
 /// 6. `androidPlatformInitSucceeded` — `true` iff the Android JNI
 ///    bootstrap reported success at least once. `false` on every
 ///    other platform.
