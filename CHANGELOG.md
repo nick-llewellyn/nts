@@ -213,6 +213,17 @@ tarball.
   runtime behaviour is unchanged.
   ([#455](https://github.com/nick-llewellyn/nts/pull/455))
 
+### Packaging
+
+- **Refresh the pub.dev example-app screenshot.** Updated
+  `screenshots/example_gui_overview.webp` to reflect the 12.0 example
+  app (PQ filter chip and server badges, `Strict PQ (256-bit)` policy
+  selector, trust status, and strict-clock result), downscaled to
+  1440×1299 lossy WebP with lossless alpha (96 KB, down from 185 KB)
+  and updated the `screenshots:` description in `pubspec.yaml`. No code
+  change.
+  ([#457](https://github.com/nick-llewellyn/nts/pull/457))
+
 ## 11.0.0
 
 ### Security
