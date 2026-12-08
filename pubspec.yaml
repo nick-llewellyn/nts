@@ -17,9 +17,9 @@ topics:
 
 screenshots:
   - description: >-
-      Example app: NTS server catalog with region filtering and
-      favourites, a strict-clock time query result, and its trust
-      and clock status.
+      Example app: PQ-filtered NTS server catalog with Strict PQ
+      (256-bit) policy, a strict-clock time query result, and its
+      trust and clock status.
     path: screenshots/example_gui_overview.webp
 
 # Explicit platform allow-list. RFC 8915 requires raw TCP (NTS-KE on
