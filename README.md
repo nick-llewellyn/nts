@@ -1126,6 +1126,14 @@ rather than adding a `dependency_overrides` entry: an override
 silences the resolver but reintroduces the corruption the pin exists
 to prevent.
 
+Matching `flutter_rust_bridge` pins across `nts` versions does **not**
+make prebuilt `libnts_rust` binaries interchangeable: `nts` 12.0
+changes the FFI wire layout (adding TLS key-exchange and cipher-suite
+fields), so non-Flutter callers supplying a prebuilt library via
+`ExternalLibrary.open` must rebuild `libnts_rust` from the matching
+`nts` 12.0 Rust sources (loading an 11.x binary fails the FRB
+content-hash check with `NtsError.abiMismatch`).
+
 ## Technical reference
 
 For internals, contribution workflow, and operational tuning:
