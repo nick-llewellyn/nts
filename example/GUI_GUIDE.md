@@ -63,10 +63,20 @@ exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD):
 - At launch, badges and the **`PQ`** filter are seeded from the catalog
   hosts verified to negotiate post-quantum NTS-KE (without altering the
   upstream `nts-sources.yml` schema).
-- Whenever a live query or warm-up completes, the app records what the
-  server actually negotiated on the wire and overrides the static seed
-  for that host (hovering or long-pressing a **`PQ`** badge distinguishes
-  live-verified hosts from catalog-seeded ones).
+- Live badge updates are positive-only: a successful
+  **Strict PQ (256-bit)** query or warm-up promotes the host to a
+  live-verified **`PQ`** badge, and a **Standard (PQ preferred)** query
+  promotes the host only when all three dimensions (`kx=`, `cipher=`,
+  and `aead=`) are reported and meet strict-PQ strength (`Standard`
+  warm-ups do not carry `aeadId` and therefore cannot promote a host).
+- A weaker `Standard` negotiation or missing telemetry does not revoke
+  a seeded or previously proven **`PQ`** badge (hovering or
+  long-pressing a badge distinguishes live-verified hosts from
+  catalog-seeded ones). Because a retained badge reflects known
+  capability rather than guaranteeing the latest call's parameters,
+  check `last-handshake-crypto:` in the **Trust status** panel (or the
+  live log) to verify what the most recent handshake actually
+  negotiated.
 
 ### Favourites
 

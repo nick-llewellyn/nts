@@ -183,6 +183,7 @@ tarball.
   `material_ui` (`^1.13.0`) and `file_picker` (`^13.5.0`) floors so
   all direct Flutter/Dart dependencies track their latest stable
   releases.
+  ([#456](https://github.com/nick-llewellyn/nts/pull/456))
 
 ### Documentation
 
@@ -196,6 +197,7 @@ tarball.
   `example/GUI_GUIDE.md`, and synced `NOTICE` with the current direct
   Dart (`code_assets`, `meta`) and iOS-only Rust (`tracing*`)
   dependencies.
+  ([#456](https://github.com/nick-llewellyn/nts/pull/456))
 
 - **Clarify `NtsTrustStatus` backend counter and marker accounting.**
   Aligned the Rust, Dart, `ARCHITECTURE.md`, and `README.md` docs for

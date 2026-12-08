@@ -162,12 +162,21 @@ handshake in the run:
 | `standard` (default)  | Hybrid `X25519MLKEM768` preferred with classical fallback, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`.   |
 | `strict-post-quantum` | Fail-closed ML-KEM key exchange only, 256-bit TLS 1.3 cipher suites only, and 256-bit NTS AEADs `[17, 31]` only.          |
 
-Under `strict-post-quantum`, servers that only support classical TLS
-key exchange or 128-bit NTS AEADs fail during NTS-KE with a
-`KeProtocol` error rather than silently downgrading. Under `--mock`,
-the simulator mirrors that split: known PQ catalog hosts succeed with
-`X25519MLKEM768` and `AEAD_AES_SIV_CMAC_512(17)`, while other hosts
-fail under `strict-post-quantum`.
+Under `strict-post-quantum`, servers that cannot satisfy the policy
+fail closed rather than silently downgrading. The reported error
+variant depends on which stage rejected the handshake:
+
+- **TLS negotiation failure** (classical-only key exchange or a
+  128-bit-only TLS 1.3 cipher suite) surfaces as `Network` (the
+  underlying TLS handshake alert arrives over the socket stream).
+- **NTS-KE AEAD rejection** (TLS 1.3 succeeded with ML-KEM and a
+  256-bit cipher, but the server supports none of the offered 256-bit
+  NTS AEADs `[17, 31]`) surfaces as `KeProtocol`.
+
+Under `--mock`, the simulator mirrors that fail-closed split: known PQ
+catalog hosts succeed with `X25519MLKEM768` and
+`AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
+under `strict-post-quantum`.
 
 ## Reading the output
 

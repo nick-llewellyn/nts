@@ -60,10 +60,10 @@ classical servers and an opt-in strict policy for regulated deployments:
   restricts NTS-KE to ML-KEM key exchange, 256-bit TLS 1.3 cipher
   suites, and 256-bit NTS AEADs (`[17, 31]`) with zero classical
   key-exchange fallback.
-- **Wire-level negotiation telemetry:** every `NtsTimeSample` and
-  `NtsWarmCookiesOutcome` exposes the negotiated `tlsKeyExchangeGroup`,
-  `tlsCipherSuite`, and `aeadId` so callers can audit or alert on
-  post-quantum adoption in production.
+- **Wire-level negotiation telemetry:** both `NtsTimeSample` and
+  `NtsWarmCookiesOutcome` expose the negotiated `tlsKeyExchangeGroup`
+  and `tlsCipherSuite` (with `NtsTimeSample` also exposing `aeadId`) so
+  callers can audit or alert on post-quantum adoption in production.
 
 See [Post-quantum cryptography](#post-quantum-cryptography) below for
 configuration examples, exact algorithm lists, and platform-verifier
