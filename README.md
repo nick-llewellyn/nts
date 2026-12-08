@@ -1132,7 +1132,10 @@ changes the FFI wire layout (adding TLS key-exchange and cipher-suite
 fields), so non-Flutter callers supplying a prebuilt library via
 `ExternalLibrary.open` must rebuild `libnts_rust` from the matching
 `nts` 12.0 Rust sources (loading an 11.x binary fails the FRB
-content-hash check with `NtsError.abiMismatch`).
+content-hash check during `NtsBridge.ensureInitialized()` with a
+`StateError` — catching `NtsError.abiMismatch` will not handle that
+startup failure, as `abiMismatch` only wraps post-init codec decode
+errors).
 
 ## Technical reference
 
