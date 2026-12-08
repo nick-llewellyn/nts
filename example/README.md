@@ -9,7 +9,8 @@ own minimal output:
 - `example/main.dart` — the minimal single-file usage snippet: one
   authenticated NTPv4 query plus an exhaustive `NtsError` switch.
 - a Flutter GUI (`lib/`) — the visual showcase, with a server catalog,
-  favourites, region filtering, and a unified terminal-style live log;
+  favourites, region and post-quantum (`PQ`) filtering, `CryptoPolicy`
+  and trust-mode selectors, and a unified terminal-style live log;
 - a Dart CLI (`bin/nts_cli.dart`) — a scriptable companion for batched
   probing, cron jobs, and CI smoke checks;
 - a Dart CLI (`bin/nts_health.dart`) — a catalog health auditor that
@@ -51,7 +52,8 @@ lib/
   src/
     cli/            — CLI-only:  bridge_loader (dylib / mock wiring)
     health/         — CLI-only:  server_health + health_report (nts_health)
-    data/           — shared:    server_entry, server_catalog (parseServerYaml)
+    data/           — shared:    server_entry, server_catalog (parseServerYaml),
+                                 post_quantum_hosts (kKnownPostQuantumHosts)
                       GUI-only:  server_loader (Flutter asset wrapper)
     state/          — GUI state; nts_format.dart is the shared format layer
     mock_api.dart   — shared:    in-memory bridge (GUI + both CLIs)
@@ -73,15 +75,17 @@ they're put together, two task-focused manuals strip the implementation
 detail out and walk through the user-facing behaviour:
 
 - [GUI User Manual](GUI_GUIDE.md) — navigating the server catalog,
-  searching / filtering / favouriting, driving the **NTS Query**,
+  searching / filtering (including `PQ`) / favouriting, selecting a
+  crypto policy and clock mode, driving the **NTS Query**,
   **Warm Cookies**, and **Get Time** actions, reading the live log, and
   interpreting the status banners.
 - [CLI User Manual](CLI_GUIDE.md) — invoking `bin/nts_cli.dart`, the
   positional host arguments, the `--port` / `--timeout` / `--dns-cap` /
   `--warm` / `--mock` / `--json` / `--exit-on-error` flags, the
-  `--trust-mode` / `--custom-roots` / `--require-trust-backend`
-  trust-anchor flags, and how to read the round-trip and AEAD fields in
-  the terminal output.
+  `--crypto-policy` flag, the `--trust-mode` / `--custom-roots` /
+  `--require-trust-backend` trust-anchor flags, and how to read the
+  round-trip, AEAD, and TLS key-exchange / cipher fields in the
+  terminal output.
 
 The remainder of this README is the developer-facing reference:
 architecture, bridge modes, dylib loading, and toolchain notes.
@@ -142,8 +146,8 @@ into the log as they complete, in completion order rather than
 dispatch order.
 
 The controller holds one `NtsClient` and re-mints it whenever the trust
-mode or the custom roots change, since both are construction-time
-parameters on the Rust side. Each superseded client is passed to
+mode, crypto policy, or custom roots change, since all three are
+construction-time parameters on the Rust side. Each superseded client is passed to
 `NtsClient.dispose()` rather than left to the GC finalizer, and
 `NtsController.dispose()` — called from the `State` that owns the
 controller in `main.dart` — cancels the signal subscriptions and
@@ -311,6 +315,12 @@ Usage: nts_cli [options] <host> [<host>...]
                               DER-encoded certificate. Required by
                               --trust-mode=custom, and rejected with every
                               other mode.
+    --crypto-policy           Cryptographic policy for every handshake this
+                              run initiates (standard: hybrid PQ preferred
+                              with classical fallback; strict-post-quantum:
+                              ML-KEM key exchange, 256-bit TLS 1.3 cipher
+                              suites, and 256-bit NTS AEADs [17, 31] only).
+                              [standard, strict-post-quantum]
     --require-trust-backend   Assert that every call resolves this
                               trust-anchor backend. A host whose call
                               resolved a different one reports
@@ -417,6 +427,15 @@ fvm dart run bin/nts_cli.dart \
     nts.internal.example
 ```
 
+Require strict post-quantum ML-KEM key exchange and 256-bit ciphers
+(fail closed against classical-only servers):
+
+```bash
+fvm dart run bin/nts_cli.dart --exit-on-error \
+    --crypto-policy strict-post-quantum \
+    time.xargs.org
+```
+
 ### Sample output
 
 ```text
@@ -464,7 +483,7 @@ meaning.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | Bridge initialised; every host completed (success or failure)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a `--require-trust-backend` mismatch |
-| `64` | Argument error (bad `--port`, `--timeout`, missing hosts, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
+| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, missing hosts, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
 | `70` | Bridge load failure (no dylib found, `NtsRustLib.init` threw)               |
 
 By default the exit code does **not** reflect per-host failures — a
@@ -492,11 +511,12 @@ without a presence check. The text renderings instead omit the
 `ke-warnings=[…]` segment entirely when there are no codes, keeping
 the common-case log line quiet.
 
-Two envelope keys are conditional, because they describe the
+Three envelope keys are conditional, because they describe the
 invocation rather than a single handshake: `trust_mode` appears only
-when `--trust-mode` was passed, and `required_trust_backend` only when
-`--require-trust-backend` was, so a run using neither flag emits the
-records it always has. When present they ride every record in the
+when `--trust-mode` was passed, `crypto_policy` only when
+`--crypto-policy` was passed, and `required_trust_backend` only when
+`--require-trust-backend` was, so a run using none of those flags emits
+the records it always has. When present they ride every record in the
 stream, `dns_pool_stats` included. A `--require-trust-backend`
 mismatch arrives as an `error` event whose `error_type` is
 `TrustBackendMismatch` — distinct from every `NtsError` tag — carrying
@@ -584,6 +604,12 @@ Usage: nts_health [options] <path-to-server-list.yml>
                             DER-encoded certificate. Required by
                             --trust-mode=custom, and rejected with every
                             other mode.
+    --crypto-policy         Cryptographic policy for every handshake this
+                            run initiates (standard: hybrid PQ preferred
+                            with classical fallback; strict-post-quantum:
+                            ML-KEM key exchange, 256-bit TLS 1.3 cipher
+                            suites, and 256-bit NTS AEADs [17, 31] only).
+                            [standard, strict-post-quantum]
     --require-trust-backend Assert that every call resolves this
                             trust-anchor backend. A host whose call
                             resolved a different one is a severe
@@ -677,6 +703,15 @@ host whose calls did not resolve the bundled `webpki-roots` backend:
 ```bash
 fvm dart run bin/nts_health.dart --fail-on-drops \
     --trust-mode bundled-only --require-trust-backend webpki-roots \
+    assets/nts-sources.yml
+```
+
+Audit the catalog under the strict post-quantum policy (flagging hosts
+that do not negotiate ML-KEM + 256-bit TLS 1.3 + 256-bit NTS AEAD):
+
+```bash
+fvm dart run bin/nts_health.dart --samples 1 \
+    --crypto-policy strict-post-quantum \
     assets/nts-sources.yml
 ```
 
@@ -798,7 +833,7 @@ Suggested removals (2):
 | ---- | ----------------------------------------------------------------------------- |
 | `0`  | Report produced (default — per-host verdicts do not affect the code)          |
 | `1`  | `--fail-on-drops` was passed and at least one host is a drop candidate        |
-| `64` | Usage error (bad option, file not found, parse failure, zero servers, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
+| `64` | Usage error (bad option including `--crypto-policy`, file not found, parse failure, zero servers, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
 | `70` | Bridge-load failure (no dylib found, `--library` path missing, or Rust init threw) — non-`--mock` runs only, before any probing |
 
 Unlike `nts_cli`, the exit code never reflects individual host outcomes

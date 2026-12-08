@@ -175,7 +175,27 @@ tarball.
   environment.
   ([#454](https://github.com/nick-llewellyn/nts/pull/454))
 
+### Changed
+
+- **Raise Flutter/Dart package floors to current releases.** Bumped
+  `native_toolchain_rust` to `^1.1.2` (picking up the extended Windows
+  path-to-URI fix) in `pubspec.yaml`, and updated the example app's
+  `material_ui` (`^1.13.0`) and `file_picker` (`^13.5.0`) floors so
+  all direct Flutter/Dart dependencies track their latest stable
+  releases.
+
 ### Documentation
+
+- **Highlight post-quantum readiness and sync example / notice docs.**
+  Promoted post-quantum NTS-KE (`X25519MLKEM768`, `ML-DSA`, 256-bit
+  AEADs, `CryptoPolicy.strictPostQuantum`, and wire telemetry) to the
+  top of `README.md` and `pubspec.yaml`, added a `strictPostQuantum`
+  example snippet, documented `--crypto-policy`, the GUI `CryptoPolicy`
+  selector, `PQ` server badges/filter, and `last-handshake-crypto` in
+  `example/README.md`, `example/CLI_GUIDE.md`, and
+  `example/GUI_GUIDE.md`, and synced `NOTICE` with the current direct
+  Dart (`code_assets`, `meta`) and iOS-only Rust (`tracing*`)
+  dependencies.
 
 - **Clarify `NtsTrustStatus` backend counter and marker accounting.**
   Aligned the Rust, Dart, `ARCHITECTURE.md`, and `README.md` docs for

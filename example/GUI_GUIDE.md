@@ -38,7 +38,9 @@ between.
 The list is loaded from a curated catalog of public NTS-KE servers
 maintained as part of the app. Each row shows the server hostname, the
 operator (e.g. Cloudflare, Netnod, PTB), the geographic region, and —
-where the operator publishes it — the NTP stratum.
+where the operator publishes it — the NTP stratum. Servers known or
+observed during the session to negotiate post-quantum key exchange and
+256-bit symmetric crypto carry a green **`PQ`** badge on the right.
 
 ### Searching
 
@@ -51,6 +53,20 @@ server. Matching is case-insensitive and updates as you type.
 Use the **Region** dropdown to narrow the list to servers physically
 located in a particular country or zone. Choosing **All regions** clears
 the filter.
+
+### Post-quantum servers
+
+Toggle the **`PQ`** chip next to the region dropdown to show only
+servers that support `CryptoPolicy.strictPostQuantum` (ML-KEM key
+exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD):
+
+- At launch, badges and the **`PQ`** filter are seeded from the catalog
+  hosts verified to negotiate post-quantum NTS-KE (without altering the
+  upstream `nts-sources.yml` schema).
+- Whenever a live query or warm-up completes, the app records what the
+  server actually negotiated on the wire and overrides the static seed
+  for that host (hovering or long-pressing a **`PQ`** badge distinguishes
+  live-verified hosts from catalog-seeded ones).
 
 ### Favourites
 
@@ -109,6 +125,33 @@ or without changing the selected server in between, and every request
 runs concurrently. Results land in the log in the order they complete,
 which usually reflects each server's response time.
 
+### Crypto policy
+
+The **crypto policy** dropdown beside the trust-mode dropdown controls
+the cryptographic posture used for NTS-KE handshakes and NTPv4 AEAD
+negotiation:
+
+- **Standard (PQ preferred)** (default) — `CryptoPolicy.standard`.
+  Offers hybrid `X25519MLKEM768` first with classical TLS 1.3 fallback
+  and prefers 256-bit NTS AEADs (`[17, 31, 15, 30]`) while keeping
+  the RFC 8915 AES-128 baseline available.
+- **Strict PQ (256-bit)** — `CryptoPolicy.strictPostQuantum`. Fails
+  closed unless the server negotiates an ML-KEM key-exchange group
+  (zero classical fallback), a 256-bit TLS 1.3 cipher suite, and a
+  256-bit NTS AEAD (`[17, 31]`). Pair this with the **`PQ`** filter
+  chip in the server list to focus on servers that satisfy the strict
+  policy.
+
+Because `CryptoPolicy` is fixed at `NtsClient` construction, changing
+the dropdown disposes the active client, mints a new one, and clears the
+per-client handshake status rows until the next handshake completes.
+
+Below the action strip, the **Trust status** panel shows both
+`last-handshake-backend:` (the resolved `TrustBackend`) and
+`last-handshake-crypto:` (the negotiated TLS key-exchange group, TLS
+1.3 cipher suite, and NTS AEAD — highlighted in green when a
+post-quantum key-exchange group was negotiated).
+
 ### Clock mode
 
 The **clock mode** dropdown next to the trust-mode dropdown picks what
@@ -131,9 +174,9 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
   does or does not give. The legacy value is read just before and just
   after the strict one and taken at the midpoint, so the order of the
   reads does not skew the difference; the `±` after it is half that
-  bracket, rounded up. If a trust-mode or custom-roots change replaces
-  the client mid-run, the comparison is abandoned rather than mixing
-  results from two clients.
+  bracket, rounded up. If a trust-mode, crypto-policy, or custom-roots
+  change replaces the client mid-run, the comparison is abandoned rather
+  than mixing results from two clients.
 
 In the strict and compare modes a **Strict clock** panel appears below
 the trust status. It shows the held context (provenance, source,
@@ -163,7 +206,9 @@ timestamp, a severity (`INFO`, `WARN`, `ERROR`), the operation name, and
 the host in square brackets. A successful query produces a two-line
 entry — a headline with the round-trip time and the server's reported
 UTC, and an indented continuation with the cryptographic detail
-(authenticated-encryption algorithm and remaining cookie count).
+(authenticated-encryption algorithm, remaining cookie count, and — when
+reported — the negotiated TLS 1.3 key-exchange group `kx=` and cipher
+suite `cipher=`).
 
 ### Reading round-trip times
 
