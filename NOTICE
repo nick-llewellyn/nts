@@ -23,23 +23,31 @@ under one of the permissive licenses referenced in this file
 
 DART DEPENDENCIES (direct, from pubspec.yaml)
 
-1. flutter (BSD-3-Clause)
+1. code_assets (BSD-3-Clause)
+   https://pub.dev/packages/code_assets
+   Copyright 2025, the Dart project authors.
+
+2. flutter (BSD-3-Clause)
    https://github.com/flutter/flutter
    Copyright 2014 The Flutter Authors. All rights reserved.
 
-2. flutter_rust_bridge (MIT)
+3. flutter_rust_bridge (MIT)
    https://pub.dev/packages/flutter_rust_bridge
    Copyright (c) 2021 fzyzcjy
 
-3. freezed_annotation (MIT)
+4. freezed_annotation (MIT)
    https://pub.dev/packages/freezed_annotation
    Copyright (c) 2020 Remi Rousselet
 
-4. hooks (BSD-3-Clause)
+5. hooks (BSD-3-Clause)
    https://pub.dev/packages/hooks
    Copyright 2025 the Dart project authors. All rights reserved.
 
-5. native_toolchain_rust (MIT)
+6. meta (BSD-3-Clause)
+   https://pub.dev/packages/meta
+   Copyright 2016, the Dart project authors.
+
+7. native_toolchain_rust (MIT)
    https://pub.dev/packages/native_toolchain_rust
    Copyright (c) 2025 Gregory Conrad
 
@@ -83,35 +91,35 @@ consistency with the package license, except where MIT is not offered.
     https://github.com/rustls/rustls-platform-verifier
     Copyright (c) 2023 1Password / The rustls Project Authors
 
- 9. tracing (MIT)
-    https://github.com/tokio-rs/tracing
-    Copyright (c) 2019 Tokio Contributors
-
-10. tracing-subscriber (MIT)
-    https://github.com/tokio-rs/tracing
-    Copyright (c) 2019 Tokio Contributors
-
-11. tracing-log (MIT)
-    https://github.com/tokio-rs/tracing
-    Copyright (c) 2019 Tokio Contributors
-
-12. webpki-roots (CDLA-Permissive-2.0)
+ 9. webpki-roots (CDLA-Permissive-2.0)
     https://github.com/rustls/webpki-roots
     Bundles Mozilla's CA certificate set (MPL-2.0 source data).
 
-13. zeroize (Apache-2.0 OR MIT)
+10. zeroize (Apache-2.0 OR MIT)
     https://github.com/RustCrypto/utils
     Copyright (c) 2018-2024 The RustCrypto Project Developers
 
 Platform-gated Rust dependencies (compiled only for the named target):
 
-14. jni (MIT OR Apache-2.0) -- Android only
+11. jni (MIT OR Apache-2.0) -- Android only
     https://github.com/jni-rs/jni-rs
     Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors
 
-15. tracing-oslog (Zlib) -- iOS only
+12. tracing (MIT) -- iOS only
+    https://github.com/tokio-rs/tracing
+    Copyright (c) 2019 Tokio Contributors
+
+13. tracing-oslog (Zlib) -- iOS only
     https://github.com/Absolucy/tracing-oslog
     Copyright (c) Lucy (Absolucy)
+
+14. tracing-subscriber (MIT) -- iOS only
+    https://github.com/tokio-rs/tracing
+    Copyright (c) 2019 Tokio Contributors
+
+15. tracing-log (MIT) -- iOS only
+    https://github.com/tokio-rs/tracing
+    Copyright (c) 2019 Tokio Contributors
 
 16. windows-sys (MIT OR Apache-2.0) -- Windows only
     https://github.com/microsoft/windows-rs

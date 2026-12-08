@@ -45,6 +45,7 @@ starting points but in no way special.
 | `--dns-cap <n>`            | Ceiling on the engine's process-wide pool of in-flight DNS lookups. Left alone, the tool sizes it to the number of hosts so a multi-host run never queues on name resolution; setting it below the host count makes the excess lookups fail fast instead of waiting.             | auto    |
 | `--trust-mode <mode>`      | Which root certificates the TLS handshake is allowed to trust: `platform-with-fallback`, `platform-only`, `bundled-only`, or `custom`. See [Trust modes](#trust-modes).                                                                                                          | platform-with-fallback |
 | `--custom-roots <path>`    | A PEM certificate bundle or a single DER-encoded certificate to trust. Required by `--trust-mode=custom`, and rejected with every other mode.                        | —       |
+| `--crypto-policy <policy>` | Cryptographic policy for every handshake: `standard` (hybrid PQ preferred with classical fallback) or `strict-post-quantum` (ML-KEM key exchange, 256-bit TLS 1.3 cipher suites, and 256-bit NTS AEADs `[17, 31]` only). See [Crypto policy](#crypto-policy).                        | standard |
 | `--require-trust-backend <b>` | Assert that each handshake actually authenticated through this backend: `platform`, `platform-with-hybrid-fallback`, `webpki-roots`, or `custom`. A host that used a different one is reported as a failure instead of a success.                                              | —       |
 | `-w`, `--warm`             | Run the cookie-warming pass instead of a time query. Useful before a burst of subsequent calls so they skip the handshake.                                           | off     |
 | `--mock`                   | Skip the real network and run against an in-memory simulator. Handy for trying the tool out, smoke-testing a script, or running where the engine isn't installed.    | off     |
@@ -91,6 +92,16 @@ else:
 fvm dart run bin/nts_cli.dart --exit-on-error \
     --trust-mode bundled-only --require-trust-backend webpki-roots \
     time.cloudflare.com
+```
+
+Require post-quantum ML-KEM key exchange, a 256-bit TLS 1.3 cipher
+suite, and a 256-bit NTS AEAD (failing closed against classical-only
+servers):
+
+```bash
+fvm dart run bin/nts_cli.dart --exit-on-error \
+    --crypto-policy strict-post-quantum \
+    time.xargs.org
 ```
 
 ## Trust modes
@@ -140,6 +151,32 @@ Both flags work with `--mock`, so a script can be exercised without
 network access. The simulator honours the mode you select but does not
 read the bytes in `--custom-roots`, so `custom` reports success against
 any non-empty file.
+
+## Crypto policy
+
+`--crypto-policy` selects the cryptographic requirements for every
+handshake in the run:
+
+| Policy                | Negotiates                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `standard` (default)  | Hybrid `X25519MLKEM768` preferred with classical fallback, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`.   |
+| `strict-post-quantum` | Fail-closed ML-KEM key exchange only, 256-bit TLS 1.3 cipher suites only, and 256-bit NTS AEADs `[17, 31]` only.          |
+
+Under `strict-post-quantum`, servers that cannot satisfy the policy
+fail closed rather than silently downgrading. The reported error
+variant depends on which stage rejected the handshake:
+
+- **TLS negotiation failure** (classical-only key exchange or a
+  128-bit-only TLS 1.3 cipher suite) surfaces as `Network` (the
+  underlying TLS handshake alert arrives over the socket stream).
+- **NTS-KE AEAD rejection** (TLS 1.3 succeeded with ML-KEM and a
+  256-bit cipher, but the server supports none of the offered 256-bit
+  NTS AEADs `[17, 31]`) surfaces as `KeProtocol`.
+
+Under `--mock`, the simulator mirrors that fail-closed split: known PQ
+catalog hosts succeed with `X25519MLKEM768` and
+`AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
+under `strict-post-quantum`.
 
 ## Reading the output
 
@@ -302,10 +339,11 @@ events add `error_type` (the variant tag —
 human-readable description text mode prints), and `severity` (`warn`
 or `error`).
 
-Two envelope fields are conditional, because they describe the
+Three envelope fields are conditional, because they describe the
 invocation rather than any one handshake: `trust_mode` appears only
-when `--trust-mode` was passed, and `required_trust_backend` only when
-`--require-trust-backend` was. A run using neither flag produces
+when `--trust-mode` was passed, `crypto_policy` only when
+`--crypto-policy` was passed, and `required_trust_backend` only when
+`--require-trust-backend` was. A run using none of those flags produces
 exactly the records it always has. When present they ride every record
 in the stream, including the trailing `dns_pool_stats` one, so a
 consumer can read the policy off whichever line it happens to hold.
@@ -330,7 +368,7 @@ process.
 
 ```text
 {"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"start"}
-{"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"success","utc_unix_micros":…,"utc":"…","rtt_micros":68570,"stratum":1,"aead_id":15,"aead_label":"AES-SIV-CMAC-256(15)","cookies":2}
+{"ts":"…","level":"INFO","source":"nts_query","host":"nts.netnod.se","event":"success","utc_unix_micros":…,"utc":"…","rtt_micros":68570,"stratum":1,"aead_id":15,"aead_label":"AES-SIV-CMAC-256(15)","cookies":2,"trust_backend":"platform","tls_kx_group":29,"tls_kx_group_label":"X25519(0x001d)","tls_cipher_suite":4866,"tls_cipher_suite_label":"TLS_AES_256_GCM_SHA384(0x1302)","ke_warnings":[]}
 {"ts":"…","level":"INFO","source":"nts_dns_pool","host":"-","event":"dns_pool_stats","refused":0,"spawn_failed":0,"recovered":2,"in_flight":0,"high_water_mark":2}
 ```
 
@@ -349,7 +387,7 @@ mode.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | The engine started and every host completed (success or fail)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a trust-backend mismatch |
-| `64` | Argument problem (bad `--port`, `--timeout`, no hosts given, an unreadable `--custom-roots` file, or a `--trust-mode` / `--custom-roots` pairing that cannot be honoured) |
+| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, no hosts given, an unreadable `--custom-roots` file, or a `--trust-mode` / `--custom-roots` pairing that cannot be honoured) |
 | `70` | The engine itself failed to start                                        |
 
 By default, a run where every host produced a `WARN` still exits `0`

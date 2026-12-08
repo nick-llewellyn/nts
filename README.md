@@ -13,7 +13,7 @@
 
 ---
 
-Tamper-proof time synchronization for Dart and Flutter.
+Tamper-proof, post-quantum-ready time synchronization for Dart and Flutter.
 
 ## Why NTS?
 
@@ -37,6 +37,37 @@ monotonic-anchored UTC clock, with the protocol details delegated to a bundled n
 implementation. Lower-level primitives remain available for callers
 who need manual control. See [ARCHITECTURE.md](ARCHITECTURE.md) for
 the underlying RFC 8915 layering and cryptographic specifics.
+
+## Post-quantum ready by default
+
+`nts` ships with hybrid post-quantum NTS-KE and 256-bit NTPv4
+authentication enabled out of the box — with full RFC 8915 fallback to
+classical servers and an opt-in strict policy for regulated deployments:
+
+- **Hybrid ML-KEM TLS 1.3 key exchange (`X25519MLKEM768`):** offered
+  first on every NTS-KE handshake (`rustls` + `aws-lc-rs`) to protect
+  exported NTPv4 AEAD keys against harvest-now-decrypt-later attacks,
+  with classical fallback when the peer does not yet support ML-KEM.
+- **Post-quantum signature verification (`ML-DSA-{44,65,87}`):**
+  advertised for TLS 1.3 `CertificateVerify` and `rustls-webpki`
+  certificate-chain validation (`bundledOnly`, `custom`, and Linux
+  platform modes; OS-dependent on Android, Apple, and Windows platform
+  modes).
+- **256-bit AEAD preference (`[17, 31, 15, 30]`):** offers
+  `AEAD_AES_SIV_CMAC_512` and `AEAD_AES_256_GCM_SIV` ahead of the
+  AES-128 baseline for ~128-bit Grover key-search margin.
+- **Opt-in fail-closed strict policy (`CryptoPolicy.strictPostQuantum`):**
+  restricts NTS-KE to ML-KEM key exchange, 256-bit TLS 1.3 cipher
+  suites, and 256-bit NTS AEADs (`[17, 31]`) with zero classical
+  key-exchange fallback.
+- **Wire-level negotiation telemetry:** both `NtsTimeSample` and
+  `NtsWarmCookiesOutcome` expose the negotiated `tlsKeyExchangeGroup`
+  and `tlsCipherSuite` (with `NtsTimeSample` also exposing `aeadId`) so
+  callers can audit or alert on post-quantum adoption in production.
+
+See [Post-quantum cryptography](#post-quantum-cryptography) below for
+configuration examples, exact algorithm lists, and platform-verifier
+caveats.
 
 ## Getting Started
 
@@ -728,6 +759,27 @@ RFC 8915 interoperability with classical servers:
   fail against most public internet NTS servers until operators deploy
   both ML-KEM TLS 1.3 and 256-bit NTS AEADs.
 
+```dart
+import 'package:nts/nts.dart';
+
+Future<void> main() async {
+  await NtsBridge.ensureInitialized();
+  final client = NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum);
+  try {
+    final sample = await client.query(
+      spec: const NtsServerSpec(host: 'time.xargs.org', port: 4460),
+    );
+    print(
+      'kx=0x${sample.tlsKeyExchangeGroup?.toRadixString(16)} '
+      'cipher=0x${sample.tlsCipherSuite?.toRadixString(16)} '
+      'aead=${sample.aeadId}',
+    );
+  } finally {
+    client.dispose();
+  }
+}
+```
+
 ### Trust-anchor selection
 
 The default `TrustMode.platformWithFallback` consults the platform
@@ -1022,7 +1074,9 @@ complexity:
   single-file usage snippet: one authenticated NTPv4 query plus an
   exhaustive `NtsError` switch. Start here.
 - **Flutter GUI** (`example/lib/`) — visual showcase with a server
-  catalog, favourites, region filtering, and a unified live log:
+  catalog, favourites, region and post-quantum (`PQ`) filtering,
+  `CryptoPolicy` and trust-mode selectors, negotiated handshake crypto
+  status, and a unified live log:
 
   ```bash
   cd example
@@ -1034,13 +1088,14 @@ complexity:
   be loaded; pass `--dart-define=NTS_BRIDGE=mock` to opt into the
   mock explicitly. See the [GUI User Manual](example/GUI_GUIDE.md)
   for navigation, the **NTS Query** / **Warm Cookies** / **Get Time**
-  actions, the legacy / strict / compare clock modes, and how to read
-  the status banners.
+  actions, the crypto-policy and legacy / strict / compare clock modes,
+  and how to read the status banners.
 - **Dart CLI** (`example/bin/nts_cli.dart`) — scriptable companion
   for batched probing, cron jobs, and CI smoke checks. See the
   [CLI User Manual](example/CLI_GUIDE.md) for the positional host
-  arguments and the `--port` / `--timeout` / `--warm` / `--mock` /
-  `--json` / `--exit-on-error` flags.
+  arguments and the `--port` / `--timeout` / `--crypto-policy` /
+  `--trust-mode` / `--warm` / `--mock` / `--json` / `--exit-on-error`
+  flags.
 
 All surfaces share the same Rust-backed bridge and the same
 formatting helpers; see the [example README](example/README.md) for
