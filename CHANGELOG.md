@@ -43,8 +43,9 @@ tarball.
   deployments shipping a separately built native library (`libnts_rust`)
   must rebuild the native artifact against the matching 12.0 bindings;
   loading an older native binary fails the FRB content-hash check at
-  `NtsBridge.ensureInitialized()` with a `StateError` (or, if a call
-  reaches the codec, surfaces as `NtsError.abiMismatch`).
+  `NtsBridge.ensureInitialized()` with a `StateError` before any call
+  can run (`NtsError.abiMismatch` covers only post-initialization
+  decoder failures).
   ([#442](https://github.com/nick-llewellyn/nts/pull/442))
 
 - **TLS crypto provider switched from `ring` to `aws-lc-rs`
