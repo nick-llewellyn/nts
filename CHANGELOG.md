@@ -6,7 +6,7 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
-## 12.0.1
+## 12.1
 
 ### Fixed
 
@@ -23,7 +23,7 @@ tarball.
   original message.
   ([#459](https://github.com/nick-llewellyn/nts/pull/459))
 
-  **Behaviour change, shipped as a patch.** `NtsErrorNetwork.message` is
+  **Behaviour change, shipped in a minor release.** `NtsErrorNetwork.message` is
   part of the error's `==` and `hashCode`, so this is observable even though
   the variant is unchanged. It is a recorded deviation from the major-bump
   rule for runtime behaviour changes
