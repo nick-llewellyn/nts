@@ -188,17 +188,29 @@ repeated for every host:
 argument error: --custom-roots: the file has a PEM certificate (#1) with no closing -----END CERTIFICATE----- line; the file looks truncated
 ```
 
-The check catches a PEM block with no closing line (the block is named
-by its position in the file), a block that is not valid base64, a block
-or DER file that is not exactly one DER certificate (cut short, with
-trailing bytes, or not starting with a DER sequence), and a file that is
-not PEM and not DER (plain text, random bytes). It checks structure, not
-X.509: a well-formed sequence that is not a certificate passes here and
-fails at the first handshake as `TrustBackendUnavailable`, with a message
-that names the block, for example `Failed to add custom root
-certificate #2: its PEM block does not hold a valid DER-encoded X.509
-certificate (BadEncoding)`. `nts_health` and `nts_manifest` apply the
-same check to their `--custom-roots`.
+The check follows the engine's own reader, so it agrees with it. A PEM
+block starts only with a `-----BEGIN …-----` line that begins at the very
+start of a line, so text mentioning the marker in prose is ignored, and so
+is anything outside a block. It catches a block with no closing line (named
+by its position in the file), a header that does not end in exactly five
+dashes, a block that is not valid base64 (padding included), and a block or
+DER file that is not exactly one DER certificate (cut short, with trailing
+bytes, or not starting with a DER sequence). It also catches a file that is
+not PEM and not DER (plain text, random bytes). Every recognised section is
+checked, not only certificates, because the engine decodes them all: an
+unterminated or malformed `PRIVATE KEY` section next to a good certificate
+makes the file unusable. A UTF-8 byte order mark (some Windows editors add
+one) hides the first header and is called out by name.
+
+It checks structure, not X.509: a well-formed sequence that is not a
+certificate passes here and fails at the first handshake as
+`TrustBackendUnavailable`, with a message that names the block, for example
+`Failed to add custom root certificate #2: its PEM block does not hold a
+valid DER-encoded X.509 certificate (BadEncoding)`. `nts_health` and
+`nts_manifest` apply the same check to their `--custom-roots`.
+
+The check reads the bytes directly and never makes a text copy of them, so
+nothing of a confidential roots file outlives the buffer the tool wipes.
 
 ## Crypto policy
 

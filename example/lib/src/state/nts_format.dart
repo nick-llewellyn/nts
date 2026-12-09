@@ -9,8 +9,6 @@
 // for `--json` (NDJSON) CLI output and any other machine-readable
 // consumer.
 
-import 'dart:convert' show base64, utf8;
-
 import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
@@ -255,25 +253,112 @@ String? trustPolicyPairingError({
 }
 
 const String _pemBegin = '-----BEGIN CERTIFICATE-----';
-const String _pemEnd = '-----END CERTIFICATE-----';
 
-/// Why [bytes] cannot be one complete DER certificate, or `null` when
-/// they are exactly one DER SEQUENCE (the outer shape of every X.509
-/// certificate: tag `0x30`, a length, then that many bytes and nothing
-/// after).
+// The roots check works on the bytes and never builds a string from them:
+// a roots file may be confidential, an immutable string cannot be wiped,
+// and the caller wipes only the list it passed in. Only static text and
+// counts reach a message.
+
+const int _lf = 0x0a;
+const int _cr = 0x0d;
+const int _space = 0x20;
+const int _dash = 0x2d;
+const int _equals = 0x3d;
+
+/// Labels the engine's PEM reader recognises, in `rustls-pki-types`
+/// order. Index 0 is the only one that yields a trust anchor, but the
+/// reader decodes every recognised section, so a malformed one fails the
+/// whole file.
+const List<String> _knownPemLabels = [
+  'CERTIFICATE',
+  'PUBLIC KEY',
+  'RSA PRIVATE KEY',
+  'PRIVATE KEY',
+  'EC PRIVATE KEY',
+  'X509 CRL',
+  'CERTIFICATE REQUEST',
+  'ECHCONFIG',
+];
+
+/// Whether [bytes] is well-formed UTF-8 (RFC 3629): the test the engine
+/// applies, via `str::from_utf8`, before it will look for a PEM block.
+/// Done on the bytes so no string of the file's contents is created.
+/// Public so a test can hold it to `utf8.decode` over arbitrary input.
+bool isValidUtf8(List<int> bytes) {
+  final n = bytes.length;
+  var i = 0;
+  bool cont(int index) => index < n && (bytes[index] & 0xC0) == 0x80;
+  while (i < n) {
+    final c = bytes[i];
+    if (c < 0x80) {
+      i += 1;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if (!cont(i + 1)) return false;
+      i += 2;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      if (i + 2 >= n || !cont(i + 1) || !cont(i + 2)) return false;
+      final second = bytes[i + 1];
+      if (c == 0xE0 && second < 0xA0) return false; // overlong
+      if (c == 0xED && second > 0x9F) return false; // surrogate
+      i += 3;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      if (i + 3 >= n || !cont(i + 1) || !cont(i + 2) || !cont(i + 3)) {
+        return false;
+      }
+      final second = bytes[i + 1];
+      if (c == 0xF0 && second < 0x90) return false; // overlong
+      if (c == 0xF4 && second > 0x8F) return false; // above U+10FFFF
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether [bytes] holds [marker] anywhere.
+bool _containsAscii(List<int> bytes, String marker) {
+  final m = marker.codeUnits;
+  final last = bytes.length - m.length;
+  for (var i = 0; i <= last; i++) {
+    var j = 0;
+    while (j < m.length && bytes[i + j] == m[j]) {
+      j++;
+    }
+    if (j == m.length) return true;
+  }
+  return false;
+}
+
+/// Whether `bytes[from, to)` begins with [prefix].
+bool _hasPrefix(List<int> bytes, int from, int to, String prefix) {
+  final p = prefix.codeUnits;
+  if (to - from < p.length) return false;
+  for (var i = 0; i < p.length; i++) {
+    if (bytes[from + i] != p[i]) return false;
+  }
+  return true;
+}
+
+/// Why a DER certificate with this [header] (its first bytes, up to six
+/// are read) and [total] length cannot be one complete SEQUENCE, or
+/// `null` when it is exactly one: tag `0x30`, a length, then that many
+/// bytes and nothing after. That is the outer shape of every X.509
+/// certificate.
 ///
-/// Structure only. A SEQUENCE that is not an X.509 certificate passes
-/// here and is still refused by the engine at handshake time. The check
-/// is deliberately no stricter than the engine: it never rejects what
-/// the engine accepts.
-String? _derCertificateProblem(List<int> bytes) {
-  if (bytes.isEmpty) return 'it is empty';
-  if (bytes[0] != 0x30) {
+/// Works from the header and the length alone, so a caller never needs
+/// the whole certificate in memory. Structure only: a SEQUENCE that is
+/// not an X.509 certificate passes here and is still refused by the
+/// engine at handshake time. The check is deliberately no stricter than
+/// the engine: it never rejects what the engine accepts.
+String? _derHeaderProblem(List<int> header, int total) {
+  if (total == 0) return 'it is empty';
+  if (header[0] != 0x30) {
     return 'it does not begin with a DER SEQUENCE (byte 0x30), the start of '
         'every certificate';
   }
-  if (bytes.length < 2) return 'it is cut short';
-  final first = bytes[1];
+  if (total < 2) return 'it is cut short';
+  final first = header[1];
   int headerLength;
   int declared;
   if (first < 0x80) {
@@ -285,46 +370,101 @@ String? _derCertificateProblem(List<int> bytes) {
       return 'its DER length field is malformed';
     }
     headerLength = 2 + lengthBytes;
-    if (bytes.length < headerLength) return 'it is cut short';
+    if (total < headerLength) return 'it is cut short';
     declared = 0;
     for (var i = 2; i < headerLength; i++) {
-      declared = (declared << 8) | bytes[i];
+      declared = (declared << 8) | header[i];
     }
   }
-  final total = headerLength + declared;
-  if (bytes.length < total) {
-    return 'it is cut short: its header declares $total bytes but only '
-        '${bytes.length} are present';
+  final expected = headerLength + declared;
+  if (total < expected) {
+    return 'it is cut short: its header declares $expected bytes but only '
+        '$total are present';
   }
-  if (bytes.length > total) {
-    final extra = bytes.length - total;
+  if (total > expected) {
+    final extra = total - expected;
     return 'it has $extra unexpected trailing byte${extra == 1 ? '' : 's'} '
         'after the certificate';
   }
   return null;
 }
 
-/// Why the body of one PEM CERTIFICATE block (the text between its BEGIN
-/// and END lines) cannot hold a certificate, or `null` when it can.
+/// Running state of one PEM section's base64 body, fed a byte at a time.
 ///
-/// Whitespace is ignored and trailing `=` padding is optional, matching
-/// the engine, which accepts CRLF, indented lines and unpadded base64.
-String? _pemBodyProblem(String body) {
-  final compact = body.replaceAll(RegExp(r'\s'), '');
-  final match = RegExp(r'^([A-Za-z0-9+/]*)={0,2}$').firstMatch(compact);
-  if (match == null || match[1]!.length % 4 == 1) {
-    return 'is not valid base64';
+/// Mirrors the decoder the engine uses: whitespace (`\t`..`\r` and space)
+/// is skipped, `=` may only appear as a trailing run of at most two, and
+/// the run must match the group size. Keeps counts and the first eight
+/// symbols (enough to read a DER header), never the body.
+class _Base64Scan {
+  int symbols = 0;
+  int padding = 0;
+  bool malformed = false;
+  final List<int> head = [];
+
+  bool get isEmpty => symbols == 0 && padding == 0 && !malformed;
+
+  void clear() {
+    symbols = 0;
+    padding = 0;
+    malformed = false;
+    head.clear();
   }
-  final digits = match[1]!;
-  final padded = digits + '=' * ((4 - digits.length % 4) % 4);
-  final List<int> der;
-  try {
-    der = base64.decode(padded);
-  } on FormatException {
-    return 'is not valid base64';
+
+  /// Feed `bytes[from, to)`. [collectHead] is whether the first symbols
+  /// are wanted, which only a certificate section needs.
+  void feed(List<int> bytes, int from, int to, {required bool collectHead}) {
+    for (var i = from; i < to; i++) {
+      final c = bytes[i];
+      if ((c >= 0x09 && c <= 0x0d) || c == _space) continue;
+      if (c == _equals) {
+        padding++;
+        continue;
+      }
+      final v = _symbolValue(c);
+      if (v < 0 || padding > 0) {
+        malformed = true; // not base64, or a symbol after padding
+        continue;
+      }
+      if (collectHead && head.length < 8) head.add(v);
+      symbols++;
+    }
   }
-  final problem = _derCertificateProblem(der);
-  return problem == null ? null : 'does not hold a DER certificate: $problem';
+
+  /// Whether the body is valid base64, padded or not.
+  bool get isValid {
+    if (malformed || padding > 2) return false;
+    if (padding > 0) return symbols % 4 == 4 - padding;
+    return symbols % 4 != 1;
+  }
+
+  /// Length of the bytes the body decodes to.
+  int get decodedLength => symbols ~/ 4 * 3 + const [0, 0, 1, 2][symbols % 4];
+
+  /// The first bytes the body decodes to (up to six), from the symbols
+  /// collected. Short when fewer symbols were collected than were fed.
+  List<int> get header {
+    final out = <int>[];
+    var acc = 0;
+    var bits = 0;
+    for (final v in head) {
+      acc = (acc << 6) | v;
+      bits += 6;
+      if (bits >= 8) {
+        out.add((acc >> (bits - 8)) & 0xff);
+        bits -= 8;
+      }
+    }
+    return out;
+  }
+
+  static int _symbolValue(int c) {
+    if (c >= 0x41 && c <= 0x5a) return c - 0x41;
+    if (c >= 0x61 && c <= 0x7a) return c - 0x61 + 26;
+    if (c >= 0x30 && c <= 0x39) return c - 0x30 + 52;
+    if (c == 0x2b) return 62;
+    if (c == 0x2f) return 63;
+    return -1;
+  }
 }
 
 /// Why a `--custom-roots` file cannot work as a set of trust anchors, or
@@ -337,52 +477,197 @@ String? _pemBodyProblem(String body) {
 /// error. Checking here makes it one usage error before any host is
 /// contacted.
 ///
-/// It mirrors how the engine reads the bytes: as PEM when they are valid
-/// UTF-8 containing a `-----BEGIN CERTIFICATE-----` line anywhere, so
-/// attribute lines before the first block and other PEM sections are
-/// fine, and as one DER certificate otherwise. Within that it only
-/// rejects what the engine is known to reject (a block with no END line,
-/// a block that is not valid base64, a block or file that is not exactly
-/// one DER SEQUENCE). It does not parse X.509, so a well-formed SEQUENCE
-/// that is not a certificate still fails at handshake time.
+/// It is a port of how the engine reads the bytes, not an approximation:
+/// PEM when they are valid UTF-8 containing a `-----BEGIN CERTIFICATE-----`
+/// line anywhere, one DER certificate otherwise, and for PEM the same line
+/// state machine as `rustls-pki-types` (lines end at `\n` or `\r`; a
+/// `BEGIN` counts only at the start of a line and must end in exactly five
+/// dashes; a second `BEGIN` inside a section replaces its label and keeps
+/// its body; every recognised section is decoded; end of input inside any
+/// section is an error). It rejects only what the engine is known to
+/// reject, and checks structure, not X.509, so a well-formed SEQUENCE that
+/// is not a certificate still fails at handshake time.
+///
+/// Works on the bytes and never builds a string from them, so no copy of
+/// the roots exists that [wipeCustomRoots] could not reach.
 String? customRootsFileError(List<int> bytes) {
-  String? text;
-  try {
-    text = utf8.decode(bytes);
-  } on FormatException {
-    text = null;
+  final utf8Text = isValidUtf8(bytes);
+  if (utf8Text && _containsAscii(bytes, _pemBegin)) {
+    return _pemRootsError(bytes);
   }
-  if (text != null && text.contains(_pemBegin)) return _pemRootsError(text);
-  final why = text == null
-      ? 'is not valid UTF-8 text, so it is read as one DER-encoded '
-            'certificate'
-      : 'has no $_pemBegin line, so it is read as one DER-encoded '
+  final why = utf8Text
+      ? 'has no $_pemBegin line, so it is read as one DER-encoded certificate'
+      : 'is not valid UTF-8 text, so it is read as one DER-encoded '
             'certificate';
-  final problem = _derCertificateProblem(bytes);
+  final problem = bytes.isEmpty
+      ? 'it is empty'
+      : _derHeaderProblem(
+          bytes.length > 6 ? bytes.sublist(0, 6) : bytes,
+          bytes.length,
+        );
   if (problem == null) return null;
   return '$why, and it is not one: $problem. Pass PEM text with '
       '$_pemBegin blocks, or one DER certificate';
 }
 
-String? _pemRootsError(String text) {
-  var from = 0;
-  var block = 0;
-  while (true) {
-    final begin = text.indexOf(_pemBegin, from);
-    if (begin < 0) return null;
-    block++;
-    final bodyStart = begin + _pemBegin.length;
-    final end = text.indexOf(_pemEnd, bodyStart);
-    if (end < 0 || text.substring(bodyStart, end).contains(_pemBegin)) {
-      return 'has a PEM certificate (#$block) with no closing $_pemEnd '
-          'line; the file looks truncated';
-    }
-    final problem = _pemBodyProblem(text.substring(bodyStart, end));
-    if (problem != null) {
-      return 'has a PEM certificate (#$block) that $problem';
-    }
-    from = end + _pemEnd.length;
+/// Printable form of a PEM label for a message: the label text when it is
+/// plain upper-case words, otherwise a placeholder, so arbitrary bytes
+/// from the file never reach the output.
+String _pemLabelText(List<int> bytes, int from, int to) {
+  if (to - from > 40) return 'unnamed';
+  for (var i = from; i < to; i++) {
+    final c = bytes[i];
+    final plain =
+        (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c == _space;
+    if (!plain) return 'unnamed';
   }
+  return String.fromCharCodes(bytes.sublist(from, to));
+}
+
+String? _pemRootsError(List<int> b) {
+  final length = b.length;
+  var pos = 0;
+  var inSection = false;
+  var labelFrom = 0;
+  var labelTo = 0;
+  var kind = -1;
+  var block = 0;
+  var certificates = 0;
+  var merged = false;
+  final body = _Base64Scan();
+
+  String name() => kind == 0
+      ? 'PEM certificate (#$block)'
+      : 'PEM section (#$block, ${_pemLabelText(b, labelFrom, labelTo)})';
+  String mergedNote() => merged
+      ? ' (it includes text from an earlier -----BEGIN line that was never '
+            'closed)'
+      : '';
+
+  while (pos < length) {
+    // One line: up to, not including, the next `\n` or `\r`.
+    var lineEnd = pos;
+    while (lineEnd < length && b[lineEnd] != _lf && b[lineEnd] != _cr) {
+      lineEnd++;
+    }
+    final lineStart = pos;
+    pos = lineEnd < length ? lineEnd + 1 : lineEnd;
+
+    if (_hasPrefix(b, lineStart, lineEnd, '-----BEGIN ')) {
+      var trailer = 0;
+      var firstDash = lineEnd;
+      for (var i = lineEnd - 1; i >= lineStart; i--) {
+        final c = b[i];
+        if (c == _dash) {
+          trailer++;
+          firstDash = i;
+        } else if (c == _lf || c == _cr || c == _space) {
+          continue;
+        } else {
+          break;
+        }
+      }
+      if (trailer != 5) {
+        return 'has a malformed PEM header line (block #${block + 1}): a '
+            '-----BEGIN ... line must end with exactly five dashes, and only '
+            'spaces may follow them';
+      }
+      block++;
+      if (inSection && !body.isEmpty) merged = true;
+      inSection = true;
+      labelFrom = lineStart + 11;
+      labelTo = firstDash;
+      kind = -1;
+      for (var k = 0; k < _knownPemLabels.length; k++) {
+        final known = _knownPemLabels[k].codeUnits;
+        if (known.length != labelTo - labelFrom) continue;
+        var same = true;
+        for (var j = 0; j < known.length; j++) {
+          if (b[labelFrom + j] != known[j]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          kind = k;
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (inSection &&
+        _closesSection(b, lineStart, lineEnd, labelFrom, labelTo)) {
+      if (kind >= 0) {
+        if (!body.isValid) {
+          return 'has a ${name()} that is not valid base64${mergedNote()}';
+        }
+        if (kind == 0) {
+          certificates++;
+          final header = body.header;
+          // The header is only known when the whole body was collected,
+          // which a section merged from an earlier label may not have been.
+          if (header.length >=
+              (body.decodedLength < 6 ? body.decodedLength : 6)) {
+            final problem = _derHeaderProblem(
+              header.isEmpty ? const [0] : header,
+              body.decodedLength,
+            );
+            if (problem != null) {
+              return 'has a ${name()} that does not hold a DER certificate: '
+                  '$problem${mergedNote()}';
+            }
+          }
+        }
+      }
+      inSection = false;
+      merged = false;
+      body.clear();
+      continue;
+    }
+
+    if (inSection) body.feed(b, lineStart, lineEnd, collectHead: kind == 0);
+  }
+
+  if (inSection) {
+    return 'has a ${name()} with no closing '
+        '-----END ${_pemLabelText(b, labelFrom, labelTo)}----- line; the file '
+        'looks truncated';
+  }
+  if (certificates == 0) {
+    // A byte order mark ahead of the first header is invisible in an
+    // editor and hides that header, since a block starts only at the
+    // beginning of a line.
+    final bom = length >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf;
+    return 'contains $_pemBegin but no PEM certificate block (a block '
+        'starts only at the beginning of a line)'
+        '${bom ? '; the file starts with a UTF-8 byte order mark, which '
+                  'hides the first header, so save it without one' : ''}';
+  }
+  return null;
+}
+
+/// Whether `bytes[from, to)` is the line that closes the section labelled
+/// `bytes[labelFrom, labelTo)`: `-----END `, the label, then five dashes
+/// (anything may follow, as in the engine).
+bool _closesSection(
+  List<int> bytes,
+  int from,
+  int to,
+  int labelFrom,
+  int labelTo,
+) {
+  if (!_hasPrefix(bytes, from, to, '-----END ')) return false;
+  final labelLength = labelTo - labelFrom;
+  final labelAt = from + 9;
+  if (to - labelAt < labelLength + 5) return false;
+  for (var i = 0; i < labelLength; i++) {
+    if (bytes[labelAt + i] != bytes[labelFrom + i]) return false;
+  }
+  for (var i = 0; i < 5; i++) {
+    if (bytes[labelAt + labelLength + i] != _dash) return false;
+  }
+  return true;
 }
 
 /// First usage problem with a `--trust-mode` / `--custom-roots` pair, or

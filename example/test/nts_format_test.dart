@@ -2,6 +2,7 @@
 // the on-screen log (`NtsController`) and the CLI (`bin/nts_cli.dart`).
 
 import 'dart:convert';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -459,6 +460,27 @@ void main() {
           begin: '-----BEGIN CERTIFICATE----- ',
         ),
         'two certificates': good + good,
+        // A line only opens a block when it starts with the marker, so
+        // marker text inside prose is just text.
+        'marker inside a note after the block':
+            '${good}Note: -----BEGIN CERTIFICATE----- identifies a root.\n',
+        'marker inside a note before the block':
+            'Note: -----BEGIN CERTIFICATE----- identifies a root.\n$good',
+        'empty abandoned block before a valid one':
+            '-----BEGIN CERTIFICATE-----\n$good',
+        'CR-only line endings': good.replaceAll('\n', '\r'),
+        'END line with trailing text': good.replaceFirst(
+          '-----END CERTIFICATE-----',
+          '-----END CERTIFICATE----- trailing',
+        ),
+        'a well-formed PRIVATE KEY section':
+            '$good-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n',
+        'an unknown section is skipped, not decoded':
+            '$good-----BEGIN FOO-----\n!!!!\n-----END FOO-----\n',
+        'valid multibyte UTF-8 before the block': 'Café — trust anchors\n$good',
+        // 304 bytes, so the base64 ends in `==`.
+        'a body ending in == padded': good,
+        'a body ending in == unpadded': pem(cert, pad: false),
       };
       for (final MapEntry(:key, :value) in shapes.entries) {
         expect(customRootsFileError(utf8Bytes(value)), isNull, reason: key);
@@ -484,10 +506,21 @@ void main() {
       expect(customRootsFileError(utf8Bytes(wrong)), contains('truncated'));
     });
 
-    test('a block opened before the previous one closed is truncation', () {
+    test('a BEGIN inside a section replaces its label but keeps its body, as '
+        'in the engine', () {
+      // The abandoned block's text is merged into the next one, so the
+      // block that fails is the one that finally closes (#3), and the
+      // message says an earlier header was never closed.
       final nested = '$good-----BEGIN CERTIFICATE-----\nAAAA\n$good';
-      expect(customRootsFileError(utf8Bytes(nested)), contains('(#2)'));
-      expect(customRootsFileError(utf8Bytes(nested)), contains('truncated'));
+      final err = customRootsFileError(utf8Bytes(nested))!;
+      expect(err, contains('(#3)'));
+      expect(err, contains('earlier -----BEGIN line that was never closed'));
+      // An abandoned block with an empty body leaves nothing to merge, so
+      // the block that follows is fine.
+      expect(
+        customRootsFileError(utf8Bytes('-----BEGIN CERTIFICATE-----\n$good')),
+        isNull,
+      );
     });
 
     test('rejects a PEM block that is not valid base64', () {
@@ -599,9 +632,195 @@ void main() {
       );
     });
 
+    test('rejects a section of any recognised kind that is unterminated or '
+        'malformed, not just certificates', () {
+      expect(
+        customRootsFileError(
+          utf8Bytes('$good-----BEGIN PRIVATE KEY-----\nAAAA\n'),
+        ),
+        'has a PEM section (#2, PRIVATE KEY) with no closing '
+        '-----END PRIVATE KEY----- line; the file looks truncated',
+      );
+      expect(
+        customRootsFileError(
+          utf8Bytes(
+            '$good-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n',
+          ),
+        ),
+        'has a PEM section (#2, PRIVATE KEY) that is not valid base64',
+      );
+      // Unknown sections are skipped when they close, but not at end of
+      // input, where the engine rejects any open section.
+      expect(
+        customRootsFileError(utf8Bytes('$good-----BEGIN FOO-----\nAAAA\n')),
+        contains('(#2, FOO)'),
+      );
+    });
+
+    test('a BEGIN line must end in exactly five dashes and nothing but '
+        'spaces', () {
+      // Preceded by a good block, so the file is PEM whatever the broken
+      // header looks like: with a four-dash header alone there is no
+      // BEGIN CERTIFICATE marker, and the engine reads the file as DER.
+      for (final header in [
+        '-----BEGIN CERTIFICATE----', // four dashes
+        '-----BEGIN CERTIFICATE------', // six dashes
+        '-----BEGIN CERTIFICATE----- extra',
+        '-----BEGIN CERTIFICATE-----\t', // a tab is not a space
+      ]) {
+        final broken = pem(cert)
+            .replaceFirst('-----BEGIN CERTIFICATE-----', header);
+        expect(
+          customRootsFileError(utf8Bytes('$good$broken')),
+          contains('malformed PEM header line (block #2)'),
+          reason: header,
+        );
+      }
+      expect(
+        customRootsFileError(utf8Bytes('$good-----BEGIN CERTIFICATE----\n')),
+        contains('only spaces may follow them'),
+      );
+      // Trailing spaces are the one thing the engine allows.
+      expect(
+        customRootsFileError(
+          utf8Bytes(pem(cert, begin: '-----BEGIN CERTIFICATE-----   ')),
+        ),
+        isNull,
+      );
+    });
+
+    test('a marker that is not at the start of a line opens no block', () {
+      final prose = customRootsFileError(
+        utf8Bytes('Note: -----BEGIN CERTIFICATE----- identifies a root.\n'),
+      );
+      expect(prose, contains('no PEM certificate block'));
+      expect(prose, contains('only at the beginning of a line'));
+      // Indented, so the line does not start with the marker either.
+      expect(
+        customRootsFileError(utf8Bytes('  $good')),
+        contains('no PEM certificate block'),
+      );
+      // An END line that is not at the start of a line does not close.
+      expect(
+        customRootsFileError(
+          utf8Bytes(
+            good.replaceFirst(
+              '-----END CERTIFICATE-----',
+              ' -----END CERTIFICATE-----',
+            ),
+          ),
+        ),
+        contains('with no closing -----END CERTIFICATE----- line'),
+      );
+    });
+
+    test('a UTF-8 byte order mark hides the first header, and says so', () {
+      final err = customRootsFileError([0xef, 0xbb, 0xbf, ...utf8Bytes(good)])!;
+      expect(err, contains('no PEM certificate block'));
+      expect(err, contains('byte order mark'));
+      expect(err, contains('save it without one'));
+      // Without a mark there is no such hint.
+      expect(
+        customRootsFileError(utf8Bytes('x $good'))!,
+        isNot(contains('byte order mark')),
+      );
+    });
+
+    test('base64 padding follows the engine: a trailing run that fits the '
+        'group, or none', () {
+      // The body of a 304-byte certificate ends in `==`.
+      final b64 = base64.encode(cert);
+      expect(b64, endsWith('=='));
+      String wrap(String body) =>
+          '-----BEGIN CERTIFICATE-----\n$body\n-----END CERTIFICATE-----\n';
+      final accepted = {'padded': b64, 'unpadded': b64.replaceAll('=', '')};
+      for (final MapEntry(:key, :value) in accepted.entries) {
+        expect(
+          customRootsFileError(utf8Bytes(wrap(value))),
+          isNull,
+          reason: key,
+        );
+      }
+      final rejected = {
+        'one pad removed from ==': b64.substring(0, b64.length - 1),
+        'a pad added to ==': '$b64=',
+        'padding in the middle': '${b64.substring(0, 40)}=${b64.substring(40)}',
+        'a symbol after the padding': '${b64}AAAA',
+        'padding on a body that needs none': '${base64.encode(der(297))}=',
+        // 303 bytes encode with no padding; four `=` would otherwise look
+        // like a complete group, which is why a run longer than two is
+        // refused outright.
+        'four pads after a full group': '${base64.encode(der(299))}====',
+      };
+      for (final MapEntry(:key, :value) in rejected.entries) {
+        expect(
+          customRootsFileError(utf8Bytes(wrap(value))),
+          contains('not valid base64'),
+          reason: key,
+        );
+      }
+    });
+
     test('checks structure, not X.509: a SEQUENCE that is not a certificate '
         'is left to the engine', () {
       expect(customRootsFileError([0x30, 3, 2, 1, 5]), isNull);
+    });
+  });
+
+  group('isValidUtf8', () {
+    bool dartAccepts(List<int> bytes) {
+      try {
+        utf8.decode(bytes);
+        return true;
+      } on FormatException {
+        return false;
+      }
+    }
+
+    test('agrees with Dart on the boundary sequences of RFC 3629', () {
+      const cases = <List<int>>[
+        [], [0x00], [0x7f], [0x80], [0xbf], // ASCII, lone continuation bytes
+        [0xc0, 0x80], [0xc1, 0xbf], // overlong two-byte forms
+        [0xc2, 0x80], [0xdf, 0xbf], [0xc2], [0xc2, 0x41],
+        [0xe0, 0x80, 0x80], [0xe0, 0x9f, 0xbf], // overlong three-byte forms
+        [0xe0, 0xa0, 0x80], [0xef, 0xbf, 0xbf],
+        [0xed, 0x9f, 0xbf],
+        [0xed, 0xa0, 0x80],
+        [0xed, 0xbf, 0xbf], // surrogates
+        [0xe2, 0x82], [0xe2, 0x82, 0x41],
+        [0xf0, 0x80, 0x80, 0x80],
+        [0xf0, 0x8f, 0xbf, 0xbf], // overlong four-byte
+        [0xf0, 0x90, 0x80, 0x80], [0xf4, 0x8f, 0xbf, 0xbf],
+        [0xf4, 0x90, 0x80, 0x80], [0xf5, 0x80, 0x80, 0x80], // above U+10FFFF
+        [0xf8, 0x88, 0x80, 0x80, 0x80], [0xff], [0xfe, 0xff],
+        [0xef, 0xbb, 0xbf], // a byte order mark is valid UTF-8
+      ];
+      for (final bytes in cases) {
+        expect(
+          isValidUtf8(bytes),
+          dartAccepts(bytes),
+          reason: bytes.map((b) => b.toRadixString(16)).join(' '),
+        );
+      }
+    });
+
+    test('agrees with Dart on arbitrary bytes', () {
+      // Seeded, biased towards the high bytes where the rules live.
+      final random = Random(20261209);
+      for (var i = 0; i < 20000; i++) {
+        final length = random.nextInt(8);
+        final bytes = [
+          for (var j = 0; j < length; j++)
+            random.nextInt(4) == 0
+                ? random.nextInt(0x80)
+                : 0x80 + random.nextInt(0x80),
+        ];
+        expect(
+          isValidUtf8(bytes),
+          dartAccepts(bytes),
+          reason: bytes.map((b) => b.toRadixString(16)).join(' '),
+        );
+      }
     });
   });
 
