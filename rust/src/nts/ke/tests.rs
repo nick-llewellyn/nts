@@ -1928,8 +1928,11 @@ mod error_translation {
             ErrorKind::BrokenPipe,
         ] {
             let raw = std::io::Error::new(kind, "peer went away");
-            let (got_kind, msg) =
-                io_message(tls_phase_io_to_ke(raw, KeCryptoPolicy::StrictPostQuantum));
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                true,
+            ));
             assert_eq!(got_kind, kind, "io kind must be preserved");
             assert!(
                 msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX),
@@ -1946,8 +1949,11 @@ mod error_translation {
             AlertDescription::InsufficientSecurity,
         ] {
             let raw = std::io::Error::new(ErrorKind::InvalidData, TlsError::AlertReceived(alert));
-            let (got_kind, msg) =
-                io_message(tls_phase_io_to_ke(raw, KeCryptoPolicy::StrictPostQuantum));
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                true,
+            ));
             assert_eq!(got_kind, ErrorKind::InvalidData);
             assert!(
                 msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX)
@@ -1956,6 +1962,47 @@ mod error_translation {
                 "{alert:?}: unexpected message {msg:?}",
             );
         }
+    }
+
+    /// `write_all` / `flush` also carry the NTS-KE request once rustls has
+    /// finished the TLS handshake. A reset or alert there happens after
+    /// the ML-KEM group and 256-bit suite were accepted, so it must not be
+    /// reported as the server not supporting the strict policy; it keeps
+    /// the original transport text.
+    #[test]
+    fn tls_phase_io_to_ke_keeps_strict_failures_after_handshake_completes() {
+        use rustls::{AlertDescription, Error as TlsError};
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            let raw = std::io::Error::new(kind, "peer went away");
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                false,
+            ));
+            assert_eq!(got_kind, kind);
+            assert_eq!(msg, "peer went away", "{kind:?} after handshake");
+        }
+
+        let alert = std::io::Error::new(
+            ErrorKind::InvalidData,
+            TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+        );
+        let (_, msg) = io_message(tls_phase_io_to_ke(
+            alert,
+            KeCryptoPolicy::StrictPostQuantum,
+            false,
+        ));
+        assert!(
+            !msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX),
+            "alert after handshake must keep its text, got {msg:?}",
+        );
     }
 
     /// The re-labelling is deliberately narrow: other policies, timeouts
@@ -1970,13 +2017,13 @@ mod error_translation {
 
         // Standard policy: same EOF, no policy wording.
         let eof = std::io::Error::new(ErrorKind::UnexpectedEof, "eof");
-        let (_, msg) = io_message(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard));
+        let (_, msg) = io_message(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard, true));
         assert_eq!(msg, "eof");
         let alert = std::io::Error::new(
             ErrorKind::InvalidData,
             TlsError::AlertReceived(AlertDescription::HandshakeFailure),
         );
-        let (_, msg) = io_message(tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard));
+        let (_, msg) = io_message(tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard, true));
         assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
 
         // Strict policy: timeouts keep their phase tag.
@@ -1984,6 +2031,7 @@ mod error_translation {
             match tls_phase_io_to_ke(
                 std::io::Error::from(kind),
                 KeCryptoPolicy::StrictPostQuantum,
+                true,
             ) {
                 KeError::PhaseTimeout(KeTimeoutPhase::Tls) => {}
                 other => panic!("{kind:?} -> {other:?}; expected PhaseTimeout(Tls)"),
@@ -1995,6 +2043,7 @@ mod error_translation {
         let (_, msg) = io_message(tls_phase_io_to_ke(
             refused,
             KeCryptoPolicy::StrictPostQuantum,
+            true,
         ));
         assert_eq!(msg, "ECONNREFUSED");
         let unrelated_alert = std::io::Error::new(
@@ -2004,13 +2053,14 @@ mod error_translation {
         let (_, msg) = io_message(tls_phase_io_to_ke(
             unrelated_alert,
             KeCryptoPolicy::StrictPostQuantum,
+            true,
         ));
         assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
         let unknown_issuer = std::io::Error::new(
             ErrorKind::InvalidData,
             TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
         );
-        let ke = tls_phase_io_to_ke(unknown_issuer, KeCryptoPolicy::StrictPostQuantum);
+        let ke = tls_phase_io_to_ke(unknown_issuer, KeCryptoPolicy::StrictPostQuantum, true);
         assert!(
             ke.is_unknown_issuer_error(),
             "UnknownIssuer must still be detectable, got {ke:?}",

@@ -292,19 +292,34 @@ fn strict_pq_refusal(e: &std::io::Error) -> Option<&'static str> {
 /// cause. Those failures are re-labelled by [`strict_pq_refusal`] with
 /// the original message kept at the end.
 ///
+/// `still_handshaking` must be the connection's
+/// `ClientConnection::is_handshaking` state read *after* the failed
+/// operation. rustls drives the TLS 1.3 handshake lazily inside the
+/// first `write_all`, and the same `write_all` / `flush` pair then
+/// carries the NTS-KE request. Once the handshake has completed, the
+/// ML-KEM group and 256-bit suite were evidently accepted, so a
+/// reset while sending the request says nothing about policy support
+/// and keeps its original message.
+///
 /// The result is still [`KeError::Io`] with the same
 /// [`std::io::ErrorKind`], so it reaches Dart as the same
 /// `NtsError::Network` variant as before; only the message text
 /// changes. [`KeCryptoPolicy::Standard`] is unaffected.
-fn tls_phase_io_to_ke(e: std::io::Error, policy: KeCryptoPolicy) -> KeError {
+fn tls_phase_io_to_ke(
+    e: std::io::Error,
+    policy: KeCryptoPolicy,
+    still_handshaking: bool,
+) -> KeError {
     match (policy, phase_io_to_ke(e, KeTimeoutPhase::Tls)) {
-        (KeCryptoPolicy::StrictPostQuantum, KeError::Io(e)) => match strict_pq_refusal(&e) {
-            Some(what) => KeError::Io(std::io::Error::new(
-                e.kind(),
-                format!("{STRICT_PQ_UNSUPPORTED_PREFIX}: {what} ({e})"),
-            )),
-            None => KeError::Io(e),
-        },
+        (KeCryptoPolicy::StrictPostQuantum, KeError::Io(e)) if still_handshaking => {
+            match strict_pq_refusal(&e) {
+                Some(what) => KeError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{STRICT_PQ_UNSUPPORTED_PREFIX}: {what} ({e})"),
+                )),
+                None => KeError::Io(e),
+            }
+        }
         (_, ke) => ke,
     }
 }
@@ -2296,16 +2311,18 @@ where
             d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
                 .map_err(attribute)?;
         }
-        stream
-            .write_all(&request)
-            .map_err(|e| attribute(tls_phase_io_to_ke(e, req.crypto_policy)))?;
+        stream.write_all(&request).map_err(|e| {
+            let handshaking = stream.conn.is_handshaking();
+            attribute(tls_phase_io_to_ke(e, req.crypto_policy, handshaking))
+        })?;
         if let Some(d) = deadline.as_ref() {
             d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
                 .map_err(attribute)?;
         }
-        stream
-            .flush()
-            .map_err(|e| attribute(tls_phase_io_to_ke(e, req.crypto_policy)))?;
+        stream.flush().map_err(|e| {
+            let handshaking = stream.conn.is_handshaking();
+            attribute(tls_phase_io_to_ke(e, req.crypto_policy, handshaking))
+        })?;
         let tls_handshake_micros = tls_started.elapsed().as_micros() as i64;
         // Post-handshake ALPN verification (RFC 8915 §4). `flush()`
         // forces the TLS 1.3 handshake to completion under rustls'
