@@ -17,10 +17,29 @@ tarball.
   (`unexpected end of file`, `received fatal alert: HandshakeFailure`),
   which reads like a network fault. Under the strict policy, the
   `NtsError.network` message now begins `server does not appear to support
-  the strict post-quantum policy` and keeps the underlying text at the end.
-  Only the message changes: the error variant, `standard` policy, timeouts
-  and certificate failures are unaffected.
+  the strict post-quantum policy` and keeps the underlying text at the end
+  in parentheses. The label applies only while the TLS handshake is in
+  progress, so a failure while sending the request afterwards keeps its
+  original message.
   ([#459](https://github.com/nick-llewellyn/nts/pull/459))
+
+  **Behaviour change, shipped as a patch.** `NtsErrorNetwork.message` is
+  part of the error's `==` and `hashCode`, so this is observable even though
+  the variant is unchanged. It is a recorded deviation from the major-bump
+  rule for runtime behaviour changes
+  ([#460](https://github.com/nick-llewellyn/nts/issues/460)): the message
+  is a free-form diagnostic that was never a documented contract.
+  - **Affected:** callers that opted into `CryptoPolicy.strictPostQuantum`
+    and reach a server that refuses the handshake. An exact comparison with
+    the old message, a `startsWith` check, an `NtsError.network(message: ...)`
+    equality test, or alerting keyed on the exact string stops matching.
+  - **Not affected:** the error variant (`NtsErrorNetwork`) and its
+    `trustBackend`, the `standard` policy, timeouts, certificate failures,
+    failures after the TLS handshake, and substring checks for the old text,
+    which is still contained in the new message.
+  - **Migration:** match on the variant, or on the substring `server does
+    not appear to support the strict post-quantum policy`, rather than on
+    the full message.
 
 ## 12.0.0
 
