@@ -441,6 +441,76 @@ q8P9uhno9+zDMKKpnQ==\n\
         }
     }
 
+    /// A PEM label and a malformed header line come from the caller's
+    /// file, and library callers log these messages. Control characters
+    /// in them must reach the message as escapes, not as the characters.
+    #[test]
+    fn custom_roots_messages_never_carry_raw_control_characters() {
+        let is_clean = |msg: &str| msg.chars().all(|c| !c.is_control());
+
+        // An unterminated section with a hostile label (ESC, BEL, and a
+        // non-ASCII letter), after a good certificate so the file is PEM.
+        let unterminated =
+            format!("{TEST_CERT_PEM}\n-----BEGIN \u{1b}[31mEVIL\u{7}\u{e9}\u{1b}[0m-----\nAAAA\n");
+        let (_, msg) = custom_roots_failure(unterminated.into_bytes());
+        assert!(is_clean(&msg), "raw control character in: {msg:?}");
+        assert!(
+            msg.contains("\\x1b[31mEVIL"),
+            "label must stay readable: {msg}"
+        );
+        assert!(msg.contains("\\x07"), "{msg}");
+        assert!(
+            msg.contains("\\xc3\\xa9"),
+            "non-ASCII is escaped bytewise: {msg}"
+        );
+        assert!(msg.contains("looks truncated"), "{msg}");
+
+        // A malformed header line (four dashes) carrying an escape.
+        let malformed = format!("{TEST_CERT_PEM}\n-----BEGIN \u{1b}[31m----\n");
+        let (_, msg) = custom_roots_failure(malformed.into_bytes());
+        assert!(is_clean(&msg), "raw control character in: {msg:?}");
+        assert!(msg.contains("malformed line"), "{msg}");
+        assert!(msg.contains("\\x1b[31m"), "{msg}");
+    }
+
+    #[test]
+    fn custom_roots_label_text_is_capped() {
+        let long = "A".repeat(500);
+        let bundle = format!("{TEST_CERT_PEM}\n-----BEGIN {long}-----\nAAAA\n");
+        let (_, msg) = custom_roots_failure(bundle.into_bytes());
+        assert!(
+            msg.len() < 300,
+            "an over-long label must be cut: {} bytes",
+            msg.len()
+        );
+        assert!(msg.contains('\u{2026}'), "the cut is marked: {msg}");
+    }
+
+    /// The `#N` in a message numbers the certificates in the file, the
+    /// way the reader yields them: a section that is not a certificate
+    /// does not count, so a bad certificate behind a private key is
+    /// still `#1`.
+    #[test]
+    fn custom_roots_certificate_ordinal_skips_other_sections() {
+        let not_a_cert =
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n";
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+
+        let (_, behind_key) = custom_roots_failure(format!("{key}{not_a_cert}").into_bytes());
+        assert!(
+            behind_key.starts_with("Failed to add custom root certificate #1: "),
+            "{behind_key}"
+        );
+
+        // With a good certificate and a key ahead of it, it is #2.
+        let (_, second) =
+            custom_roots_failure(format!("{TEST_CERT_PEM}\n{key}{not_a_cert}").into_bytes());
+        assert!(
+            second.starts_with("Failed to add custom root certificate #2: "),
+            "{second}"
+        );
+    }
+
     /// The new wording still surfaces as the same public variant.
     #[test]
     fn custom_roots_failures_still_map_to_trust_backend_unavailable() {

@@ -509,11 +509,12 @@ void main() {
     test('a BEGIN inside a section replaces its label but keeps its body, as '
         'in the engine', () {
       // The abandoned block's text is merged into the next one, so the
-      // block that fails is the one that finally closes (#3), and the
-      // message says an earlier header was never closed.
+      // certificate that fails is the one that finally closes (#2, the
+      // good block before it being #1), and the message says an earlier
+      // header was never closed.
       final nested = '$good-----BEGIN CERTIFICATE-----\nAAAA\n$good';
       final err = customRootsFileError(utf8Bytes(nested))!;
-      expect(err, contains('(#3)'));
+      expect(err, contains('(#2)'));
       expect(err, contains('earlier -----BEGIN line that was never closed'));
       // An abandoned block with an empty body leaves nothing to merge, so
       // the block that follows is fine.
@@ -638,7 +639,7 @@ void main() {
         customRootsFileError(
           utf8Bytes('$good-----BEGIN PRIVATE KEY-----\nAAAA\n'),
         ),
-        'has a PEM section (#2, PRIVATE KEY) with no closing '
+        'has a PEM section (PRIVATE KEY) with no closing '
         '-----END PRIVATE KEY----- line; the file looks truncated',
       );
       expect(
@@ -647,13 +648,13 @@ void main() {
             '$good-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n',
           ),
         ),
-        'has a PEM section (#2, PRIVATE KEY) that is not valid base64',
+        'has a PEM section (PRIVATE KEY) that is not valid base64',
       );
       // Unknown sections are skipped when they close, but not at end of
       // input, where the engine rejects any open section.
       expect(
         customRootsFileError(utf8Bytes('$good-----BEGIN FOO-----\nAAAA\n')),
-        contains('(#2, FOO)'),
+        contains('(FOO)'),
       );
     });
 
@@ -672,7 +673,7 @@ void main() {
             .replaceFirst('-----BEGIN CERTIFICATE-----', header);
         expect(
           customRootsFileError(utf8Bytes('$good$broken')),
-          contains('malformed PEM header line (block #2)'),
+          contains('malformed PEM header line (the 2nd -----BEGIN line)'),
           reason: header,
         );
       }
@@ -759,6 +760,89 @@ void main() {
           reason: key,
         );
       }
+    });
+
+    test('numbers certificates among certificates, as the engine does', () {
+      const key =
+          '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n';
+      final bad = pem(utf8Bytes('hello world, not DER'));
+      // A section that is not a certificate does not take a number, so a
+      // bad certificate behind a private key is still the first one.
+      expect(
+        customRootsFileError(utf8Bytes('$key$bad')),
+        contains('PEM certificate (#1)'),
+      );
+      expect(
+        customRootsFileError(utf8Bytes('$good$key$bad')),
+        contains('PEM certificate (#2)'),
+      );
+      // A truncated one is numbered after the certificates that came whole.
+      expect(
+        customRootsFileError(
+          utf8Bytes('$good$good$key-----BEGIN CERTIFICATE-----\nAAAA\n'),
+        ),
+        contains('PEM certificate (#3)'),
+      );
+    });
+
+    test('ordinals read naturally: 1st, 2nd, 3rd, 4th, 11th, 12th, 21st', () {
+      // The ordinal is only visible in the malformed-header message, where
+      // the broken header is the Nth -----BEGIN line. (A file whose only
+      // marker is the broken one is read as DER, so n starts at 2.)
+      String nthBegin(int n) {
+        final prefix = good * (n - 1);
+        return customRootsFileError(
+          utf8Bytes('$prefix-----BEGIN CERTIFICATE----\n'),
+        )!;
+      }
+
+      for (final (n, word) in [
+        (2, '2nd'),
+        (3, '3rd'),
+        (4, '4th'),
+        (11, '11th'),
+        (12, '12th'),
+        (13, '13th'),
+        (21, '21st'),
+        (22, '22nd'),
+        (101, '101st'),
+        (111, '111th'),
+      ]) {
+        expect(
+          nthBegin(n),
+          contains('the $word -----BEGIN line'),
+          reason: '$n',
+        );
+      }
+    });
+
+    test('a certificate whose body began under another label is carried over, '
+        'not rejected', () {
+      // The engine keeps a section's body when a new BEGIN replaces its
+      // label, so a certificate split across a PRIVATE KEY (or unknown)
+      // header and a CERTIFICATE one is a whole certificate. The first
+      // symbols are not the header of this section's text, and must not be
+      // read as if they were.
+      final body = base64.encode(cert);
+      final prefix = body.substring(0, 40);
+      final rest = body.substring(40);
+      for (final label in ['PRIVATE KEY', 'FOO']) {
+        final split =
+            '-----BEGIN $label-----\n$prefix\n'
+            '-----BEGIN CERTIFICATE-----\n$rest\n-----END CERTIFICATE-----\n';
+        expect(customRootsFileError(utf8Bytes(split)), isNull, reason: label);
+      }
+      // And the other way round, closing as a section that is skipped.
+      final reversed =
+          '$good-----BEGIN CERTIFICATE-----\n$prefix\n'
+          '-----BEGIN PRIVATE KEY-----\n$rest\n-----END PRIVATE KEY-----\n';
+      expect(customRootsFileError(utf8Bytes(reversed)), isNull);
+      // A certificate that is split but still starts under its own label
+      // is checked as usual.
+      final damaged =
+          '-----BEGIN CERTIFICATE-----\n$prefix\n'
+          '-----BEGIN CERTIFICATE-----\n${rest}AAAA\n-----END CERTIFICATE-----\n';
+      expect(customRootsFileError(utf8Bytes(damaged)), contains('(#1)'));
     });
 
     test('checks structure, not X.509: a SEQUENCE that is not a certificate '

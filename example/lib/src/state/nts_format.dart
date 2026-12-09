@@ -401,17 +401,26 @@ class _Base64Scan {
   bool malformed = false;
   final List<int> head = [];
 
+  /// Set once any of the first eight symbols went uncollected, which
+  /// happens when a certificate's body began under another label and
+  /// the engine carried it over. The header is then not the start of the
+  /// certificate, and must not be read as if it were.
+  bool headGap = false;
+
   bool get isEmpty => symbols == 0 && padding == 0 && !malformed;
 
   void clear() {
     symbols = 0;
     padding = 0;
     malformed = false;
+    headGap = false;
     head.clear();
   }
 
   /// Feed `bytes[from, to)`. [collectHead] is whether the first symbols
-  /// are wanted, which only a certificate section needs.
+  /// are wanted, which only a certificate section needs. Symbols fed
+  /// without it still count towards the length, but leave [headGap] set
+  /// if they were among the first eight.
   void feed(List<int> bytes, int from, int to, {required bool collectHead}) {
     for (var i = from; i < to; i++) {
       final c = bytes[i];
@@ -425,7 +434,13 @@ class _Base64Scan {
         malformed = true; // not base64, or a symbol after padding
         continue;
       }
-      if (collectHead && head.length < 8) head.add(v);
+      if (head.length < 8) {
+        if (collectHead && !headGap) {
+          head.add(v);
+        } else {
+          headGap = true;
+        }
+      }
       symbols++;
     }
   }
@@ -524,6 +539,19 @@ String _pemLabelText(List<int> bytes, int from, int to) {
   return String.fromCharCodes(bytes.sublist(from, to));
 }
 
+/// "1st", "2nd", "3rd", "4th", ... "11th", "12th", "13th", "21st".
+String _nth(int n) {
+  final suffix = (n % 100 >= 11 && n % 100 <= 13)
+      ? 'th'
+      : switch (n % 10) {
+          1 => 'st',
+          2 => 'nd',
+          3 => 'rd',
+          _ => 'th',
+        };
+  return '$n$suffix';
+}
+
 String? _pemRootsError(List<int> b) {
   final length = b.length;
   var pos = 0;
@@ -536,9 +564,12 @@ String? _pemRootsError(List<int> b) {
   var merged = false;
   final body = _Base64Scan();
 
+  // Certificates are numbered among certificates, as the engine numbers
+  // them in its own messages; other sections are named by their label,
+  // since a number that counted them too would disagree with the engine.
   String name() => kind == 0
-      ? 'PEM certificate (#$block)'
-      : 'PEM section (#$block, ${_pemLabelText(b, labelFrom, labelTo)})';
+      ? 'PEM certificate (#${certificates + 1})'
+      : 'PEM section (${_pemLabelText(b, labelFrom, labelTo)})';
   String mergedNote() => merged
       ? ' (it includes text from an earlier -----BEGIN line that was never '
             'closed)'
@@ -568,8 +599,8 @@ String? _pemRootsError(List<int> b) {
         }
       }
       if (trailer != 5) {
-        return 'has a malformed PEM header line (block #${block + 1}): a '
-            '-----BEGIN ... line must end with exactly five dashes, and only '
+        return 'has a malformed PEM header line (the ${_nth(block + 1)} '
+            '-----BEGIN line): it must end with exactly five dashes, and only '
             'spaces may follow them';
       }
       block++;
@@ -603,10 +634,11 @@ String? _pemRootsError(List<int> b) {
           return 'has a ${name()} that is not valid base64${mergedNote()}';
         }
         if (kind == 0) {
-          certificates++;
           final header = body.header;
-          // The header is only known when the whole body was collected,
-          // which a section merged from an earlier label may not have been.
+          // The header is only known when the body's first symbols were
+          // all collected. A certificate that began under another label
+          // and was carried over by the engine has none (the scan stops
+          // collecting at the gap), so its check is skipped.
           if (header.length >=
               (body.decodedLength < 6 ? body.decodedLength : 6)) {
             final problem = _derHeaderProblem(
@@ -618,6 +650,7 @@ String? _pemRootsError(List<int> b) {
                   '$problem${mergedNote()}';
             }
           }
+          certificates++;
         }
       }
       inSection = false;

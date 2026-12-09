@@ -191,8 +191,10 @@ argument error: --custom-roots: the file has a PEM certificate (#1) with no clos
 The check follows the engine's own reader, so it agrees with it. A PEM
 block starts only with a `-----BEGIN …-----` line that begins at the very
 start of a line, so text mentioning the marker in prose is ignored, and so
-is anything outside a block. It catches a block with no closing line (named
-by its position in the file), a header that does not end in exactly five
+is anything outside a block. It catches a block with no closing line
+(certificates are numbered in the order they appear, as in the engine's own
+messages, so `#2` is the second certificate; other sections are named by
+their label), a header that does not end in exactly five
 dashes, a block that is not valid base64 (padding included), and a block or
 DER file that is not exactly one DER certificate (cut short, with trailing
 bytes, or not starting with a DER sequence). It also catches a file that is
