@@ -45,9 +45,10 @@ tarball.
     `NtsError.network(message: ...)` or `NtsError.keProtocol(message: ...)`,
     or alerting keyed on the exact string stops matching.
   - **Not affected:** the error variants and `trustBackend`, the `standard`
-    policy, timeouts, certificate failures, failures after the TLS handshake,
-    and substring checks for the old text, which is still contained in the
-    new message.
+    policy, timeouts, certificate failures, a failure while sending the
+    request once the TLS handshake has completed (the AEAD refusals above are
+    the one exception at that stage, and are relabelled), and substring checks
+    for the old text, which is still contained in the new message.
   - **Migration:** match on the variant, or on the substring `support the
     strict post-quantum policy`, which every one of these messages contains,
     rather than on the full message.
