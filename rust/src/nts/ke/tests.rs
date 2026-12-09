@@ -1997,12 +1997,12 @@ mod error_translation {
             KeCryptoPolicy::StrictPostQuantum,
         ));
         assert_eq!(msg, "ECONNREFUSED");
-        let bad_cert = std::io::Error::new(
+        let unrelated_alert = std::io::Error::new(
             ErrorKind::InvalidData,
             TlsError::AlertReceived(AlertDescription::BadCertificate),
         );
         let (_, msg) = io_message(tls_phase_io_to_ke(
-            bad_cert,
+            unrelated_alert,
             KeCryptoPolicy::StrictPostQuantum,
         ));
         assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
