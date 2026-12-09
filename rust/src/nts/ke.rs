@@ -248,6 +248,67 @@ fn phase_io_to_ke(e: std::io::Error, phase: KeTimeoutPhase) -> KeError {
     }
 }
 
+/// Leading text of the diagnostic produced when a TLS handshake failure
+/// under [`KeCryptoPolicy::StrictPostQuantum`] is attributed to the
+/// server not supporting that policy. Shared with the unit tests so
+/// they assert on the same wording the caller sees.
+const STRICT_PQ_UNSUPPORTED_PREFIX: &str = "server does not appear to support the strict \
+     post-quantum policy (ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite)";
+
+/// Describe how a server turned down a `StrictPostQuantum` ClientHello,
+/// or `None` when `e` does not look like that kind of refusal.
+///
+/// The strict policy offers only ML-KEM key-exchange groups and 256-bit
+/// TLS 1.3 cipher suites, so a server with neither cannot complete the
+/// handshake. RFC 8446 §4.1.1 asks it to abort with a
+/// `handshake_failure` or `insufficient_security` alert, but some
+/// servers simply close the TCP connection after the ClientHello
+/// instead. Both shapes are covered here; timeouts are handled by
+/// [`phase_io_to_ke`] before this runs, and anything else (DNS, TLS
+/// certificate failures, ...) is left untouched.
+fn strict_pq_refusal(e: &std::io::Error) -> Option<&'static str> {
+    use rustls::{AlertDescription, Error as TlsError};
+    use std::io::ErrorKind;
+
+    match e.kind() {
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe => Some("it closed the connection during the TLS handshake"),
+        _ => match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
+            Some(TlsError::AlertReceived(
+                AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
+            )) => Some("it rejected the TLS handshake"),
+            _ => None,
+        },
+    }
+}
+
+/// TLS-handshake variant of [`phase_io_to_ke`]. Under
+/// [`KeCryptoPolicy::StrictPostQuantum`] a server that cannot do ML-KEM
+/// key exchange or a 256-bit cipher suite fails here with a bare
+/// transport message (`unexpected end of file`, `received fatal alert:
+/// HandshakeFailure`) that gives an end user no hint the policy is the
+/// cause. Those failures are re-labelled by [`strict_pq_refusal`] with
+/// the original message kept at the end.
+///
+/// The result is still [`KeError::Io`] with the same
+/// [`std::io::ErrorKind`], so it reaches Dart as the same
+/// `NtsError::Network` variant as before; only the message text
+/// changes. [`KeCryptoPolicy::Standard`] is unaffected.
+fn tls_phase_io_to_ke(e: std::io::Error, policy: KeCryptoPolicy) -> KeError {
+    match (policy, phase_io_to_ke(e, KeTimeoutPhase::Tls)) {
+        (KeCryptoPolicy::StrictPostQuantum, KeError::Io(e)) => match strict_pq_refusal(&e) {
+            Some(what) => KeError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{STRICT_PQ_UNSUPPORTED_PREFIX}: {what} ({e})"),
+            )),
+            None => KeError::Io(e),
+        },
+        (_, ke) => ke,
+    }
+}
+
 /// Opaque wrapper for caller-supplied root certificates.
 ///
 /// Stored as `Arc<Zeroizing<Vec<u8>>>`:
@@ -2237,14 +2298,14 @@ where
         }
         stream
             .write_all(&request)
-            .map_err(|e| attribute(phase_io_to_ke(e, KeTimeoutPhase::Tls)))?;
+            .map_err(|e| attribute(tls_phase_io_to_ke(e, req.crypto_policy)))?;
         if let Some(d) = deadline.as_ref() {
             d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
                 .map_err(attribute)?;
         }
         stream
             .flush()
-            .map_err(|e| attribute(phase_io_to_ke(e, KeTimeoutPhase::Tls)))?;
+            .map_err(|e| attribute(tls_phase_io_to_ke(e, req.crypto_policy)))?;
         let tls_handshake_micros = tls_started.elapsed().as_micros() as i64;
         // Post-handshake ALPN verification (RFC 8915 §4). `flush()`
         // forces the TLS 1.3 handshake to completion under rustls'
