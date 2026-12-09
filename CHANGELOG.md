@@ -6,6 +6,22 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
+## 12.0.1
+
+### Fixed
+
+- **Clear error when a server does not support `CryptoPolicy.strictPostQuantum`.**
+  A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
+  suite either closes the connection after the ClientHello or sends a
+  `handshake_failure` alert. Both reached callers as bare transport text
+  (`unexpected end of file`, `received fatal alert: HandshakeFailure`),
+  which reads like a network fault. Under the strict policy, the
+  `NtsError.network` message now begins `server does not appear to support
+  the strict post-quantum policy` and keeps the underlying text at the end.
+  Only the message changes: the error variant, `standard` policy, timeouts
+  and certificate failures are unaffected.
+  ([#459](https://github.com/nick-llewellyn/nts/pull/459))
+
 ## 12.0.0
 
 ### Breaking
