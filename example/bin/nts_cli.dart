@@ -320,7 +320,10 @@ Future<void> main(List<String> argv) async {
   // constructor runs the same check, but only after `initBridge`, so on
   // a machine with no loadable dylib an invalid pairing would exit with
   // the bridge-load code instead of the usage code the README documents.
-  final pairingError = trustPolicyPairingError(
+  // The same goes for the roots file itself: the engine only reads it
+  // when the first handshake builds its trust store, so an unusable file
+  // would otherwise be reported once per host, with exit 0.
+  final pairingError = trustRootsArgsError(
     trustMode: trustMode,
     customRoots: customRoots,
   );

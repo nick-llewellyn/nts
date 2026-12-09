@@ -9,6 +9,8 @@
 // for `--json` (NDJSON) CLI output and any other machine-readable
 // consumer.
 
+import 'dart:convert' show base64, utf8;
+
 import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
@@ -250,6 +252,159 @@ String? trustPolicyPairingError({
     return '--trust-mode custom requires a non-empty --custom-roots';
   }
   return null;
+}
+
+const String _pemBegin = '-----BEGIN CERTIFICATE-----';
+const String _pemEnd = '-----END CERTIFICATE-----';
+
+/// Why [bytes] cannot be one complete DER certificate, or `null` when
+/// they are exactly one DER SEQUENCE (the outer shape of every X.509
+/// certificate: tag `0x30`, a length, then that many bytes and nothing
+/// after).
+///
+/// Structure only. A SEQUENCE that is not an X.509 certificate passes
+/// here and is still refused by the engine at handshake time. The check
+/// is deliberately no stricter than the engine: it never rejects what
+/// the engine accepts.
+String? _derCertificateProblem(List<int> bytes) {
+  if (bytes.isEmpty) return 'it is empty';
+  if (bytes[0] != 0x30) {
+    return 'it does not begin with a DER SEQUENCE (byte 0x30), the start of '
+        'every certificate';
+  }
+  if (bytes.length < 2) return 'it is cut short';
+  final first = bytes[1];
+  int headerLength;
+  int declared;
+  if (first < 0x80) {
+    headerLength = 2;
+    declared = first;
+  } else {
+    final lengthBytes = first & 0x7f;
+    if (lengthBytes == 0 || lengthBytes > 4) {
+      return 'its DER length field is malformed';
+    }
+    headerLength = 2 + lengthBytes;
+    if (bytes.length < headerLength) return 'it is cut short';
+    declared = 0;
+    for (var i = 2; i < headerLength; i++) {
+      declared = (declared << 8) | bytes[i];
+    }
+  }
+  final total = headerLength + declared;
+  if (bytes.length < total) {
+    return 'it is cut short: its header declares $total bytes but only '
+        '${bytes.length} are present';
+  }
+  if (bytes.length > total) {
+    final extra = bytes.length - total;
+    return 'it has $extra unexpected trailing byte${extra == 1 ? '' : 's'} '
+        'after the certificate';
+  }
+  return null;
+}
+
+/// Why the body of one PEM CERTIFICATE block (the text between its BEGIN
+/// and END lines) cannot hold a certificate, or `null` when it can.
+///
+/// Whitespace is ignored and trailing `=` padding is optional, matching
+/// the engine, which accepts CRLF, indented lines and unpadded base64.
+String? _pemBodyProblem(String body) {
+  final compact = body.replaceAll(RegExp(r'\s'), '');
+  final match = RegExp(r'^([A-Za-z0-9+/]*)={0,2}$').firstMatch(compact);
+  if (match == null || match[1]!.length % 4 == 1) {
+    return 'is not valid base64';
+  }
+  final digits = match[1]!;
+  final padded = digits + '=' * ((4 - digits.length % 4) % 4);
+  final List<int> der;
+  try {
+    der = base64.decode(padded);
+  } on FormatException {
+    return 'is not valid base64';
+  }
+  final problem = _derCertificateProblem(der);
+  return problem == null ? null : 'does not hold a DER certificate: $problem';
+}
+
+/// Why a `--custom-roots` file cannot work as a set of trust anchors, or
+/// `null` when it looks usable. The reason reads as the end of "the
+/// file ...", for the caller to prefix with the flag name.
+///
+/// The engine only looks at the roots when the first handshake builds its
+/// trust store, so without this a file that is present but unusable is
+/// reported once per host, with exit 0, while an empty one is a usage
+/// error. Checking here makes it one usage error before any host is
+/// contacted.
+///
+/// It mirrors how the engine reads the bytes: as PEM when they are valid
+/// UTF-8 containing a `-----BEGIN CERTIFICATE-----` line anywhere, so
+/// attribute lines before the first block and other PEM sections are
+/// fine, and as one DER certificate otherwise. Within that it only
+/// rejects what the engine is known to reject (a block with no END line,
+/// a block that is not valid base64, a block or file that is not exactly
+/// one DER SEQUENCE). It does not parse X.509, so a well-formed SEQUENCE
+/// that is not a certificate still fails at handshake time.
+String? customRootsFileError(List<int> bytes) {
+  String? text;
+  try {
+    text = utf8.decode(bytes);
+  } on FormatException {
+    text = null;
+  }
+  if (text != null && text.contains(_pemBegin)) return _pemRootsError(text);
+  final why = text == null
+      ? 'is not valid UTF-8 text, so it is read as one DER-encoded '
+            'certificate'
+      : 'has no $_pemBegin line, so it is read as one DER-encoded '
+            'certificate';
+  final problem = _derCertificateProblem(bytes);
+  if (problem == null) return null;
+  return '$why, and it is not one: $problem. Pass PEM text with '
+      '$_pemBegin blocks, or one DER certificate';
+}
+
+String? _pemRootsError(String text) {
+  var from = 0;
+  var block = 0;
+  while (true) {
+    final begin = text.indexOf(_pemBegin, from);
+    if (begin < 0) return null;
+    block++;
+    final bodyStart = begin + _pemBegin.length;
+    final end = text.indexOf(_pemEnd, bodyStart);
+    if (end < 0 || text.substring(bodyStart, end).contains(_pemBegin)) {
+      return 'has a PEM certificate (#$block) with no closing $_pemEnd '
+          'line; the file looks truncated';
+    }
+    final problem = _pemBodyProblem(text.substring(bodyStart, end));
+    if (problem != null) {
+      return 'has a PEM certificate (#$block) that $problem';
+    }
+    from = end + _pemEnd.length;
+  }
+}
+
+/// First usage problem with a `--trust-mode` / `--custom-roots` pair, or
+/// `null` when both are usable: the pairing check
+/// ([trustPolicyPairingError]), then, once roots are present and the
+/// mode is `custom`, the file check ([customRootsFileError]).
+///
+/// The file check runs only after the pairing check, so roots passed
+/// with the wrong mode are reported as that mistake and not as a problem
+/// with a file the run would never have used. Every CLI that accepts
+/// `--custom-roots` calls this before it loads the bridge.
+String? trustRootsArgsError({
+  required TrustMode trustMode,
+  required List<int>? customRoots,
+}) {
+  final pairing = trustPolicyPairingError(
+    trustMode: trustMode,
+    customRoots: customRoots,
+  );
+  if (pairing != null || customRoots == null) return pairing;
+  final problem = customRootsFileError(customRoots);
+  return problem == null ? null : '--custom-roots: the file $problem';
 }
 
 /// Overwrite a `--custom-roots` buffer in place once the `NtsClient`

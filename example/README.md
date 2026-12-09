@@ -514,7 +514,7 @@ meaning.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | Bridge initialised; every host completed (success or failure)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a `--require-trust-backend` mismatch |
-| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, missing hosts, unreadable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
+| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, missing hosts, unreadable or unusable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | Bridge load failure (no dylib found, `NtsRustLib.init` threw)               |
 
@@ -865,7 +865,7 @@ Suggested removals (2):
 | ---- | ----------------------------------------------------------------------------- |
 | `0`  | Report produced (default — per-host verdicts do not affect the code)          |
 | `1`  | `--fail-on-drops` was passed and at least one host is a drop candidate        |
-| `64` | Usage error (bad option including `--crypto-policy`, file not found, parse failure, zero servers, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
+| `64` | Usage error (bad option including `--crypto-policy`, file not found, parse failure, zero servers, unreadable or unusable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
 | `70` | Bridge-load failure (no dylib found, `--library` path missing, or Rust init threw) — non-`--mock` runs only, before any probing |
 
 Unlike `nts_cli`, the exit code never reflects individual host outcomes

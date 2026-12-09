@@ -306,6 +306,151 @@ q8P9uhno9+zDMKKpnQ==\n\
         );
     }
 
+    /// Build a TLS config from `bytes` as custom roots and return the
+    /// rendered failure, or panic if the roots were accepted.
+    fn custom_roots_failure(bytes: Vec<u8>) -> (KeError, String) {
+        let mode = KeTrustMode::Custom(CustomRootsBytes::new(bytes));
+        let err = build_tls_config(mode, None).expect_err("these custom roots must be rejected");
+        // The diagnostic itself, without the `trust backend unavailable: `
+        // prefix `Display` adds, which is what reaches Dart's `message`.
+        let KeError::TrustBackendUnavailable(message) = &err else {
+            panic!("expected TrustBackendUnavailable, got {err:?}");
+        };
+        let message = message.clone();
+        (err, message)
+    }
+
+    /// A PEM file cut off before its END line used to report the missing
+    /// label as a byte vector (`[67, 69, 82, ...]`). It must name the
+    /// line that is missing, and say the file looks truncated.
+    #[test]
+    fn custom_roots_truncated_pem_names_the_missing_end_line() {
+        let truncated = TEST_CERT_PEM.lines().take(5).collect::<Vec<_>>().join("\n");
+        let (error, msg) = custom_roots_failure(truncated.into_bytes());
+
+        assert!(
+            matches!(error, KeError::TrustBackendUnavailable(_)),
+            "{error:?}"
+        );
+        assert!(
+            msg.starts_with("Failed to parse PEM certificate: "),
+            "prefix callers may match on must survive: {msg}"
+        );
+        assert!(msg.contains("-----END CERTIFICATE-----"), "{msg}");
+        assert!(msg.contains("looks truncated"), "{msg}");
+        assert!(
+            !msg.contains("[67,"),
+            "the label must not be printed as a byte vector: {msg}"
+        );
+    }
+
+    #[test]
+    fn custom_roots_pem_with_bad_base64_says_so() {
+        let bundle = format!(
+            "{TEST_CERT_PEM}\n-----BEGIN CERTIFICATE-----\nINVALID-BASE64\n-----END CERTIFICATE-----\n"
+        );
+        let (_, msg) = custom_roots_failure(bundle.into_bytes());
+
+        assert!(
+            msg.starts_with("Failed to parse PEM certificate: "),
+            "{msg}"
+        );
+        assert!(msg.contains("not valid base64"), "{msg}");
+    }
+
+    /// A PEM block whose body is valid base64 but not a certificate
+    /// failed as "invalid peer certificate: BadEncoding", which names a
+    /// peer that does not exist. It must name the roots file, and which
+    /// block is at fault.
+    #[test]
+    fn custom_roots_pem_block_that_is_not_a_certificate_names_the_block() {
+        // "hello world" in base64: well-formed, not DER.
+        let not_a_cert =
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n";
+
+        let (_, first) = custom_roots_failure(not_a_cert.as_bytes().to_vec());
+        assert!(
+            first.starts_with("Failed to add custom root certificate #1: "),
+            "{first}"
+        );
+
+        // A good certificate first, so the failing block is the second.
+        let bundle = format!("{TEST_CERT_PEM}\n{not_a_cert}");
+        let (_, second) = custom_roots_failure(bundle.into_bytes());
+        assert!(
+            second.starts_with("Failed to add custom root certificate #2: "),
+            "{second}"
+        );
+        for msg in [&first, &second] {
+            assert!(
+                msg.contains("PEM block does not hold a valid DER-encoded"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("(BadEncoding)"),
+                "keep the library's tag: {msg}"
+            );
+            assert!(
+                !msg.contains("invalid peer certificate"),
+                "a root file has no peer: {msg}"
+            );
+        }
+    }
+
+    /// Input that is not UTF-8 text with a PEM BEGIN line is read as one
+    /// DER certificate. When that fails the message must say what was
+    /// assumed, or a text file or a PEM with a stray non-UTF-8 byte looks
+    /// like a mystery encoding error.
+    #[test]
+    fn custom_roots_der_path_failure_states_the_assumption() {
+        let inputs: [(&str, Vec<u8>); 3] = [
+            (
+                "text",
+                b"this is just some text, not a certificate\n".to_vec(),
+            ),
+            ("random bytes", (0u8..=255).collect()),
+            (
+                "PEM with a non-UTF-8 preamble",
+                [
+                    b"\xff\xfe legacy preamble\n".as_slice(),
+                    TEST_CERT_PEM.as_bytes(),
+                ]
+                .concat(),
+            ),
+        ];
+        for (label, bytes) in inputs {
+            let (error, msg) = custom_roots_failure(bytes);
+            assert!(
+                matches!(error, KeError::TrustBackendUnavailable(_)),
+                "{label}"
+            );
+            assert!(
+                msg.starts_with("Failed to add custom root certificate: "),
+                "{label}: no block number on the DER path: {msg}"
+            );
+            assert!(
+                msg.contains("read as a single DER certificate"),
+                "{label}: {msg}"
+            );
+            assert!(
+                msg.contains("-----BEGIN CERTIFICATE-----"),
+                "{label}: {msg}"
+            );
+            assert!(msg.contains("(BadEncoding)"), "{label}: {msg}");
+            assert!(!msg.contains("invalid peer certificate"), "{label}: {msg}");
+        }
+    }
+
+    /// The new wording still surfaces as the same public variant.
+    #[test]
+    fn custom_roots_failures_still_map_to_trust_backend_unavailable() {
+        let (error, msg) = custom_roots_failure(b"not a certificate".to_vec());
+        match crate::api::nts::NtsError::from(error) {
+            crate::api::nts::NtsError::TrustBackendUnavailable(m) => assert_eq!(m, msg),
+            other => panic!("expected TrustBackendUnavailable, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_custom_roots_bytes_redaction() {
         let bytes = b"secret-certificate-data".to_vec();
