@@ -757,11 +757,18 @@ RFC 8915 interoperability with classical servers:
   certificate profile, and servers presenting classical X.509
   certificates remain reachable). Expect `strictPostQuantum` to
   fail against most public internet NTS servers until operators deploy
-  both ML-KEM TLS 1.3 and 256-bit NTS AEADs. When the TLS handshake is
-  refused (the server closes the connection or sends a
-  `handshake_failure` alert), the resulting `NtsError.network` message
-  begins `server does not appear to support the strict post-quantum
-  policy` and ends with the underlying transport detail.
+  both ML-KEM TLS 1.3 and 256-bit NTS AEADs. When a server cannot meet
+  the policy, the error says so and keeps the underlying detail at the
+  end; every such message contains `support the strict post-quantum
+  policy`. A `handshake_failure` alert produces an `NtsError.network`
+  that begins `server does not appear to support …`. A server that
+  completes the ML-KEM handshake but offers no 256-bit NTS AEAD
+  produces an `NtsError.keProtocol` that begins the same way. A bare
+  connection close during the handshake begins `server may not
+  support …`, because a dropped connection looks identical. A host
+  that only speaks TLS 1.2 fails the same way under `standard`, so
+  the message cannot tell "no ML-KEM" from "no TLS 1.3"; compare with
+  `CryptoPolicy.standard`.
 
 ```dart
 import 'package:nts/nts.dart';

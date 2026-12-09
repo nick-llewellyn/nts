@@ -1934,16 +1934,25 @@ mod error_translation {
                 true,
             ));
             assert_eq!(got_kind, kind, "io kind must be preserved");
+            // A bare close is hedged: it is also what a transient drop
+            // looks like, so the text must not state it as fact.
             assert!(
-                msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX),
-                "{kind:?}: expected strict-PQ prefix, got {msg:?}",
+                msg.starts_with("server may not ") && msg.contains(STRICT_PQ_MARKER),
+                "{kind:?}: expected hedged strict-PQ wording, got {msg:?}",
             );
             assert!(
-                msg.contains("closed the connection") && msg.ends_with("(peer went away)"),
+                msg.contains("closed the connection")
+                    && msg.contains("transient network drop")
+                    && msg.ends_with("(peer went away)"),
                 "{kind:?}: reason or original text missing: {msg:?}",
+            );
+            assert!(
+                !msg.contains("does not appear to"),
+                "{kind:?}: a bare close must not read as an explicit refusal: {msg:?}",
             );
         }
 
+        // An alert is an explicit refusal and is stated plainly.
         for alert in [
             AlertDescription::HandshakeFailure,
             AlertDescription::InsufficientSecurity,
@@ -1956,10 +1965,15 @@ mod error_translation {
             ));
             assert_eq!(got_kind, ErrorKind::InvalidData);
             assert!(
-                msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX)
+                msg.starts_with("server does not appear to ")
+                    && msg.contains(STRICT_PQ_MARKER)
                     && msg.contains("rejected the TLS handshake")
                     && msg.contains("received fatal alert"),
                 "{alert:?}: unexpected message {msg:?}",
+            );
+            assert!(
+                !msg.contains("transient"),
+                "{alert:?}: an alert is not a transient drop: {msg:?}",
             );
         }
     }
@@ -2000,9 +2014,89 @@ mod error_translation {
             false,
         ));
         assert!(
-            !msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX),
+            !msg.contains(STRICT_PQ_MARKER),
             "alert after handshake must keep its text, got {msg:?}",
         );
+    }
+
+    /// Under `StrictPostQuantum`, a server that passes the ML-KEM handshake
+    /// but refuses every 256-bit NTS AEAD (empty AEAD record) or picks a
+    /// 128-bit one is re-labelled with the policy named, keeps the original
+    /// text, and still surfaces as `NtsError::KeProtocol`.
+    #[test]
+    fn strict_pq_aead_refusal_labels_empty_and_128bit_selection() {
+        let cases = [
+            (
+                KeError::AeadNegotiationRefused,
+                "offers none of the 256-bit NTS AEAD",
+                "empty AEAD Algorithm record",
+            ),
+            (
+                KeError::UnsupportedAead(aead::AES_SIV_CMAC_256),
+                "chose a 128-bit NTS AEAD",
+                "unsupported AEAD ID 15",
+            ),
+            (
+                KeError::UnsupportedAead(aead::AES_128_GCM_SIV),
+                "chose a 128-bit NTS AEAD",
+                "unsupported AEAD ID 30",
+            ),
+        ];
+        for (error, reason, original) in cases {
+            let label = format!("{error:?}");
+            let out = strict_pq_aead_refusal(error, KeCryptoPolicy::StrictPostQuantum);
+            let msg = match &out {
+                KeError::StrictPolicyUnsupported(m) => m.clone(),
+                other => panic!("{label}: expected StrictPolicyUnsupported, got {other:?}"),
+            };
+            assert!(
+                msg.starts_with("server does not appear to ") && msg.contains(STRICT_PQ_MARKER),
+                "{label}: {msg:?}",
+            );
+            assert!(
+                msg.contains(reason) && msg.contains("succeeded with ML-KEM"),
+                "{label}: reason missing: {msg:?}",
+            );
+            assert!(
+                msg.contains(original),
+                "{label}: original text lost: {msg:?}"
+            );
+            match crate::api::nts::NtsError::from(out) {
+                crate::api::nts::NtsError::KeProtocol { message, .. } => {
+                    assert!(message.contains(STRICT_PQ_MARKER), "{message}");
+                }
+                other => panic!("{label}: expected NtsError::KeProtocol, got {other:?}"),
+            }
+        }
+    }
+
+    /// The AEAD re-labelling is narrow: the standard policy, an AEAD ID we
+    /// cannot place, and unrelated errors all pass through untouched.
+    #[test]
+    fn strict_pq_aead_refusal_leaves_other_errors_alone() {
+        // Standard policy: the same refusal keeps its plain text.
+        for error in [
+            KeError::AeadNegotiationRefused,
+            KeError::UnsupportedAead(aead::AES_SIV_CMAC_256),
+        ] {
+            let before = error.to_string();
+            let out = strict_pq_aead_refusal(error, KeCryptoPolicy::Standard);
+            assert_eq!(out.to_string(), before);
+            assert!(!out.to_string().contains(STRICT_PQ_MARKER));
+        }
+        // Strict policy: an unknown ID, a 256-bit ID the server was not
+        // offered, and unrelated failures are not blamed on the policy.
+        for error in [
+            KeError::UnsupportedAead(999),
+            KeError::UnsupportedAead(aead::AES_SIV_CMAC_512),
+            KeError::MissingAead,
+            KeError::NoCookies,
+        ] {
+            let before = error.to_string();
+            let out = strict_pq_aead_refusal(error, KeCryptoPolicy::StrictPostQuantum);
+            assert_eq!(out.to_string(), before, "must be unchanged");
+            assert!(!matches!(out, KeError::StrictPolicyUnsupported(_)));
+        }
     }
 
     /// The re-labelling is deliberately narrow: other policies, timeouts
@@ -2024,7 +2118,7 @@ mod error_translation {
             TlsError::AlertReceived(AlertDescription::HandshakeFailure),
         );
         let (_, msg) = io_message(tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard, true));
-        assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
+        assert!(!msg.contains(STRICT_PQ_MARKER), "{msg:?}");
 
         // Strict policy: timeouts keep their phase tag.
         for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
@@ -2055,7 +2149,7 @@ mod error_translation {
             KeCryptoPolicy::StrictPostQuantum,
             true,
         ));
-        assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
+        assert!(!msg.contains(STRICT_PQ_MARKER), "{msg:?}");
         let unknown_issuer = std::io::Error::new(
             ErrorKind::InvalidData,
             TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
@@ -3582,7 +3676,7 @@ pub(crate) mod loopback_preferred_aeads {
     fn assert_strict_pq_unsupported_message(err: KeFailure) {
         match crate::api::nts::NtsError::from(err) {
             crate::api::nts::NtsError::Network { message, .. } => assert!(
-                message.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX),
+                message.contains(STRICT_PQ_MARKER),
                 "expected strict-PQ diagnostic, got {message}",
             ),
             other => panic!("expected NtsError::Network, got {other:?}"),
@@ -3628,7 +3722,7 @@ pub(crate) mod loopback_preferred_aeads {
             .expect_err("a server that hangs up must fail the standard handshake");
         match &err.error {
             KeError::Io(io) => assert!(
-                !io.to_string().contains(STRICT_PQ_UNSUPPORTED_PREFIX),
+                !io.to_string().contains(STRICT_PQ_MARKER),
                 "Standard policy must not claim a strict-PQ refusal: {io}",
             ),
             other => panic!("expected KeError::Io, got {other:?}"),
@@ -3681,9 +3775,21 @@ pub(crate) mod loopback_preferred_aeads {
 
         let err = perform_handshake(&req, &clock)
             .expect_err("StrictPostQuantum must reject 128-bit AEAD selection");
+        // Relabelled for the strict policy, but still the KeProtocol
+        // variant callers already handle, and the original text survives.
         assert!(
-            matches!(err.error, KeError::UnsupportedAead(aead::AES_SIV_CMAC_256)),
-            "expected UnsupportedAead(15), got {err:?}",
+            matches!(&err.error, KeError::StrictPolicyUnsupported(m)
+                if m.contains(STRICT_PQ_MARKER)
+                    && m.contains("128-bit NTS AEAD")
+                    && m.contains("unsupported AEAD ID 15")),
+            "expected the strict-PQ AEAD diagnostic, got {err:?}",
+        );
+        assert!(
+            matches!(
+                crate::api::nts::NtsError::from(err),
+                crate::api::nts::NtsError::KeProtocol { .. }
+            ),
+            "must still surface as NtsError::KeProtocol",
         );
         let _ = server_thread.join();
     }

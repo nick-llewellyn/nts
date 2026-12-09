@@ -248,14 +248,32 @@ fn phase_io_to_ke(e: std::io::Error, phase: KeTimeoutPhase) -> KeError {
     }
 }
 
-/// Leading text of the diagnostic produced when a TLS handshake failure
-/// under [`KeCryptoPolicy::StrictPostQuantum`] is attributed to the
-/// server not supporting that policy. Shared with the unit tests so
-/// they assert on the same wording the caller sees.
-const STRICT_PQ_UNSUPPORTED_PREFIX: &str = "server does not appear to support the strict \
-     post-quantum policy (ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite)";
+/// Substring present in every diagnostic that attributes a failure to
+/// the server not meeting [`KeCryptoPolicy::StrictPostQuantum`], whichever
+/// stage failed. Callers that need to recognise these failures should
+/// match on it rather than on the full text, which differs by stage and
+/// carries the underlying detail at the end. Shared with the unit tests so
+/// they assert on the wording the caller sees.
+const STRICT_PQ_MARKER: &str = "support the strict post-quantum policy";
 
-/// Describe how a server turned down a `StrictPostQuantum` ClientHello,
+/// What the strict policy requires of the TLS handshake, named in the
+/// handshake-stage diagnostics.
+const STRICT_PQ_TLS_DETAIL: &str = "(ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite)";
+
+/// How a server turned down a `StrictPostQuantum` ClientHello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictPqRefusal {
+    /// The server answered with a `handshake_failure` or
+    /// `insufficient_security` alert: an explicit refusal.
+    Alert,
+    /// The transport closed or reset during the handshake with no alert.
+    /// Some servers hang up on a ClientHello they cannot serve, but a
+    /// dropped connection (a rate limiter, a restart, a flaky path) looks
+    /// identical, so this is only a likely cause.
+    Closed,
+}
+
+/// Classify how a server turned down a `StrictPostQuantum` ClientHello,
 /// or `None` when `e` does not look like that kind of refusal.
 ///
 /// The strict policy offers only ML-KEM key-exchange groups and 256-bit
@@ -266,7 +284,7 @@ const STRICT_PQ_UNSUPPORTED_PREFIX: &str = "server does not appear to support th
 /// instead. Both shapes are covered here; timeouts are handled by
 /// [`phase_io_to_ke`] before this runs, and anything else (DNS, TLS
 /// certificate failures, ...) is left untouched.
-fn strict_pq_refusal(e: &std::io::Error) -> Option<&'static str> {
+fn strict_pq_refusal(e: &std::io::Error) -> Option<StrictPqRefusal> {
     use rustls::{AlertDescription, Error as TlsError};
     use std::io::ErrorKind;
 
@@ -274,13 +292,30 @@ fn strict_pq_refusal(e: &std::io::Error) -> Option<&'static str> {
         ErrorKind::UnexpectedEof
         | ErrorKind::ConnectionReset
         | ErrorKind::ConnectionAborted
-        | ErrorKind::BrokenPipe => Some("it closed the connection during the TLS handshake"),
+        | ErrorKind::BrokenPipe => Some(StrictPqRefusal::Closed),
         _ => match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
             Some(TlsError::AlertReceived(
                 AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
-            )) => Some("it rejected the TLS handshake"),
+            )) => Some(StrictPqRefusal::Alert),
             _ => None,
         },
+    }
+}
+
+/// Diagnostic for a [`StrictPqRefusal`], with the original transport text
+/// kept at the end. An explicit alert is stated plainly; a bare close is
+/// hedged, because it is not proof of anything on its own.
+fn strict_pq_refusal_message(refusal: StrictPqRefusal, cause: &std::io::Error) -> String {
+    match refusal {
+        StrictPqRefusal::Alert => format!(
+            "server does not appear to {STRICT_PQ_MARKER} {STRICT_PQ_TLS_DETAIL}: \
+             it rejected the TLS handshake ({cause})"
+        ),
+        StrictPqRefusal::Closed => format!(
+            "server may not {STRICT_PQ_MARKER} {STRICT_PQ_TLS_DETAIL}: it closed the \
+             connection during the TLS handshake, which a transient network drop \
+             also causes ({cause})"
+        ),
     }
 }
 
@@ -289,8 +324,8 @@ fn strict_pq_refusal(e: &std::io::Error) -> Option<&'static str> {
 /// key exchange or a 256-bit cipher suite fails here with a bare
 /// transport message (`unexpected end of file`, `received fatal alert:
 /// HandshakeFailure`) that gives an end user no hint the policy is the
-/// cause. Those failures are re-labelled by [`strict_pq_refusal`] with
-/// the original message kept at the end.
+/// cause. Those failures are re-labelled by [`strict_pq_refusal_message`]
+/// with the original message kept at the end.
 ///
 /// `still_handshaking` must be the connection's
 /// `ClientConnection::is_handshaking` state read *after* the failed
@@ -313,15 +348,46 @@ fn tls_phase_io_to_ke(
     match (policy, phase_io_to_ke(e, KeTimeoutPhase::Tls)) {
         (KeCryptoPolicy::StrictPostQuantum, KeError::Io(e)) if still_handshaking => {
             match strict_pq_refusal(&e) {
-                Some(what) => KeError::Io(std::io::Error::new(
+                Some(refusal) => KeError::Io(std::io::Error::new(
                     e.kind(),
-                    format!("{STRICT_PQ_UNSUPPORTED_PREFIX}: {what} ({e})"),
+                    strict_pq_refusal_message(refusal, &e),
                 )),
                 None => KeError::Io(e),
             }
         }
         (_, ke) => ke,
     }
+}
+
+/// Re-label a strict-policy NTS-KE *AEAD* refusal.
+///
+/// Under [`KeCryptoPolicy::StrictPostQuantum`] only the 256-bit AEADs in
+/// [`STRICT_256BIT_AEAD_IDS`] are offered. A server that passes the ML-KEM
+/// TLS handshake but then returns an empty AEAD Algorithm record (RFC 8915
+/// §4.1.5 negotiation refusal), or answers with a 128-bit AEAD instead,
+/// does not meet the policy, yet used to surface as a bare protocol error
+/// that never mentioned it. Both shapes are re-labelled with the original
+/// text kept at the end.
+///
+/// Any other error, an unknown AEAD ID included, and every error under
+/// [`KeCryptoPolicy::Standard`] is returned unchanged. The result maps to
+/// the same `NtsError::KeProtocol` variant as before.
+fn strict_pq_aead_refusal(error: KeError, policy: KeCryptoPolicy) -> KeError {
+    if policy != KeCryptoPolicy::StrictPostQuantum {
+        return error;
+    }
+    let what = match &error {
+        KeError::AeadNegotiationRefused => "it offers none of the 256-bit NTS AEAD algorithms",
+        KeError::UnsupportedAead(aead::AES_SIV_CMAC_256 | aead::AES_128_GCM_SIV) => {
+            "it chose a 128-bit NTS AEAD instead of a 256-bit one"
+        }
+        _ => return error,
+    };
+    KeError::StrictPolicyUnsupported(format!(
+        "server does not appear to {STRICT_PQ_MARKER} (256-bit NTS AEAD: \
+         AES-SIV-CMAC-512 or AES-256-GCM-SIV): the TLS handshake succeeded with \
+         ML-KEM, but {what}; {error}"
+    ))
 }
 
 /// Opaque wrapper for caller-supplied root certificates.
@@ -982,6 +1048,13 @@ pub enum KeError {
     /// non-conforming server).
     AeadNegotiationRefused,
     UnsupportedAead(u16),
+    /// A server that completed the `StrictPostQuantum` TLS handshake but
+    /// then refused every 256-bit NTS AEAD. Built by
+    /// [`strict_pq_aead_refusal`] from [`Self::AeadNegotiationRefused`] or
+    /// [`Self::UnsupportedAead`]; carries the finished diagnostic, which
+    /// ends with the original error's text. Maps to the same
+    /// `NtsError::KeProtocol` as those two do.
+    StrictPolicyUnsupported(String),
     NoCookies,
     /// RFC 8915 §4.1.2 — the NTS Next Protocol Negotiation record
     /// MUST appear exactly once in a server response. ntpd-rs
@@ -1195,6 +1268,7 @@ impl std::fmt::Display for KeError {
                  negotiation refusal)",
             ),
             Self::UnsupportedAead(id) => write!(f, "server selected unsupported AEAD ID {id}"),
+            Self::StrictPolicyUnsupported(m) => f.write_str(m),
             Self::NoCookies => f.write_str("response delivered no cookies"),
             Self::DuplicateNextProtocol => f.write_str(
                 "response contains more than one Next Protocol record (RFC 8915 §4.1.2)",
@@ -2354,7 +2428,8 @@ where
     let records = parse_message(&response)
         .map_err(KeError::from)
         .map_err(attribute)?;
-    let partial = validate_response(&req.host, &offered_aeads, &records).map_err(attribute)?;
+    let partial = validate_response(&req.host, &offered_aeads, &records)
+        .map_err(|e| attribute(strict_pq_aead_refusal(e, req.crypto_policy)))?;
 
     let key_len = aead_key_len(partial.aead_id).expect("validated above");
     let c2s_ctx = exporter_context(partial.aead_id, false);

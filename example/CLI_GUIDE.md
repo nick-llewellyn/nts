@@ -169,17 +169,30 @@ variant depends on which stage rejected the handshake:
 - **TLS negotiation failure** (classical-only key exchange or a
   128-bit-only TLS 1.3 cipher suite) surfaces as `Network` (the
   underlying TLS handshake alert arrives over the socket stream). The
-  message states the cause, for example `server does not appear to
-  support the strict post-quantum policy (ML-KEM key exchange with a
-  256-bit TLS 1.3 cipher suite): it closed the connection during the
-  TLS handshake (unexpected end of file)`. A server that rejects the
-  handshake with a TLS alert reads `it rejected the TLS handshake`
-  instead, followed by the alert in parentheses. Some servers simply
-  hang up on a ClientHello they cannot serve, which is why the
-  transport text alone is not enough to tell this case apart.
+  message states the cause and keeps the underlying text at the end.
+  A server that rejects the handshake with a TLS alert reads `server
+  does not appear to support the strict post-quantum policy (ML-KEM
+  key exchange with a 256-bit TLS 1.3 cipher suite): it rejected the
+  TLS handshake (received fatal alert: HandshakeFailure)`. Some
+  servers simply hang up on a ClientHello they cannot serve, and a
+  dropped connection looks the same, so a bare close is worded as a
+  likely cause rather than a fact: `server may not support the strict
+  post-quantum policy (…): it closed the connection during the TLS
+  handshake, which a transient network drop also causes (unexpected
+  end of file)`. If a retry succeeds, it was a drop.
 - **NTS-KE AEAD rejection** (TLS 1.3 succeeded with ML-KEM and a
   256-bit cipher, but the server supports none of the offered 256-bit
-  NTS AEADs `[17, 31]`) surfaces as `KeProtocol`.
+  NTS AEADs `[17, 31]`, or answers with a 128-bit one) surfaces as
+  `KeProtocol`. The message reads `server does not appear to support
+  the strict post-quantum policy (256-bit NTS AEAD: AES-SIV-CMAC-512 or
+  AES-256-GCM-SIV): the TLS handshake succeeded with ML-KEM, but …`,
+  followed by the server's original answer.
+
+Every one of these messages contains `support the strict post-quantum
+policy`; match on that rather than on the full text. A host that only
+speaks TLS 1.2, or is not an NTS server at all, fails identically under
+`standard`, and the strict message cannot tell "no ML-KEM" from "no TLS
+1.3": rerun with `--crypto-policy standard` to check.
 
 Under `--mock`, the simulator mirrors that fail-closed split: known PQ
 catalog hosts succeed with `X25519MLKEM768` and
