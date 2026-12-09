@@ -50,12 +50,14 @@ bin/
 lib/
   main.dart         — GUI entry (flutter run -t lib/main.dart)
   src/
-    cli/            — CLI-only:  bridge_loader (dylib / mock wiring)
+    cli/            — CLI-only:  bridge_loader (dylib / mock wiring),
+                                 clock_run (nts_cli --clock-mode)
     health/         — CLI-only:  server_health + health_report (nts_health)
     data/           — shared:    server_entry, server_catalog (parseServerYaml),
                                  post_quantum_hosts (kKnownPostQuantumHosts)
                       GUI-only:  server_loader (Flutter asset wrapper)
-    state/          — GUI state; nts_format.dart is the shared format layer
+    state/          — GUI state; nts_format.dart is the shared format layer,
+                      clock_mode.dart is the shared (pure-Dart) clock enum
     mock_api.dart   — shared:    in-memory bridge (GUI + both CLIs)
     theme/  widgets/  home_page.dart  — GUI-only
 main.dart           — top-level minimal single-call sample (example.md)
@@ -66,7 +68,10 @@ Reading CLI-first: `bin/nts_health.dart` pulls in `lib/src/health/` and
 `lib/src/data/server_catalog.dart` and `lib/src/state/nts_format.dart`;
 nothing under `theme/`, `widgets/`, or `home_page.dart` is on the CLI
 path. `bin/nts_cli.dart` is the same minus `health/` and the catalog
-parser.
+parser, plus `lib/src/cli/clock_run.dart` and
+`lib/src/state/clock_mode.dart`. Those two stay free of Flutter on
+purpose: `app_state.dart` pulls Flutter in, which a plain `dart run`
+cannot compile, so the CLI never imports it.
 
 ## User Documentation
 
@@ -332,6 +337,23 @@ Usage: nts_cli [options] <host> [<host>...]
                               keeps its own error type.
                               [platform, platform-with-hybrid-fallback,
                               webpki-roots, custom]
+    --clock-mode              Run getTime / getTimeStrict instead of a raw
+                              query. legacy: NtsClient.getTime on the
+                              best-effort MonotonicClock. strict:
+                              getTimeStrict bound to one resolved strict
+                              clock, failing closed (exit 69 if none can be
+                              resolved, which is always the case under
+                              --mock). compare: both against each host,
+                              plus a one-line comparison of the two
+                              projections. Cannot be combined with --warm,
+                              --timeout or --dns-cap: these calls warm
+                              their own cookies and run on a fixed budget
+                              with fixed concurrency caps.
+                              [legacy, strict, compare]
+    --verification-time       ISO-8601 instant, with a zone (for example
+                              2026-06-01T00:00:00Z), to use as the time for
+                              certificate validation instead of the device
+                              clock. Applies to every mode.
 -w, --warm                    Run ntsWarmCookies instead of ntsQuery.
     --mock                    Use the in-memory mock bridge (no native dylib
                               required).
@@ -436,6 +458,15 @@ fvm dart run bin/nts_cli.dart --exit-on-error \
     time.xargs.org
 ```
 
+Take an attributed, fail-closed reading from the strict clock and compare
+it with the best-effort legacy clock at the same instant (`legacy` and
+`strict` run one of the two; see
+[CLI_GUIDE.md](CLI_GUIDE.md#clock-modes)):
+
+```bash
+fvm dart run bin/nts_cli.dart --clock-mode compare time.cloudflare.com
+```
+
 ### Sample output
 
 ```text
@@ -483,7 +514,8 @@ meaning.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | Bridge initialised; every host completed (success or failure)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a `--require-trust-backend` mismatch |
-| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, missing hosts, unreadable `--custom-roots`, or an invalid `--trust-mode` / `--custom-roots` pairing — checked before the bridge loads, so it wins over `70`) |
+| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, missing hosts, unreadable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
+| `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | Bridge load failure (no dylib found, `NtsRustLib.init` threw)               |
 
 By default the exit code does **not** reflect per-host failures — a

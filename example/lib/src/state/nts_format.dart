@@ -29,7 +29,11 @@ import 'package:nts/nts.dart'
         NtsSyncedTime,
         NtsTimeSample,
         NtsWarmCookiesOutcome,
+        StrictClockError,
+        StrictClockMockOnly,
         StrictClockProvenance,
+        StrictClockUninitialized,
+        StrictClockUnsupported,
         StrictSyncedTime,
         TrustBackend,
         TrustMode;
@@ -523,13 +527,14 @@ String formatClockComparison({
   required DateTime strictUtc,
   required StrictClockProvenance provenance,
 }) {
-  final bracket = legacyAfter.difference(legacyBefore).inMicroseconds;
-  final legacyUtc = legacyBefore.add(Duration(microseconds: bracket ~/ 2));
-  final uncertainty = (bracket.abs() + 1) ~/ 2;
-  final delta = strictUtc.difference(legacyUtc).inMicroseconds;
-  return '\u0394(strict\u2212legacy)=${formatSignedMicros(delta)} '
-      '\u00b1${formatRtt(uncertainty)} at one instant\n'
-      '    \u2514\u2500 legacy  utc=${legacyUtc.toIso8601String()}  '
+  final c = clockComparisonDelta(
+    legacyBefore: legacyBefore,
+    legacyAfter: legacyAfter,
+    strictUtc: strictUtc,
+  );
+  return '\u0394(strict\u2212legacy)=${formatSignedMicros(c.deltaMicros)} '
+      '\u00b1${formatRtt(c.uncertaintyMicros)} at one instant\n'
+      '    \u2514\u2500 legacy  utc=${c.legacyUtc.toIso8601String()}  '
       'rtt=${formatRtt(legacy.roundTripMicros)}  '
       '\u03b8=${formatSignedMicros(legacy.offsetMicros)}  '
       'clock=MonotonicClock (best effort: unattributed, may degrade '
@@ -539,6 +544,29 @@ String formatClockComparison({
       '\u03b8=${formatSignedMicros(strict.offsetMicros)}  '
       'clock=${provenance.name} ${strict.descriptor.backend.name} '
       'gen=${strict.generation} (fail-closed: attributed, no fallback)';
+}
+
+/// The numbers behind [formatClockComparison], shared with
+/// [jsonClockComparison] so the two renderings cannot disagree.
+///
+/// The legacy side is taken at the midpoint of [legacyBefore] and
+/// [legacyAfter] (reads bracketing [strictUtc]), so the order of the
+/// reads does not bias [deltaMicros]; [uncertaintyMicros] is half that
+/// bracket rounded up to a whole microsecond, the most the midpoint can
+/// be off from the legacy projection at the strict read.
+({int deltaMicros, int uncertaintyMicros, DateTime legacyUtc})
+clockComparisonDelta({
+  required DateTime legacyBefore,
+  required DateTime legacyAfter,
+  required DateTime strictUtc,
+}) {
+  final bracket = legacyAfter.difference(legacyBefore).inMicroseconds;
+  final legacyUtc = legacyBefore.add(Duration(microseconds: bracket ~/ 2));
+  return (
+    deltaMicros: strictUtc.difference(legacyUtc).inMicroseconds,
+    uncertaintyMicros: (bracket.abs() + 1) ~/ 2,
+    legacyUtc: legacyUtc,
+  );
 }
 
 /// Two-line rendering of the DNS resolver pool counters observed
@@ -816,4 +844,167 @@ Map<String, Object?> jsonDnsPoolStats(
   'recovered': after.recovered - before.recovered,
   'in_flight': after.inFlight,
   'high_water_mark': after.highWaterMark,
+};
+
+/// JSON-shaped description of a strict clock coordinate: the machine-
+/// readable counterpart of [formatStrictClock]. Shared by the resolved-
+/// context record and every strict result so a consumer reads the clock
+/// the same way everywhere.
+Map<String, Object?> jsonStrictClock({
+  required StrictClockProvenance provenance,
+  required ClockSourceDescriptor descriptor,
+  required int generation,
+}) => {
+  'clock_provenance': provenance.name,
+  'clock_backend': descriptor.backend.name,
+  'clock_semantics_version': descriptor.semanticsVersion,
+  'clock_conversion_version': descriptor.conversionVersion,
+  'clock_generation': generation,
+};
+
+/// JSON-shaped success payload for an `NtsClient.getTime` result.
+///
+/// `utc` / `utc_unix_micros` are the *projected current* instant
+/// ([NtsSyncedTime.utcNow]), as in [formatGetTimeSuccess]; the instant
+/// the sample was anchored to is `anchor_utc_unix_micros`. The legacy
+/// clock carries no provenance, so `clock` is the fixed tag `legacy`.
+Map<String, Object?> jsonGetTimeSuccess(NtsSyncedTime time) {
+  final now = time.utcNow.toUtc();
+  return {
+    'clock': 'legacy',
+    'utc_unix_micros': now.microsecondsSinceEpoch,
+    'utc': now.toIso8601String(),
+    'anchor_utc_unix_micros': time.utcUnixMicros,
+    'rtt_micros': time.roundTripMicros,
+    'samples_used': time.samplesUsed,
+    'offset_micros': time.offsetMicros,
+    'jitter_micros': time.jitterMicros,
+    'error_bound_micros': time.errorBoundMicros,
+    'trust_backend': time.trustBackend.name,
+  };
+}
+
+/// JSON-shaped success payload for an `NtsClient.getTimeStrict` result.
+///
+/// Same statistics as [jsonGetTimeSuccess], plus the [jsonStrictClock]
+/// fields and the two readings the projection is anchored on.
+/// [utcNow] is passed in because [StrictSyncedTime.utcNow] can throw.
+Map<String, Object?> jsonGetTimeStrictSuccess(
+  StrictSyncedTime time, {
+  required StrictClockProvenance provenance,
+  required DateTime utcNow,
+}) {
+  final now = utcNow.toUtc();
+  return {
+    'clock': 'strict',
+    'utc_unix_micros': now.microsecondsSinceEpoch,
+    'utc': now.toIso8601String(),
+    'anchor_utc_unix_micros': time.utcUnixMicros,
+    'rtt_micros': time.roundTripMicros,
+    'samples_used': time.samplesUsed,
+    'offset_micros': time.offsetMicros,
+    'jitter_micros': time.jitterMicros,
+    'error_bound_micros': time.errorBoundMicros,
+    'trust_backend': time.trustBackend.name,
+    ...jsonStrictClock(
+      provenance: provenance,
+      descriptor: time.descriptor,
+      generation: time.generation,
+    ),
+    'reference_micros': time.referenceMicros,
+    'anchor_micros': time.anchorMicros,
+  };
+}
+
+/// JSON-shaped payload for [formatClockComparison]: the difference
+/// between the strict and legacy projections at one instant, and each
+/// path's own figures.
+Map<String, Object?> jsonClockComparison({
+  required NtsSyncedTime legacy,
+  required DateTime legacyBefore,
+  required DateTime legacyAfter,
+  required StrictSyncedTime strict,
+  required DateTime strictUtc,
+  required StrictClockProvenance provenance,
+}) {
+  final c = clockComparisonDelta(
+    legacyBefore: legacyBefore,
+    legacyAfter: legacyAfter,
+    strictUtc: strictUtc,
+  );
+  return {
+    'delta_micros': c.deltaMicros,
+    'uncertainty_micros': c.uncertaintyMicros,
+    'legacy': {
+      'utc': c.legacyUtc.toUtc().toIso8601String(),
+      'rtt_micros': legacy.roundTripMicros,
+      'offset_micros': legacy.offsetMicros,
+    },
+    'strict': {
+      'utc': strictUtc.toUtc().toIso8601String(),
+      'rtt_micros': strict.roundTripMicros,
+      'offset_micros': strict.offsetMicros,
+      ...jsonStrictClock(
+        provenance: provenance,
+        descriptor: strict.descriptor,
+        generation: strict.generation,
+      ),
+    },
+  };
+}
+
+/// Human-readable description of a [StrictClockError] raised while
+/// projecting or using a strict result (as opposed to failing to
+/// resolve a context, which is [formatStrictClockUnavailable]).
+String describeStrictClockError(StrictClockError err) =>
+    'StrictClock: ${err.message}';
+
+/// JSON-shaped failure payload for a [StrictClockError]. `error_type`
+/// is the concrete subtype name (for example `StrictClockInvalidated`),
+/// which is what a consumer needs to tell a faulted context from a
+/// regression. Always `error` severity: the strict path fails closed
+/// and there is no softer reading of it.
+Map<String, Object?> jsonStrictClockError(StrictClockError err) => {
+  'error_type': err.runtimeType.toString(),
+  'message': describeStrictClockError(err),
+  'severity': 'error',
+};
+
+/// Why a strict clock cannot be used here and what still works, for the
+/// three causes with a known remedy; `null` for any other
+/// [StrictClockError]. Shared by the GUI log and the CLI so both give
+/// the same advice.
+String? strictClockUnavailableHint(StrictClockError err) => switch (err) {
+  StrictClockMockOnly() =>
+    'the mock bridge cannot vouch for a clock '
+        'source; legacy mode still works',
+  StrictClockUnsupported() =>
+    'this build has no supported strict clock backend; legacy mode still '
+        'works',
+  StrictClockUninitialized() => 'the native bridge is not initialized',
+  _ => null,
+};
+
+/// Whether a failure to resolve a strict clock is an expected
+/// limitation of the build or bridge (`warn`) rather than a fault
+/// (`error`).
+bool isStrictClockUnavailableWarn(StrictClockError err) =>
+    err is StrictClockMockOnly || err is StrictClockUnsupported;
+
+/// Multi-line text for a strict clock that could not be resolved: the
+/// error, then the [strictClockUnavailableHint] when there is one.
+String formatStrictClockUnavailable(StrictClockError err) {
+  final hint = strictClockUnavailableHint(err);
+  return 'Strict clock unavailable: ${err.message}'
+      '${hint == null ? '' : '\n    \u2514\u2500 $hint'}';
+}
+
+/// JSON-shaped payload for a strict clock that could not be resolved.
+/// The `hint` key is always present (`null` when there is none) so a
+/// consumer can index it without a presence check.
+Map<String, Object?> jsonStrictClockUnavailable(StrictClockError err) => {
+  'error_type': err.runtimeType.toString(),
+  'message': 'Strict clock unavailable: ${err.message}',
+  'hint': strictClockUnavailableHint(err),
+  'severity': isStrictClockUnavailableWarn(err) ? 'warn' : 'error',
 };

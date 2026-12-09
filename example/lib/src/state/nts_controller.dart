@@ -43,9 +43,6 @@ import 'package:nts/nts.dart'
         StrictClockContext,
         StrictClockError,
         StrictClockInvalidationReason,
-        StrictClockMockOnly,
-        StrictClockUninitialized,
-        StrictClockUnsupported,
         StrictSyncedTime,
         TrustBackend,
         TrustMode,
@@ -737,20 +734,8 @@ class NtsController {
     } on StrictClockError catch (err) {
       _strictContext = null;
       state.strictClock.value = StrictClockUnavailable(err);
-      final hint = switch (err) {
-        StrictClockMockOnly() =>
-          'the app is running on the mock bridge, which cannot vouch for '
-              'a clock source; legacy mode still works',
-        StrictClockUnsupported() =>
-          'this build has no supported strict clock backend; legacy mode '
-              'still works',
-        StrictClockUninitialized() => 'the native bridge is not initialized',
-        _ => null,
-      };
-      final message =
-          'Strict clock unavailable: ${err.message}'
-          '${hint == null ? '' : '\n    \u2514\u2500 $hint'}';
-      if (err is StrictClockMockOnly || err is StrictClockUnsupported) {
+      final message = formatStrictClockUnavailable(err);
+      if (isStrictClockUnavailableWarn(err)) {
         state.log.warn(source, message);
       } else {
         state.log.error(source, message);

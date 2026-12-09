@@ -30,8 +30,11 @@ import 'package:nts/nts.dart'
 import 'package:signals/signals.dart'
     show Computed, ReadonlySignal, Signal, computed, signal;
 
+export 'clock_mode.dart' show ClockMode;
+
 import '../data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
 import '../data/server_entry.dart';
+import 'clock_mode.dart';
 import 'favorites_store.dart';
 import 'log_buffer.dart';
 import 'nts_format.dart' show isPostQuantumKeyExchangeGroup;
@@ -45,23 +48,6 @@ const String kAllRegions = 'All regions';
 /// suppressed from the region dropdown so it can't be selected
 /// directly (it would behave identically to [kAllRegions]).
 const String kUniversalLocation = 'All';
-
-/// Clock the Get Time action runs on.
-enum ClockMode {
-  /// `NtsClient.getTime`: an `NtsSyncedTime` on the best-effort
-  /// `MonotonicClock`, which carries no provenance and can switch to a
-  /// suspend-frozen counter without telling the caller.
-  legacy,
-
-  /// `NtsClient.getTimeStrict`: a `StrictSyncedTime` bound to a
-  /// resolved `StrictClockContext`, failing closed instead of falling
-  /// back.
-  strict,
-
-  /// Both against the same server, back to back, followed by one line
-  /// comparing the two projections taken at the same instant.
-  compare,
-}
 
 /// What the Client tab shows about the strict clock context
 /// [NtsController] holds. A context's validity changes without
