@@ -95,6 +95,13 @@ String? clockModeArgsError({
 /// The shape [parseVerificationTime] accepts: a full date, a time of
 /// day and a zone designator, nothing else. Date-only and zone-less
 /// forms are excluded on purpose.
+/// Upper bound the package accepts for a verification instant:
+/// 9999-12-31T23:59:59Z in epoch milliseconds. It mirrors the private
+/// `_kMaxVerificationTimeMs` in `lib/src/api/nts_validation.dart`, which
+/// the CLI cannot import; `clock_run_test.dart` checks the two agree by
+/// asking the package itself to validate the boundary values.
+const int kMaxVerificationTimeMs = 253402300799000;
+
 final RegExp _verificationTimeShape = RegExp(
   r'^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?'
   r'([Zz]|[+-]\d{2}(?::?\d{2})?)$',
@@ -110,7 +117,17 @@ final RegExp _verificationTimeShape = RegExp(
 /// `DateTime.tryParse` rolls an impossible date over silently
 /// (`2026-13-45` becomes `2027-02-14`), and a certificate-validation
 /// time that quietly differs from the one typed is worse than an error.
+/// The instant must also lie within the range the package accepts
+/// (the Unix epoch to [kMaxVerificationTimeMs]); checking it here makes
+/// a bad value one usage error instead of the same failure from every
+/// host in the run.
 ({DateTime? time, String? error}) parseVerificationTime(String value) {
+  const outOfRange = (
+    time: null,
+    error:
+        '--verification-time must lie between 1970-01-01T00:00:00Z and '
+        '9999-12-31T23:59:59Z',
+  );
   const refusal = (
     time: null,
     error:
@@ -140,6 +157,10 @@ final RegExp _verificationTimeShape = RegExp(
   }
   final parsed = DateTime.tryParse(value);
   if (parsed == null || !parsed.isUtc) return refusal;
+  // The package converts with `toUtc().millisecondsSinceEpoch`; test the
+  // same quantity so a fractional second just past the bound is caught.
+  final ms = parsed.millisecondsSinceEpoch;
+  if (ms < 0 || ms > kMaxVerificationTimeMs) return outOfRange;
   return (time: parsed, error: null);
 }
 
@@ -431,10 +452,23 @@ StrictClockContext? resolveStrictClockForRun(
   return null;
 }
 
-/// Report whether [context] survived the run. An invalid context is
-/// never repaired: every later strict call on it fails closed, which is
-/// why this is a warning with the reason rather than a silent state.
+/// Report whether [context] survived the run.
+///
+/// [StrictClockContext.invalidationReason] only reflects what the
+/// context has already seen fail, not whether it is still usable: a
+/// native fault, a bridge reset or a generation change can land during
+/// the last call without the Dart side reading the clock again. So the
+/// context is read once here first. That read either succeeds, and the
+/// context really is valid, or fails and records why, which the report
+/// then names. An invalid context is never repaired, only replaced by a
+/// new run, which is why this is a warning with the reason rather than
+/// a silent state.
 void reportStrictClockState(ClockRunReporter out, StrictClockContext context) {
+  try {
+    context.now();
+  } on StrictClockError {
+    // The failed read has recorded the reason on the context.
+  }
   final reason = context.invalidationReason;
   final valid = reason == null;
   out.note(

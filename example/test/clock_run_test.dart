@@ -16,6 +16,7 @@ import 'package:nts/nts.dart'
         NtsClient,
         NtsError,
         NtsErrorClockFault,
+        NtsErrorInvalidSpec,
         NtsErrorNetwork,
         NtsRustLib,
         NtsServerSpec,
@@ -289,6 +290,74 @@ void main() {
           parseVerificationTime('2026-06-01T00:00Z').time,
           DateTime.utc(2026, 6),
         );
+      });
+
+      test('rejects an instant outside the range the package accepts, as '
+          'one usage error rather than a failure per host', () {
+        for (final bad in [
+          '1969-12-31T23:59:59Z', // one second before the epoch
+          '1969-12-31T23:59:59.999Z', // one millisecond before it
+          '0001-01-01T00:00:00Z',
+          '1970-01-01T00:00:00+01:00', // 1969-12-31T23:00:00Z
+          '9999-12-31T23:59:59.999Z', // one millisecond past the end
+          '9999-12-31T23:59:59-01:00', // 10000-01-01T00:59:59Z
+        ]) {
+          final r = parseVerificationTime(bad);
+          expect(r.time, isNull, reason: '"$bad" must not parse');
+          expect(
+            r.error,
+            contains('between 1970-01-01T00:00:00Z and 9999-12-31T23:59:59Z'),
+            reason: '"$bad"',
+          );
+        }
+      });
+
+      test('accepts both ends of the range', () {
+        expect(
+          parseVerificationTime('1970-01-01T00:00:00Z').time,
+          DateTime.utc(1970),
+        );
+        final last = parseVerificationTime('9999-12-31T23:59:59Z').time;
+        expect(last, isNotNull);
+        expect(last!.millisecondsSinceEpoch, kMaxVerificationTimeMs);
+      });
+
+      test('draws its range where the package draws it', () async {
+        // `kMaxVerificationTimeMs` mirrors a private constant, so ask the
+        // package itself to validate the boundary values and require the
+        // CLI to agree with it on every one.
+        final client = NtsClient();
+        addTearDown(client.dispose);
+        Future<NtsError?> verdict(DateTime t) async {
+          try {
+            await client.query(spec: pqHost, verificationTime: t);
+            return null;
+          } on NtsError catch (e) {
+            return e;
+          }
+        }
+
+        DateTime at(int ms) =>
+            DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+        String iso(DateTime t) => t.toIso8601String();
+
+        for (final (ms, accepted) in [
+          (0, true),
+          (-1, false),
+          (kMaxVerificationTimeMs, true),
+          (kMaxVerificationTimeMs + 1, false),
+        ]) {
+          final t = at(ms);
+          final cli = parseVerificationTime(iso(t));
+          final package = await verdict(t);
+          expect(cli.time != null, accepted, reason: 'CLI at $ms ms');
+          expect(
+            package == null,
+            accepted,
+            reason: 'package at $ms ms: $package',
+          );
+          if (!accepted) expect(package, isA<NtsErrorInvalidSpec>());
+        }
       });
 
       test('rejects date-only values and a space-separated zone', () {
@@ -715,6 +784,42 @@ void main() {
       final note = out.notes.single;
       expect(note.level, 'INFO');
       expect(note.json, {'valid': true, 'invalidation_reason': null});
+    });
+
+    test('reads the context first, so a failure it has not yet seen is '
+        'still caught', () {
+      addTearDown(() => mockApi.faultNextStrictRead = false);
+      final out = _Recorder();
+      final context = StrictClockContext.resolveForTesting();
+      // As far as the context knows, nothing has gone wrong: this is the
+      // state after a fault lands during the last call without the Dart
+      // side reading the clock again.
+      expect(context.isValid, isTrue);
+      mockApi.faultNextStrictRead = true;
+
+      reportStrictClockState(out, context);
+
+      expect(
+        mockApi.faultNextStrictRead,
+        isFalse,
+        reason: 'the report must read the clock rather than trust the cache',
+      );
+      final note = out.notes.single;
+      expect(note.level, 'WARN');
+      expect(note.json['valid'], false);
+      expect(note.json['invalidation_reason'], isNotNull);
+      expect(context.isValid, isFalse);
+    });
+
+    test('a healthy context stays valid after the probe read', () {
+      final out = _Recorder();
+      final context = StrictClockContext.resolveForTesting();
+
+      reportStrictClockState(out, context);
+      reportStrictClockState(out, context);
+
+      expect(out.notes.map((n) => n.level), ['INFO', 'INFO']);
+      expect(context.isValid, isTrue);
     });
 
     test('an explicitly invalidated context names the reason', () {

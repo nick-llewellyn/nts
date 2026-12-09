@@ -285,12 +285,20 @@ the mock bridge cannot vouch for a clock source; `--clock-mode legacy`
 still works there. The tool never substitutes the legacy clock for a
 strict one that was asked for.
 
-Every strict result belongs to that one context. A clock fault during a
-strict call invalidates it: that call fails with a `ClockFault`, and so
-does every later strict call in the run, because an invalid context is
-never repaired, only replaced by running again. The run ends with a
-`Strict clock context still valid` line, or a warning naming the reason
-if it did not survive.
+Every strict result belongs to that one context. A failure that makes
+the clock untrustworthy invalidates it: a failed native read, a reading
+that goes backwards, a native generation change, or a bridge reset. That
+call fails with a `ClockFault`, and so does every later strict call in
+the run, because an invalid context is never repaired, only replaced by
+running again. Faults that concern a single sample leave it valid: the
+machine suspending during a sample (`suspendedInFlight`), or a sample
+with no usable receipt stamp, fails that call only.
+
+The run ends by reading the context once more, because the context only
+knows about failures it has already seen and a retirement that landed
+during the last call would otherwise go unnoticed. It then reports
+`Strict clock context still valid`, or a warning naming the reason if it
+did not survive.
 
 ## Verification time
 
@@ -304,7 +312,9 @@ The value must be a full ISO-8601 instant that names its zone
 (`2026-06-01T00:00:00Z`, `2026-06-01T02:00:00+02:00`). A value without
 a zone is refused, because it would be read in the machine's local zone,
 and so is a date that does not exist (`2026-02-30…`), rather than being
-rolled over to a different one. Both are exit `64`.
+rolled over to a different one. An instant outside the range the engine
+accepts (the Unix epoch to `9999-12-31T23:59:59Z`) is refused too. All of
+these are exit `64`, reported once rather than once per host.
 
 A date outside the certificate's validity is reported as a certificate
 failure. The operating system's verifier words a not-yet-valid
