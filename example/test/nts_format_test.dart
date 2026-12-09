@@ -845,6 +845,78 @@ void main() {
       expect(customRootsFileError(utf8Bytes(damaged)), contains('(#1)'));
     });
 
+    group('the engine\'s per-section size limit', () {
+      String block(String body) =>
+          '-----BEGIN CERTIFICATE-----\n$body\n-----END CERTIFICATE-----\n';
+      final body = base64.encode(cert); // one valid certificate, one line
+
+      test('is the engine\'s own: 256 MiB', () {
+        expect(kMaxPemSectionBytes, 256 * 1024 * 1024);
+      });
+
+      test('refuses a section the engine would, and accepts one exactly at '
+          'the limit', () {
+        // Body bytes count whitespace but not line terminators, and the
+        // engine refuses only a section strictly larger than its limit.
+        final limit = body.length + 50;
+        String padded(int extra) => block('$body\n${' ' * extra}');
+
+        expect(
+          customRootsFileError(
+            utf8Bytes(padded(50)),
+            maxPemSectionBytes: limit,
+          ),
+          isNull,
+          reason: 'exactly at the limit',
+        );
+        final over = customRootsFileError(
+          utf8Bytes(padded(51)),
+          maxPemSectionBytes: limit,
+        );
+        expect(over, contains('PEM certificate (#1) larger than'));
+        expect(over, contains('the most the engine reads in one section'));
+      });
+
+      test('counts a body carried over when a BEGIN replaces the label', () {
+        // 60 bytes in an abandoned block, 60 in the one that follows:
+        // 120 in the section the engine sees, over a limit of 100.
+        final text =
+            '-----BEGIN CERTIFICATE-----\n${'A' * 60}\n'
+            '-----BEGIN CERTIFICATE-----\n${'A' * 60}\n'
+            '-----END CERTIFICATE-----\n';
+        expect(
+          customRootsFileError(utf8Bytes(text), maxPemSectionBytes: 100),
+          contains('larger than'),
+        );
+      });
+
+      test('is reported before anything about the section\'s contents', () {
+        // The engine measures as it appends, so an over-long section of
+        // invalid base64 is "too large", not "not valid base64".
+        final err = customRootsFileError(
+          utf8Bytes(block('!' * 200)),
+          maxPemSectionBytes: 100,
+        );
+        expect(err, contains('larger than'));
+        expect(err, isNot(contains('base64')));
+      });
+
+      test('names the limit in MB when it is a whole number of them', () {
+        final err = customRootsFileError(
+          utf8Bytes(block('A' * (1024 * 1024 + 1))),
+          maxPemSectionBytes: 1024 * 1024,
+        );
+        expect(err, contains('larger than 1 MB'));
+        expect(
+          customRootsFileError(
+            utf8Bytes(block('A' * 101)),
+            maxPemSectionBytes: 100,
+          ),
+          contains('larger than 100 bytes'),
+        );
+      });
+    });
+
     test('checks structure, not X.509: a SEQUENCE that is not a certificate '
         'is left to the engine', () {
       expect(customRootsFileError([0x30, 3, 2, 1, 5]), isNull);

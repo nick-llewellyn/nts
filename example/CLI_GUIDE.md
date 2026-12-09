@@ -201,7 +201,8 @@ bytes, or not starting with a DER sequence). It also catches a file that is
 not PEM and not DER (plain text, random bytes). Every recognised section is
 checked, not only certificates, because the engine decodes them all: an
 unterminated or malformed `PRIVATE KEY` section next to a good certificate
-makes the file unusable. A UTF-8 byte order mark (some Windows editors add
+makes the file unusable. A section larger than 256 MB is refused, because
+the engine refuses it. A UTF-8 byte order mark (some Windows editors add
 one) hides the first header and is called out by name.
 
 It checks structure, not X.509: a well-formed sequence that is not a

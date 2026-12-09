@@ -259,6 +259,14 @@ const String _pemBegin = '-----BEGIN CERTIFICATE-----';
 // and the caller wipes only the list it passed in. Only static text and
 // counts reach a message.
 
+/// The most body bytes the engine will read into one PEM section: 256 MiB,
+/// counted without line terminators. It mirrors `MAX_PEM_SECTION_SIZE` in
+/// `rustls-pki-types`, which rejects anything strictly larger; without it
+/// a certificate padded past the limit with whitespace would pass the
+/// check and then fail at every host. Roots files are kilobytes, so this
+/// only matters for a file built to hit it.
+const int kMaxPemSectionBytes = 256 * 1024 * 1024;
+
 const int _lf = 0x0a;
 const int _cr = 0x0d;
 const int _space = 0x20;
@@ -399,6 +407,10 @@ class _Base64Scan {
   int symbols = 0;
   int padding = 0;
   bool malformed = false;
+
+  /// Body bytes fed so far, whitespace included, line terminators not:
+  /// what the engine measures against [kMaxPemSectionBytes].
+  int rawBytes = 0;
   final List<int> head = [];
 
   /// Set once any of the first eight symbols went uncollected, which
@@ -413,6 +425,7 @@ class _Base64Scan {
     symbols = 0;
     padding = 0;
     malformed = false;
+    rawBytes = 0;
     headGap = false;
     head.clear();
   }
@@ -422,6 +435,7 @@ class _Base64Scan {
   /// without it still count towards the length, but leave [headGap] set
   /// if they were among the first eight.
   void feed(List<int> bytes, int from, int to, {required bool collectHead}) {
+    rawBytes += to - from;
     for (var i = from; i < to; i++) {
       final c = bytes[i];
       if ((c >= 0x09 && c <= 0x0d) || c == _space) continue;
@@ -505,10 +519,17 @@ class _Base64Scan {
 ///
 /// Works on the bytes and never builds a string from them, so no copy of
 /// the roots exists that [wipeCustomRoots] could not reach.
-String? customRootsFileError(List<int> bytes) {
+///
+/// [maxPemSectionBytes] is the engine's per-section limit,
+/// [kMaxPemSectionBytes]; it is a parameter so a test can exercise the
+/// boundary without a quarter-gigabyte buffer.
+String? customRootsFileError(
+  List<int> bytes, {
+  int maxPemSectionBytes = kMaxPemSectionBytes,
+}) {
   final utf8Text = isValidUtf8(bytes);
   if (utf8Text && _containsAscii(bytes, _pemBegin)) {
-    return _pemRootsError(bytes);
+    return _pemRootsError(bytes, maxPemSectionBytes);
   }
   final why = utf8Text
       ? 'has no $_pemBegin line, so it is read as one DER-encoded certificate'
@@ -552,7 +573,7 @@ String _nth(int n) {
   return '$n$suffix';
 }
 
-String? _pemRootsError(List<int> b) {
+String? _pemRootsError(List<int> b, int maxSectionBytes) {
   final length = b.length;
   var pos = 0;
   var inSection = false;
@@ -659,7 +680,18 @@ String? _pemRootsError(List<int> b) {
       continue;
     }
 
-    if (inSection) body.feed(b, lineStart, lineEnd, collectHead: kind == 0);
+    if (inSection) {
+      body.feed(b, lineStart, lineEnd, collectHead: kind == 0);
+      // The engine checks as it appends, so an over-long section is
+      // reported before anything about its contents.
+      if (body.rawBytes > maxSectionBytes) {
+        final limit = maxSectionBytes % (1024 * 1024) == 0
+            ? '${maxSectionBytes ~/ (1024 * 1024)} MB'
+            : '$maxSectionBytes bytes';
+        return 'has a ${name()} larger than $limit, the most the engine '
+            'reads in one section';
+      }
+    }
   }
 
   if (inSection) {
