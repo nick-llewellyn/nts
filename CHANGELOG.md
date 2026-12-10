@@ -57,6 +57,29 @@ tarball.
     strict post-quantum policy`, which each of the three messages above contains,
     rather than on the full message.
 
+### Added
+
+- **`nts_cli --clock-mode legacy|strict|compare` and `--verification-time`.**
+  The example CLI could only take a raw sample (`ntsQuery`) or warm cookies,
+  so the clock API the app exposes was unreachable from a terminal.
+  `--clock-mode` runs `getTime` (`legacy`), `getTimeStrict` on one resolved
+  strict clock (`strict`), or both with a one-line comparison (`compare`),
+  with the app's output shapes and JSON records for each. These calls warm
+  their own cookies and run on a fixed budget with fixed concurrency caps, so
+  `--warm`, `--timeout` and `--dns-cap` are rejected alongside the option
+  rather than accepted and ignored, and a clock-mode run keeps at most four
+  hosts in flight. The strict modes resolve one clock before any host is
+  contacted; if none can be resolved (always, under `--mock`) the run says why
+  and exits `69` without touching the network, and the legacy clock is never
+  substituted. `--verification-time` sets the instant used to judge
+  certificate validity for every mode; it must name its zone, and a date that
+  does not exist is refused rather than rolled over to a different one.
+  `example/CLI_GUIDE.md` documents the modes, the new JSON records and the
+  exit code. The app's strict-clock-unavailable hint now reads "the mock
+  bridge cannot vouch for a clock source" instead of naming the app, since
+  the CLI shares it.
+  ([#466](https://github.com/nick-llewellyn/nts/pull/466))
+
 ## 12.0.0
 
 ### Breaking

@@ -47,6 +47,8 @@ starting points but in no way special.
 | `--custom-roots <path>`    | A PEM certificate bundle or a single DER-encoded certificate to trust. Required by `--trust-mode=custom`, and rejected with every other mode.                        | —       |
 | `--crypto-policy <policy>` | Cryptographic policy for every handshake: `standard` (hybrid PQ preferred with classical fallback) or `strict-post-quantum` (ML-KEM key exchange, 256-bit TLS 1.3 cipher suites, and 256-bit NTS AEADs `[17, 31]` only). See [Crypto policy](#crypto-policy).                        | standard |
 | `--require-trust-backend <b>` | Assert that each handshake actually authenticated through this backend: `platform`, `platform-with-hybrid-fallback`, `webpki-roots`, or `custom`. A host that used a different one is reported as a failure instead of a success.                                              | —       |
+| `--clock-mode <mode>`      | Run the package's time calls instead of a raw query: `legacy` (`getTime`), `strict` (`getTimeStrict` on one resolved strict clock) or `compare` (both, plus a comparison line). Cannot be combined with `--warm`, `--timeout` or `--dns-cap`. See [Clock modes](#clock-modes). | off (raw query) |
+| `--verification-time <t>`  | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) to use for certificate validation instead of the device clock. Applies to every mode. See [Verification time](#verification-time). | device clock |
 | `-w`, `--warm`             | Run the cookie-warming pass instead of a time query. Useful before a burst of subsequent calls so they skip the handshake.                                           | off     |
 | `--mock`                   | Skip the real network and run against an in-memory simulator. Handy for trying the tool out, smoke-testing a script, or running where the engine isn't installed.    | off     |
 | `--json`                   | Emit one self-contained JSON object per line (NDJSON) instead of the human-readable log format. Successes go to stdout, failures to stderr, same as text mode.       | off     |
@@ -102,6 +104,21 @@ servers):
 fvm dart run bin/nts_cli.dart --exit-on-error \
     --crypto-policy strict-post-quantum \
     time.xargs.org
+```
+
+Take an attributed, fail-closed reading from the strict clock, and see
+how far it sits from the best-effort legacy clock at the same instant:
+
+```bash
+fvm dart run bin/nts_cli.dart --clock-mode compare time.cloudflare.com
+```
+
+See what a server's certificate looks like on a given date, for example
+to check whether it will still validate after a planned renewal:
+
+```bash
+fvm dart run bin/nts_cli.dart --verification-time 2027-01-01T00:00:00Z \
+    time.cloudflare.com
 ```
 
 ## Trust modes
@@ -212,6 +229,97 @@ Under `--mock`, the simulator mirrors that fail-closed split: known PQ
 catalog hosts succeed with `X25519MLKEM768` and
 `AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
 under `strict-post-quantum`.
+
+## Clock modes
+
+By default the tool takes one raw sample per host (`nts_query`).
+`--clock-mode` runs the package's higher-level time calls instead: the
+same three the app's Get Time button offers.
+
+| Mode      | Runs                                                              | Clock it reads |
+| --------- | ----------------------------------------------------------------- | -------------- |
+| `legacy`  | `getTime`: a warming handshake, then a burst of samples, keeping the lowest-delay one | The best-effort `MonotonicClock`. It carries no provenance and can switch to a suspend-frozen counter without telling the caller. |
+| `strict`  | `getTimeStrict`, bound to one resolved strict clock               | An attributed native clock. It fails closed and never falls back. |
+| `compare` | Both against each host, then one line comparing the two projections taken at the same instant | Both. |
+
+A `legacy` result looks like the query's `OK` line, with the burst size
+and the worst-case error bound in place of the stratum:
+
+```text
+… INFO  nts_get_time [time.cloudflare.com]  OK  rtt=  3.16ms  samples=8  utc=…
+    └─ error≤±10.08ms (root distance)  trust=platform
+```
+
+`strict` adds the clock the result is bound to and the two readings the
+projection is anchored on (`clock=native appleContinuous gen=1
+reference=…µs anchor=…µs (+14.14ms)`). `compare` prints both results,
+then `Δ(strict−legacy)=+346µs ±38µs at one instant` with each path's UTC,
+round trip, offset θ and clock below it. If either half fails, the other
+is still reported and the comparison is flagged `Comparison incomplete`.
+
+**What changes compared with a raw query.** `getTime` and `getTimeStrict`
+warm their own cookies and run on one fixed total budget with fixed
+concurrency caps, set by the package. So:
+
+- `--warm`, `--timeout` and `--dns-cap` are rejected with exit `64`
+  alongside `--clock-mode`. They are refused rather than accepted and
+  ignored, which would let you believe a budget you set was in force.
+- At most four hosts are in flight at once; the rest wait their turn.
+  Results still print in completion order. Without the bound, a wider
+  fan-out would queue behind the engine's own limit and charge the wait
+  to each host's budget.
+- Every other flag applies: `--trust-mode`, `--custom-roots`,
+  `--crypto-policy`, `--require-trust-backend`, `--verification-time`,
+  `--port`, `--json` and `--exit-on-error`.
+
+**The strict clock.** `strict` and `compare` resolve one strict clock
+per run, before any host is contacted, and print it:
+
+```text
+… INFO  strict_clock [-]  Resolved strict clock: native appleContinuous (semantics v1, conversion v1) generation 1
+```
+
+If none can be resolved, the run says why and exits `69` without
+touching the network. Under `--mock` that is always the case, because
+the mock bridge cannot vouch for a clock source; `--clock-mode legacy`
+still works there. The tool never substitutes the legacy clock for a
+strict one that was asked for.
+
+Every strict result belongs to that one context. A failure that makes
+the clock untrustworthy invalidates it: a failed native read, a reading
+that goes backwards, a native generation change, or a bridge reset. That
+call fails with a `ClockFault`, and so does every later strict call in
+the run, because an invalid context is never repaired, only replaced by
+running again. Faults that concern a single sample leave it valid: the
+machine suspending during a sample (`suspendedInFlight`), or a sample
+with no usable receipt stamp, fails that call only.
+
+The run ends by reading the context once more, because the context only
+knows about failures it has already seen and a retirement that landed
+during the last call would otherwise go unnoticed. It then reports
+`Strict clock context still valid`, or a warning naming the reason if it
+did not survive.
+
+## Verification time
+
+`--verification-time` sets the instant the engine uses to judge
+certificate validity, in place of the device clock. It exists for the
+case where the device clock is the thing you cannot trust yet, and for
+checking a certificate's validity on a chosen date. It affects only
+certificate validation; the time the server reports is unaffected.
+
+The value must be a full ISO-8601 instant that names its zone
+(`2026-06-01T00:00:00Z`, `2026-06-01T02:00:00+02:00`). A value without
+a zone is refused, because it would be read in the machine's local zone,
+and so is a date that does not exist (`2026-02-30…`), rather than being
+rolled over to a different one. An instant outside the range the engine
+accepts (the Unix epoch to `9999-12-31T23:59:59Z`) is refused too. All of
+these are exit `64`, reported once rather than once per host.
+
+A date outside the certificate's validity is reported as a certificate
+failure. The operating system's verifier words a not-yet-valid
+certificate as `certificate is expired` followed by a negative number of
+seconds, which means "that many seconds before it became valid".
 
 ## Reading the output
 
@@ -359,9 +467,9 @@ envelope:
 | -------- | ------ | ---------------------------------------------------- |
 | `ts`     | string | UTC ISO-8601 timestamp the event was emitted        |
 | `level`  | string | `INFO`, `WARN`, or `ERROR`                          |
-| `source` | string | `nts_query`, `nts_warm_cookies`, or `nts_dns_pool`  |
+| `source` | string | `nts_query`, `nts_warm_cookies`, `nts_dns_pool`, or under `--clock-mode` `nts_get_time`, `nts_get_time_strict`, `nts_compare_clocks`, `strict_clock` |
 | `host`   | string | The hostname this event relates to (`-` when none)  |
-| `event`  | string | `start`, `success`, `error`, or `dns_pool_stats`    |
+| `event`  | string | `start`, `success`, `error`, `dns_pool_stats`, or under `--clock-mode` `resolved`, `context_state`, `incomplete` |
 
 `success` events for `nts_query` carry the parsed sample (`utc`,
 `utc_unix_micros`, `rtt_micros`, `stratum`, `aead_id`, `aead_label`,
@@ -374,14 +482,40 @@ events add `error_type` (the variant tag —
 human-readable description text mode prints), and `severity` (`warn`
 or `error`).
 
-Three envelope fields are conditional, because they describe the
+Five envelope fields are conditional, because they describe the
 invocation rather than any one handshake: `trust_mode` appears only
 when `--trust-mode` was passed, `crypto_policy` only when
-`--crypto-policy` was passed, and `required_trust_backend` only when
-`--require-trust-backend` was. A run using none of those flags produces
-exactly the records it always has. When present they ride every record
+`--crypto-policy` was passed, `required_trust_backend` only when
+`--require-trust-backend` was, `clock_mode` only when `--clock-mode`
+was, and `verification_time` only when `--verification-time` was. A run
+using none of those flags produces exactly the records it always has. When present they ride every record
 in the stream, including the trailing `dns_pool_stats` one, so a
 consumer can read the policy off whichever line it happens to hold.
+
+Under `--clock-mode`, `success` events carry a different payload:
+
+- `nts_get_time` and `nts_get_time_strict`: `clock` (`legacy` or
+  `strict`), `utc` and `utc_unix_micros` (the *projected current*
+  instant), `anchor_utc_unix_micros` (the instant the sample was
+  anchored to), `rtt_micros`, `samples_used`, `offset_micros`,
+  `jitter_micros`, `error_bound_micros` and `trust_backend`. Strict
+  results add `clock_provenance`, `clock_backend`,
+  `clock_semantics_version`, `clock_conversion_version`,
+  `clock_generation`, `reference_micros` and `anchor_micros`.
+- `nts_compare_clocks`: `delta_micros` (strict minus legacy),
+  `uncertainty_micros`, and a `legacy` and a `strict` object with each
+  path's `utc`, `rtt_micros` and `offset_micros` (plus the `clock_*`
+  fields for `strict`). In `compare` mode the two halves also report
+  under their own sources, so a consumer can filter on `source`.
+- `strict_clock`, host `-`: `resolved` carries the `clock_*` fields;
+  `context_state` carries `valid` and `invalidation_reason`; a failure
+  to resolve arrives as an `error` event with `error_type` set to the
+  subtype (`StrictClockMockOnly`, …), `message`, `hint` and `severity`.
+- A strict failure that is not a package error (a projection that could
+  not be read) arrives as an `error` event whose `error_type` is the
+  `StrictClock…` subtype.
+- `incomplete` (`nts_compare_clocks`): a `compare` half produced no
+  time; `missing` lists which (`legacy`, `strict`).
 
 A `--require-trust-backend` mismatch arrives as an `error` event with
 `error_type` set to `TrustBackendMismatch`, alongside the negotiated
@@ -422,7 +556,8 @@ mode.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | The engine started and every host completed (success or fail)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a trust-backend mismatch |
-| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, no hosts given, an unreadable `--custom-roots` file, or a `--trust-mode` / `--custom-roots` pairing that cannot be honoured) |
+| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, no hosts given, an unreadable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
+| `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | The engine itself failed to start                                        |
 
 By default, a run where every host produced a `WARN` still exits `0`

@@ -31,8 +31,12 @@ import 'package:nts/nts.dart'
         NtsWarmCookiesOutcome,
         PhaseTimings,
         StrictClockContext,
+        StrictClockInvalidated,
+        StrictClockInvalidationReason,
+        StrictClockMockOnly,
         StrictClockProvenance,
         StrictClockUninitialized,
+        StrictClockUnsupported,
         StrictSyncedTime,
         TimeoutPhase,
         TrustBackend,
@@ -722,6 +726,195 @@ void main() {
       // Midpoint stays at before + 20µs; the far end is 21µs from it.
       expect(lines[0], 'Δ(strict−legacy)=+1.20ms ±21µs at one instant');
       expect(lines[1], contains('legacy  utc=2026-10-11T12:00:00.000020Z'));
+    });
+  });
+
+  group('clock-mode JSON payloads', () {
+    final before = DateTime.utc(2026, 10, 11, 12);
+
+    StrictSyncedTime strictResult(StrictClockContext context) {
+      final reading = context.now();
+      return StrictSyncedTime(
+        context: context,
+        anchor: reading,
+        reference: reading,
+        utcUnixMicros: 1_777_334_400 * 1000000,
+        roundTripMicros: 30_000,
+        samplesUsed: 4,
+        offsetMicros: -250,
+        jitterMicros: 90,
+        errorBoundMicros: 21_000,
+        trustBackend: TrustBackend.platform,
+      );
+    }
+
+    NtsSyncedTime legacyResult() => NtsSyncedTime(
+      utcUnixMicros: 1_777_334_400 * 1000000,
+      roundTripMicros: 35_650,
+      samplesUsed: 3,
+      offsetMicros: 1_200,
+      jitterMicros: 400,
+      errorBoundMicros: 17_000,
+      trustBackend: TrustBackend.webpkiRoots,
+    );
+
+    test('jsonGetTimeSuccess tags the legacy clock and projects utc', () {
+      final json = jsonGetTimeSuccess(legacyResult());
+
+      expect(json['clock'], 'legacy');
+      expect(json['anchor_utc_unix_micros'], 1_777_334_400 * 1000000);
+      expect(json['rtt_micros'], 35_650);
+      expect(json['samples_used'], 3);
+      expect(json['offset_micros'], 1_200);
+      expect(json['jitter_micros'], 400);
+      expect(json['error_bound_micros'], 17_000);
+      expect(json['trust_backend'], 'webpkiRoots');
+      // `utc` is the projected instant and agrees with its micros twin.
+      final utc = DateTime.parse(json['utc'] as String);
+      expect(utc.isUtc, isTrue);
+      expect(utc.microsecondsSinceEpoch, json['utc_unix_micros']);
+      expect(() => jsonEncode(json), returnsNormally);
+    });
+
+    test('jsonGetTimeStrictSuccess adds the clock the result is bound to', () {
+      final context = StrictClockContext.resolveForTesting();
+      final strict = strictResult(context);
+      final utcNow = DateTime.utc(2026, 10, 11, 12, 0, 0, 1);
+
+      final json = jsonGetTimeStrictSuccess(
+        strict,
+        provenance: context.provenance,
+        utcNow: utcNow,
+      );
+
+      expect(json['clock'], 'strict');
+      expect(json['utc'], '2026-10-11T12:00:00.001Z');
+      expect(json['utc_unix_micros'], utcNow.microsecondsSinceEpoch);
+      expect(json['clock_provenance'], 'testInjected');
+      expect(json['clock_backend'], 'appleContinuous');
+      expect(json['clock_semantics_version'], 1);
+      expect(json['clock_conversion_version'], 1);
+      expect(json['clock_generation'], 1);
+      expect(json['reference_micros'], strict.referenceMicros);
+      expect(json['anchor_micros'], strict.anchorMicros);
+      expect(json['error_bound_micros'], 21_000);
+      expect(() => jsonEncode(json), returnsNormally);
+    });
+
+    test('jsonClockComparison carries the same delta as the text', () {
+      final context = StrictClockContext.resolveForTesting();
+      final strict = strictResult(context);
+      final legacy = legacyResult();
+      final after = before.add(const Duration(microseconds: 41));
+      final strictUtc = before.add(const Duration(microseconds: 1_220));
+
+      final json = jsonClockComparison(
+        legacy: legacy,
+        legacyBefore: before,
+        legacyAfter: after,
+        strict: strict,
+        strictUtc: strictUtc,
+        provenance: context.provenance,
+      );
+      final text = formatClockComparison(
+        legacy: legacy,
+        legacyBefore: before,
+        legacyAfter: after,
+        strict: strict,
+        strictUtc: strictUtc,
+        provenance: context.provenance,
+      );
+
+      // Odd bracket: midpoint at +20µs, far end 21µs away.
+      expect(json['delta_micros'], 1_200);
+      expect(json['uncertainty_micros'], 21);
+      expect(
+        text,
+        startsWith(
+          'Δ(strict−legacy)=${formatSignedMicros(1_200)} '
+          '±${formatRtt(21)} at one instant',
+        ),
+      );
+      final legacyJson = json['legacy']! as Map<String, Object?>;
+      final strictJson = json['strict']! as Map<String, Object?>;
+      expect(legacyJson['utc'], '2026-10-11T12:00:00.000020Z');
+      expect(legacyJson['rtt_micros'], 35_650);
+      expect(legacyJson['offset_micros'], 1_200);
+      expect(strictJson['utc'], '2026-10-11T12:00:00.001220Z');
+      expect(strictJson['offset_micros'], -250);
+      expect(strictJson['clock_provenance'], 'testInjected');
+    });
+
+    test('clockComparisonDelta is symmetric in the bracket', () {
+      final c = clockComparisonDelta(
+        legacyBefore: before,
+        legacyAfter: before.add(const Duration(microseconds: 40)),
+        strictUtc: before.add(const Duration(microseconds: 1_220)),
+      );
+      expect(c.deltaMicros, 1_200);
+      expect(c.uncertaintyMicros, 20);
+      expect(c.legacyUtc, before.add(const Duration(microseconds: 20)));
+    });
+  });
+
+  group('strict clock failures', () {
+    test(
+      'describeStrictClockError / jsonStrictClockError name the subtype',
+      () {
+        const err = StrictClockInvalidated(
+          generation: 3,
+          reason: StrictClockInvalidationReason.explicit,
+        );
+
+        expect(describeStrictClockError(err), startsWith('StrictClock: '));
+        expect(describeStrictClockError(err), contains('generation 3'));
+        final json = jsonStrictClockError(err);
+        expect(json['error_type'], 'StrictClockInvalidated');
+        expect(json['severity'], 'error');
+        expect(json['message'], describeStrictClockError(err));
+      },
+    );
+
+    test('unavailable: the three known causes carry a hint and warn/error '
+        'severity as the GUI classifies them', () {
+      for (final (err, warn) in [
+        (const StrictClockMockOnly(), true),
+        (const StrictClockUnsupported(), true),
+        (const StrictClockUninitialized(), false),
+      ]) {
+        final hint = strictClockUnavailableHint(err);
+        expect(hint, isNotNull, reason: '${err.runtimeType}');
+        expect(isStrictClockUnavailableWarn(err), warn);
+        expect(
+          formatStrictClockUnavailable(err),
+          'Strict clock unavailable: ${err.message}\n    └─ $hint',
+        );
+        final json = jsonStrictClockUnavailable(err);
+        expect(json['error_type'], err.runtimeType.toString());
+        expect(json['hint'], hint);
+        expect(json['severity'], warn ? 'warn' : 'error');
+      }
+    });
+
+    test('unavailable: an error with no known remedy has no hint line', () {
+      const err = StrictClockInvalidated(
+        generation: 1,
+        reason: StrictClockInvalidationReason.explicit,
+      );
+
+      expect(strictClockUnavailableHint(err), isNull);
+      expect(isStrictClockUnavailableWarn(err), isFalse);
+      expect(
+        formatStrictClockUnavailable(err),
+        'Strict clock unavailable: ${err.message}',
+      );
+      expect(jsonStrictClockUnavailable(err)['hint'], isNull);
+    });
+
+    test('the mock-bridge hint reads sensibly outside the GUI', () {
+      final hint = strictClockUnavailableHint(const StrictClockMockOnly())!;
+      expect(hint, isNot(contains('the app')));
+      expect(hint, contains('legacy mode still works'));
     });
   });
 
