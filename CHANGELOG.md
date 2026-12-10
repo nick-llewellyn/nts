@@ -6,9 +6,9 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
-## 12.1
+## 13.0
 
-### Fixed
+### Breaking
 
 - **Clear error when a server does not support `CryptoPolicy.strictPostQuantum`.**
   A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
@@ -23,12 +23,9 @@ tarball.
   original message.
   ([#459](https://github.com/nick-llewellyn/nts/pull/459))
 
-  **Behaviour change, shipped in a minor release.** `NtsErrorNetwork.message` is
-  part of the error's `==` and `hashCode`, so this is observable even though
-  the variant is unchanged. It is a recorded deviation from the major-bump
-  rule for runtime behaviour changes
-  ([#460](https://github.com/nick-llewellyn/nts/issues/460)): the message
-  is a free-form diagnostic that was never a documented contract.
+  **Caller impact / migration:** `NtsErrorNetwork.message` is part of the
+  error's `==` and `hashCode`, so the new wording is observable even though
+  the variant is unchanged.
   - **Affected:** callers that opted into `CryptoPolicy.strictPostQuantum`
     and reach a server that refuses the handshake. An exact comparison with
     the old message, a `startsWith` check, an `NtsError.network(message: ...)`
