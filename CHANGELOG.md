@@ -10,6 +10,35 @@ tarball.
 
 ### Breaking
 
+- **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
+  not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
+  name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as
+  `[::1]`, a non-ASCII name that is not punycode, `a..b`, a leading hyphen, a
+  label over 63 characters) used to fail during handshake setup as
+  `NtsError.keProtocol` (`hostname is not a valid TLS SNI value`), while an
+  empty host was `NtsError.invalidSpec`. Neither says anything about the
+  server's protocol behaviour; both are bad caller input. The host is now
+  checked with the TLS layer's own parser at the top of `ntsQuery`,
+  `ntsWarmCookies`, `NtsClient.query` and `NtsClient.warmCookies` (and so
+  `getTime` and `getTimeStrict`), before the session cache or any DNS or
+  network work, and the message says how to fix it: use a DNS name or an IP
+  address, with punycode for non-ASCII names. Exactly the hosts the handshake
+  would have refused are refused, so nothing that connected before is newly
+  rejected.
+
+  **Caller impact / migration:**
+  - Code that handles `NtsErrorKeProtocol` for a malformed host now receives
+    `NtsErrorInvalidSpec`. Handle it where `invalidSpec` is handled (a
+    problem with the input, not worth retrying) rather than as a server or
+    protocol fault.
+  - A comparison or match against the old text, `hostname is not a valid TLS
+    SNI value`, no longer matches.
+  - The example app and CLIs now show it as a warning (`invalidSpec`) instead
+    of an error (`keProtocol`).
+  - Unchanged: every host that was accepted before, and the errors for
+    hosts that are unreachable, refuse the connection, or do not resolve.
+  ([#468](https://github.com/nick-llewellyn/nts/pull/468))
+
 - **The error messages for an unusable custom-roots buffer are reworded.** A
   truncated PEM no longer prints its missing label as a byte vector
   (`[67, 69, 82, …]`) and now names the missing `-----END CERTIFICATE-----`
