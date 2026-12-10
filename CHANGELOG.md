@@ -6,6 +6,38 @@ which is kept in the repository but excluded from the published
 tarball.
 
 
+## 13.0
+
+### Breaking
+
+- **Clear error when a server does not support `CryptoPolicy.strictPostQuantum`.**
+  A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
+  suite either closes the connection after the ClientHello or sends a
+  `handshake_failure` alert. Both reached callers as bare transport text
+  (`unexpected end of file`, `received fatal alert: HandshakeFailure`),
+  which reads like a network fault. Under the strict policy, the
+  `NtsError.network` message now begins `server does not appear to support
+  the strict post-quantum policy` and keeps the underlying text at the end
+  in parentheses. The label applies only while the TLS handshake is in
+  progress, so a failure while sending the request afterwards keeps its
+  original message.
+  ([#459](https://github.com/nick-llewellyn/nts/pull/459))
+
+  **Caller impact / migration:** `NtsErrorNetwork.message` is part of the
+  error's `==` and `hashCode`, so the new wording is observable even though
+  the variant is unchanged.
+  - **Affected:** callers that opted into `CryptoPolicy.strictPostQuantum`
+    and reach a server that refuses the handshake. An exact comparison with
+    the old message, a `startsWith` check, an `NtsError.network(message: ...)`
+    equality test, or alerting keyed on the exact string stops matching.
+  - **Not affected:** the error variant (`NtsErrorNetwork`) and its
+    `trustBackend`, the `standard` policy, timeouts, certificate failures,
+    failures after the TLS handshake, and substring checks for the old text,
+    which is still contained in the new message.
+  - **Migration:** match on the variant, or on the substring `server does
+    not appear to support the strict post-quantum policy`, rather than on
+    the full message.
+
 ## 12.0.0
 
 ### Breaking

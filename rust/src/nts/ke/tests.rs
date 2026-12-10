@@ -1902,6 +1902,171 @@ mod error_translation {
         }
     }
 
+    /// Unwraps the `KeError::Io` message or fails the test.
+    fn io_message(err: KeError) -> (std::io::ErrorKind, String) {
+        match err {
+            KeError::Io(e) => (e.kind(), e.to_string()),
+            other => panic!("expected KeError::Io, got {other:?}"),
+        }
+    }
+
+    /// Under `StrictPostQuantum` a server that cannot do ML-KEM / a
+    /// 256-bit suite either hangs up after the ClientHello or sends a
+    /// `handshake_failure` / `insufficient_security` alert. Both used
+    /// to surface as bare transport text; they must now say the server
+    /// does not support the policy, keep the `io::ErrorKind` (so the
+    /// public mapping stays `Network`), and keep the original text.
+    #[test]
+    fn tls_phase_io_to_ke_labels_strict_pq_refusals() {
+        use rustls::{AlertDescription, Error as TlsError};
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            let raw = std::io::Error::new(kind, "peer went away");
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                true,
+            ));
+            assert_eq!(got_kind, kind, "io kind must be preserved");
+            assert!(
+                msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX),
+                "{kind:?}: expected strict-PQ prefix, got {msg:?}",
+            );
+            assert!(
+                msg.contains("closed the connection") && msg.ends_with("(peer went away)"),
+                "{kind:?}: reason or original text missing: {msg:?}",
+            );
+        }
+
+        for alert in [
+            AlertDescription::HandshakeFailure,
+            AlertDescription::InsufficientSecurity,
+        ] {
+            let raw = std::io::Error::new(ErrorKind::InvalidData, TlsError::AlertReceived(alert));
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                true,
+            ));
+            assert_eq!(got_kind, ErrorKind::InvalidData);
+            assert!(
+                msg.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX)
+                    && msg.contains("rejected the TLS handshake")
+                    && msg.contains("received fatal alert"),
+                "{alert:?}: unexpected message {msg:?}",
+            );
+        }
+    }
+
+    /// `write_all` / `flush` also carry the NTS-KE request once rustls has
+    /// finished the TLS handshake. A reset or alert there happens after
+    /// the ML-KEM group and 256-bit suite were accepted, so it must not be
+    /// reported as the server not supporting the strict policy; it keeps
+    /// the original transport text.
+    #[test]
+    fn tls_phase_io_to_ke_keeps_strict_failures_after_handshake_completes() {
+        use rustls::{AlertDescription, Error as TlsError};
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            let raw = std::io::Error::new(kind, "peer went away");
+            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+                raw,
+                KeCryptoPolicy::StrictPostQuantum,
+                false,
+            ));
+            assert_eq!(got_kind, kind);
+            assert_eq!(msg, "peer went away", "{kind:?} after handshake");
+        }
+
+        let alert = std::io::Error::new(
+            ErrorKind::InvalidData,
+            TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+        );
+        let (_, msg) = io_message(tls_phase_io_to_ke(
+            alert,
+            KeCryptoPolicy::StrictPostQuantum,
+            false,
+        ));
+        assert!(
+            !msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX),
+            "alert after handshake must keep its text, got {msg:?}",
+        );
+    }
+
+    /// The re-labelling is deliberately narrow: other policies, timeouts
+    /// and failures that are not a refusal of the policy must keep their
+    /// existing shape. In particular a certificate failure still has to
+    /// reach `is_unknown_issuer_error` unchanged, or the trust-fallback
+    /// retry would stop firing.
+    #[test]
+    fn tls_phase_io_to_ke_leaves_other_failures_alone() {
+        use rustls::{AlertDescription, CertificateError, Error as TlsError};
+        use std::io::ErrorKind;
+
+        // Standard policy: same EOF, no policy wording.
+        let eof = std::io::Error::new(ErrorKind::UnexpectedEof, "eof");
+        let (_, msg) = io_message(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard, true));
+        assert_eq!(msg, "eof");
+        let alert = std::io::Error::new(
+            ErrorKind::InvalidData,
+            TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+        );
+        let (_, msg) = io_message(tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard, true));
+        assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
+
+        // Strict policy: timeouts keep their phase tag.
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            match tls_phase_io_to_ke(
+                std::io::Error::from(kind),
+                KeCryptoPolicy::StrictPostQuantum,
+                true,
+            ) {
+                KeError::PhaseTimeout(KeTimeoutPhase::Tls) => {}
+                other => panic!("{kind:?} -> {other:?}; expected PhaseTimeout(Tls)"),
+            }
+        }
+
+        // Strict policy: failures that are not a refusal stay verbatim.
+        let refused = std::io::Error::new(ErrorKind::ConnectionRefused, "ECONNREFUSED");
+        let (_, msg) = io_message(tls_phase_io_to_ke(
+            refused,
+            KeCryptoPolicy::StrictPostQuantum,
+            true,
+        ));
+        assert_eq!(msg, "ECONNREFUSED");
+        let unrelated_alert = std::io::Error::new(
+            ErrorKind::InvalidData,
+            TlsError::AlertReceived(AlertDescription::BadCertificate),
+        );
+        let (_, msg) = io_message(tls_phase_io_to_ke(
+            unrelated_alert,
+            KeCryptoPolicy::StrictPostQuantum,
+            true,
+        ));
+        assert!(!msg.contains(STRICT_PQ_UNSUPPORTED_PREFIX), "{msg:?}");
+        let unknown_issuer = std::io::Error::new(
+            ErrorKind::InvalidData,
+            TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
+        );
+        let ke = tls_phase_io_to_ke(unknown_issuer, KeCryptoPolicy::StrictPostQuantum, true);
+        assert!(
+            ke.is_unknown_issuer_error(),
+            "UnknownIssuer must still be detectable, got {ke:?}",
+        );
+    }
+
     /// `Display for KeError` is the string the public API surfaces
     /// when a non-timeout shape escapes via `KeProtocol(format!("{e}"))`.
     /// The `PhaseTimeout` arm must include the phase tag verbatim
@@ -3407,7 +3572,68 @@ pub(crate) mod loopback_preferred_aeads {
             matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
             "expected TLS handshake failure, got {err:?}",
         );
+        assert_strict_pq_unsupported_message(err);
         server_thread.join().expect("reject server thread");
+    }
+
+    /// Fails the test unless `err`, converted exactly as the API
+    /// boundary does, is `NtsError::Network` carrying the strict-PQ
+    /// "server does not support the policy" diagnostic.
+    fn assert_strict_pq_unsupported_message(err: KeFailure) {
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::Network { message, .. } => assert!(
+                message.starts_with(STRICT_PQ_UNSUPPORTED_PREFIX),
+                "expected strict-PQ diagnostic, got {message}",
+            ),
+            other => panic!("expected NtsError::Network, got {other:?}"),
+        }
+    }
+
+    /// The shape seen against real non-PQ servers (for example a
+    /// public NTS server in the catalog): the peer accepts the TCP
+    /// connection and closes it straight after the ClientHello with no
+    /// TLS alert, so the client only sees EOF. Under `StrictPostQuantum`
+    /// that must read as an unsupported policy; under `Standard` the
+    /// identical failure must keep its plain transport text.
+    #[test]
+    fn strict_pq_loopback_labels_server_that_closes_without_alert() {
+        fn spawn_closing_server() -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let handle = std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().expect("accept client");
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                // Swallow the ClientHello, then hang up with no reply.
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf);
+            });
+            (port, handle)
+        }
+
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+
+        let (port, server_thread) = spawn_closing_server();
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(port, ca_der.clone());
+        req.crypto_policy = KeCryptoPolicy::StrictPostQuantum;
+        req.aead_algorithms = STRICT_256BIT_AEAD_IDS.to_vec();
+        let err = perform_handshake(&req, &clock)
+            .expect_err("a server that hangs up must fail the strict handshake");
+        assert_strict_pq_unsupported_message(err);
+        server_thread.join().expect("closing server thread");
+
+        let (port, server_thread) = spawn_closing_server();
+        let req = make_loopback_ke_request(port, ca_der);
+        let err = perform_handshake(&req, &clock)
+            .expect_err("a server that hangs up must fail the standard handshake");
+        match &err.error {
+            KeError::Io(io) => assert!(
+                !io.to_string().contains(STRICT_PQ_UNSUPPORTED_PREFIX),
+                "Standard policy must not claim a strict-PQ refusal: {io}",
+            ),
+            other => panic!("expected KeError::Io, got {other:?}"),
+        }
+        server_thread.join().expect("closing server thread");
     }
 
     #[test]
@@ -3429,6 +3655,7 @@ pub(crate) mod loopback_preferred_aeads {
             matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
             "expected TLS handshake failure, got {err:?}",
         );
+        assert_strict_pq_unsupported_message(err);
         server_thread.join().expect("reject server thread");
     }
 
