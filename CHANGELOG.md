@@ -48,10 +48,11 @@ tarball.
     or alerting keyed on the exact string stops matching.
   - **Not affected:** the error variants and `trustBackend`, the `standard`
     policy, timeouts, certificate failures, other TLS alerts (for example
-    `protocol_version`), a failure while sending the
-    request once the TLS handshake has completed (the AEAD refusals above are
-    the one exception at that stage, and are relabelled), and substring checks
-    for the old text, which is still contained in the new message.
+    `protocol_version`), a transport failure while sending the request once
+    the TLS handshake has completed (the AEAD refusals above also come after
+    the handshake, but they are the server's answer to the request, not a
+    send failure, and are relabelled), and substring checks for the old text,
+    which is still contained in the new message.
   - **Migration:** match on the variant, or on the substring `support the
     strict post-quantum policy`, which each of the three messages above contains,
     rather than on the full message.
