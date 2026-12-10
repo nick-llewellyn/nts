@@ -10,6 +10,33 @@ tarball.
 
 ### Breaking
 
+- **The error messages for an unusable custom-roots buffer are reworded.** A
+  truncated PEM no longer prints its missing label as a byte vector
+  (`[67, 69, 82, …]`) and now names the missing `-----END CERTIFICATE-----`
+  line, a bad root no longer reads `invalid peer certificate: BadEncoding`
+  (a root has no peer), a failing certificate is numbered among the
+  certificates in the file, a failure on the DER path states what was
+  assumed, and bytes taken from the file (a section label) appear escaped,
+  never raw. The variant is unchanged: it is still
+  `NtsErrorTrustBackendUnavailable`.
+  ([#467](https://github.com/nick-llewellyn/nts/pull/467))
+
+  **Caller impact / migration:**
+  `NtsErrorTrustBackendUnavailable.message` is part of the error's `==` and
+  `hashCode`, so the new wording is observable even though the variant is
+  unchanged.
+  - **Affected:** callers that build `NtsClient` with `TrustMode.custom` from
+    an unusable roots buffer, and compare, match the start of, or alert on
+    the exact old message
+    (`Failed to add custom root certificate: invalid peer certificate: BadEncoding`,
+    `Failed to parse PEM certificate: missing section end marker: [67, …]`).
+  - **Not affected:** the error variant, valid roots, every other trust mode,
+    and matches on the leading `Failed to parse PEM certificate` or
+    `Failed to add custom root certificate` text, which still begins the
+    messages.
+  - **Migration:** match on the variant, or on those two leading phrases,
+    rather than on the full message.
+
 - **Clear errors when a server does not support `CryptoPolicy.strictPostQuantum`.**
   A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
   suite either closes the connection after the ClientHello or sends a
@@ -79,6 +106,21 @@ tarball.
   bridge cannot vouch for a clock source" instead of naming the app, since
   the CLI shares it.
   ([#466](https://github.com/nick-llewellyn/nts/pull/466))
+
+### Fixed
+
+- **An unusable `--custom-roots` file is one usage error.** A roots file that
+  was present but unusable (random bytes, a text file, a truncated PEM) was
+  only noticed when the first handshake built its trust store, so every host
+  reported the same failure and the run exited `0`, while an empty file was a
+  usage error. `nts_cli`, `nts_health` and `nts_manifest` now check the file
+  before any host is contacted and fail once with exit `64`, naming what is
+  wrong with it. The check follows how the engine reads the bytes (PEM when
+  they are valid UTF-8 containing a `-----BEGIN CERTIFICATE-----` line, one
+  DER certificate otherwise, with the engine's own PEM line rules) and was
+  verified against the engine on 62 file variants; it rejects only what the
+  engine rejects, and checks structure, not X.509.
+  ([#467](https://github.com/nick-llewellyn/nts/pull/467))
 
 ## 12.0.0
 
