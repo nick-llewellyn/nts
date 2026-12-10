@@ -2,6 +2,7 @@
 // the on-screen log (`NtsController`) and the CLI (`bin/nts_cli.dart`).
 
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' show Random;
 import 'dart:typed_data';
 
@@ -977,6 +978,131 @@ void main() {
           reason: bytes.map((b) => b.toRadixString(16)).join(' '),
         );
       }
+    });
+  });
+
+  group('customRootsFileError against the shared engine corpus', () {
+    // `rust/src/nts/ke/testdata/custom_roots/` holds files whose engine verdict is
+    // pinned by a Rust test (`custom_roots_engine_verdicts_match_the_shared_corpus`)
+    // and whose validator verdict is pinned here, from one manifest. Together
+    // they hold the Dart port to the engine it mirrors: the validator may
+    // accept what the engine rejects (structure is not X.509), never the
+    // reverse, and a dependency bump that changes how the engine reads PEM
+    // fails the Rust side first.
+    Directory corpusDir() {
+      var dir = Directory.current.absolute;
+      for (var i = 0; i < 6; i++) {
+        final candidate = Directory(
+          [
+            dir.path,
+            'rust',
+            'src',
+            'nts',
+            'ke',
+            'testdata',
+            'custom_roots',
+          ].join(Platform.pathSeparator),
+        );
+        if (candidate.existsSync()) return candidate;
+        dir = dir.parent;
+      }
+      throw StateError(
+        'rust/src/nts/ke/testdata/custom_roots not found above '
+        '${Directory.current.path}',
+      );
+    }
+
+    List<({String file, String engine, String validator})> rows(Directory dir) {
+      final manifest = File('${dir.path}${Platform.pathSeparator}manifest.tsv')
+          .readAsLinesSync();
+      return [
+        for (final line in manifest)
+          if (line.isNotEmpty && !line.startsWith('#'))
+            () {
+              final cols = line.split('\t');
+              expect(cols, hasLength(4), reason: 'bad manifest row: $line');
+              for (final verdict in [cols[1], cols[2]]) {
+                expect(
+                  verdict,
+                  anyOf('accept', 'reject'),
+                  reason: 'bad verdict in: $line',
+                );
+              }
+              return (file: cols[0], engine: cols[1], validator: cols[2]);
+            }(),
+      ];
+    }
+
+    test('the validator says what the manifest says about every file', () {
+      final dir = corpusDir();
+      final table = rows(dir);
+      expect(table.length, greaterThanOrEqualTo(50));
+
+      final wrong = <String>[];
+      for (final row in table) {
+        final bytes = File('${dir.path}${Platform.pathSeparator}${row.file}')
+            .readAsBytesSync();
+        final reason = customRootsFileError(bytes);
+        final observed = reason == null ? 'accept' : 'reject';
+        if (observed != row.validator) {
+          wrong.add(
+            '${row.file}: manifest says ${row.validator}, validator '
+            'says $observed${reason == null ? '' : ' ($reason)'}',
+          );
+        }
+      }
+      expect(wrong, isEmpty, reason: wrong.join('\n'));
+    });
+
+    test('never rejects a file the engine accepts', () {
+      final table = rows(corpusDir());
+      final stricter = [
+        for (final r in table)
+          if (r.engine == 'accept' && r.validator == 'reject') r.file,
+      ];
+      expect(stricter, isEmpty);
+    });
+
+    test('lists exactly the files that exist, and covers every kind of '
+        'verdict pair', () {
+      final dir = corpusDir();
+      final table = rows(dir);
+      final listed = {for (final r in table) r.file};
+      final onDisk = {
+        for (final e in dir.listSync().whereType<File>())
+          e.uri.pathSegments.last,
+      }..remove('manifest.tsv');
+      expect(listed.length, table.length, reason: 'a file is listed twice');
+      expect(onDisk, listed, reason: 'every file needs a row and vice versa');
+
+      for (final (engine, validator) in [
+        ('accept', 'accept'),
+        ('reject', 'reject'),
+        ('reject', 'accept'),
+      ]) {
+        expect(
+          table.any((r) => r.engine == engine && r.validator == validator),
+          isTrue,
+          reason: 'no row with engine=$engine validator=$validator',
+        );
+      }
+    });
+
+    test('the files the validator leaves to the engine are the ones whose '
+        'fault is not structural', () {
+      // Each engine-only rejection is a deliberate gap, not an accident, and
+      // is described in the manifest. If the validator learns to catch one,
+      // update its row; if a new one appears, it needs a reason.
+      final dir = corpusDir();
+      final gaps = [
+        for (final r in rows(dir))
+          if (r.engine == 'reject' && r.validator == 'accept') r.file,
+      ];
+      expect(gaps, [
+        '90-pem-block-sequence-not-x509.pem',
+        '91-der-sequence-not-x509.der',
+        '92-split-key-then-cert-truncated-tail.pem',
+      ]);
     });
   });
 

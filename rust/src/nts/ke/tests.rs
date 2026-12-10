@@ -511,6 +511,126 @@ q8P9uhno9+zDMKKpnQ==\n\
         );
     }
 
+    /// Rows of `testdata/custom_roots/manifest.tsv` (beside this file): `(file, engine, validator)`.
+    ///
+    /// The corpus is shared with the Dart pre-check for `--custom-roots`
+    /// (`customRootsFileError`), which is a port of the reader `rustls-pki-types`
+    /// uses. This side pins what the engine does with each file, so a dependency
+    /// bump that changes how PEM or DER is read fails here instead of leaving the
+    /// port quietly out of step.
+    fn custom_roots_corpus() -> (std::path::PathBuf, Vec<(String, String, String)>) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("nts")
+            .join("ke")
+            .join("testdata")
+            .join("custom_roots");
+        let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))
+            .expect("the corpus manifest must be readable");
+        let rows = manifest
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                assert_eq!(
+                    cols.len(),
+                    4,
+                    "manifest row needs 4 tab-separated columns: {l:?}"
+                );
+                for verdict in [cols[1], cols[2]] {
+                    assert!(
+                        matches!(verdict, "accept" | "reject"),
+                        "verdict must be accept or reject: {l:?}"
+                    );
+                }
+                (cols[0].to_owned(), cols[1].to_owned(), cols[2].to_owned())
+            })
+            .collect();
+        (dir, rows)
+    }
+
+    /// The engine's verdict on every file in the shared corpus. `accept` means a
+    /// trust store was built from the bytes; `reject` is `TrustBackendUnavailable`.
+    /// Any other failure is a test error, not a verdict.
+    #[test]
+    fn custom_roots_engine_verdicts_match_the_shared_corpus() {
+        let (dir, rows) = custom_roots_corpus();
+        assert!(
+            rows.len() >= 50,
+            "the corpus looks truncated: {} rows",
+            rows.len()
+        );
+
+        let mut wrong = Vec::new();
+        for (file, engine, _) in &rows {
+            let bytes = std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let mode = KeTrustMode::Custom(CustomRootsBytes::new(bytes));
+            let observed = match build_tls_config(mode, None) {
+                Ok(_) => "accept",
+                Err(KeError::TrustBackendUnavailable(_)) => "reject",
+                Err(other) => panic!("{file}: unexpected failure, not a verdict: {other:?}"),
+            };
+            if observed != engine {
+                wrong.push(format!(
+                    "{file}: manifest says {engine}, engine does {observed}"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the engine no longer agrees with the corpus (did rustls-pki-types change? \
+             update the Dart port in nts_format.dart, then manifest.tsv):\n  {}",
+            wrong.join("\n  ")
+        );
+    }
+
+    /// The corpus and its manifest list exactly the same files, and the rule the
+    /// pre-check relies on holds in every row: it never rejects what the engine
+    /// accepts. (Rows where it accepts and the engine rejects are allowed: that is
+    /// "structure, not X.509".)
+    #[test]
+    fn custom_roots_shared_corpus_is_complete_and_the_validator_is_never_stricter() {
+        let (dir, rows) = custom_roots_corpus();
+
+        let listed: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(f, _, _)| f.as_str()).collect();
+        assert_eq!(listed.len(), rows.len(), "a file is listed twice");
+        let on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(&dir)
+            .expect("corpus directory")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|n| n != "manifest.tsv")
+            .collect();
+        let on_disk: std::collections::BTreeSet<&str> =
+            on_disk.iter().map(String::as_str).collect();
+        assert_eq!(
+            listed, on_disk,
+            "every file needs a manifest row, and every row a file"
+        );
+
+        for (file, engine, validator) in &rows {
+            assert!(
+                !(engine == "accept" && validator == "reject"),
+                "{file}: the validator rejects a file the engine accepts"
+            );
+        }
+        // The corpus must exercise both sides of every distinction it exists for.
+        for (engine, validator) in [
+            ("accept", "accept"),
+            ("reject", "reject"),
+            ("reject", "accept"),
+        ] {
+            assert!(
+                rows.iter().any(|(_, e, v)| e == engine && v == validator),
+                "no corpus row with engine={engine} validator={validator}"
+            );
+        }
+    }
+
     /// The new wording still surfaces as the same public variant.
     #[test]
     fn custom_roots_failures_still_map_to_trust_backend_unavailable() {
