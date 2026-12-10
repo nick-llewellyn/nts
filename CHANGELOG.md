@@ -13,14 +13,16 @@ tarball.
 - **Clear errors when a server does not support `CryptoPolicy.strictPostQuantum`.**
   A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
   suite either closes the connection after the ClientHello or sends a
-  `handshake_failure` alert, and a server that completes the ML-KEM handshake
-  can still refuse every 256-bit NTS AEAD. These reached callers as bare
-  protocol or transport text (`unexpected end of file`, `received fatal
-  alert: HandshakeFailure`, `server returned empty AEAD Algorithm record`)
+  `handshake_failure` or `insufficient_security` alert, and a server that
+  completes the ML-KEM handshake can still refuse every 256-bit NTS AEAD.
+  These reached callers as bare protocol or transport text (`unexpected
+  end of file`, `received fatal alert: HandshakeFailure`, `server returned
+  empty AEAD Algorithm record`)
   that reads like a network fault. Under the strict policy the message now
   names the policy and keeps the underlying text at the end:
-  - A `handshake_failure` alert: `NtsError.network`, beginning `server does
-    not appear to support the strict post-quantum policy`.
+  - A `handshake_failure` or `insufficient_security` alert:
+    `NtsError.network`, beginning `server does not appear to support the
+    strict post-quantum policy`.
   - A bare connection close during the handshake: `NtsError.network`,
     beginning `server may not support the strict post-quantum policy` and
     noting that a transient network drop looks the same. It is hedged because
@@ -45,12 +47,13 @@ tarball.
     `NtsError.network(message: ...)` or `NtsError.keProtocol(message: ...)`,
     or alerting keyed on the exact string stops matching.
   - **Not affected:** the error variants and `trustBackend`, the `standard`
-    policy, timeouts, certificate failures, a failure while sending the
+    policy, timeouts, certificate failures, other TLS alerts (for example
+    `protocol_version`), a failure while sending the
     request once the TLS handshake has completed (the AEAD refusals above are
     the one exception at that stage, and are relabelled), and substring checks
     for the old text, which is still contained in the new message.
   - **Migration:** match on the variant, or on the substring `support the
-    strict post-quantum policy`, which every one of these messages contains,
+    strict post-quantum policy`, which each of the three messages above contains,
     rather than on the full message.
 
 ## 12.0.0

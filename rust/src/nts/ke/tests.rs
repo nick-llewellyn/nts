@@ -2070,6 +2070,29 @@ mod error_translation {
         }
     }
 
+    /// The substring callers are told to match on, pinned as a literal. The
+    /// other tests compare against `STRICT_PQ_MARKER`, so editing that constant
+    /// would leave them passing while breaking what the README, the CLI guide
+    /// and the CHANGELOG promise. This one fails if the words change.
+    #[test]
+    fn strict_pq_messages_contain_the_documented_substring() {
+        const DOCUMENTED: &str = "support the strict post-quantum policy";
+        assert_eq!(STRICT_PQ_MARKER, DOCUMENTED);
+
+        let cause = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        for refusal in [StrictPqRefusal::Alert, StrictPqRefusal::Closed] {
+            let msg = strict_pq_refusal_message(refusal, &cause);
+            assert!(msg.contains(DOCUMENTED), "{refusal:?}: {msg}");
+        }
+        for error in [
+            KeError::AeadNegotiationRefused,
+            KeError::UnsupportedAead(aead::AES_SIV_CMAC_256),
+        ] {
+            let out = strict_pq_aead_refusal(error, KeCryptoPolicy::StrictPostQuantum);
+            assert!(out.to_string().contains(DOCUMENTED), "{out:?}");
+        }
+    }
+
     /// The AEAD re-labelling is narrow: the standard policy, an AEAD ID we
     /// cannot place, and unrelated errors all pass through untouched.
     #[test]
