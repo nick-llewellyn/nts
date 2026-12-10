@@ -192,7 +192,14 @@ void main() {
         // the FFI boundary as `TrustMode.custom`, and of the caller-side
         // buffer being cleared once the client has copied them.
         final rootsPath = '${dir.path}/roots.pem';
-        final rootsBytes = List<int>.generate(64, (i) => i + 1);
+        // Structurally one DER certificate (a 62-byte SEQUENCE): the
+        // parser now refuses a roots file that is not, and this test is
+        // about where the bytes go, not what they say.
+        final rootsBytes = <int>[
+          0x30,
+          62,
+          ...List<int>.generate(62, (i) => i + 1),
+        ];
         File(rootsPath).writeAsBytesSync(rootsBytes);
 
         final parser = ArgParser();
@@ -236,7 +243,7 @@ void main() {
       // clearing the registry wholesale would hand the second call an
       // all-zero bundle at its constructor.
       final rootsPath = '${dir.path}/concurrent.pem';
-      final mine = List<int>.generate(32, (i) => i + 1);
+      final mine = <int>[0x30, 30, ...List<int>.generate(30, (i) => i + 1)];
       File(rootsPath).writeAsBytesSync(mine);
 
       final parser = ArgParser();

@@ -1,0 +1,96 @@
+# Verdicts for the custom-roots corpus in this directory: one row per file.
+#
+#   file <TAB> engine <TAB> validator <TAB> note
+#
+# engine     what the real engine does with the bytes as TrustMode.custom roots.
+#            accept = a trust store is built; reject = TrustBackendUnavailable.
+#            Checked by the Rust test `custom_roots_engine_verdicts_match_the_shared_corpus`
+#            (rust/src/nts/ke/tests.rs), which calls `build_tls_config` directly.
+# validator  what the Dart pre-check `customRootsFileError`
+#            (example/lib/src/state/nts_format.dart) says about the same bytes.
+#            Checked by the Dart test of the same corpus (example/test/nts_format_test.dart).
+#
+# The rule both tests enforce: the validator must never reject what the engine accepts.
+# It may accept what the engine rejects (the rows 9x below): it checks structure, not
+# X.509, so a well-formed DER SEQUENCE that is not a certificate is left to the engine.
+#
+# If the engine column of a row stops being true, rustls-pki-types changed how it reads
+# PEM or DER (usually a dependency bump). Re-derive the verdicts, update the Dart port in
+# nts_format.dart to match, and only then update this file.
+#
+# The files are byte-exact (see .gitattributes). The certificates are throwaway,
+# self-signed and generated for this corpus; their keys were discarded.
+# Not covered here: the engine's 256 MiB per-section limit, which cannot be fixtured
+# at a sensible size; the Dart test covers it through an injectable limit.
+01-valid-pem.pem	accept	accept	one certificate, LF endings, base64 padded with a single =
+02-crlf.pem	accept	accept	CRLF line endings
+03-cr-only.pem	accept	accept	lone CR line endings (the reader splits on LF or CR)
+04-no-final-newline.pem	accept	accept	no newline after the END line
+05-indented-body.pem	accept	accept	body lines indented with spaces (whitespace is skipped)
+06-unpadded-base64.pem	accept	accept	trailing = padding omitted
+07-one-long-line.pem	accept	accept	whole body on one line
+08-width-76.pem	accept	accept	76-column body lines
+09-preamble-text.pem	accept	accept	attribute lines before the first block
+10-text-after-block.pem	accept	accept	text and control bytes after the last block
+11-private-key-section-before.pem	accept	accept	a well-formed PRIVATE KEY section before the certificate
+12-unknown-section-bad-base64.pem	accept	accept	a closed section with an unknown label is skipped, not decoded
+13-begin-trailing-spaces.pem	accept	accept	spaces after the BEGIN line are allowed
+14-end-trailing-text.pem	accept	accept	anything may follow the five dashes of an END line
+15-two-certificates.pem	accept	accept	two blocks
+16-marker-in-note-after.pem	accept	accept	the BEGIN marker inside prose after a block opens nothing
+17-marker-in-note-before.pem	accept	accept	the BEGIN marker inside prose before a block opens nothing
+18-empty-abandoned-block-before-valid.pem	accept	accept	a BEGIN with an empty body, then a full block: the second BEGIN replaces the label, nothing to carry over
+19-multibyte-utf8-preamble.pem	accept	accept	valid multibyte UTF-8 before the block
+20-split-key-then-cert.pem	accept	accept	a certificate body that starts under PRIVATE KEY and continues under CERTIFICATE is one certificate to the engine
+21-split-unknown-then-cert.pem	accept	accept	same, starting under an unknown label
+22-good-cert-then-split-cert-key.pem	accept	accept	a valid block, then a body that starts as CERTIFICATE and closes as PRIVATE KEY
+23-split-cert-then-cert.pem	accept	accept	a body split across two CERTIFICATE headers is joined
+24-padding-double-equals.pem	accept	accept	a body whose length needs == padding, padded
+25-padding-double-equals-omitted.pem	accept	accept	the same, unpadded
+26-padding-not-needed.pem	accept	accept	a body whose length needs no padding
+27-der-valid.der	accept	accept	one raw DER certificate
+40-truncated-first-block.pem	reject	reject	no END line
+41-truncated-third-block.pem	reject	reject	two good blocks, then one with no END line
+42-wrong-end-label.pem	reject	reject	END label differs from BEGIN label, so the block never closes
+43-bad-base64-character.pem	reject	reject	a character outside the base64 alphabet
+44-block-not-der.pem	reject	reject	valid base64 that is not DER
+45-trailing-byte-after-cert.pem	reject	reject	DER certificate followed by one extra byte
+46-empty-body.pem	reject	reject	a block with nothing in it
+47-non-utf8-preamble.pem	reject	reject	not valid UTF-8, so read as DER, which it is not
+48-tab-indented-lines.pem	reject	reject	every line tab-indented, so no BEGIN or END line starts at column 0
+49-lowercase-begin.pem	reject	reject	markers are case-sensitive, so this is not PEM
+50-truncated-then-valid.pem	reject	reject	an abandoned block with a body is carried into the next one, which then fails
+51-abandoned-block-with-body-then-valid.pem	reject	reject	the same with a short body
+52-unterminated-private-key-after-cert.pem	reject	reject	end of input inside a non-certificate section
+53-bad-base64-in-private-key.pem	reject	reject	a recognised section is decoded even though it is not a certificate
+54-unterminated-unknown-section.pem	reject	reject	end of input inside an unknown section
+55-begin-four-dashes.pem	reject	reject	a BEGIN line must end in exactly five dashes
+56-begin-trailing-text.pem	reject	reject	only spaces may follow the BEGIN dashes
+57-begin-indented.pem	reject	reject	an indented BEGIN does not open a block
+58-end-indented.pem	reject	reject	an indented END does not close a block
+59-trailing-tab-on-lines.pem	reject	reject	a tab after the BEGIN dashes is not a space
+60-formfeed-after-lines.pem	reject	reject	vertical tab and form feed after the BEGIN dashes
+61-utf8-bom-prefix.pem	reject	reject	a byte order mark hides the first header
+62-padding-doubled.pem	reject	reject	one = too many
+63-padding-tripled.pem	reject	reject	two = too many
+64-padding-in-the-middle.pem	reject	reject	= inside the body
+65-symbol-after-padding.pem	reject	reject	data after the padding
+66-double-equals-one-removed.pem	reject	reject	== reduced to =
+67-double-equals-plus-one.pem	reject	reject	=== (three pads)
+68-padding-on-unpadded-body.pem	reject	reject	padding on a body that needs none
+69-four-equals.pem	reject	reject	a run of four = looks like a whole group but is refused
+70-overlong-utf8-preamble.pem	reject	reject	overlong UTF-8 form
+71-surrogate-utf8-preamble.pem	reject	reject	a UTF-8-encoded surrogate
+72-truncated-utf8-preamble.pem	reject	reject	a cut-off multibyte sequence
+73-marker-only-in-a-note.pem	reject	reject	contains the marker but opens no block, so no certificate
+80-der-trailing-byte.der	reject	reject	DER with one trailing byte
+81-der-truncated.der	reject	reject	DER cut short
+82-der-wrong-first-byte.der	reject	reject	a SET, not a SEQUENCE
+83-text-no-marker.txt	reject	reject	plain text with no BEGIN line
+84-text-starting-with-0.txt	reject	reject	text that starts with byte 0x30
+85-der-length-overrun.der	reject	reject	a header promising far more than the file holds
+86-empty-file.bin	reject	reject	zero bytes
+87-random-bytes.bin	reject	reject	arbitrary bytes
+90-pem-block-sequence-not-x509.pem	reject	accept	a well-formed DER SEQUENCE that is not a certificate (the validator checks structure, not X.509)
+91-der-sequence-not-x509.der	reject	accept	the same as raw DER
+92-split-key-then-cert-truncated-tail.pem	reject	accept	a carried-over body whose start is in another section, damaged near the end; the validator cannot see the start of the body

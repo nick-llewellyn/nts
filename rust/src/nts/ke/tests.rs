@@ -306,6 +306,341 @@ q8P9uhno9+zDMKKpnQ==\n\
         );
     }
 
+    /// Build a TLS config from `bytes` as custom roots and return the
+    /// rendered failure, or panic if the roots were accepted.
+    fn custom_roots_failure(bytes: Vec<u8>) -> (KeError, String) {
+        let mode = KeTrustMode::Custom(CustomRootsBytes::new(bytes));
+        let err = build_tls_config(mode, None).expect_err("these custom roots must be rejected");
+        // The diagnostic itself, without the `trust backend unavailable: `
+        // prefix `Display` adds, which is what reaches Dart's `message`.
+        let KeError::TrustBackendUnavailable(message) = &err else {
+            panic!("expected TrustBackendUnavailable, got {err:?}");
+        };
+        let message = message.clone();
+        (err, message)
+    }
+
+    /// A PEM file cut off before its END line used to report the missing
+    /// label as a byte vector (`[67, 69, 82, ...]`). It must name the
+    /// line that is missing, and say the file looks truncated.
+    #[test]
+    fn custom_roots_truncated_pem_names_the_missing_end_line() {
+        let truncated = TEST_CERT_PEM.lines().take(5).collect::<Vec<_>>().join("\n");
+        let (error, msg) = custom_roots_failure(truncated.into_bytes());
+
+        assert!(
+            matches!(error, KeError::TrustBackendUnavailable(_)),
+            "{error:?}"
+        );
+        assert!(
+            msg.starts_with("Failed to parse PEM certificate: "),
+            "prefix callers may match on must survive: {msg}"
+        );
+        assert!(msg.contains("-----END CERTIFICATE-----"), "{msg}");
+        assert!(msg.contains("looks truncated"), "{msg}");
+        assert!(
+            !msg.contains("[67,"),
+            "the label must not be printed as a byte vector: {msg}"
+        );
+    }
+
+    #[test]
+    fn custom_roots_pem_with_bad_base64_says_so() {
+        let bundle = format!(
+            "{TEST_CERT_PEM}\n-----BEGIN CERTIFICATE-----\nINVALID-BASE64\n-----END CERTIFICATE-----\n"
+        );
+        let (_, msg) = custom_roots_failure(bundle.into_bytes());
+
+        assert!(
+            msg.starts_with("Failed to parse PEM certificate: "),
+            "{msg}"
+        );
+        assert!(msg.contains("not valid base64"), "{msg}");
+    }
+
+    /// A PEM block whose body is valid base64 but not a certificate
+    /// failed as "invalid peer certificate: BadEncoding", which names a
+    /// peer that does not exist. It must name the roots file, and which
+    /// block is at fault.
+    #[test]
+    fn custom_roots_pem_block_that_is_not_a_certificate_names_the_block() {
+        // "hello world" in base64: well-formed, not DER.
+        let not_a_cert =
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n";
+
+        let (_, first) = custom_roots_failure(not_a_cert.as_bytes().to_vec());
+        assert!(
+            first.starts_with("Failed to add custom root certificate #1: "),
+            "{first}"
+        );
+
+        // A good certificate first, so the failing block is the second.
+        let bundle = format!("{TEST_CERT_PEM}\n{not_a_cert}");
+        let (_, second) = custom_roots_failure(bundle.into_bytes());
+        assert!(
+            second.starts_with("Failed to add custom root certificate #2: "),
+            "{second}"
+        );
+        for msg in [&first, &second] {
+            assert!(
+                msg.contains("PEM block does not hold a valid DER-encoded"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("(BadEncoding)"),
+                "keep the library's tag: {msg}"
+            );
+            assert!(
+                !msg.contains("invalid peer certificate"),
+                "a root file has no peer: {msg}"
+            );
+        }
+    }
+
+    /// Input that is not UTF-8 text with a PEM BEGIN line is read as one
+    /// DER certificate. When that fails the message must say what was
+    /// assumed, or a text file or a PEM with a stray non-UTF-8 byte looks
+    /// like a mystery encoding error.
+    #[test]
+    fn custom_roots_der_path_failure_states_the_assumption() {
+        let inputs: [(&str, Vec<u8>); 3] = [
+            (
+                "text",
+                b"this is just some text, not a certificate\n".to_vec(),
+            ),
+            ("random bytes", (0u8..=255).collect()),
+            (
+                "PEM with a non-UTF-8 preamble",
+                [
+                    b"\xff\xfe legacy preamble\n".as_slice(),
+                    TEST_CERT_PEM.as_bytes(),
+                ]
+                .concat(),
+            ),
+        ];
+        for (label, bytes) in inputs {
+            let (error, msg) = custom_roots_failure(bytes);
+            assert!(
+                matches!(error, KeError::TrustBackendUnavailable(_)),
+                "{label}"
+            );
+            assert!(
+                msg.starts_with("Failed to add custom root certificate: "),
+                "{label}: no block number on the DER path: {msg}"
+            );
+            assert!(
+                msg.contains("read as a single DER certificate"),
+                "{label}: {msg}"
+            );
+            assert!(
+                msg.contains("-----BEGIN CERTIFICATE-----"),
+                "{label}: {msg}"
+            );
+            assert!(msg.contains("(BadEncoding)"), "{label}: {msg}");
+            assert!(!msg.contains("invalid peer certificate"), "{label}: {msg}");
+        }
+    }
+
+    /// A PEM label and a malformed header line come from the caller's
+    /// file, and library callers log these messages. Control characters
+    /// in them must reach the message as escapes, not as the characters.
+    #[test]
+    fn custom_roots_messages_never_carry_raw_control_characters() {
+        let is_clean = |msg: &str| msg.chars().all(|c| !c.is_control());
+
+        // An unterminated section with a hostile label (ESC, BEL, and a
+        // non-ASCII letter), after a good certificate so the file is PEM.
+        let unterminated =
+            format!("{TEST_CERT_PEM}\n-----BEGIN \u{1b}[31mEVIL\u{7}\u{e9}\u{1b}[0m-----\nAAAA\n");
+        let (_, msg) = custom_roots_failure(unterminated.into_bytes());
+        assert!(is_clean(&msg), "raw control character in: {msg:?}");
+        assert!(
+            msg.contains("\\x1b[31mEVIL"),
+            "label must stay readable: {msg}"
+        );
+        assert!(msg.contains("\\x07"), "{msg}");
+        assert!(
+            msg.contains("\\xc3\\xa9"),
+            "non-ASCII is escaped bytewise: {msg}"
+        );
+        assert!(msg.contains("looks truncated"), "{msg}");
+
+        // A malformed header line (four dashes) carrying an escape.
+        let malformed = format!("{TEST_CERT_PEM}\n-----BEGIN \u{1b}[31m----\n");
+        let (_, msg) = custom_roots_failure(malformed.into_bytes());
+        assert!(is_clean(&msg), "raw control character in: {msg:?}");
+        assert!(msg.contains("malformed line"), "{msg}");
+        assert!(msg.contains("\\x1b[31m"), "{msg}");
+    }
+
+    #[test]
+    fn custom_roots_label_text_is_capped() {
+        let long = "A".repeat(500);
+        let bundle = format!("{TEST_CERT_PEM}\n-----BEGIN {long}-----\nAAAA\n");
+        let (_, msg) = custom_roots_failure(bundle.into_bytes());
+        assert!(
+            msg.len() < 300,
+            "an over-long label must be cut: {} bytes",
+            msg.len()
+        );
+        assert!(msg.contains('\u{2026}'), "the cut is marked: {msg}");
+    }
+
+    /// The `#N` in a message numbers the certificates in the file, the
+    /// way the reader yields them: a section that is not a certificate
+    /// does not count, so a bad certificate behind a private key is
+    /// still `#1`.
+    #[test]
+    fn custom_roots_certificate_ordinal_skips_other_sections() {
+        let not_a_cert =
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n";
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+
+        let (_, behind_key) = custom_roots_failure(format!("{key}{not_a_cert}").into_bytes());
+        assert!(
+            behind_key.starts_with("Failed to add custom root certificate #1: "),
+            "{behind_key}"
+        );
+
+        // With a good certificate and a key ahead of it, it is #2.
+        let (_, second) =
+            custom_roots_failure(format!("{TEST_CERT_PEM}\n{key}{not_a_cert}").into_bytes());
+        assert!(
+            second.starts_with("Failed to add custom root certificate #2: "),
+            "{second}"
+        );
+    }
+
+    /// Rows of `testdata/custom_roots/manifest.tsv` (beside this file): `(file, engine, validator)`.
+    ///
+    /// The corpus is shared with the Dart pre-check for `--custom-roots`
+    /// (`customRootsFileError`), which is a port of the reader `rustls-pki-types`
+    /// uses. This side pins what the engine does with each file, so a dependency
+    /// bump that changes how PEM or DER is read fails here instead of leaving the
+    /// port quietly out of step.
+    fn custom_roots_corpus() -> (std::path::PathBuf, Vec<(String, String, String)>) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("nts")
+            .join("ke")
+            .join("testdata")
+            .join("custom_roots");
+        let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))
+            .expect("the corpus manifest must be readable");
+        let rows = manifest
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                assert_eq!(
+                    cols.len(),
+                    4,
+                    "manifest row needs 4 tab-separated columns: {l:?}"
+                );
+                for verdict in [cols[1], cols[2]] {
+                    assert!(
+                        matches!(verdict, "accept" | "reject"),
+                        "verdict must be accept or reject: {l:?}"
+                    );
+                }
+                (cols[0].to_owned(), cols[1].to_owned(), cols[2].to_owned())
+            })
+            .collect();
+        (dir, rows)
+    }
+
+    /// The engine's verdict on every file in the shared corpus. `accept` means a
+    /// trust store was built from the bytes; `reject` is `TrustBackendUnavailable`.
+    /// Any other failure is a test error, not a verdict.
+    #[test]
+    fn custom_roots_engine_verdicts_match_the_shared_corpus() {
+        let (dir, rows) = custom_roots_corpus();
+        assert!(
+            rows.len() >= 50,
+            "the corpus looks truncated: {} rows",
+            rows.len()
+        );
+
+        let mut wrong = Vec::new();
+        for (file, engine, _) in &rows {
+            let bytes = std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let mode = KeTrustMode::Custom(CustomRootsBytes::new(bytes));
+            let observed = match build_tls_config(mode, None) {
+                Ok(_) => "accept",
+                Err(KeError::TrustBackendUnavailable(_)) => "reject",
+                Err(other) => panic!("{file}: unexpected failure, not a verdict: {other:?}"),
+            };
+            if observed != engine {
+                wrong.push(format!(
+                    "{file}: manifest says {engine}, engine does {observed}"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the engine no longer agrees with the corpus (did rustls-pki-types change? \
+             update the Dart port in nts_format.dart, then manifest.tsv):\n  {}",
+            wrong.join("\n  ")
+        );
+    }
+
+    /// The corpus and its manifest list exactly the same files, and the rule the
+    /// pre-check relies on holds in every row: it never rejects what the engine
+    /// accepts. (Rows where it accepts and the engine rejects are allowed: that is
+    /// "structure, not X.509".)
+    #[test]
+    fn custom_roots_shared_corpus_is_complete_and_the_validator_is_never_stricter() {
+        let (dir, rows) = custom_roots_corpus();
+
+        let listed: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(f, _, _)| f.as_str()).collect();
+        assert_eq!(listed.len(), rows.len(), "a file is listed twice");
+        let on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(&dir)
+            .expect("corpus directory")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|n| n != "manifest.tsv")
+            .collect();
+        let on_disk: std::collections::BTreeSet<&str> =
+            on_disk.iter().map(String::as_str).collect();
+        assert_eq!(
+            listed, on_disk,
+            "every file needs a manifest row, and every row a file"
+        );
+
+        for (file, engine, validator) in &rows {
+            assert!(
+                !(engine == "accept" && validator == "reject"),
+                "{file}: the validator rejects a file the engine accepts"
+            );
+        }
+        // The corpus must exercise both sides of every distinction it exists for.
+        for (engine, validator) in [
+            ("accept", "accept"),
+            ("reject", "reject"),
+            ("reject", "accept"),
+        ] {
+            assert!(
+                rows.iter().any(|(_, e, v)| e == engine && v == validator),
+                "no corpus row with engine={engine} validator={validator}"
+            );
+        }
+    }
+
+    /// The new wording still surfaces as the same public variant.
+    #[test]
+    fn custom_roots_failures_still_map_to_trust_backend_unavailable() {
+        let (error, msg) = custom_roots_failure(b"not a certificate".to_vec());
+        match crate::api::nts::NtsError::from(error) {
+            crate::api::nts::NtsError::TrustBackendUnavailable(m) => assert_eq!(m, msg),
+            other => panic!("expected TrustBackendUnavailable, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_custom_roots_bytes_redaction() {
         let bytes = b"secret-certificate-data".to_vec();

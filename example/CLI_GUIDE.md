@@ -166,8 +166,54 @@ resulting message says exactly what happened.
 
 Both flags work with `--mock`, so a script can be exercised without
 network access. The simulator honours the mode you select but does not
-read the bytes in `--custom-roots`, so `custom` reports success against
-any non-empty file.
+read the certificates in `--custom-roots`, so `custom` reports success
+against any file that passes the check described below.
+
+### The roots file
+
+`--custom-roots` takes PEM text, with any number of
+`-----BEGIN CERTIFICATE-----` blocks, or one DER-encoded certificate.
+The engine reads the bytes as PEM when they are valid UTF-8 containing a
+`-----BEGIN CERTIFICATE-----` line anywhere, and as a single DER
+certificate otherwise. So attribute lines before a block, other PEM
+sections such as a private key, trailing notes, CRLF line endings,
+indented bodies and unpadded base64 are all fine. A PEM file with even
+one non-UTF-8 byte is not: it is read as DER, which it is not.
+
+The file is checked before any host is contacted, so one that cannot
+work is a single usage error (exit `64`) instead of the same failure
+repeated for every host:
+
+```text
+argument error: --custom-roots: the file has a PEM certificate (#1) with no closing -----END CERTIFICATE----- line; the file looks truncated
+```
+
+The check follows the engine's own reader, so it agrees with it. A PEM
+block starts only with a `-----BEGIN …-----` line that begins at the very
+start of a line, so text mentioning the marker in prose is ignored, and so
+is anything outside a block. It catches a block with no closing line
+(certificates are numbered in the order they appear, as in the engine's own
+messages, so `#2` is the second certificate; other sections are named by
+their label), a header that does not end in exactly five
+dashes, a block that is not valid base64 (padding included), and a block or
+DER file that is not exactly one DER certificate (cut short, with trailing
+bytes, or not starting with a DER sequence). It also catches a file that is
+not PEM and not DER (plain text, random bytes). Every recognised section is
+checked, not only certificates, because the engine decodes them all: an
+unterminated or malformed `PRIVATE KEY` section next to a good certificate
+makes the file unusable. A section larger than 256 MB is refused, because
+the engine refuses it. A UTF-8 byte order mark (some Windows editors add
+one) hides the first header and is called out by name.
+
+It checks structure, not X.509: a well-formed sequence that is not a
+certificate passes here and fails at the first handshake as
+`TrustBackendUnavailable`, with a message that names the block, for example
+`Failed to add custom root certificate #2: its PEM block does not hold a
+valid DER-encoded X.509 certificate (BadEncoding)`. `nts_health` and
+`nts_manifest` apply the same check to their `--custom-roots`.
+
+The check reads the bytes directly and never makes a text copy of them, so
+nothing of a confidential roots file outlives the buffer the tool wipes.
 
 ## Crypto policy
 
@@ -556,7 +602,7 @@ mode.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | The engine started and every host completed (success or fail)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a trust-backend mismatch |
-| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, no hosts given, an unreadable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
+| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, no hosts given, an unreadable or unusable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | The engine itself failed to start                                        |
 

@@ -36,7 +36,7 @@ import '../state/nts_format.dart'
         parseTrustBackend,
         parseTrustMode,
         registerCustomRootsForWipe,
-        trustPolicyPairingError,
+        trustRootsArgsError,
         wipeAndDeregisterCustomRoots,
         wipeRegisteredCustomRoots;
 import 'bridge_loader.dart' show initBridge;
@@ -304,7 +304,10 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   // constructor runs the same check, but only after `initBridge`, so on
   // a machine with no loadable dylib an invalid pairing would exit with
   // the bridge-load code instead of the usage code the README documents.
-  final pairingError = trustPolicyPairingError(
+  // The roots file is checked here for the same reason, and so an
+  // unusable one is one usage error instead of the same failure from
+  // every host in the catalog.
+  final pairingError = trustRootsArgsError(
     trustMode: trustMode,
     customRoots: customRoots,
   );

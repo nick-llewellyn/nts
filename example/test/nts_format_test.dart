@@ -2,6 +2,8 @@
 // the on-screen log (`NtsController`) and the CLI (`bin/nts_cli.dart`).
 
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -396,6 +398,763 @@ void main() {
       wipeAndDeregisterCustomRoots(roots);
       expect(() => wipeAndDeregisterCustomRoots(roots), returnsNormally);
       expect(registeredCustomRootsCountForTesting, 0);
+    });
+  });
+
+  group('customRootsFileError', () {
+    // Structure is all the check looks at, so a DER SEQUENCE of filler
+    // stands in for a certificate. Each case below mirrors a file whose
+    // verdict was taken from the real engine.
+    List<int> der(int contentLength) => contentLength < 128
+        ? [0x30, contentLength, ...List.filled(contentLength, 7)]
+        : [
+            0x30,
+            0x82,
+            contentLength >> 8,
+            contentLength & 0xff,
+            ...List.filled(contentLength, 7),
+          ];
+
+    String pem(
+      List<int> bytes, {
+      int width = 64,
+      String nl = '\n',
+      bool pad = true,
+      String indent = '',
+      String begin = '-----BEGIN CERTIFICATE-----',
+      String end = '-----END CERTIFICATE-----',
+    }) {
+      var b64 = base64.encode(bytes);
+      if (!pad) b64 = b64.replaceAll('=', '');
+      final lines = [
+        for (var i = 0; i < b64.length; i += width)
+          '$indent${b64.substring(i, i + width > b64.length ? b64.length : i + width)}',
+      ];
+      return '$begin$nl${lines.join(nl)}$nl$end$nl';
+    }
+
+    List<int> utf8Bytes(String text) => utf8.encode(text);
+    final cert = der(300); // long-form length, like a real certificate
+    final good = pem(cert);
+
+    test('accepts one DER certificate, short and long form', () {
+      expect(customRootsFileError(der(20)), isNull);
+      expect(customRootsFileError(der(300)), isNull);
+    });
+
+    test('accepts every PEM shape the engine accepts', () {
+      final shapes = <String, String>{
+        'LF': good,
+        'CRLF': pem(cert, nl: '\r\n'),
+        'no final newline': good.trimRight(),
+        'indented body': pem(cert, indent: '   '),
+        'unpadded base64': pem(cert, pad: false),
+        'one long line': pem(cert, width: 100000),
+        'width 76': pem(cert, width: 76),
+        'preamble text':
+            'Bag Attributes\n  friendlyName: x\nsubject=/CN=x\n$good',
+        'text after the last block': '$good\nsome trailing notes\n\x01\x02',
+        'other PEM section first':
+            '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n$good',
+        'BEGIN line with trailing space': pem(
+          cert,
+          begin: '-----BEGIN CERTIFICATE----- ',
+        ),
+        'two certificates': good + good,
+        // A line only opens a block when it starts with the marker, so
+        // marker text inside prose is just text.
+        'marker inside a note after the block':
+            '${good}Note: -----BEGIN CERTIFICATE----- identifies a root.\n',
+        'marker inside a note before the block':
+            'Note: -----BEGIN CERTIFICATE----- identifies a root.\n$good',
+        'empty abandoned block before a valid one':
+            '-----BEGIN CERTIFICATE-----\n$good',
+        'CR-only line endings': good.replaceAll('\n', '\r'),
+        'END line with trailing text': good.replaceFirst(
+          '-----END CERTIFICATE-----',
+          '-----END CERTIFICATE----- trailing',
+        ),
+        'a well-formed PRIVATE KEY section':
+            '$good-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n',
+        'an unknown section is skipped, not decoded':
+            '$good-----BEGIN FOO-----\n!!!!\n-----END FOO-----\n',
+        'valid multibyte UTF-8 before the block': 'Café — trust anchors\n$good',
+        // 304 bytes, so the base64 ends in `==`.
+        'a body ending in == padded': good,
+        'a body ending in == unpadded': pem(cert, pad: false),
+      };
+      for (final MapEntry(:key, :value) in shapes.entries) {
+        expect(customRootsFileError(utf8Bytes(value)), isNull, reason: key);
+      }
+    });
+
+    test('names the block and says a PEM with no END line looks truncated', () {
+      final truncated = good.split('\n').take(3).join('\n');
+      expect(
+        customRootsFileError(utf8Bytes(truncated)),
+        'has a PEM certificate (#1) with no closing '
+        '-----END CERTIFICATE----- line; the file looks truncated',
+      );
+      // The third block is the one cut off.
+      final third = good + good + truncated;
+      expect(customRootsFileError(utf8Bytes(third)), contains('(#3)'));
+      expect(customRootsFileError(utf8Bytes(third)), contains('truncated'));
+    });
+
+    test('an END line with a different label does not close the block', () {
+      final wrong = pem(cert, end: '-----END TRUSTED CERTIFICATE-----');
+      expect(customRootsFileError(utf8Bytes(wrong)), contains('(#1)'));
+      expect(customRootsFileError(utf8Bytes(wrong)), contains('truncated'));
+    });
+
+    test('a BEGIN inside a section replaces its label but keeps its body, as '
+        'in the engine', () {
+      // The abandoned block's text is merged into the next one, so the
+      // certificate that fails is the one that finally closes (#2, the
+      // good block before it being #1), and the message says an earlier
+      // header was never closed.
+      final nested = '$good-----BEGIN CERTIFICATE-----\nAAAA\n$good';
+      final err = customRootsFileError(utf8Bytes(nested))!;
+      expect(err, contains('(#2)'));
+      expect(err, contains('earlier -----BEGIN line that was never closed'));
+      // An abandoned block with an empty body leaves nothing to merge, so
+      // the block that follows is fine.
+      expect(
+        customRootsFileError(utf8Bytes('-----BEGIN CERTIFICATE-----\n$good')),
+        isNull,
+      );
+    });
+
+    test('rejects a PEM block that is not valid base64', () {
+      final bad = good.replaceFirst(RegExp(r'\n.'), '\n!');
+      expect(
+        customRootsFileError(utf8Bytes(bad)),
+        'has a PEM certificate (#1) that is not valid base64',
+      );
+      // A base64 body can never be one character past a whole quantum.
+      final oneOver =
+          '-----BEGIN CERTIFICATE-----\nAAAAA\n-----END CERTIFICATE-----\n';
+      expect(
+        customRootsFileError(utf8Bytes(oneOver)),
+        contains('not valid base64'),
+      );
+    });
+
+    test('rejects a PEM block that does not hold a DER certificate', () {
+      expect(
+        customRootsFileError(utf8Bytes(pem(utf8Bytes('hello world, not DER')))),
+        contains('does not begin with a DER SEQUENCE'),
+      );
+      expect(
+        customRootsFileError(utf8Bytes(pem([]))),
+        contains('does not hold a DER certificate: it is empty'),
+      );
+      expect(
+        customRootsFileError(utf8Bytes(pem([...cert, 0]))),
+        contains('1 unexpected trailing byte after the certificate'),
+      );
+      // The second block is the bad one.
+      expect(
+        customRootsFileError(utf8Bytes(good + pem([0x31, 0]))),
+        contains('(#2)'),
+      );
+    });
+
+    test('rejects a DER file that is cut short, padded, or not DER', () {
+      expect(
+        customRootsFileError(cert.sublist(0, cert.length - 10)),
+        contains(
+          'cut short: its header declares 304 bytes but only 294 are '
+          'present',
+        ),
+      );
+      expect(
+        customRootsFileError([...cert, 0]),
+        contains('1 unexpected trailing byte'),
+      );
+      expect(
+        customRootsFileError([0x31, ...cert.skip(1)]),
+        contains('does not begin with a DER SEQUENCE'),
+      );
+      // Long-form header promising far more than the file holds.
+      expect(
+        customRootsFileError([0x30, 0x82, 0xff, 0xff, ...cert.skip(4)]),
+        contains('cut short'),
+      );
+      expect(customRootsFileError([0x30, 0x80, 0, 0]), contains('malformed'));
+      expect(
+        customRootsFileError([0x30, 0x85, 1, 2, 3, 4, 5]),
+        contains('malformed'),
+      );
+      expect(customRootsFileError([0x30]), contains('cut short'));
+      expect(customRootsFileError(const []), contains('it is empty'));
+    });
+
+    test('says what it assumed when the file is not PEM', () {
+      final text = customRootsFileError(
+        utf8Bytes('this is just some text, not a certificate\n'),
+      )!;
+      expect(
+        text,
+        startsWith(
+          'has no -----BEGIN CERTIFICATE----- line, so it is read as one DER-encoded certificate, and it is not one',
+        ),
+      );
+      expect(
+        text,
+        endsWith(
+          'Pass PEM text with -----BEGIN CERTIFICATE----- blocks, or one DER certificate',
+        ),
+      );
+
+      // Text that happens to start with 0x30 ('0') still fails: the
+      // declared length does not match the file.
+      expect(
+        customRootsFileError(utf8Bytes('0 certificates here, honest\n' * 8)),
+        contains('unexpected trailing bytes'),
+      );
+
+      // A PEM with a non-UTF-8 byte is read as DER by the engine, so it is
+      // reported as such rather than as a PEM problem.
+      final legacy = customRootsFileError([
+        0xff,
+        0xfe,
+        ...utf8Bytes(' legacy preamble\n$good'),
+      ])!;
+      expect(
+        legacy,
+        startsWith(
+          'is not valid UTF-8 text, so it is read as one DER-encoded certificate',
+        ),
+      );
+      // BEGIN is case-sensitive, so a lowercase marker is not PEM.
+      expect(
+        customRootsFileError(utf8Bytes(good.toLowerCase())),
+        startsWith('has no -----BEGIN CERTIFICATE----- line'),
+      );
+    });
+
+    test('rejects a section of any recognised kind that is unterminated or '
+        'malformed, not just certificates', () {
+      expect(
+        customRootsFileError(
+          utf8Bytes('$good-----BEGIN PRIVATE KEY-----\nAAAA\n'),
+        ),
+        'has a PEM section (PRIVATE KEY) with no closing '
+        '-----END PRIVATE KEY----- line; the file looks truncated',
+      );
+      expect(
+        customRootsFileError(
+          utf8Bytes(
+            '$good-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n',
+          ),
+        ),
+        'has a PEM section (PRIVATE KEY) that is not valid base64',
+      );
+      // Unknown sections are skipped when they close, but not at end of
+      // input, where the engine rejects any open section.
+      expect(
+        customRootsFileError(utf8Bytes('$good-----BEGIN FOO-----\nAAAA\n')),
+        contains('(FOO)'),
+      );
+    });
+
+    test('a BEGIN line must end in exactly five dashes and nothing but '
+        'spaces', () {
+      // Preceded by a good block, so the file is PEM whatever the broken
+      // header looks like: with a four-dash header alone there is no
+      // BEGIN CERTIFICATE marker, and the engine reads the file as DER.
+      for (final header in [
+        '-----BEGIN CERTIFICATE----', // four dashes
+        '-----BEGIN CERTIFICATE------', // six dashes
+        '-----BEGIN CERTIFICATE----- extra',
+        '-----BEGIN CERTIFICATE-----\t', // a tab is not a space
+      ]) {
+        final broken = pem(cert)
+            .replaceFirst('-----BEGIN CERTIFICATE-----', header);
+        expect(
+          customRootsFileError(utf8Bytes('$good$broken')),
+          contains('malformed PEM header line (the 2nd -----BEGIN line)'),
+          reason: header,
+        );
+      }
+      expect(
+        customRootsFileError(utf8Bytes('$good-----BEGIN CERTIFICATE----\n')),
+        contains('only spaces may follow them'),
+      );
+      // Trailing spaces are the one thing the engine allows.
+      expect(
+        customRootsFileError(
+          utf8Bytes(pem(cert, begin: '-----BEGIN CERTIFICATE-----   ')),
+        ),
+        isNull,
+      );
+    });
+
+    test('a marker that is not at the start of a line opens no block', () {
+      final prose = customRootsFileError(
+        utf8Bytes('Note: -----BEGIN CERTIFICATE----- identifies a root.\n'),
+      );
+      expect(prose, contains('no PEM certificate block'));
+      expect(prose, contains('only at the beginning of a line'));
+      // Indented, so the line does not start with the marker either.
+      expect(
+        customRootsFileError(utf8Bytes('  $good')),
+        contains('no PEM certificate block'),
+      );
+      // An END line that is not at the start of a line does not close.
+      expect(
+        customRootsFileError(
+          utf8Bytes(
+            good.replaceFirst(
+              '-----END CERTIFICATE-----',
+              ' -----END CERTIFICATE-----',
+            ),
+          ),
+        ),
+        contains('with no closing -----END CERTIFICATE----- line'),
+      );
+    });
+
+    test('a UTF-8 byte order mark hides the first header, and says so', () {
+      final err = customRootsFileError([0xef, 0xbb, 0xbf, ...utf8Bytes(good)])!;
+      expect(err, contains('no PEM certificate block'));
+      expect(err, contains('byte order mark'));
+      expect(err, contains('save it without one'));
+      // Without a mark there is no such hint.
+      expect(
+        customRootsFileError(utf8Bytes('x $good'))!,
+        isNot(contains('byte order mark')),
+      );
+    });
+
+    test('base64 padding follows the engine: a trailing run that fits the '
+        'group, or none', () {
+      // The body of a 304-byte certificate ends in `==`.
+      final b64 = base64.encode(cert);
+      expect(b64, endsWith('=='));
+      String wrap(String body) =>
+          '-----BEGIN CERTIFICATE-----\n$body\n-----END CERTIFICATE-----\n';
+      final accepted = {'padded': b64, 'unpadded': b64.replaceAll('=', '')};
+      for (final MapEntry(:key, :value) in accepted.entries) {
+        expect(
+          customRootsFileError(utf8Bytes(wrap(value))),
+          isNull,
+          reason: key,
+        );
+      }
+      final rejected = {
+        'one pad removed from ==': b64.substring(0, b64.length - 1),
+        'a pad added to ==': '$b64=',
+        'padding in the middle': '${b64.substring(0, 40)}=${b64.substring(40)}',
+        'a symbol after the padding': '${b64}AAAA',
+        'padding on a body that needs none': '${base64.encode(der(297))}=',
+        // 303 bytes encode with no padding; four `=` would otherwise look
+        // like a complete group, which is why a run longer than two is
+        // refused outright.
+        'four pads after a full group': '${base64.encode(der(299))}====',
+      };
+      for (final MapEntry(:key, :value) in rejected.entries) {
+        expect(
+          customRootsFileError(utf8Bytes(wrap(value))),
+          contains('not valid base64'),
+          reason: key,
+        );
+      }
+    });
+
+    test('numbers certificates among certificates, as the engine does', () {
+      const key =
+          '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n';
+      final bad = pem(utf8Bytes('hello world, not DER'));
+      // A section that is not a certificate does not take a number, so a
+      // bad certificate behind a private key is still the first one.
+      expect(
+        customRootsFileError(utf8Bytes('$key$bad')),
+        contains('PEM certificate (#1)'),
+      );
+      expect(
+        customRootsFileError(utf8Bytes('$good$key$bad')),
+        contains('PEM certificate (#2)'),
+      );
+      // A truncated one is numbered after the certificates that came whole.
+      expect(
+        customRootsFileError(
+          utf8Bytes('$good$good$key-----BEGIN CERTIFICATE-----\nAAAA\n'),
+        ),
+        contains('PEM certificate (#3)'),
+      );
+    });
+
+    test('ordinals read naturally: 1st, 2nd, 3rd, 4th, 11th, 12th, 21st', () {
+      // The ordinal is only visible in the malformed-header message, where
+      // the broken header is the Nth -----BEGIN line. (A file whose only
+      // marker is the broken one is read as DER, so n starts at 2.)
+      String nthBegin(int n) {
+        final prefix = good * (n - 1);
+        return customRootsFileError(
+          utf8Bytes('$prefix-----BEGIN CERTIFICATE----\n'),
+        )!;
+      }
+
+      for (final (n, word) in [
+        (2, '2nd'),
+        (3, '3rd'),
+        (4, '4th'),
+        (11, '11th'),
+        (12, '12th'),
+        (13, '13th'),
+        (21, '21st'),
+        (22, '22nd'),
+        (101, '101st'),
+        (111, '111th'),
+      ]) {
+        expect(
+          nthBegin(n),
+          contains('the $word -----BEGIN line'),
+          reason: '$n',
+        );
+      }
+    });
+
+    test('a certificate whose body began under another label is carried over, '
+        'not rejected', () {
+      // The engine keeps a section's body when a new BEGIN replaces its
+      // label, so a certificate split across a PRIVATE KEY (or unknown)
+      // header and a CERTIFICATE one is a whole certificate. The first
+      // symbols are not the header of this section's text, and must not be
+      // read as if they were.
+      final body = base64.encode(cert);
+      final prefix = body.substring(0, 40);
+      final rest = body.substring(40);
+      for (final label in ['PRIVATE KEY', 'FOO']) {
+        final split =
+            '-----BEGIN $label-----\n$prefix\n'
+            '-----BEGIN CERTIFICATE-----\n$rest\n-----END CERTIFICATE-----\n';
+        expect(customRootsFileError(utf8Bytes(split)), isNull, reason: label);
+      }
+      // And the other way round, closing as a section that is skipped.
+      final reversed =
+          '$good-----BEGIN CERTIFICATE-----\n$prefix\n'
+          '-----BEGIN PRIVATE KEY-----\n$rest\n-----END PRIVATE KEY-----\n';
+      expect(customRootsFileError(utf8Bytes(reversed)), isNull);
+      // A certificate that is split but still starts under its own label
+      // is checked as usual.
+      final damaged =
+          '-----BEGIN CERTIFICATE-----\n$prefix\n'
+          '-----BEGIN CERTIFICATE-----\n${rest}AAAA\n-----END CERTIFICATE-----\n';
+      expect(customRootsFileError(utf8Bytes(damaged)), contains('(#1)'));
+    });
+
+    group('the engine\'s per-section size limit', () {
+      String block(String body) =>
+          '-----BEGIN CERTIFICATE-----\n$body\n-----END CERTIFICATE-----\n';
+      final body = base64.encode(cert); // one valid certificate, one line
+
+      test('is the engine\'s own: 256 MiB', () {
+        expect(kMaxPemSectionBytes, 256 * 1024 * 1024);
+      });
+
+      test('refuses a section the engine would, and accepts one exactly at '
+          'the limit', () {
+        // Body bytes count whitespace but not line terminators, and the
+        // engine refuses only a section strictly larger than its limit.
+        final limit = body.length + 50;
+        String padded(int extra) => block('$body\n${' ' * extra}');
+
+        expect(
+          customRootsFileError(
+            utf8Bytes(padded(50)),
+            maxPemSectionBytes: limit,
+          ),
+          isNull,
+          reason: 'exactly at the limit',
+        );
+        final over = customRootsFileError(
+          utf8Bytes(padded(51)),
+          maxPemSectionBytes: limit,
+        );
+        expect(over, contains('PEM certificate (#1) larger than'));
+        expect(over, contains('the most the engine reads in one section'));
+      });
+
+      test('counts a body carried over when a BEGIN replaces the label', () {
+        // 60 bytes in an abandoned block, 60 in the one that follows:
+        // 120 in the section the engine sees, over a limit of 100.
+        final text =
+            '-----BEGIN CERTIFICATE-----\n${'A' * 60}\n'
+            '-----BEGIN CERTIFICATE-----\n${'A' * 60}\n'
+            '-----END CERTIFICATE-----\n';
+        expect(
+          customRootsFileError(utf8Bytes(text), maxPemSectionBytes: 100),
+          contains('larger than'),
+        );
+      });
+
+      test('is reported before anything about the section\'s contents', () {
+        // The engine measures as it appends, so an over-long section of
+        // invalid base64 is "too large", not "not valid base64".
+        final err = customRootsFileError(
+          utf8Bytes(block('!' * 200)),
+          maxPemSectionBytes: 100,
+        );
+        expect(err, contains('larger than'));
+        expect(err, isNot(contains('base64')));
+      });
+
+      test('names the limit in MB when it is a whole number of them', () {
+        final err = customRootsFileError(
+          utf8Bytes(block('A' * (1024 * 1024 + 1))),
+          maxPemSectionBytes: 1024 * 1024,
+        );
+        expect(err, contains('larger than 1 MB'));
+        expect(
+          customRootsFileError(
+            utf8Bytes(block('A' * 101)),
+            maxPemSectionBytes: 100,
+          ),
+          contains('larger than 100 bytes'),
+        );
+      });
+    });
+
+    test('checks structure, not X.509: a SEQUENCE that is not a certificate '
+        'is left to the engine', () {
+      expect(customRootsFileError([0x30, 3, 2, 1, 5]), isNull);
+    });
+  });
+
+  group('isValidUtf8', () {
+    bool dartAccepts(List<int> bytes) {
+      try {
+        utf8.decode(bytes);
+        return true;
+      } on FormatException {
+        return false;
+      }
+    }
+
+    test('agrees with Dart on the boundary sequences of RFC 3629', () {
+      const cases = <List<int>>[
+        [], [0x00], [0x7f], [0x80], [0xbf], // ASCII, lone continuation bytes
+        [0xc0, 0x80], [0xc1, 0xbf], // overlong two-byte forms
+        [0xc2, 0x80], [0xdf, 0xbf], [0xc2], [0xc2, 0x41],
+        [0xe0, 0x80, 0x80], [0xe0, 0x9f, 0xbf], // overlong three-byte forms
+        [0xe0, 0xa0, 0x80], [0xef, 0xbf, 0xbf],
+        [0xed, 0x9f, 0xbf],
+        [0xed, 0xa0, 0x80],
+        [0xed, 0xbf, 0xbf], // surrogates
+        [0xe2, 0x82], [0xe2, 0x82, 0x41],
+        [0xf0, 0x80, 0x80, 0x80],
+        [0xf0, 0x8f, 0xbf, 0xbf], // overlong four-byte
+        [0xf0, 0x90, 0x80, 0x80], [0xf4, 0x8f, 0xbf, 0xbf],
+        [0xf4, 0x90, 0x80, 0x80], [0xf5, 0x80, 0x80, 0x80], // above U+10FFFF
+        [0xf8, 0x88, 0x80, 0x80, 0x80], [0xff], [0xfe, 0xff],
+        [0xef, 0xbb, 0xbf], // a byte order mark is valid UTF-8
+      ];
+      for (final bytes in cases) {
+        expect(
+          isValidUtf8(bytes),
+          dartAccepts(bytes),
+          reason: bytes.map((b) => b.toRadixString(16)).join(' '),
+        );
+      }
+    });
+
+    test('agrees with Dart on arbitrary bytes', () {
+      // Seeded, biased towards the high bytes where the rules live.
+      final random = Random(20261209);
+      for (var i = 0; i < 20000; i++) {
+        final length = random.nextInt(8);
+        final bytes = [
+          for (var j = 0; j < length; j++)
+            random.nextInt(4) == 0
+                ? random.nextInt(0x80)
+                : 0x80 + random.nextInt(0x80),
+        ];
+        expect(
+          isValidUtf8(bytes),
+          dartAccepts(bytes),
+          reason: bytes.map((b) => b.toRadixString(16)).join(' '),
+        );
+      }
+    });
+  });
+
+  group('customRootsFileError against the shared engine corpus', () {
+    // `rust/src/nts/ke/testdata/custom_roots/` holds files whose engine verdict is
+    // pinned by a Rust test (`custom_roots_engine_verdicts_match_the_shared_corpus`)
+    // and whose validator verdict is pinned here, from one manifest. Together
+    // they hold the Dart port to the engine it mirrors: the validator may
+    // accept what the engine rejects (structure is not X.509), never the
+    // reverse, and a dependency bump that changes how the engine reads PEM
+    // fails the Rust side first.
+    Directory corpusDir() {
+      var dir = Directory.current.absolute;
+      for (var i = 0; i < 6; i++) {
+        final candidate = Directory(
+          [
+            dir.path,
+            'rust',
+            'src',
+            'nts',
+            'ke',
+            'testdata',
+            'custom_roots',
+          ].join(Platform.pathSeparator),
+        );
+        if (candidate.existsSync()) return candidate;
+        dir = dir.parent;
+      }
+      throw StateError(
+        'rust/src/nts/ke/testdata/custom_roots not found above '
+        '${Directory.current.path}',
+      );
+    }
+
+    List<({String file, String engine, String validator})> rows(Directory dir) {
+      final manifest = File('${dir.path}${Platform.pathSeparator}manifest.tsv')
+          .readAsLinesSync();
+      return [
+        for (final line in manifest)
+          if (line.isNotEmpty && !line.startsWith('#'))
+            () {
+              final cols = line.split('\t');
+              expect(cols, hasLength(4), reason: 'bad manifest row: $line');
+              for (final verdict in [cols[1], cols[2]]) {
+                expect(
+                  verdict,
+                  anyOf('accept', 'reject'),
+                  reason: 'bad verdict in: $line',
+                );
+              }
+              return (file: cols[0], engine: cols[1], validator: cols[2]);
+            }(),
+      ];
+    }
+
+    test('the validator says what the manifest says about every file', () {
+      final dir = corpusDir();
+      final table = rows(dir);
+      expect(table.length, greaterThanOrEqualTo(50));
+
+      final wrong = <String>[];
+      for (final row in table) {
+        final bytes = File('${dir.path}${Platform.pathSeparator}${row.file}')
+            .readAsBytesSync();
+        final reason = customRootsFileError(bytes);
+        final observed = reason == null ? 'accept' : 'reject';
+        if (observed != row.validator) {
+          wrong.add(
+            '${row.file}: manifest says ${row.validator}, validator '
+            'says $observed${reason == null ? '' : ' ($reason)'}',
+          );
+        }
+      }
+      expect(wrong, isEmpty, reason: wrong.join('\n'));
+    });
+
+    test('never rejects a file the engine accepts', () {
+      final table = rows(corpusDir());
+      final stricter = [
+        for (final r in table)
+          if (r.engine == 'accept' && r.validator == 'reject') r.file,
+      ];
+      expect(stricter, isEmpty);
+    });
+
+    test('lists exactly the files that exist, and covers every kind of '
+        'verdict pair', () {
+      final dir = corpusDir();
+      final table = rows(dir);
+      final listed = {for (final r in table) r.file};
+      final onDisk = {
+        for (final e in dir.listSync().whereType<File>())
+          e.uri.pathSegments.last,
+      }..remove('manifest.tsv');
+      expect(listed.length, table.length, reason: 'a file is listed twice');
+      expect(onDisk, listed, reason: 'every file needs a row and vice versa');
+
+      for (final (engine, validator) in [
+        ('accept', 'accept'),
+        ('reject', 'reject'),
+        ('reject', 'accept'),
+      ]) {
+        expect(
+          table.any((r) => r.engine == engine && r.validator == validator),
+          isTrue,
+          reason: 'no row with engine=$engine validator=$validator',
+        );
+      }
+    });
+
+    test('the files the validator leaves to the engine are the ones whose '
+        'fault is not structural', () {
+      // Each engine-only rejection is a deliberate gap, not an accident, and
+      // is described in the manifest. If the validator learns to catch one,
+      // update its row; if a new one appears, it needs a reason.
+      final dir = corpusDir();
+      final gaps = [
+        for (final r in rows(dir))
+          if (r.engine == 'reject' && r.validator == 'accept') r.file,
+      ];
+      expect(gaps, [
+        '90-pem-block-sequence-not-x509.pem',
+        '91-der-sequence-not-x509.der',
+        '92-split-key-then-cert-truncated-tail.pem',
+      ]);
+    });
+  });
+
+  group('trustRootsArgsError', () {
+    final validRoots = [0x30, 3, 2, 1, 5];
+
+    test('passes when there are no roots and the mode needs none', () {
+      expect(
+        trustRootsArgsError(
+          trustMode: TrustMode.platformWithFallback,
+          customRoots: null,
+        ),
+        isNull,
+      );
+    });
+
+    test('custom mode with usable roots passes', () {
+      expect(
+        trustRootsArgsError(
+          trustMode: TrustMode.custom,
+          customRoots: validRoots,
+        ),
+        isNull,
+      );
+    });
+
+    test('the pairing mistake is reported before any file problem', () {
+      final junk = utf8.encode('not a certificate');
+      expect(
+        trustRootsArgsError(
+          trustMode: TrustMode.bundledOnly,
+          customRoots: junk,
+        ),
+        '--custom-roots can only be set when --trust-mode is custom',
+      );
+      expect(
+        trustRootsArgsError(trustMode: TrustMode.custom, customRoots: null),
+        '--trust-mode custom requires a non-empty --custom-roots',
+      );
+      expect(
+        trustRootsArgsError(trustMode: TrustMode.custom, customRoots: const []),
+        '--trust-mode custom requires a non-empty --custom-roots',
+      );
+    });
+
+    test('an unusable file is one usage error that names the flag', () {
+      final err = trustRootsArgsError(
+        trustMode: TrustMode.custom,
+        customRoots: utf8.encode('not a certificate'),
+      );
+      expect(err, startsWith('--custom-roots: the file has no '));
+      expect(err, contains('-----BEGIN CERTIFICATE-----'));
     });
   });
 

@@ -16,3 +16,12 @@
 # corpus.
 rust/fuzz/corpus/** binary
 rust/fuzz/artifacts/** binary
+
+# Custom-roots corpus: PEM and DER test inputs whose exact bytes are the
+# point (CRLF and CR-only line endings, lone control characters, missing
+# final newlines, invalid UTF-8). With `core.autocrlf=true`, the Windows
+# default, a checkout would rewrite them and change what each case tests;
+# CI runs `cargo test` on windows-latest. `binary` is `-text -diff -merge`.
+rust/src/nts/ke/testdata/custom_roots/** binary
+# ...except the manifest, which is ordinary text that reviewers read.
+rust/src/nts/ke/testdata/custom_roots/manifest.tsv diff merge text eol=lf

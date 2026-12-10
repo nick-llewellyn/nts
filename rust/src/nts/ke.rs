@@ -2133,6 +2133,94 @@ fn build_with_webpki_roots(
         .with_no_client_auth())
 }
 
+/// File-controlled bytes in a form that is safe to put in a message.
+///
+/// A PEM section label (or a malformed header line) comes from the
+/// caller's file, and library callers log these messages, so raw control
+/// characters would reach their terminal. Printable ASCII is kept so a
+/// real label stays readable; everything else, escape included, is shown
+/// as `\xNN`. Capped, so a long line cannot flood a log.
+fn printable_pem_bytes(bytes: &[u8]) -> String {
+    const MAX: usize = 64;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::new();
+    for &b in bytes.iter().take(MAX) {
+        if (0x20..=0x7e).contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str("\\x");
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    if bytes.len() > MAX {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// Readable form of a PEM parse failure for the custom-roots diagnostic.
+///
+/// `rustls-pki-types` formats `MissingSectionEnd` by Debug-printing the
+/// label as a byte vector (`[67, 69, 82, ...]` for `CERTIFICATE`), which
+/// is accurate and unreadable. The variants a truncated or mangled
+/// roots file produces are spelled out; anything else keeps the
+/// library's own text.
+fn describe_pem_error(e: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error as PemError;
+    match e {
+        PemError::MissingSectionEnd { end_marker } => format!(
+            "a block has no closing -----END {}----- line; the file looks truncated",
+            printable_pem_bytes(end_marker)
+        ),
+        PemError::IllegalSectionStart { line } => {
+            format!(
+                "a block starts with a malformed line ({})",
+                printable_pem_bytes(line)
+            )
+        }
+        PemError::Base64Decode(detail) => {
+            format!("a block is not valid base64 ({detail})")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Diagnostic for a certificate `RootCertStore::add` refused.
+///
+/// `index` is the 1-based ordinal of the certificate among the
+/// certificates in the file, or `None` on the DER path, where there is
+/// only one. It is not the position among all PEM sections: the reader
+/// skips sections that are not certificates, so a `PRIVATE KEY` section
+/// ahead of a bad certificate does not move that certificate off `#1`. A
+/// `BadEncoding` failure reads as "invalid peer certificate" in
+/// `rustls`, which is the wrong subject for a trust anchor the caller
+/// supplied, and on the DER path it hides the assumption that led
+/// there: the input was not UTF-8 text containing a PEM BEGIN line, so
+/// it was read as one DER certificate.
+fn custom_root_add_error(e: &rustls::Error, index: Option<usize>) -> KeError {
+    use rustls::{CertificateError, Error as TlsError};
+    let subject = match index {
+        Some(n) => format!("Failed to add custom root certificate #{n}"),
+        None => "Failed to add custom root certificate".to_owned(),
+    };
+    let reason = match (e, index) {
+        (TlsError::InvalidCertificate(CertificateError::BadEncoding), Some(_)) => {
+            "its PEM block does not hold a valid DER-encoded X.509 certificate \
+             (BadEncoding)"
+                .to_owned()
+        }
+        (TlsError::InvalidCertificate(CertificateError::BadEncoding), None) => {
+            "the input was read as a single DER certificate (it is not UTF-8 \
+             text containing a -----BEGIN CERTIFICATE----- line), and it is not \
+             a valid DER-encoded X.509 certificate (BadEncoding)"
+                .to_owned()
+        }
+        (other, _) => other.to_string(),
+    };
+    KeError::TrustBackendUnavailable(format!("{subject}: {reason}"))
+}
+
 fn build_with_custom_roots(
     bytes: &[u8],
     crypto_policy: KeCryptoPolicy,
@@ -2182,23 +2270,20 @@ fn build_with_custom_roots(
     if is_pem {
         for cert in CertificateDer::pem_slice_iter(bytes) {
             let cert_der = cert.map_err(|e| {
-                KeError::TrustBackendUnavailable(format!("Failed to parse PEM certificate: {}", e))
-            })?;
-            roots.add(cert_der).map_err(|e| {
                 KeError::TrustBackendUnavailable(format!(
-                    "Failed to add custom root certificate: {}",
-                    e
+                    "Failed to parse PEM certificate: {}",
+                    describe_pem_error(&e)
                 ))
             })?;
+            roots
+                .add(cert_der)
+                .map_err(|e| custom_root_add_error(&e, Some(added + 1)))?;
             added += 1;
         }
     } else {
-        roots.add(CertificateDer::from_slice(bytes)).map_err(|e| {
-            KeError::TrustBackendUnavailable(format!(
-                "Failed to add custom root certificate: {}",
-                e
-            ))
-        })?;
+        roots
+            .add(CertificateDer::from_slice(bytes))
+            .map_err(|e| custom_root_add_error(&e, None))?;
         added += 1;
     }
 
