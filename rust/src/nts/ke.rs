@@ -359,6 +359,23 @@ fn tls_phase_io_to_ke(
     }
 }
 
+/// Classify a failed operation on the TLS stream, reading the handshake
+/// state from the live connection.
+///
+/// This is the only place the `still_handshaking` input of
+/// [`tls_phase_io_to_ke`] is read from a real connection, and both the
+/// request write and the flush in [`perform_handshake_with_tls_builder`] go
+/// through it. It must be called *after* the failed operation: reading the
+/// state first would report "still handshaking" for a handshake that the
+/// failing call itself was about to finish.
+fn tls_stream_io_to_ke(
+    conn: &ClientConnection,
+    e: std::io::Error,
+    policy: KeCryptoPolicy,
+) -> KeError {
+    tls_phase_io_to_ke(e, policy, conn.is_handshaking())
+}
+
 /// Re-label a strict-policy NTS-KE *AEAD* refusal.
 ///
 /// Under [`KeCryptoPolicy::StrictPostQuantum`] only the 256-bit AEADs in
@@ -2385,18 +2402,16 @@ where
             d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
                 .map_err(attribute)?;
         }
-        stream.write_all(&request).map_err(|e| {
-            let handshaking = stream.conn.is_handshaking();
-            attribute(tls_phase_io_to_ke(e, req.crypto_policy, handshaking))
-        })?;
+        stream
+            .write_all(&request)
+            .map_err(|e| attribute(tls_stream_io_to_ke(stream.conn, e, req.crypto_policy)))?;
         if let Some(d) = deadline.as_ref() {
             d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
                 .map_err(attribute)?;
         }
-        stream.flush().map_err(|e| {
-            let handshaking = stream.conn.is_handshaking();
-            attribute(tls_phase_io_to_ke(e, req.crypto_policy, handshaking))
-        })?;
+        stream
+            .flush()
+            .map_err(|e| attribute(tls_stream_io_to_ke(stream.conn, e, req.crypto_policy)))?;
         let tls_handshake_micros = tls_started.elapsed().as_micros() as i64;
         // Post-handshake ALPN verification (RFC 8915 §4). `flush()`
         // forces the TLS 1.3 handshake to completion under rustls'
