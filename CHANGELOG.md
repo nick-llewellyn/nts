@@ -10,33 +10,52 @@ tarball.
 
 ### Breaking
 
-- **Clear error when a server does not support `CryptoPolicy.strictPostQuantum`.**
+- **Clear errors when a server does not support `CryptoPolicy.strictPostQuantum`.**
   A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
   suite either closes the connection after the ClientHello or sends a
-  `handshake_failure` alert. Both reached callers as bare transport text
-  (`unexpected end of file`, `received fatal alert: HandshakeFailure`),
-  which reads like a network fault. Under the strict policy, the
-  `NtsError.network` message now begins `server does not appear to support
-  the strict post-quantum policy` and keeps the underlying text at the end
-  in parentheses. The label applies only while the TLS handshake is in
-  progress, so a failure while sending the request afterwards keeps its
-  original message.
-  ([#459](https://github.com/nick-llewellyn/nts/pull/459))
+  `handshake_failure` or `insufficient_security` alert, and a server that
+  completes the ML-KEM handshake can still refuse every 256-bit NTS AEAD.
+  These reached callers as bare protocol or transport text (`unexpected
+  end of file`, `received fatal alert: HandshakeFailure`, `server returned
+  empty AEAD Algorithm record`)
+  that reads like a network fault. Under the strict policy the message now
+  names the policy and keeps the underlying text at the end:
+  - A `handshake_failure` or `insufficient_security` alert:
+    `NtsError.network`, beginning `server does not appear to support the
+    strict post-quantum policy`.
+  - A bare connection close during the handshake: `NtsError.network`,
+    beginning `server may not support the strict post-quantum policy` and
+    noting that a transient network drop looks the same. It is hedged because
+    a dropped connection is indistinguishable from a server that hangs up on
+    a ClientHello it cannot serve.
+  - A server that passes the ML-KEM handshake but returns an empty AEAD
+    Algorithm record, or selects a 128-bit AEAD: `NtsError.keProtocol`,
+    beginning `server does not appear to support the strict post-quantum
+    policy (256-bit NTS AEAD: ...)`.
 
-  **Caller impact / migration:** `NtsErrorNetwork.message` is part of the
-  error's `==` and `hashCode`, so the new wording is observable even though
-  the variant is unchanged.
+  The network labels apply only while the TLS handshake is in progress, so a
+  failure while sending the request afterwards keeps its original message.
+  ([#459](https://github.com/nick-llewellyn/nts/pull/459),
+  [#465](https://github.com/nick-llewellyn/nts/pull/465))
+
+  **Caller impact / migration:** `NtsErrorNetwork.message` and
+  `NtsErrorKeProtocol.message` are part of those errors' `==` and `hashCode`,
+  so the new wording is observable even though the variants are unchanged.
   - **Affected:** callers that opted into `CryptoPolicy.strictPostQuantum`
-    and reach a server that refuses the handshake. An exact comparison with
-    the old message, a `startsWith` check, an `NtsError.network(message: ...)`
-    equality test, or alerting keyed on the exact string stops matching.
-  - **Not affected:** the error variant (`NtsErrorNetwork`) and its
-    `trustBackend`, the `standard` policy, timeouts, certificate failures,
-    failures after the TLS handshake, and substring checks for the old text,
+    and reach a server that cannot meet it. An exact comparison with the old
+    message, a `startsWith` check, an equality test against a hard-coded
+    `NtsError.network(message: ...)` or `NtsError.keProtocol(message: ...)`,
+    or alerting keyed on the exact string stops matching.
+  - **Not affected:** the error variants and `trustBackend`, the `standard`
+    policy, timeouts, certificate failures, other TLS alerts (for example
+    `protocol_version`), a transport failure while sending the request once
+    the TLS handshake has completed (the AEAD refusals above also come after
+    the handshake, but they are the server's answer to the request, not a
+    send failure, and are relabelled), and substring checks for the old text,
     which is still contained in the new message.
-  - **Migration:** match on the variant, or on the substring `server does
-    not appear to support the strict post-quantum policy`, rather than on
-    the full message.
+  - **Migration:** match on the variant, or on the substring `support the
+    strict post-quantum policy`, which each of the three messages above contains,
+    rather than on the full message.
 
 ## 12.0.0
 

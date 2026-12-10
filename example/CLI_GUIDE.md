@@ -169,17 +169,44 @@ variant depends on which stage rejected the handshake:
 - **TLS negotiation failure** (classical-only key exchange or a
   128-bit-only TLS 1.3 cipher suite) surfaces as `Network` (the
   underlying TLS handshake alert arrives over the socket stream). The
-  message states the cause, for example `server does not appear to
-  support the strict post-quantum policy (ML-KEM key exchange with a
-  256-bit TLS 1.3 cipher suite): it closed the connection during the
-  TLS handshake (unexpected end of file)`. A server that rejects the
-  handshake with a TLS alert reads `it rejected the TLS handshake`
-  instead, followed by the alert in parentheses. Some servers simply
-  hang up on a ClientHello they cannot serve, which is why the
-  transport text alone is not enough to tell this case apart.
+  message states the cause and keeps the underlying text at the end.
+  A server that rejects the handshake with a `handshake_failure` or
+  `insufficient_security` alert reads `server
+  does not appear to support the strict post-quantum policy (ML-KEM
+  key exchange with a 256-bit TLS 1.3 cipher suite): it rejected the
+  TLS handshake (received fatal alert: HandshakeFailure)`. Some
+  servers simply hang up on a ClientHello they cannot serve, and a
+  dropped connection looks the same, so a bare close is worded as a
+  likely cause rather than a fact: `server may not support the strict
+  post-quantum policy (…): it closed the connection during the TLS
+  handshake, which a transient network drop also causes (unexpected
+  end of file)`. A retry that succeeds is consistent with a drop, but it
+  is not proof of one: each new handshake resolves the hostname again,
+  so a DNS pool or load balancer can send the retry to a different
+  backend that does support the policy.
 - **NTS-KE AEAD rejection** (TLS 1.3 succeeded with ML-KEM and a
   256-bit cipher, but the server supports none of the offered 256-bit
-  NTS AEADs `[17, 31]`) surfaces as `KeProtocol`.
+  NTS AEADs `[17, 31]`, or answers with a 128-bit one) surfaces as
+  `KeProtocol`. The message reads `server does not appear to support
+  the strict post-quantum policy (256-bit NTS AEAD: AES-SIV-CMAC-512 or
+  AES-256-GCM-SIV): the TLS handshake succeeded with ML-KEM, but …`,
+  followed by the server's original answer.
+
+The three messages above (an alert, a bare close, an AEAD refusal) all
+contain `support the strict post-quantum policy`; match on that rather
+than on the full text. Other failures keep their own messages: a
+`protocol_version` alert, a timeout, a certificate failure. This is
+what the real engine says. Under `--mock` the simulator uses its own
+wording for a strict refusal (`mock: peer … does not support strict
+post-quantum ML-KEM / 256-bit policy`), which does not contain that
+substring, so a script that matches on it will miss mock refusals.
+
+A host that only speaks TLS 1.2, or is not an NTS server at all, can
+fail under `standard` as well, possibly at a different stage: a
+classical-only TLS server may complete the `standard` handshake and
+then fail the NTS protocol check. So the strict message cannot tell "no
+ML-KEM" from "no TLS 1.3": rerun with `--crypto-policy standard` to
+compare.
 
 Under `--mock`, the simulator mirrors that fail-closed split: known PQ
 catalog hosts succeed with `X25519MLKEM768` and
