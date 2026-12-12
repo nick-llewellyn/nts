@@ -1767,10 +1767,12 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// bundled webpki roots), `ntske/1` ALPN, and TLS 1.3 as the only acceptable
 /// protocol version (RFC 8915 §3).
 ///
-/// Every builder path below passes [`nts_crypto_provider`] explicitly
-/// via [`ClientConfig::builder_with_provider`] and
-/// [`WebPkiServerVerifier::builder_with_provider`] rather than mutating
-/// or consulting the process-global default `CryptoProvider`, and pins
+/// Every builder path below passes the policy's `CryptoProvider` and a
+/// [`PreEpochSafeTimeProvider`] explicitly via
+/// [`ClientConfig::builder_with_details`] (and
+/// [`WebPkiServerVerifier::builder_with_provider`] on the webpki/custom
+/// paths) rather than mutating or consulting the process-global default
+/// `CryptoProvider` or rustls's panicking `DefaultTimeProvider`, and pins
 /// [`TLS_PROTOCOL_VERSIONS`] so the resulting config will refuse to
 /// negotiate TLS 1.2 even if a future `Cargo.toml` edit re-introduces
 /// the `tls12` feature on the `rustls` dependency. The two layers of
@@ -1794,12 +1796,15 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 ///   bypassing the platform verifier entirely.
 /// - **Fallback path**: a static `webpki-roots` config is also used as a
 ///   fallback when platform verifier construction fails — or on Android,
-///   when the JNI bootstrap (`PlatformInit.init`) has not succeeded —
-///   under `PlatformWithFallback`. Under `PlatformOnly`, this fallback
-///   path is disabled, and either condition surfaces as
+///   when the JNI bootstrap (`PlatformInit.init`) has not succeeded or
+///   when a `Some` [`VerificationTimePolicy`] is supplied (because
+///   Android's `X509TrustManagerExtensions.checkServerTrusted` checks
+///   intermediates and trust anchors against the device clock) — under
+///   `PlatformWithFallback`. Under `PlatformOnly`, this fallback path is
+///   disabled, and any of those conditions surfaces as
 ///   [`KeError::TrustBackendUnavailable`] rather than panicking inside
-///   `rustls-platform-verifier`, so callers who pinned a corporate CA
-///   see a typed failure.
+///   `rustls-platform-verifier` or bypassing full-chain timestamp
+///   enforcement, so callers who pinned a corporate CA see a typed failure.
 ///
 /// `pub(crate)` because every caller — [`perform_handshake`] and the
 /// in-module test fixture — lives inside this module; the function

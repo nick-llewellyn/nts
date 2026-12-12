@@ -656,8 +656,9 @@ enum TrustBackend {
 /// platform backend is successfully constructed (the resolved
 /// [TrustBackend] for that handshake is [TrustBackend.platform]); if
 /// `build_with_native_verifier` fails at TLS-config construction — or on
-/// Android, if the JNI bootstrap has not succeeded — and the client falls
-/// back to the bundled `webpki-roots` set, the platform store is not
+/// Android, if the JNI bootstrap has not succeeded or a non-null
+/// [VerificationTime] is supplied (13.0.0) — and the client falls back
+/// to the bundled `webpki-roots` set, the platform store is not
 /// consulted on that handshake and the inspection-CA exposure does not
 /// apply.
 ///
@@ -956,12 +957,14 @@ final class VerificationTimeExact extends VerificationTime {
   DateTime get timestamp => instant;
 
   @override
-  int get hashCode => Object.hash(VerificationTimeExact, instant);
+  int get hashCode =>
+      Object.hash(VerificationTimeExact, instant.microsecondsSinceEpoch);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      (other is VerificationTimeExact && instant == other.instant);
+      (other is VerificationTimeExact &&
+          instant.isAtSameMomentAs(other.instant));
 
   @override
   String toString() => 'VerificationTime.exact($instant)';
@@ -981,12 +984,13 @@ final class VerificationTimeAtLeast extends VerificationTime {
   DateTime get timestamp => floor;
 
   @override
-  int get hashCode => Object.hash(VerificationTimeAtLeast, floor);
+  int get hashCode =>
+      Object.hash(VerificationTimeAtLeast, floor.microsecondsSinceEpoch);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      (other is VerificationTimeAtLeast && floor == other.floor);
+      (other is VerificationTimeAtLeast && floor.isAtSameMomentAs(other.floor));
 
   @override
   String toString() => 'VerificationTime.atLeast($floor)';

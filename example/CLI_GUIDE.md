@@ -127,9 +127,12 @@ fvm dart run bin/nts_cli.dart --verification-time 2027-01-01T00:00:00Z \
 By default the tool asks the operating system's trust store to vouch
 for the server's certificate, and quietly falls back to the engine's
 own bundled root list along either of two paths: when the OS verifier
-cannot be constructed at all, which is decided once at TLS-config
-construction and is independent of the server's certificate, and
-per-chain for a few known-awkward certificate shapes. That is the most
+cannot be constructed at all (or on Android when JNI bootstrap has not
+succeeded or a verification-time flag is passed), which is decided once
+at TLS-config construction and is independent of the server's
+certificate, and on Android only (after JNI initialization and with
+neither verification-time flag supplied) per-chain for a few
+known-awkward certificate shapes. That is the most
 permissive setting, and it is what every run does when `--trust-mode`
 is omitted. Both paths are silent, which is what makes
 `--require-trust-backend` worth passing: the negotiated backend is the
@@ -137,7 +140,7 @@ only way to tell from the outside which one was taken.
 
 | Mode | Trusts |
 | ---- | ------ |
-| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, on Android when JNI bootstrap has not succeeded or when `--verification-time` / `--min-verification-time` is passed, and per-chain for a narrow set of known shapes. |
+| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, on Android when JNI bootstrap has not succeeded or when `--verification-time` / `--min-verification-time` is passed, and on Android only (after JNI initialization and without either verification-time flag) per-chain for a narrow set of known shapes. |
 | `platform-only` | The OS trust store, and nothing else. Fails (`TrustBackendUnavailable`) rather than falling back (including on Android when `--verification-time` or `--min-verification-time` is passed). |
 | `bundled-only` | Only the roots shipped inside the engine. Ignores the OS store entirely, including any corporate CA installed on the machine. |
 | `custom` | Only the certificates in the file you pass to `--custom-roots`. |

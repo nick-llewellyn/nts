@@ -1058,12 +1058,17 @@ void main() {
     test('VerificationTime sealed variants expose equality, timestamp, and '
         'exhaustive matching', () {
       final t1 = DateTime.utc(2026, 12, 12);
+      final t1Local = t1.toLocal();
       final t2 = DateTime.utc(2027);
       final exact = VerificationTime.exact(t1);
+      final exactLocal = VerificationTime.exact(t1Local);
       final atLeast = VerificationTime.atLeast(t1);
+      final atLeastLocal = VerificationTime.atLeast(t1Local);
 
       expect(exact, VerificationTime.exact(t1));
       expect(exact.hashCode, VerificationTime.exact(t1).hashCode);
+      expect(exact, exactLocal);
+      expect(exact.hashCode, exactLocal.hashCode);
       expect(exact, isNot(VerificationTime.exact(t2)));
       expect(exact, isNot(atLeast));
       expect(exact.timestamp, t1);
@@ -1071,6 +1076,8 @@ void main() {
 
       expect(atLeast, VerificationTime.atLeast(t1));
       expect(atLeast.hashCode, VerificationTime.atLeast(t1).hashCode);
+      expect(atLeast, atLeastLocal);
+      expect(atLeast.hashCode, atLeastLocal.hashCode);
       expect(atLeast, isNot(VerificationTime.atLeast(t2)));
       expect(atLeast.timestamp, t1);
       expect(atLeast.toString(), contains('VerificationTime.atLeast'));

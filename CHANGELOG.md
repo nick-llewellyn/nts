@@ -82,12 +82,14 @@ tarball.
     the same host.
   - **Migration:** wrap existing `DateTime` overrides in
     `VerificationTime.exact(dt)` (or switch RTC-rollback callers to
-    `VerificationTime.atLeast(floor)`). On Android, use
-    `TrustMode.bundledOnly` or `TrustMode.custom` when private/custom
-    roots must pair with a non-null `VerificationTime` (or expect
-    `TrustBackend.webpkiRoots` under `platformWithFallback`), and pass
-    the same `VerificationTime` to follow-up queries that should reuse a
-    warmed session.
+    `VerificationTime.atLeast(floor)`). On Android with a non-null
+    `VerificationTime`, use `TrustMode.custom` with `customRoots` when
+    private/enterprise CAs must be trusted (never `TrustMode.bundledOnly`,
+    which trusts only public `webpki-roots` and rejects private CAs); use
+    `TrustMode.bundledOnly` (or `TrustMode.platformWithFallback`, which
+    resolves to `TrustBackend.webpkiRoots`) for publicly trusted chains.
+    Pass the same `VerificationTime` to follow-up queries that should
+    reuse a warmed session.
   ([#470](https://github.com/nick-llewellyn/nts/pull/470))
 
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
