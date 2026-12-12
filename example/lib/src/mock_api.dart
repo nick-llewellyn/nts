@@ -410,9 +410,11 @@ class MockNtsApi implements NtsRustLibApi {
 
   /// The engine's message for a server that turns the strict ClientHello
   /// down with a `handshake_failure` alert: `strict_pq_refusal_message` in
-  /// `rust/src/nts/ke.rs` with the alert text the TLS layer reports. Keep
-  /// the two in step; `test/mock_api_test.dart` pins this text as a literal,
-  /// as do the Rust tests, so a change to either side fails loudly.
+  /// `rust/src/nts/ke.rs` with the alert text the TLS layer reports. The
+  /// text is kept in step by one shared file,
+  /// `rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt`: a Rust test
+  /// compares the engine's output to it and `test/mock_api_test.dart`
+  /// compares this constant to it, so a change on either side fails a test.
   static const String _kStrictPqAlertRefusal =
       'server does not appear to support the strict post-quantum policy '
       '(ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite): it '

@@ -2,6 +2,7 @@
 // strict post-quantum refusal wording.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -27,6 +28,28 @@ class _FixedZeroRandom implements Random {
 
   @override
   int nextInt(int max) => 0;
+}
+
+/// The text in `rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt`, found
+/// by walking up from the working directory (the tests run from `example/`).
+String _readSharedAlertRefusal() {
+  const relative = ['rust', 'src', 'nts', 'ke', 'testdata'];
+  var dir = Directory.current.absolute;
+  for (var i = 0; i < 6; i++) {
+    final file = File(
+      [
+        dir.path,
+        ...relative,
+        'strict_pq_alert_refusal.txt',
+      ].join(Platform.pathSeparator),
+    );
+    if (file.existsSync()) return file.readAsStringSync().trim();
+    dir = dir.parent;
+  }
+  throw StateError(
+    'rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt not found above '
+    '${Directory.current.path}',
+  );
 }
 
 void main() {
@@ -63,15 +86,12 @@ void main() {
   });
 
   group('MockNtsApi strict post-quantum refusal', () {
-    // The real engine's wording for a server that turns the strict
-    // ClientHello down with a `handshake_failure` alert, from
-    // `strict_pq_refusal_message` in rust/src/nts/ke.rs. Pinned here as a
-    // literal, independently of the mock, so a change to either side has
-    // to be made on purpose. The Rust tests pin the same text.
-    const realAlertRefusal =
-        'server does not appear to support the strict post-quantum policy '
-        '(ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite): it '
-        'rejected the TLS handshake (received fatal alert: HandshakeFailure)';
+    // The engine's message for a server that turns the strict ClientHello
+    // down with a `handshake_failure` alert. It lives in one file that the
+    // Rust test `strict_pq_alert_refusal_matches_the_text_the_example_mock_uses`
+    // compares the engine's output to, and this group compares the mock's to,
+    // so neither side can change the wording without the other's test failing.
+    final realAlertRefusal = _readSharedAlertRefusal();
 
     // Catalog hosts, as the mock classifies them through
     // `kKnownPostQuantumHosts`.
