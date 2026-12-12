@@ -1926,8 +1926,10 @@ where
     //   than silently bypassing full-chain verification or downgrading away
     //   from the OS trust store.
     // - `PlatformWithFallback` falls back to `WebPkiServerVerifier`
-    //   (`webpki-roots`), which enforces `effective_now` across the entire
-    //   chain, reporting `KeTrustBackend::WebpkiRoots` accurately (with
+    //   (`webpki-roots`), which enforces `effective_now` on the leaf and
+    //   all intermediate certificates (trust-anchor validity windows are
+    //   not checked by `rustls-webpki`), reporting
+    //   `KeTrustBackend::WebpkiRoots` accurately (with
     //   `fallback_due_to_uninit_android_jni = false` so post-init
     //   retirement never switches the session back to the platform verifier).
     if verification_time_override.is_some() {

@@ -36,10 +36,11 @@ tarball.
   satisfies a higher floor, a higher floor satisfies an equal-or-lower
   floor, and concurrent incompatible leaders never overwrite each other's
   cached cookies. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
-  platform) strictly honours the resolved timestamp across the full chain,
-  and Apple/Windows platform verifiers receive it for full-chain evaluation
-  while OS-level revocation/OCSP caching remains OS-dependent. On Android,
-  because `X509TrustManagerExtensions.checkServerTrusted` ties
+  platform) strictly honours the resolved timestamp on leaf and
+  intermediate certificates (`rustls-webpki` does not check trust-anchor
+  validity windows, including for `customRoots`), and Apple/Windows
+  platform verifiers receive it for full-chain evaluation while OS-level
+  revocation/OCSP caching remains OS-dependent. On Android, because `X509TrustManagerExtensions.checkServerTrusted` ties
   intermediate and root validity checks to the device clock, supplying a
   non-null `VerificationTime` routes `platformWithFallback` to
   `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails

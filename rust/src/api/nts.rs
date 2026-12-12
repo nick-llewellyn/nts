@@ -5563,20 +5563,6 @@ where
     })
 }
 
-/// Force a fresh NTS-KE handshake against `spec` and return the
-/// cookie count along with the per-phase wall-clock breakdown.
-/// Replaces any cached session for that spec.
-///
-/// `timeout_ms` and `dns_concurrency_cap` carry the same semantics
-/// as on `nts_query` (Dart: `ntsQuery`); pass `0` for either to
-/// inherit the built-in default.
-///
-/// The returned `phase_timings` (Dart: `phaseTimings`) on
-/// [`NtsWarmCookiesOutcome`] only covers the KE handshake (DNS,
-/// connect, TLS, KE record I/O) — there is no UDP NTP exchange on
-/// this path, so the `Ntp` phase is implicitly zero and not
-/// represented.
-///
 /// Bridge ABI epoch marker for the 13.0 wire layout (introduced when
 /// `Option<i64>` verification timestamps became the tagged
 /// `Option<VerificationTime>` enum on [`nts_query`],
@@ -5596,6 +5582,22 @@ pub fn nts_bridge_abi_v13() -> u32 {
     13
 }
 
+/// Force a fresh NTS-KE handshake against `spec` and return the
+/// cookie count along with the per-phase wall-clock breakdown.
+/// Replaces any cached session for `spec` under the matching
+/// `verification_time` policy (sessions cached under other
+/// verification-time policies for the same host stay isolated).
+///
+/// `timeout_ms` and `dns_concurrency_cap` carry the same semantics
+/// as on `nts_query` (Dart: `ntsQuery`); pass `0` for either to
+/// inherit the built-in default.
+///
+/// The returned `phase_timings` (Dart: `phaseTimings`) on
+/// [`NtsWarmCookiesOutcome`] only covers the KE handshake (DNS,
+/// connect, TLS, KE record I/O) — there is no UDP NTP exchange on
+/// this path, so the `Ntp` phase is implicitly zero and not
+/// represented.
+///
 /// `verification_time` carries the identical semantics as on
 /// [`nts_query`]: `Exact(ms)` pins the certificate validity-window check
 /// unconditionally, `AtLeast(ms)` enforces `max(now, floor)` at

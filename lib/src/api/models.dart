@@ -860,8 +860,12 @@ enum CryptoPolicy {
 /// **Verifier scope and platform behaviour:**
 /// - `WebPkiServerVerifier` ([TrustMode.bundledOnly], [TrustMode.custom],
 ///   and Linux platform modes) strictly enforces the resolved timestamp
-///   across the full certificate chain (leaf, intermediates, and trust
-///   anchors).
+///   on the end-entity leaf and all intermediate certificates. Per
+///   RFC 5280 §6.1, `rustls-webpki` does **not** check trust-anchor
+///   validity windows: bundled `webpki-roots` are pre-parsed trust
+///   anchors and caller-supplied `customRoots` are reduced to
+///   subject/SPKI/name constraints without `notBefore`/`notAfter`, so
+///   an expired custom root anchor is not rejected by [VerificationTime].
 /// - On Apple (`SecTrustSetVerifyDate`) and Windows (`FILETIME` on
 ///   `CertGetCertificateChain`), the resolved timestamp is forwarded to
 ///   the OS full-chain verifier, while OS-level OCSP/revocation caching
@@ -873,10 +877,10 @@ enum CryptoPolicy {
 ///   [VerificationTime] is supplied on Android,
 ///   [TrustMode.platformWithFallback] routes the handshake to
 ///   `WebPkiServerVerifier` (`webpki-roots`, reporting
-///   [TrustBackend.webpkiRoots]) so full-chain verification honours the
-///   requested timestamp, and [TrustMode.platformOnly] fails closed with
-///   [NtsError.trustBackendUnavailable] rather than silently leaving
-///   intermediate validation tied to the device clock.
+///   [TrustBackend.webpkiRoots]) so leaf and intermediate verification
+///   honours the requested timestamp, and [TrustMode.platformOnly] fails
+///   closed with [NtsError.trustBackendUnavailable] rather than silently
+///   leaving intermediate validation tied to the device clock.
 ///
 /// Chain-of-trust, hostname, and signature checks are unaffected by
 /// either variant.
