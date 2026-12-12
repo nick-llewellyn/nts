@@ -869,7 +869,10 @@ enum CryptoPolicy {
 /// - On Apple (`SecTrustSetVerifyDate`) and Windows (`FILETIME` on
 ///   `CertGetCertificateChain`), the resolved timestamp is forwarded to
 ///   the OS full-chain verifier, while OS-level OCSP/revocation caching
-///   remains OS-dependent.
+///   remains OS-dependent. On Windows platform modes, timestamps after
+///   `2185-07-21T23:34:33Z` fail closed before reaching the OS verifier
+///   to avoid an upstream `u64` `FILETIME` overflow (use
+///   [TrustMode.bundledOnly] or [TrustMode.custom] for later dates).
 /// - On Android, `X509TrustManagerExtensions.checkServerTrusted` has no
 ///   verification-time parameter and checks intermediates and trust
 ///   anchors against the device clock (only the leaf is checked against

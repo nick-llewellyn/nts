@@ -2139,6 +2139,9 @@ fn build_with_native_verifier(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
+    #[cfg(target_os = "windows")]
+    let verifier: Arc<dyn ServerCertVerifier> =
+        Arc::new(crate::nts::hybrid_verifier::WindowsFiletimeBoundsVerifier::new(verifier));
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
     Ok(builder
         .dangerous()
