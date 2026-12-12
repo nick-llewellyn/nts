@@ -80,10 +80,15 @@ mod tls_config {
     fn build_tls_config_bundled_only_with_time_override_succeeds() {
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
-        let build = build_tls_config(KeTrustMode::BundledOnly, Some(override_time))
-            .expect("config builds with time override");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::WebpkiRoots);
+        for policy in [
+            VerificationTimePolicy::Exact(override_time),
+            VerificationTimePolicy::AtLeast(override_time),
+        ] {
+            let build = build_tls_config(KeTrustMode::BundledOnly, Some(policy))
+                .expect("config builds with verification time policy");
+            assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
+            assert_eq!(build.initial_backend, KeTrustBackend::WebpkiRoots);
+        }
     }
 
     #[test]
@@ -743,6 +748,68 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert_eq!(custom_backend, KeTrustBackend::Custom);
         assert!(custom_hybrid.is_none());
         assert!(!custom_uninit);
+    }
+
+    /// Android's `X509TrustManagerExtensions.checkServerTrusted` cannot accept
+    /// a custom verification timestamp for intermediates or trust anchors.
+    /// Whenever an explicit `VerificationTimePolicy` (`Exact` or `AtLeast`) is
+    /// requested on Android:
+    /// - `PlatformOnly` MUST fail closed with `TrustBackendUnavailable` even
+    ///   when JNI init has succeeded (`due_to_uninit_android_jni == false`).
+    /// - `PlatformWithFallback` MUST route to `WebPkiServerVerifier`
+    ///   (`KeTrustBackend::WebpkiRoots`, `fallback_due_to_uninit_android_jni == false`)
+    ///   without invoking the native verifier builder, so full-chain
+    ///   verification honours `effective_now`.
+    #[test]
+    fn android_verification_time_fails_closed_on_platform_only_and_uses_webpki_on_fallback() {
+        let ts = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_780_000_000));
+        for policy in [
+            VerificationTimePolicy::Exact(ts),
+            VerificationTimePolicy::AtLeast(ts),
+        ] {
+            for init_ready in [false, true] {
+                let mut native_called = false;
+                let failure = build_tls_config_android_with::<_, ()>(
+                    KeTrustMode::PlatformOnly,
+                    KeCryptoPolicy::Standard,
+                    Some(policy),
+                    init_ready,
+                    |_mode, _crypto, _vt| {
+                        native_called = true;
+                        unreachable!("Android native verifier must not be built for PlatformOnly + VerificationTime");
+                    },
+                )
+                .expect_err("Android PlatformOnly + VerificationTime must fail closed");
+                assert!(!native_called);
+                assert!(!failure.due_to_uninit_android_jni);
+                match failure.error {
+                    KeError::TrustBackendUnavailable(msg) => assert!(
+                        msg.contains(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
+                        "unexpected message: {msg}",
+                    ),
+                    other => panic!("expected TrustBackendUnavailable, got {other:?}"),
+                }
+
+                let mut fallback_native_called = false;
+                let (cfg, backend, hybrid, fallback_uninit) =
+                    build_tls_config_android_with::<_, ()>(
+                        KeTrustMode::PlatformWithFallback,
+                        KeCryptoPolicy::StrictPostQuantum,
+                        Some(policy),
+                        init_ready,
+                        |_mode, _crypto, _vt| {
+                            fallback_native_called = true;
+                            unreachable!("Android native verifier must not be built for PlatformWithFallback + VerificationTime");
+                        },
+                    )
+                    .expect("Android PlatformWithFallback + VerificationTime must route to webpki-roots");
+                assert!(!fallback_native_called);
+                assert_eq!(backend, KeTrustBackend::WebpkiRoots);
+                assert!(hybrid.is_none());
+                assert!(!fallback_uninit);
+                assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
+            }
+        }
     }
 
     #[test]
@@ -3400,9 +3467,9 @@ pub(crate) mod loopback_preferred_aeads {
             dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
             trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
             crypto_policy: KeCryptoPolicy::Standard,
-            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
-            ))),
+            verification_time_override: Some(VerificationTimePolicy::Exact(
+                UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)),
+            )),
             phase_reporter: None,
         }
     }
@@ -4148,8 +4215,8 @@ pub(crate) mod loopback_preferred_aeads {
         let build = build_tls_config_with_policy(
             KeTrustMode::Custom(CustomRootsBytes::new(decode_hex(TEST_CA_DER_HEX))),
             KeCryptoPolicy::StrictPostQuantum,
-            Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_secs(TEST_VERIFY_TIME_SECS),
             ))),
         )
         .expect("strict client config");
@@ -4303,6 +4370,213 @@ pub(crate) mod loopback_preferred_aeads {
                 && msg.contains("it rejected the TLS handshake")
                 && !msg.contains("transient network drop"),
             "expected the firm alert wording, got {msg}",
+        );
+    }
+
+    /// End-to-end X.509 verification against the real `WebPkiServerVerifier`
+    /// wrapped by `TimeOverrideVerifier::with_policy`, pinning the exact
+    /// security difference between `Exact` and `AtLeast` against a real
+    /// certificate chain (`TEST_LEAF_DER_HEX`, valid 2026-12-05 .. 2027-12-05):
+    ///
+    /// - Rolled-back RTC (`2020-01-01`) + `AtLeast(in-window)` clamps up to
+    ///   the floor and accepts the valid certificate.
+    /// - Valid RTC (`in-window`) + `AtLeast(post-expiry)` clamps up to the
+    ///   floor and rejects the expired certificate as `Expired`.
+    /// - Post-expiry RTC (`2028-01-01`) + `AtLeast(in-window)` keeps the live
+    ///   RTC (`now > floor`) and rejects the expired certificate as `Expired`,
+    ///   whereas `Exact(in-window)` unconditionally discards `now` and accepts.
+    #[test]
+    fn webpki_verifier_enforces_at_least_floor_without_masking_live_expiry() {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(decode_hex(TEST_CA_DER_HEX)))
+            .expect("add test CA");
+        let inner: Arc<dyn ServerCertVerifier> =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), nts_crypto_provider())
+                .build()
+                .expect("build webpki verifier");
+        let leaf = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let server_name = ServerName::try_from("127.0.0.1").expect("IP server name");
+
+        // Certificate validity window: 2026-12-05 .. 2027-12-05.
+        let rolled_back_now = UnixTime::since_unix_epoch(Duration::from_secs(1_577_836_800)); // 2020-01-01T00:00:00Z
+        let in_window = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)); // 2027-01-15T08:00:00Z
+        let post_expiry = UnixTime::since_unix_epoch(Duration::from_secs(1_830_297_600)); // 2028-01-01T00:00:00Z
+
+        // 1. Rolled-back RTC + AtLeast(in_window) -> clamped up -> accepted.
+        let at_least_in_window = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(in_window),
+        );
+        assert!(
+            at_least_in_window
+                .verify_server_cert(&leaf, &[], &server_name, &[], rolled_back_now)
+                .is_ok(),
+            "rolled-back RTC must clamp up to the in-window floor and accept",
+        );
+
+        // 2. Post-expiry RTC + AtLeast(in_window) -> live now wins -> Expired.
+        let live_expired =
+            at_least_in_window.verify_server_cert(&leaf, &[], &server_name, &[], post_expiry);
+        let live_expired_ok = match live_expired {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => true,
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time,
+                ..
+            })) => time == post_expiry,
+            _ => false,
+        };
+        assert!(
+            live_expired_ok,
+            "AtLeast(in_window) must keep live post-expiry now and reject Expired",
+        );
+
+        // Contrast: Exact(in_window) with the same post-expiry RTC accepts.
+        let exact_in_window = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::Exact(in_window),
+        );
+        assert!(
+            exact_in_window
+                .verify_server_cert(&leaf, &[], &server_name, &[], post_expiry)
+                .is_ok(),
+            "Exact(in_window) discards post-expiry now and accepts",
+        );
+
+        // 3. In-window RTC + AtLeast(post_expiry) -> floor wins -> Expired.
+        let at_least_post_expiry = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner,
+            VerificationTimePolicy::AtLeast(post_expiry),
+        );
+        let floor_expired =
+            at_least_post_expiry.verify_server_cert(&leaf, &[], &server_name, &[], in_window);
+        let floor_expired_ok = match floor_expired {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => true,
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time,
+                ..
+            })) => time == post_expiry,
+            _ => false,
+        };
+        assert!(
+            floor_expired_ok,
+            "AtLeast(post_expiry) must clamp up to floor and reject Expired",
+        );
+    }
+
+    /// Full-chain regression test (Root CA -> Intermediate -> Leaf) proving
+    /// that `WebPkiServerVerifier` wrapped by `TimeOverrideVerifier::with_policy`
+    /// enforces `AtLeast(floor)` on **intermediates** as well as the leaf.
+    ///
+    /// - Root CA: valid 2020-01-01 .. 2040-01-01
+    /// - Intermediate: valid 2020-01-01 .. 2025-06-01 (EXPIRED at 2026 floor)
+    /// - Leaf (`127.0.0.1`): valid 2024-01-01 .. 2028-01-01 (valid at BOTH)
+    ///
+    /// With a rolled-back clock (`2024-06-01`), both the leaf and the
+    /// intermediate are valid at `now`. A verifier that only checks the leaf
+    /// against the floor (such as Android's `checkServerTrusted`) would
+    /// accept the chain; `WebPkiServerVerifier` with `AtLeast(2026-06-01)`
+    /// MUST reject it as expired because the intermediate expired in 2025.
+    #[test]
+    fn webpki_verifier_rejects_expired_intermediate_under_at_least_floor_with_rolled_back_rtc() {
+        const TEST_CHAIN_CA_DER_HEX: &str = "\
+            3082013b3081eea003020102021425e29d489c0b092dab6ade8ef07c31565dba\
+            70e8300506032b6570301c311a301806035504030c116e74732d636861696e2d\
+            746573742d6361301e170d3230303130313030303030305a170d343030313031\
+            3030303030305a301c311a301806035504030c116e74732d636861696e2d7465\
+            73742d6361302a300506032b6570032100e4f603bf6cf508b7125cd179326c9c\
+            542de99c8ded426b1b4b2f206a4b4f1e15a3423040300f0603551d130101ff04\
+            0530030101ff300e0603551d0f0101ff040403020106301d0603551d0e041604\
+            140afa362dab5d810912e126e0d17412c6bad9409d300506032b657003410099\
+            c2dae10f3764d4c196ea996656f328628a88aa82685e9cfd4adc1c904d943f5d\
+            3fbfed3064dde77724740afd03b322bb495af21e3948dff43cecb1a6d5880f";
+        const TEST_CHAIN_INTER_DER_HEX: &str = "\
+            3082016330820115a003020102021403b2e556b3e7a74733451ebc3a981fcc19\
+            f61973300506032b6570301c311a301806035504030c116e74732d636861696e\
+            2d746573742d6361301e170d3230303130313030303030305a170d3235303630\
+            313030303030305a301f311d301b06035504030c146e74732d636861696e2d74\
+            6573742d696e746572302a300506032b6570032100e6bd42651cf72d88feadbf\
+            96b4ce805429ac73666e0ac67c2e0b4a20b7ba1e2aa366306430120603551d13\
+            0101ff040830060101ff020100300e0603551d0f0101ff040403020106301d06\
+            03551d0e0416041497fcecd59d641e9dc141d4e3672c194f59677df9301f0603\
+            551d230418301680140afa362dab5d810912e126e0d17412c6bad9409d300506\
+            032b6570034100b36da5d5356f7c978cb592953f974c9960674229bc40c01c7e\
+            b931ea5edec1cef1dfe15e172b09de90fc7227a1472f364b6fbf19223fc30282\
+            15787a88001505";
+        const TEST_CHAIN_LEAF_DER_HEX: &str = "\
+            3082017d3082012fa00302010202140763469d45136361cadd94e2932611d865\
+            0a5ca3300506032b6570301f311d301b06035504030c146e74732d636861696e\
+            2d746573742d696e746572301e170d3234303130313030303030305a170d3238\
+            303130313030303030305a30143112301006035504030c093132372e302e302e\
+            31302a300506032b6570032100b541906ccaf7343dd105546e27ee3fb5b1c728\
+            c17f4650c070b573d62ec94267a38187308184300c0603551d130101ff040230\
+            00300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06\
+            010505070301300f0603551d110408300687047f000001301d0603551d0e0416\
+            04145bd0bdb8b1201cb6cb952c5d5eed70198f143c8a301f0603551d23041830\
+            16801497fcecd59d641e9dc141d4e3672c194f59677df9300506032b65700341\
+            0049936cb01cf165a1018cbd052510d5cdf1ad6ac8c1046c4b80a47f0fe5c210\
+            9a2e929c30cfe56f5b3781f8bf3e95311511ff64f01fb9159cf5d46c7c8854ff\
+            0e";
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(decode_hex(TEST_CHAIN_CA_DER_HEX)))
+            .expect("add chain CA");
+        let inner: Arc<dyn ServerCertVerifier> =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), nts_crypto_provider())
+                .build()
+                .expect("build webpki verifier");
+        let inter = CertificateDer::from(decode_hex(TEST_CHAIN_INTER_DER_HEX));
+        let leaf = CertificateDer::from(decode_hex(TEST_CHAIN_LEAF_DER_HEX));
+        let server_name = ServerName::try_from("127.0.0.1").expect("IP server name");
+
+        // Rolled-back RTC where BOTH intermediate and leaf are valid.
+        let rolled_back_2024 = UnixTime::since_unix_epoch(Duration::from_secs(1_717_200_000)); // 2024-06-01T00:00:00Z
+                                                                                               // Floor after intermediate expiry (2025-06-01), while leaf is still valid (until 2028-01-01).
+        let floor_2026 = UnixTime::since_unix_epoch(Duration::from_secs(1_780_272_000)); // 2026-06-01T00:00:00Z
+
+        // Sanity check: the chain is valid in 2024.
+        let at_2024 = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(rolled_back_2024),
+        );
+        assert!(
+            at_2024
+                .verify_server_cert(
+                    &leaf,
+                    std::slice::from_ref(&inter),
+                    &server_name,
+                    &[],
+                    rolled_back_2024,
+                )
+                .is_ok(),
+            "chain must be valid at 2024-06-01 before intermediate expiry",
+        );
+
+        // Under AtLeast(2026-06-01) with rolled-back 2024 clock, the expired
+        // intermediate MUST cause rejection even though the leaf is valid at both times.
+        let at_2026 = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner,
+            VerificationTimePolicy::AtLeast(floor_2026),
+        );
+        let res = at_2026.verify_server_cert(
+            &leaf,
+            std::slice::from_ref(&inter),
+            &server_name,
+            &[],
+            rolled_back_2024,
+        );
+        let rejected_expired = match res {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => true,
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time,
+                ..
+            })) => time == floor_2026,
+            _ => false,
+        };
+        assert!(
+            rejected_expired,
+            "AtLeast(2026) must reject expired intermediate even when leaf is valid and RTC is rolled back to 2024",
         );
     }
 

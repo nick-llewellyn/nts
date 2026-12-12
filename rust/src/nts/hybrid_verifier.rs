@@ -369,87 +369,200 @@ fn host_for_log(server_name: &ServerName<'_>) -> String {
     }
 }
 
-/// A [`ServerCertVerifier`] decorator that substitutes the `now`
-/// timestamp the inner verifier consults for its time-based checks
-/// (chiefly the X.509 validity-window check).
-///
-/// Wraps an inner verifier and, on every [`Self::verify_server_cert`]
-/// call, replaces the `now: UnixTime` argument rustls derives from the
-/// system clock with a caller-supplied fixed timestamp before
-/// delegating. Every other trait method delegates verbatim, so the
-/// decorator is transparent for signature verification and supported-
-/// scheme negotiation.
-///
-/// # Why
-///
-/// At cold start a device whose real-time clock is badly wrong (factory
-/// reset, dead RTC battery, never-set clock) cannot complete an NTS-KE
-/// handshake: rustls rejects the server certificate as
-/// [`CertificateError::Expired`] or [`CertificateError::NotValidYet`]
-/// because the `notBefore`/`notAfter` window is checked against the
-/// skewed clock — yet NTS-KE is exactly the mechanism that would correct
-/// the clock. Pinning the validity-window check to a trusted timestamp
-/// (e.g. a build-baked "this binary cannot predate X" floor) breaks that
-/// circular dependency. See the `verificationTimeMs` primitive plumbed
-/// through `crate::nts::ke::build_tls_config` (a `pub(crate)` internal,
-/// referenced here in plain backticks rather than an intra-doc link so
-/// this public item's rustdoc carries no broken private-item link).
-///
-/// # Scope of the override
-///
-/// The substitution is deliberately confined to time-based checks: it
-/// replaces the `now` the inner verifier reads, so the X.509
-/// validity-window check — and any other check the inner verifier
-/// derives from `now`, such as stapled-OCSP timing — observes the
-/// override. The inner verifier still performs chain-of-trust, name,
-/// and signature validation against its own trust anchors; none of
-/// those consult `now`, so a caller that pins a timestamp inside a
-/// certificate's validity window does **not** weaken any other aspect
-/// of authentication — an untrusted issuer, a hostname mismatch, or a
-/// bad signature still fails. The blast radius is limited to "treat the
-/// clock as if it were `now_override`", which is precisely the
-/// cold-start rescue intent.
-#[derive(Debug)]
-pub struct TimeOverrideVerifier {
-    inner: Arc<dyn ServerCertVerifier>,
-    now_override: UnixTime,
+/// Policy controlling how [`TimeOverrideVerifier`] transforms rustls's
+/// live `now: UnixTime` before delegating to the inner verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerificationTimePolicy {
+    /// Replace rustls's live `now` unconditionally with a fixed instant
+    /// (cold-start clock-skew rescue).
+    Exact(UnixTime),
+    /// Enforce a lower bound on rustls's live `now`:
+    /// `if now.as_secs() >= floor.as_secs() { now } else { floor }`.
+    /// Defends against RTC rollback without freezing the upper bound
+    /// across DNS/TCP connect when the system clock is at or ahead of
+    /// `floor`.
+    AtLeast(UnixTime),
 }
 
-impl TimeOverrideVerifier {
-    /// Wrap `inner`, substituting `now_override` for the system-clock
-    /// `now` on every [`Self::verify_server_cert`] call. `inner` keeps
-    /// ownership of every other verification responsibility.
-    pub fn new(inner: Arc<dyn ServerCertVerifier>, now_override: UnixTime) -> Self {
-        Self {
-            inner,
-            now_override,
+impl VerificationTimePolicy {
+    /// Resolve the effective verification timestamp passed to the inner
+    /// verifier given rustls's live `now`.
+    #[must_use]
+    pub const fn resolve(self, now: UnixTime) -> UnixTime {
+        match self {
+            Self::Exact(instant) => instant,
+            Self::AtLeast(floor) => {
+                if now.as_secs() >= floor.as_secs() {
+                    now
+                } else {
+                    floor
+                }
+            }
         }
     }
 }
 
+/// A [`ServerCertVerifier`] decorator that applies a
+/// [`VerificationTimePolicy`] to the `now` timestamp the inner verifier
+/// consults for its time-based checks (chiefly the X.509
+/// validity-window check).
+///
+/// Wraps an inner verifier and, on every [`Self::verify_server_cert`]
+/// call, resolves `effective_now = self.policy.resolve(now)` before
+/// delegating:
+/// - [`VerificationTimePolicy::Exact`] replaces rustls's system-clock
+///   `now` unconditionally with a caller-supplied fixed timestamp
+///   (cold-start clock-skew rescue).
+/// - [`VerificationTimePolicy::AtLeast`] clamps rustls's live `now` up
+///   to at least a caller-supplied lower bound `floor` (`max(now,
+///   floor)`), defending against RTC rollback while still enforcing
+///   live upper-bound expiry when the system clock is at or ahead of
+///   `floor`.
+///
+/// Every other trait method delegates verbatim, so the decorator is
+/// transparent for signature verification and supported-scheme
+/// negotiation.
+///
+/// # Scope of the policy
+///
+/// The substitution is deliberately confined to time-based checks: it
+/// adjusts the `now` the inner verifier reads, so the X.509
+/// validity-window check — and any other check the inner verifier
+/// derives from `now`, such as stapled-OCSP timing — observes
+/// `effective_now`. The inner verifier still performs chain-of-trust,
+/// name, and signature validation against its own trust anchors; none
+/// of those consult `now`, so an untrusted issuer, a hostname mismatch,
+/// or a bad signature still fails.
+#[derive(Debug)]
+pub struct TimeOverrideVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    policy: VerificationTimePolicy,
+}
+
+impl TimeOverrideVerifier {
+    /// Wrap `inner`, substituting `now_override` for the system-clock
+    /// `now` on every [`Self::verify_server_cert`] call
+    /// ([`VerificationTimePolicy::Exact`]). `inner` keeps ownership of
+    /// every other verification responsibility.
+    pub fn new(inner: Arc<dyn ServerCertVerifier>, now_override: UnixTime) -> Self {
+        Self::with_policy(inner, VerificationTimePolicy::Exact(now_override))
+    }
+
+    /// Wrap `inner`, applying `policy` to rustls's live `now` on every
+    /// [`Self::verify_server_cert`] call. `inner` keeps ownership of
+    /// every other verification responsibility.
+    pub fn with_policy(inner: Arc<dyn ServerCertVerifier>, policy: VerificationTimePolicy) -> Self {
+        Self { inner, policy }
+    }
+}
+
 impl ServerCertVerifier for TimeOverrideVerifier {
-    /// Delegate to the inner verifier, but with the incoming `_now`
-    /// (derived by rustls from the system clock, see
-    /// `rustls/src/client/tls13.rs` `now = config.current_time()`)
-    /// replaced by `self.now_override`. Every time-based check the inner
-    /// verifier derives from `now` — chiefly the X.509 validity-window
-    /// check — observes the substitution; the non-temporal checks
-    /// (chain, name, signature) do not consult `now` and are unaffected.
+    /// Delegate to the inner verifier with `now` (derived by rustls
+    /// from the system clock, see `rustls/src/client/tls13.rs`
+    /// `now = config.current_time()`) transformed by `self.policy`.
+    /// Every time-based check the inner verifier derives from `now` —
+    /// chiefly the X.509 validity-window check — observes
+    /// `effective_now`; the non-temporal checks (chain, name,
+    /// signature) do not consult `now` and are unaffected.
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         server_name: &ServerName<'_>,
         ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        let effective_now = self.policy.resolve(now);
         self.inner.verify_server_cert(
             end_entity,
             intermediates,
             server_name,
             ocsp_response,
-            self.now_override,
+            effective_now,
         )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Maximum Unix timestamp (whole seconds) that upstream
+/// `rustls-platform-verifier 0.7.1`'s Windows backend can convert to a
+/// Windows `FILETIME` without overflowing `u64`.
+///
+/// Upstream computes
+/// `((since_unix_epoch + 11_644_473_600) * 1_000_000_000) / 100`, which
+/// overflows `u64` once `since_unix_epoch > u64::MAX / 1_000_000_000 -
+/// 11_644_473_600` (`6_802_270_473`, i.e. `2185-07-21T23:34:33Z`),
+/// wrapping silently in release builds (e.g. `2300-01-01` wraps to
+/// ~`1715-06-13`) or panicking in debug builds.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS: u64 =
+    (u64::MAX / 1_000_000_000) - 11_644_473_600;
+
+/// Guard wrapping Windows' `rustls_platform_verifier::Verifier` so any
+/// resolved verification timestamp above
+/// [`MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS`] fails closed instead of
+/// triggering upstream's `u64` `FILETIME` multiplication overflow.
+///
+/// Installed *inside* [`TimeOverrideVerifier`] on Windows platform-trust
+/// paths, so it checks the post-policy `effective_now` — covering
+/// `Exact(t)` above the bound, `AtLeast(floor)` above the bound,
+/// `AtLeast(floor)` with a live system clock above the bound, and
+/// unpinned (`None`) calls when the system clock itself exceeds the
+/// bound.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+pub(crate) struct WindowsFiletimeBoundsVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsFiletimeBoundsVerifier {
+    pub(crate) fn new(inner: Arc<dyn ServerCertVerifier>) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ServerCertVerifier for WindowsFiletimeBoundsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if now.as_secs() > MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS {
+            return Err(Error::General(format!(
+                "verification timestamp {}s exceeds Windows platform verifier FILETIME \
+                 limit ({MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS}s / 2185-07-21T23:34:33Z); \
+                 use TrustMode.bundledOnly or TrustMode.custom for later dates",
+                now.as_secs(),
+            )));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -1067,5 +1180,185 @@ mod tests {
             inner.supported_verify_schemes(),
             "supported schemes must be the inner verifier's set verbatim",
         );
+    }
+
+    /// `AtLeast(floor)` clamps a rolled-back live `now` up to `floor`.
+    #[test]
+    fn time_policy_at_least_clamps_now_below_floor() {
+        let inner = NowCapturingVerifier::new();
+        let (leaf, intermediates, server_name, now) = dummy_args();
+        let floor_secs = now.as_secs() + 3_600;
+        let floor = UnixTime::since_unix_epoch(std::time::Duration::from_secs(floor_secs));
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(floor),
+        );
+        verifier
+            .verify_server_cert(&leaf, &intermediates, &server_name, &[], now)
+            .expect("inner accepts");
+        assert_eq!(
+            inner.last_now_secs.load(Ordering::Relaxed),
+            floor_secs,
+            "AtLeast must clamp now < floor up to floor",
+        );
+    }
+
+    /// `AtLeast(floor)` preserves live `now` when `now >= floor` (both
+    /// equal and strictly greater), so upper-bound certificate expiry
+    /// stays enforced against the live clock.
+    #[test]
+    fn time_policy_at_least_preserves_live_now_at_or_above_floor() {
+        let inner = NowCapturingVerifier::new();
+        let (leaf, intermediates, server_name, now) = dummy_args();
+
+        // Strictly above floor: live `now` wins.
+        let lower_floor =
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(now.as_secs() - 3_600));
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(lower_floor),
+        );
+        verifier
+            .verify_server_cert(&leaf, &intermediates, &server_name, &[], now)
+            .expect("inner accepts");
+        assert_eq!(
+            inner.last_now_secs.load(Ordering::Relaxed),
+            now.as_secs(),
+            "AtLeast must pass live now verbatim when now > floor",
+        );
+
+        // Equal to floor: `now == floor`.
+        let equal_verifier =
+            TimeOverrideVerifier::with_policy(inner.clone(), VerificationTimePolicy::AtLeast(now));
+        equal_verifier
+            .verify_server_cert(&leaf, &intermediates, &server_name, &[], now)
+            .expect("inner accepts");
+        assert_eq!(
+            inner.last_now_secs.load(Ordering::Relaxed),
+            now.as_secs(),
+            "AtLeast must pass now == floor verbatim",
+        );
+    }
+
+    /// `AtLeast(floor)` propagates inner verifier rejections verbatim.
+    #[test]
+    fn time_policy_at_least_propagates_inner_rejection() {
+        let inner = FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::Expired)));
+        let (leaf, intermediates, server_name, now) = dummy_args();
+        let floor = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now.as_secs() + 60));
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(floor),
+        );
+        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
+        let propagated = matches!(
+            result,
+            Err(Error::InvalidCertificate(CertificateError::Expired))
+        );
+        assert!(
+            propagated,
+            "AtLeast decorator must propagate the inner verifier's rejection verbatim",
+        );
+        assert_eq!(inner.call_count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Pins the exact overflow boundary of upstream
+    /// `rustls-platform-verifier 0.7.1`'s Windows `FILETIME` conversion
+    /// (`(since_unix_epoch + 11_644_473_600) * 1_000_000_000 / 100`) and
+    /// verifies that [`WindowsFiletimeBoundsVerifier`] (stacked inside
+    /// [`TimeOverrideVerifier`], matching `build_with_native_verifier` on
+    /// Windows) fails closed without invoking the inner verifier for both
+    /// `Exact` and `AtLeast` (whether the overflow comes from the floor or
+    /// from the live clock) as well as unpinned calls.
+    #[test]
+    fn windows_filetime_bounds_verifier_fails_closed_above_overflow_boundary() {
+        const UNIX_ADJUSTMENT: u64 = 11_644_473_600;
+        // Verify the constant sits at the exact u64 overflow boundary.
+        assert!(MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS
+            .checked_add(UNIX_ADJUSTMENT)
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .is_some());
+        assert!((MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS + 1)
+            .checked_add(UNIX_ADJUSTMENT)
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .is_none());
+
+        let (leaf, intermediates, server_name, normal_now) = dummy_args();
+        let at_limit = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS,
+        ));
+        let over_limit = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS + 1,
+        ));
+        let year_2300 = UnixTime::since_unix_epoch(std::time::Duration::from_secs(10_413_792_000));
+
+        // 1. At the exact limit: passes through for both Exact and AtLeast.
+        for policy in [
+            VerificationTimePolicy::Exact(at_limit),
+            VerificationTimePolicy::AtLeast(at_limit),
+        ] {
+            let inner = NowCapturingVerifier::new();
+            let bounded: Arc<dyn ServerCertVerifier> =
+                Arc::new(WindowsFiletimeBoundsVerifier::new(inner.clone()));
+            let verifier = TimeOverrideVerifier::with_policy(bounded, policy);
+            verifier
+                .verify_server_cert(&leaf, &intermediates, &server_name, &[], normal_now)
+                .expect("timestamp at the exact Windows FILETIME limit must pass through");
+            assert_eq!(
+                inner.last_now_secs.load(Ordering::Relaxed),
+                MAX_WINDOWS_PLATFORM_VERIFIER_UNIX_SECS,
+            );
+        }
+
+        // 2. Above the limit (limit + 1 and 2300-01-01): fails closed for
+        //    Exact, AtLeast (floor over limit), AtLeast (live now over limit),
+        //    and unpinned (live now over limit) — inner verifier NEVER called.
+        for (label, policy, live_now) in [
+            (
+                "Exact(limit+1)",
+                Some(VerificationTimePolicy::Exact(over_limit)),
+                normal_now,
+            ),
+            (
+                "Exact(2300)",
+                Some(VerificationTimePolicy::Exact(year_2300)),
+                normal_now,
+            ),
+            (
+                "AtLeast(limit+1)",
+                Some(VerificationTimePolicy::AtLeast(over_limit)),
+                normal_now,
+            ),
+            (
+                "AtLeast(2300)",
+                Some(VerificationTimePolicy::AtLeast(year_2300)),
+                normal_now,
+            ),
+            (
+                "AtLeast(normal) with live_now=2300",
+                Some(VerificationTimePolicy::AtLeast(normal_now)),
+                year_2300,
+            ),
+            ("unpinned with live_now=limit+1", None, over_limit),
+        ] {
+            let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+            let bounded: Arc<dyn ServerCertVerifier> =
+                Arc::new(WindowsFiletimeBoundsVerifier::new(inner.clone()));
+            let verifier: Arc<dyn ServerCertVerifier> = match policy {
+                Some(p) => Arc::new(TimeOverrideVerifier::with_policy(bounded, p)),
+                None => bounded,
+            };
+            let res =
+                verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], live_now);
+            assert!(
+                matches!(res, Err(Error::General(ref msg)) if msg.contains("FILETIME limit")),
+                "{label}: expected fail-closed FILETIME limit error",
+            );
+            assert_eq!(
+                inner.call_count.load(Ordering::Relaxed),
+                0,
+                "{label}: inner Windows verifier must never be called on overflow timestamp",
+            );
+        }
     }
 }

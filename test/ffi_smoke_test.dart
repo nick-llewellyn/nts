@@ -16,10 +16,11 @@
 // `test/api_smoke_test.dart`.
 // ignore_for_file: implementation_imports
 
+import 'dart:io' show Directory, File, Platform, Process;
 import 'dart:typed_data' show Uint16List;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64Util;
+    show ExternalLibrary, PlatformInt64Util;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/src/ffi/api/nts.dart'
     show
@@ -31,6 +32,7 @@ import 'package:nts/src/ffi/api/nts.dart'
         PhaseTimings,
         TimeoutPhase,
         TrustBackend,
+        VerificationTime,
         ntsQuery,
         ntsWarmCookies;
 import 'package:nts/src/ffi/frb_generated.dart';
@@ -44,7 +46,7 @@ class _FakeNtsRustLibApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async => NtsTimeSample(
     utcUnixMicros: PlatformInt64Util.from(1_777_334_400 * 1000000),
     roundTripMicros: PlatformInt64Util.from(12_500),
@@ -69,7 +71,7 @@ class _FakeNtsRustLibApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async => NtsWarmCookiesOutcome(
     freshCookies: 8,
     phaseTimings: _zeroPhaseTimings(),
@@ -143,6 +145,66 @@ void main() {
       expect(a, isNot(equals(c)));
       expect(a, isNot(equals(d)));
       expect(c.toString(), contains('host empty'));
+    });
+
+    test('NtsRustLib.init() rejects a pre-13.0 native library whose '
+        'content hash matches the pre-VerificationTime wire layout', () async {
+      // The 12.0.0 bridge content hash (before `Option<i64>` became the
+      // tagged `Option<VerificationTime>` enum). Versioning the exported
+      // bridge surface (`nts_bridge_abi_v13`) rotates `rustContentHash` so
+      // an old native library is rejected at init instead of silently
+      // misinterpreting the new SSE argument frame.
+      const pre13ContentHash = -179750661;
+      expect(NtsRustLib.instance.rustContentHash, isNot(pre13ContentHash));
+
+      // Compile a 2-line real shared library exporting only the pre-13.0
+      // `frb_get_rust_content_hash` symbol and pass it through the real
+      // `ExternalLibrary.open` -> `NtsRustLib.init` path.
+      if (!Platform.isMacOS && !Platform.isLinux) return;
+      final tmp = Directory.systemTemp.createTempSync('nts_abi_guard_');
+      try {
+        final src = File('${tmp.path}/old_abi.c')
+          ..writeAsStringSync(
+            '#include <stdint.h>\n'
+            'int32_t frb_get_rust_content_hash(void) { return $pre13ContentHash; }\n',
+          );
+        final libPath = Platform.isMacOS
+            ? '${tmp.path}/libold_abi.dylib'
+            : '${tmp.path}/libold_abi.so';
+        final compile = Process.runSync('cc', [
+          if (Platform.isMacOS) '-dynamiclib' else ...['-shared', '-fPIC'],
+          '-o',
+          libPath,
+          src.path,
+        ]);
+        expect(
+          compile.exitCode,
+          0,
+          reason: 'compiling test shim failed: ${compile.stderr}',
+        );
+
+        NtsRustLib.dispose();
+        try {
+          await expectLater(
+            NtsRustLib.init(externalLibrary: ExternalLibrary.open(libPath)),
+            throwsA(
+              isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('Content hash on Dart side'),
+                  contains('Rust side ($pre13ContentHash)'),
+                ),
+              ),
+            ),
+          );
+          expect(NtsRustLib.instance.initialized, isFalse);
+        } finally {
+          NtsRustLib.initMock(api: _FakeNtsRustLibApi());
+        }
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
     });
   });
 }

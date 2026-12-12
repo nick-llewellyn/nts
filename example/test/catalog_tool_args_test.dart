@@ -27,7 +27,8 @@ import 'package:nts/src/ffi/api/nts.dart'
         NtsTimeSample,
         TrustMode,
         TrustMode_BundledOnly,
-        TrustMode_Custom;
+        TrustMode_Custom,
+        VerificationTime;
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib;
 import 'package:nts_example/src/cli/catalog_tool_args.dart';
 import 'package:nts_example/src/health/server_health.dart';
@@ -57,14 +58,14 @@ class _CountingApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     singletonQueries++;
     return super.crateApiNtsNtsQuery(
       spec: spec,
       timeoutMs: timeoutMs,
       dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTimeMs: verificationTimeMs,
+      verificationTime: verificationTime,
     );
   }
 
@@ -101,7 +102,7 @@ class _CountingApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     clientQueries++;
     return super.crateApiNtsNtsClientQuery(
@@ -109,7 +110,7 @@ class _CountingApi extends MockNtsApi {
       spec: spec,
       timeoutMs: timeoutMs,
       dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTimeMs: verificationTimeMs,
+      verificationTime: verificationTime,
     );
   }
 }

@@ -1068,13 +1068,17 @@ The wrapper has three jobs:
    `kDefaultDnsConcurrencyCap`); future Rust-side additions land as
    new optional arguments with package defaults that preserve
    pre-existing behaviour. Since 5.2 the wrapper also owns the
-   time-type translation: the public surface takes `Duration` /
-   `DateTime` (`timeout`, `verificationTime`) and converts to the
-   FFI's millisecond integers at the dispatch boundary, ceiling the
-   timeout so a live sub-millisecond remainder never rounds down to
-   a dead budget. The `int` twins (`timeoutMs`, `verificationTimeMs`,
-   `kDefaultTimeoutMs`) were `@Deprecated` through the 5.x–7.x lines
-   and removed in 8.0.0.
+   time-type translation: the public surface takes `Duration`
+   (`timeout`) and the sealed `VerificationTime` policy
+   (`VerificationTime.exact(DateTime)` /
+   `VerificationTime.atLeast(DateTime)`) and converts to the
+   FFI's millisecond integers at the dispatch boundary, ceiling both
+   `timeout` (so a live sub-millisecond remainder never rounds down to
+   a dead budget) and `VerificationTime.atLeast` (so the floor is never
+   weakened below the caller's instant). The `int` twins (`timeoutMs`,
+   `verificationTimeMs`, `kDefaultTimeoutMs`) were `@Deprecated`
+   through the 5.x–7.x lines and removed in 8.0.0; the bare `DateTime?`
+   parameter was replaced by `VerificationTime?` in 13.0.0.
 2. **DTOs** — `lib/src/api/models.dart` hand-writes the public DTOs
    (`NtsServerSpec`, `NtsTimeSample`, `NtsWarmCookiesOutcome`,
    `NtsDnsPoolStats`, `NtsTrustStatus`, `PhaseTimings`) with plain

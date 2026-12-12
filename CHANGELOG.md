@@ -10,6 +10,60 @@ tarball.
 
 ### Breaking
 
+- **Sealed `VerificationTime` policy replaces `DateTime? verificationTime` and adds `VerificationTime.atLeast` floor-clamping.**
+  The `verificationTime` parameter on all eight public entry points
+  (`ntsQuery`, `ntsWarmCookies`, `ntsGetTime`, `ntsGetTimeStrict`, and the
+  four `NtsClient` equivalents) now takes the sealed `VerificationTime?`
+  policy type (Rust FFI: `Option<VerificationTime>` replacing
+  `Option<i64>`):
+  - `VerificationTime.exact(DateTime)` (`VerificationTimeExact`) pins TLS
+    certificate validity checks unconditionally to the supplied UTC instant
+    (existing cold-start clock-skew rescue behaviour; sub-second precision
+    truncated).
+  - `VerificationTime.atLeast(DateTime)` (`VerificationTimeAtLeast`)
+    enforces `max(system_now, floor)` inside TLS certificate verification,
+    so consumers defending against RTC rollback can clamp a rolled-back
+    clock up to a verified UTC lower bound without freezing upper-bound
+    expiry across DNS/TCP connect. Sub-second precision rounds up (to whole
+    milliseconds at FFI dispatch and whole seconds at `UnixTime`) so the
+    effective instant is never earlier than the floor.
+  - Omitting `verificationTime` (`null`) keeps the default live-clock
+    behaviour unchanged.
+
+  Both the session cache and in-flight singleflight registry are
+  policy-scoped (`(host:port, verificationTime)`): an unpinned (`null`) or
+  `exact` session never satisfies an `atLeast` caller, a lower floor never
+  satisfies a higher floor, a higher floor satisfies an equal-or-lower
+  floor, and concurrent incompatible leaders never overwrite each other's
+  cached cookies. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
+  platform) strictly honours the resolved timestamp on leaf and
+  intermediate certificates (`rustls-webpki` does not check trust-anchor
+  validity windows, including for `customRoots`), and Apple/Windows
+  platform verifiers receive it for full-chain evaluation while OS-level
+  revocation/OCSP caching remains OS-dependent. On Android, because `X509TrustManagerExtensions.checkServerTrusted` ties
+  intermediate and root validity checks to the device clock, supplying a
+  non-null `VerificationTime` routes `platformWithFallback` to
+  `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails
+  closed on `platformOnly` with `NtsError.trustBackendUnavailable`. The
+  bridge ABI content hash is rotated (`nts_bridge_abi_v13`) so
+  `NtsRustLib.init()` rejects pre-13.0 native libraries at initialization
+  time.
+
+  `example/bin/nts_cli.dart` adds `--min-verification-time <t>` (mutually
+  exclusive with `--verification-time`, exit `64`), emitting
+  `min_verification_time` in `--json` records.
+
+  **Caller impact / migration:**
+  - **Affected:** callers that pass a non-null `verificationTime:` argument
+    (source break: `DateTime` is no longer accepted directly), and direct
+    Rust callers of `crate::api::nts::{nts_query, nts_warm_cookies}` or
+    `NtsClient::{query, warm_cookies}`.
+  - **Not affected:** callers that omit `verificationTime` or pass `null`.
+  - **Migration:** wrap existing `DateTime` overrides in
+    `VerificationTime.exact(dt)` to preserve exact-pinning semantics, or
+    use `VerificationTime.atLeast(floor)` for RTC-rollback floor clamping.
+  ([#470](https://github.com/nick-llewellyn/nts/pull/470))
+
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
   name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as

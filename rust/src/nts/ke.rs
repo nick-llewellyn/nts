@@ -14,11 +14,14 @@ use std::time::{Duration, Instant};
 
 use super::boottime::{BootInstant, ClockFault, SequentialReader};
 use super::dns::{resolve_with_global, system_lookup, SPAWN_FAILED_PREFIX};
+use super::hybrid_verifier::VerificationTimePolicy;
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+#[cfg(test)]
+use rustls::pki_types::UnixTime;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream, SupportedProtocolVersion};
 use zeroize::Zeroizing;
 
@@ -661,17 +664,16 @@ pub struct KeRequest {
     /// cipher suites, and NTS-KE AEAD negotiation. Defaults to
     /// [`KeCryptoPolicy::Standard`].
     pub crypto_policy: KeCryptoPolicy,
-    /// Optional override for the timestamp used by the TLS server-cert
-    /// validity-window (`notBefore`/`notAfter`) check, plumbed from the
-    /// public `verificationTimeMs` parameter. When `Some`, every TLS
-    /// path wraps its verifier in
+    /// Optional policy adjusting the timestamp used by the TLS
+    /// server-cert validity-window (`notBefore`/`notAfter`) check,
+    /// plumbed from the public `VerificationTime` parameter. When
+    /// `Some`, every TLS path wraps its verifier in
     /// [`TimeOverrideVerifier`](crate::nts::hybrid_verifier::TimeOverrideVerifier)
-    /// so the certificate's temporal validity is checked against this
-    /// instant rather than the (possibly skewed) system clock; chain,
-    /// name, and signature validation are unaffected. `None` leaves the
-    /// system-clock behaviour untouched. See the cold-start clock-skew
-    /// rescue rationale on `TimeOverrideVerifier`.
-    pub verification_time_override: Option<UnixTime>,
+    /// with this policy (`Exact` pins the timestamp unconditionally;
+    /// `AtLeast` clamps rustls's live `now` up to at least `floor`).
+    /// Chain, name, and signature validation are unaffected. `None`
+    /// leaves the system-clock behaviour untouched.
+    pub verification_time_override: Option<VerificationTimePolicy>,
     /// Advisory live-phase channel for the singleflight machinery in
     /// `crate::api::nts`. When `Some`, [`perform_handshake`] records the
     /// milestone it is currently inside (Connect, Tls, KE record I/O) at
@@ -1805,7 +1807,7 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 #[cfg(test)]
 pub(crate) fn build_tls_config(
     trust_mode: KeTrustMode,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<TlsConfigBuild, KeError> {
     build_tls_config_with_policy(
         trust_mode,
@@ -1822,7 +1824,7 @@ pub(crate) fn build_tls_config(
 pub(crate) fn build_tls_config_with_policy(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<TlsConfigBuild, KeFailure> {
     build_tls_config_inner(trust_mode, crypto_policy, verification_time_override)
 }
@@ -1838,21 +1840,20 @@ fn platform_only_unavailable(e: impl std::fmt::Display) -> KeError {
 
 /// Wrap `inner` in a
 /// [`TimeOverrideVerifier`](crate::nts::hybrid_verifier::TimeOverrideVerifier)
-/// when a `verification_time_override` is present, so the certificate
-/// validity-window check runs against the pinned timestamp instead of
-/// the system clock. With `None` the inner verifier is returned
-/// unchanged, keeping the default (non-rescue) path byte-identical to
-/// its pre-`verificationTimeMs` behaviour. Used by every TLS build path
-/// so the override applies uniformly across all trust modes.
+/// when a `verification_time_override` policy is present, so the
+/// certificate validity-window check runs against the resolved
+/// timestamp (`Exact` or `AtLeast`). With `None` the inner verifier is
+/// returned unchanged, keeping the default path byte-identical to its
+/// unpinned behaviour. Used by every TLS build path so the policy
+/// applies uniformly across all trust modes.
 fn maybe_wrap_time_override(
     inner: Arc<dyn ServerCertVerifier>,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Arc<dyn ServerCertVerifier> {
     match verification_time_override {
-        Some(now_override) => Arc::new(crate::nts::hybrid_verifier::TimeOverrideVerifier::new(
-            inner,
-            now_override,
-        )),
+        Some(policy) => {
+            Arc::new(crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(inner, policy))
+        }
         None => inner,
     }
 }
@@ -1860,6 +1861,14 @@ fn maybe_wrap_time_override(
 #[cfg(any(target_os = "android", test))]
 const ANDROID_JNI_UNINITIALIZED_REASON: &str =
     "Android JNI platform verifier was not initialized (PlatformInit.init did not run or failed)";
+
+#[cfg(any(target_os = "android", test))]
+const ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON: &str =
+    "Android platform verifier (X509TrustManagerExtensions.checkServerTrusted) \
+     cannot enforce a custom verificationTime across the full certificate chain \
+     (only the leaf is checked against the supplied timestamp while intermediates \
+     and trust anchors remain tied to the device clock); use TrustMode.bundledOnly \
+     or TrustMode.custom";
 
 /// Core of Android's [`build_tls_config_inner`], parameterised over the
 /// JNI-bootstrap flag and native verifier builder so the exact uninitialized-
@@ -1869,7 +1878,7 @@ const ANDROID_JNI_UNINITIALIZED_REASON: &str =
 fn build_tls_config_android_with<F, H>(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
     android_init_succeeded: bool,
     build_native: F,
 ) -> Result<(Arc<ClientConfig>, KeTrustBackend, Option<H>, bool), KeFailure>
@@ -1877,7 +1886,7 @@ where
     F: FnOnce(
         KeTrustMode,
         KeCryptoPolicy,
-        Option<UnixTime>,
+        Option<VerificationTimePolicy>,
     ) -> Result<(ClientConfig, H), rustls::Error>,
 {
     if trust_mode == KeTrustMode::BundledOnly {
@@ -1902,6 +1911,47 @@ where
             None,
             false,
         ));
+    }
+    // Android's `rustls-platform-verifier` checks only the end-entity leaf
+    // against the supplied `UnixTime` (`endEntity.checkValidity`); full-chain
+    // `X509TrustManagerExtensions.checkServerTrusted` has no timestamp
+    // parameter and validates intermediates and trust anchors against the
+    // device clock. With a rolled-back RTC, that can accept a chain whose
+    // intermediate expired at the requested floor (when the leaf is valid at
+    // both times) or reject a valid chain as not-yet-valid.
+    //
+    // Therefore, whenever an explicit `VerificationTime` policy (`Exact` or
+    // `AtLeast`) is supplied on Android:
+    // - `PlatformOnly` fails closed with `TrustBackendUnavailable` rather
+    //   than silently bypassing full-chain verification or downgrading away
+    //   from the OS trust store.
+    // - `PlatformWithFallback` falls back to `WebPkiServerVerifier`
+    //   (`webpki-roots`), which enforces `effective_now` on the leaf and
+    //   all intermediate certificates (trust-anchor validity windows are
+    //   not checked by `rustls-webpki`), reporting
+    //   `KeTrustBackend::WebpkiRoots` accurately (with
+    //   `fallback_due_to_uninit_android_jni = false` so post-init
+    //   retirement never switches the session back to the platform verifier).
+    if verification_time_override.is_some() {
+        return match trust_mode {
+            KeTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
+                platform_only_unavailable(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
+                None,
+                false,
+            )),
+            KeTrustMode::PlatformWithFallback => Ok((
+                Arc::new(build_webpki_only_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
+                KeTrustBackend::WebpkiRoots,
+                None,
+                false,
+            )),
+            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => {
+                unreachable!("BundledOnly and Custom are handled by early returns above")
+            }
+        };
     }
     // `build_native` consumes `trust_mode` (the hybrid verifier stores it for
     // per-handshake fallback gating), so capture a cheap `Arc`-refcount clone
@@ -1963,7 +2013,7 @@ where
 fn build_tls_config_inner(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<TlsConfigBuild, KeFailure> {
     let (config, initial_backend, hybrid, fallback_due_to_uninit_android_jni) =
         build_tls_config_android_with(
@@ -1985,7 +2035,7 @@ fn build_tls_config_inner(
 fn build_tls_config_inner(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<TlsConfigBuild, KeFailure> {
     if trust_mode == KeTrustMode::BundledOnly {
         return Ok(TlsConfigBuild {
@@ -2046,7 +2096,7 @@ fn build_tls_config_inner(
 fn build_with_native_verifier_android(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<
     (
         ClientConfig,
@@ -2074,7 +2124,7 @@ fn build_with_native_verifier_android(
 #[cfg(not(target_os = "android"))]
 fn build_with_native_verifier(
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, rustls::Error> {
     // We deliberately bypass `rustls_platform_verifier::ConfigVerifierExt`
     // here. That extension trait calls `ClientConfig::builder()` (which
@@ -2089,6 +2139,9 @@ fn build_with_native_verifier(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
+    #[cfg(target_os = "windows")]
+    let verifier: Arc<dyn ServerCertVerifier> =
+        Arc::new(crate::nts::hybrid_verifier::WindowsFiletimeBoundsVerifier::new(verifier));
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
     Ok(builder
         .dangerous()
@@ -2098,7 +2151,7 @@ fn build_with_native_verifier(
 
 fn build_webpki_only_config(
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
     let mut cfg = build_with_webpki_roots(crypto_policy, verification_time_override)?;
     cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
@@ -2107,7 +2160,7 @@ fn build_webpki_only_config(
 
 fn build_with_webpki_roots(
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2224,7 +2277,7 @@ fn custom_root_add_error(e: &rustls::Error, index: Option<usize>) -> KeError {
 fn build_with_custom_roots(
     bytes: &[u8],
     crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<UnixTime>,
+    verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
 
@@ -2360,7 +2413,11 @@ pub(crate) fn perform_handshake_with_tls_builder<F>(
     build_tls: F,
 ) -> Result<KeOutcome, KeFailure>
 where
-    F: FnOnce(KeTrustMode, KeCryptoPolicy, Option<UnixTime>) -> Result<TlsConfigBuild, KeFailure>,
+    F: FnOnce(
+        KeTrustMode,
+        KeCryptoPolicy,
+        Option<VerificationTimePolicy>,
+    ) -> Result<TlsConfigBuild, KeFailure>,
 {
     let offered_aeads: Vec<u16> = match req.crypto_policy {
         KeCryptoPolicy::Standard => req.aead_algorithms.clone(),

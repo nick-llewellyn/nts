@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_retry_successor`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new_retry_successor`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time_ms`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_android_init`, `warm_cookies`, `with_pre_android_init`, `with_retry_successor`, `with_trust_backend`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_retry_successor`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new_retry_successor`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `verification_time_satisfies`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_retry_successor`, `with_trust_backend`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionKey`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
 /// Snapshot the bounded DNS resolver pool counters. Reads four atomics
 /// with `Relaxed` ordering; the snapshot is intended for
@@ -205,19 +205,17 @@ PlatformInt64 ntsClockInvalidate() =>
 /// share the same in-flight pool: the effective ceiling at any moment is
 /// whichever caller is currently being admitted.
 ///
-/// `verification_time_ms`, when `Some`, overrides the `now` timestamp
-/// the certificate verifier reads, expressed as milliseconds since the
-/// Unix epoch. It must be non-negative — a negative value returns
-/// `NtsError::InvalidSpec` (see `validate_verification_time_ms`). It
-/// pins every time-based check the verifier derives from that timestamp
-/// — chiefly the validity window (`notBefore`/`notAfter`), plus any
-/// other check the verifier consults `now` for (e.g. stapled-OCSP
-/// timing) — while the non-temporal checks (signature, hostname, chain)
-/// do not consult `now` and continue to use the inner verifier
-/// unchanged. `None` uses the system clock, which
-/// is the normal behaviour. This exists to break the cold-start
-/// clock-skew deadlock where a wrong system clock would otherwise reject
-/// an in-window certificate as expired or not-yet-valid.
+/// `verification_time`, when `Some`, adjusts the `now` timestamp the
+/// certificate verifier reads:
+/// - [VerificationTime.exact] pins it unconditionally to the supplied
+///   epoch-milliseconds instant (cold-start clock-skew rescue).
+/// - [VerificationTime.atLeast] clamps rustls's live `now` up to at
+///   least the supplied epoch-milliseconds floor (`max(now, floor)`),
+///   defending against RTC rollback without freezing the upper bound.
+///
+/// Both variants require a non-negative instant at or below
+/// `9999-12-31T23:59:59Z`; out-of-range values return
+/// [NtsError.invalidSpec]. `None` uses the live system clock.
 ///
 /// The returned [NtsTimeSample] exposes the raw protocol primitives, not a
 /// finished synchronized clock. `utc_unix_micros` is the server transmit
@@ -238,17 +236,35 @@ Future<NtsTimeSample> ntsQuery({
   required NtsServerSpec spec,
   required int timeoutMs,
   required int dnsConcurrencyCap,
-  PlatformInt64? verificationTimeMs,
+  VerificationTime? verificationTime,
 }) => NtsRustLib.instance.api.crateApiNtsNtsQuery(
   spec: spec,
   timeoutMs: timeoutMs,
   dnsConcurrencyCap: dnsConcurrencyCap,
-  verificationTimeMs: verificationTimeMs,
+  verificationTime: verificationTime,
 );
+
+/// Bridge ABI epoch marker for the 13.0 wire layout (introduced when
+/// `Option<i64>` verification timestamps became the tagged
+/// `Option<VerificationTime>` enum on [ntsQuery],
+/// [ntsWarmCookies], [NtsClient.query], and
+/// [NtsClient.warmCookies]).
+///
+/// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
+/// function names rather than full parameter layouts, so changing a
+/// parameter type in place left the hash unchanged (`-179750661`),
+/// allowing a pre-13.0 native library to pass `NtsRustLib.init()` and
+/// then misread the enum-tagged SSE frame. Exporting this versioned
+/// symbol rotates the generated `rustContentHash` so `NtsRustLib.init()`
+/// (and `NtsBridge.ensureInitialized()`) rejects any pre-13.0 native
+/// library immediately at initialization time.
+int ntsBridgeAbiV13() => NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV13();
 
 /// Force a fresh NTS-KE handshake against `spec` and return the
 /// cookie count along with the per-phase wall-clock breakdown.
-/// Replaces any cached session for that spec.
+/// Replaces any cached session for `spec` under the matching
+/// `verification_time` policy (sessions cached under other
+/// verification-time policies for the same host stay isolated).
 ///
 /// `timeout_ms` and `dns_concurrency_cap` carry the same semantics
 /// as on `nts_query` (Dart: `ntsQuery`); pass `0` for either to
@@ -260,24 +276,20 @@ Future<NtsTimeSample> ntsQuery({
 /// this path, so the `Ntp` phase is implicitly zero and not
 /// represented.
 ///
-/// `verification_time_ms` carries the identical semantics as on
-/// [ntsQuery]: when `Some` it substitutes the supplied
-/// epoch-milliseconds instant for the system clock as the `now` the
-/// certificate verifier reads (must be non-negative; a negative returns
-/// `NtsError::InvalidSpec`), pinning every time-based check the verifier
-/// derives from `now` — chiefly the validity window — while the
-/// non-temporal checks (signature, hostname, chain) are left intact.
-/// `None` uses the system clock.
+/// `verification_time` carries the identical semantics as on
+/// [ntsQuery]: `Exact(ms)` pins the certificate validity-window check
+/// unconditionally, `AtLeast(ms)` enforces `max(now, floor)` at
+/// verification time, and `None` uses the live system clock.
 Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   required NtsServerSpec spec,
   required int timeoutMs,
   required int dnsConcurrencyCap,
-  PlatformInt64? verificationTimeMs,
+  VerificationTime? verificationTime,
 }) => NtsRustLib.instance.api.crateApiNtsNtsWarmCookies(
   spec: spec,
   timeoutMs: timeoutMs,
   dnsConcurrencyCap: dnsConcurrencyCap,
-  verificationTimeMs: verificationTimeMs,
+  verificationTime: verificationTime,
 );
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NtsClient>>
@@ -337,7 +349,7 @@ abstract class NtsClient implements RustOpaqueInterface {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   /// Trust-anchor policy this client was constructed with. Useful
@@ -359,7 +371,7 @@ abstract class NtsClient implements RustOpaqueInterface {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   /// Construct a fresh client with caller-selected [TrustMode] and
@@ -1621,4 +1633,24 @@ sealed class TrustMode with _$TrustMode {
 
   /// Caller-supplied custom root certificates in PEM or DER format.
   const factory TrustMode.custom(Uint8List field0) = TrustMode_Custom;
+}
+
+@freezed
+sealed class VerificationTime with _$VerificationTime {
+  const VerificationTime._();
+
+  /// Replace rustls's live `now` unconditionally with the supplied
+  /// epoch-milliseconds instant (cold-start clock-skew rescue).
+  /// Sub-second milliseconds are truncated to whole seconds when
+  /// converted to `UnixTime`.
+  const factory VerificationTime.exact(PlatformInt64 field0) =
+      VerificationTime_Exact;
+
+  /// Enforce a lower-bound floor on rustls's live `now` at TLS
+  /// certificate-verification time (`max(system_now, floor)`). Defends
+  /// against RTC rollback without freezing the upper bound across
+  /// DNS/TCP connect. Sub-second milliseconds are rounded **up** to
+  /// the next whole second so `effective_now >= floor` always holds.
+  const factory VerificationTime.atLeast(PlatformInt64 field0) =
+      VerificationTime_AtLeast;
 }
