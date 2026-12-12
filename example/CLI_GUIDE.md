@@ -376,10 +376,16 @@ seconds so the floor is never weakened, which means even a microsecond
 past `9999-12-31T23:59:59Z` is refused. All of these are exit `64`,
 reported once rather than once per host.
 
-`bundled-only` and `custom` modes (`WebPkiServerVerifier`) strictly
-honour the resolved timestamp. On Apple, Windows, and Android platform
-modes the resolved timestamp is forwarded to the OS verifier, while
-OS-level OCSP or revocation caching remains OS-dependent.
+`bundled-only` and `custom` modes (`WebPkiServerVerifier`), as well as
+Linux platform mode, strictly honour the resolved timestamp across the
+full certificate chain. On Apple and Windows platform modes the resolved
+timestamp is forwarded to the OS full-chain verifier, while OS-level
+OCSP or revocation caching remains OS-dependent. On Android, because
+`X509TrustManagerExtensions.checkServerTrusted` checks intermediates and
+roots against the device clock, passing `--verification-time` or
+`--min-verification-time` routes `platform-with-fallback` to
+`WebPkiServerVerifier` (reporting `webpkiRoots`) and fails closed on
+`platform-only` with `TrustBackendUnavailable`.
 
 A date outside the certificate's validity is reported as a certificate
 failure. The operating system's verifier words a not-yet-valid

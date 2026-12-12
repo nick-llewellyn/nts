@@ -628,7 +628,7 @@ fn t1_is_stamped_after_the_udp_bind_on_the_production_path() {
         .map
         .lock()
         .expect("session table poisoned")
-        .insert(key, session);
+        .insert(SessionKey::unpinned(&key), session);
 
     // Capture T1 off the wire, then reply with the request unmodified.
     // Mode is still CLIENT (3), so the query fails with `NtpProtocol`
@@ -1023,7 +1023,7 @@ fn deposit_cookies_writes_when_generation_matches() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.to_owned(), session);
+        .insert(SessionKey::unpinned(key), session);
 
     deposit_cookies(
         key,
@@ -1032,7 +1032,9 @@ fn deposit_cookies_writes_when_generation_matches() {
     );
 
     let guard = sessions().lock().expect("session table poisoned");
-    let s = guard.get(key).expect("session present");
+    let s = guard
+        .get(&SessionKey::unpinned(key))
+        .expect("session present");
     assert_eq!(
         s.cookies_remaining(),
         2,
@@ -1043,7 +1045,7 @@ fn deposit_cookies_writes_when_generation_matches() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
 }
 
 /// Pins the single-queue jar invariant (bd nts-r11f.9) at the shape
@@ -1067,12 +1069,14 @@ fn deposit_and_draw_round_trip_when_ke_and_ntpv4_hosts_diverge() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.to_owned(), session);
+        .insert(SessionKey::unpinned(key), session);
 
     deposit_cookies(key, gen, vec![Zeroizing::new(vec![7, 7, 7])]);
 
     let mut guard = sessions().lock().expect("session table poisoned");
-    let s = guard.get_mut(key).expect("session present");
+    let s = guard
+        .get_mut(&SessionKey::unpinned(key))
+        .expect("session present");
     assert_eq!(
         s.cookies_remaining(),
         1,
@@ -1087,7 +1091,7 @@ fn deposit_and_draw_round_trip_when_ke_and_ntpv4_hosts_diverge() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
 }
 
 /// Race-fix invariant: when a concurrent handshake replaces the
@@ -1109,7 +1113,7 @@ fn deposit_cookies_drops_when_session_replaced() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.to_owned(), old);
+        .insert(SessionKey::unpinned(key), old);
 
     // Simulate `nts_warm_cookies` (or another `checkout` re-handshake)
     // landing while the original query was on the wire: replace the
@@ -1124,7 +1128,7 @@ fn deposit_cookies_drops_when_session_replaced() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.to_owned(), fresh);
+        .insert(SessionKey::unpinned(key), fresh);
 
     // Deposit with the *stale* generation — must be a no-op.
     deposit_cookies(
@@ -1134,7 +1138,9 @@ fn deposit_cookies_drops_when_session_replaced() {
     );
 
     let guard = sessions().lock().expect("session table poisoned");
-    let s = guard.get(key).expect("session present");
+    let s = guard
+        .get(&SessionKey::unpinned(key))
+        .expect("session present");
     assert_eq!(
         s.cookies_remaining(),
         0,
@@ -1148,7 +1154,7 @@ fn deposit_cookies_drops_when_session_replaced() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
 }
 
 /// If the session was evicted entirely (no entry at the key), a
@@ -1163,13 +1169,13 @@ fn deposit_cookies_is_noop_when_session_missing() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
     // Any generation ID will do — the entry is absent.
     deposit_cookies(key, 1, vec![Zeroizing::new(vec![1, 2, 3])]);
     // No assertion needed beyond "did not panic"; verify the table
     // really is empty for this key.
     let guard = sessions().lock().expect("session table poisoned");
-    assert!(guard.get(key).is_none());
+    assert!(guard.get(&SessionKey::unpinned(key)).is_none());
 }
 
 /// Happy path for the fail-fast eviction: when the cached session's
@@ -1191,13 +1197,13 @@ fn evict_session_drops_entry_when_generation_matches() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.to_owned(), session);
+        .insert(SessionKey::unpinned(key), session);
 
     evict_session(key, gen);
 
     let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(key).is_none(),
+        guard.get(&SessionKey::unpinned(key)).is_none(),
         "matching-generation eviction must drop the entry, jar and keys with it",
     );
 }
@@ -1215,7 +1221,7 @@ fn evict_session_preserves_entry_on_generation_mismatch() {
     let stale_generation = next_session_generation();
     // The in-flight query thinks it's still on this generation.
     sessions().lock().expect("session table poisoned").insert(
-        key.to_owned(),
+        SessionKey::unpinned(key),
         make_test_session("evict-mismatch.invalid", 123, stale_generation),
     );
     // Concurrent re-handshake lands while the original query was on
@@ -1227,7 +1233,7 @@ fn evict_session_preserves_entry_on_generation_mismatch() {
         "generation oracle must hand out distinct values",
     );
     sessions().lock().expect("session table poisoned").insert(
-        key.to_owned(),
+        SessionKey::unpinned(key),
         make_test_session("evict-mismatch.invalid", 123, fresh_generation),
     );
 
@@ -1235,7 +1241,9 @@ fn evict_session_preserves_entry_on_generation_mismatch() {
     evict_session(key, stale_generation);
 
     let guard = sessions().lock().expect("session table poisoned");
-    let s = guard.get(key).expect("fresh session must survive");
+    let s = guard
+        .get(&SessionKey::unpinned(key))
+        .expect("fresh session must survive");
     assert_eq!(
         s.generation, fresh_generation,
         "stale-generation eviction must not drop the freshly-rotated session",
@@ -1244,7 +1252,7 @@ fn evict_session_preserves_entry_on_generation_mismatch() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
 }
 
 /// A late eviction against an already-evicted (or never-installed)
@@ -1258,11 +1266,11 @@ fn evict_session_is_noop_when_session_missing() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(key);
+        .remove(&SessionKey::unpinned(key));
     // Any generation ID will do — the entry is absent.
     evict_session(key, 1);
     let guard = sessions().lock().expect("session table poisoned");
-    assert!(guard.get(key).is_none());
+    assert!(guard.get(&SessionKey::unpinned(key)).is_none());
 }
 
 /// End-to-end coverage for `nts_query`'s fail-fast eviction on
@@ -1294,7 +1302,7 @@ fn nts_query_evicts_session_on_aead_authentication_failure() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 
     // Pre-install a session with a single cookie so `checkout`
     // does not trigger a real KE handshake. The AEAD keys are
@@ -1307,7 +1315,7 @@ fn nts_query_evicts_session_on_aead_authentication_failure() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.clone(), session);
+        .insert(SessionKey::unpinned(&key), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -1339,7 +1347,7 @@ fn nts_query_evicts_session_on_aead_authentication_failure() {
 
     let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&key).is_none(),
+        guard.get(&SessionKey::unpinned(&key)).is_none(),
         "fail-fast eviction must remove the session entry on AEAD authentication failure",
     );
 }
@@ -1366,7 +1374,7 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 
     let generation = next_session_generation();
     let mut session = make_test_session(host, server_port, generation);
@@ -1374,7 +1382,7 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.clone(), session);
+        .insert(SessionKey::unpinned(&key), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -1404,11 +1412,14 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
 
     let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&key).is_some(),
+        guard.get(&SessionKey::unpinned(&key)).is_some(),
         "non-authentication failures must leave the cached session intact",
     );
     assert_eq!(
-        guard.get(&key).expect("entry present").generation,
+        guard
+            .get(&SessionKey::unpinned(&key))
+            .expect("entry present")
+            .generation,
         generation,
         "preserved session must still be the same generation",
     );
@@ -1418,7 +1429,7 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 }
 
 /// End-to-end coverage for `nts_query`'s eviction on a
@@ -1454,7 +1465,7 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 
     let generation = next_session_generation();
     let mut session = make_test_session(host, server_port, generation);
@@ -1462,7 +1473,7 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.clone(), session);
+        .insert(SessionKey::unpinned(&key), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -1515,7 +1526,7 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
 
     let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&key).is_none(),
+        guard.get(&SessionKey::unpinned(&key)).is_none(),
         "RFC 8915 §5.7 NTSN with matching UID must evict the cached session",
     );
 }
@@ -1542,7 +1553,7 @@ fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 
     let generation = next_session_generation();
     let mut session = make_test_session(host, server_port, generation);
@@ -1550,7 +1561,7 @@ fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(key.clone(), session);
+        .insert(SessionKey::unpinned(&key), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -1592,11 +1603,14 @@ fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
 
     let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&key).is_some(),
+        guard.get(&SessionKey::unpinned(&key)).is_some(),
         "wrong-UID NTSN must not evict (no authenticity signal)",
     );
     assert_eq!(
-        guard.get(&key).expect("entry present").generation,
+        guard
+            .get(&SessionKey::unpinned(&key))
+            .expect("entry present")
+            .generation,
         generation,
         "preserved session must still be the same generation",
     );
@@ -1604,7 +1618,7 @@ fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&key);
+        .remove(&SessionKey::unpinned(&key));
 }
 
 /// A hostname that resolves to nothing maps to a structured
@@ -2205,8 +2219,14 @@ fn session_table_install_invalidate_clear_round_trip() {
     table.install(&spec_b, make_test_session("table-rt-b.invalid", 124, 2));
     {
         let g = table.map.lock().expect("test session table poisoned");
-        assert!(g.contains_key(&key_a), "spec A must be cached");
-        assert!(g.contains_key(&key_b), "spec B must be cached");
+        assert!(
+            g.contains_key(&SessionKey::unpinned(&key_a)),
+            "spec A must be cached"
+        );
+        assert!(
+            g.contains_key(&SessionKey::unpinned(&key_b)),
+            "spec B must be cached"
+        );
     }
 
     // Invalidate A: returns true, A is gone, B survives.
@@ -2216,8 +2236,14 @@ fn session_table_install_invalidate_clear_round_trip() {
     );
     {
         let g = table.map.lock().expect("test session table poisoned");
-        assert!(!g.contains_key(&key_a), "spec A must be evicted");
-        assert!(g.contains_key(&key_b), "spec B must survive A's eviction");
+        assert!(
+            !g.contains_key(&SessionKey::unpinned(&key_a)),
+            "spec A must be evicted"
+        );
+        assert!(
+            g.contains_key(&SessionKey::unpinned(&key_b)),
+            "spec B must survive A's eviction"
+        );
     }
 
     // Re-invalidate A: now a no-op that returns false.
@@ -2259,14 +2285,17 @@ fn session_table_instances_are_independent() {
     {
         let g = b.map.lock().expect("test session table poisoned");
         assert!(
-            !g.contains_key(&key),
+            !g.contains_key(&SessionKey::unpinned(&key)),
             "B must not see A's installed session",
         );
     }
     // A must still hold the entry it installed.
     {
         let g = a.map.lock().expect("test session table poisoned");
-        assert!(g.contains_key(&key), "A must still hold its own entry");
+        assert!(
+            g.contains_key(&SessionKey::unpinned(&key)),
+            "A must still hold its own entry"
+        );
     }
     // The default table must also not see A's entry. Wrapped in
     // an explicit clear so a stale entry from a previous test on
@@ -2279,7 +2308,7 @@ fn session_table_instances_are_independent() {
             .lock()
             .expect("default session table poisoned");
         assert!(
-            !g.contains_key(&key),
+            !g.contains_key(&SessionKey::unpinned(&key)),
             "default table must not see entries installed in a fresh SessionTable",
         );
     }
@@ -2324,7 +2353,10 @@ fn nts_client_invalidate_and_clear_pass_through_to_table() {
     );
     {
         let g = client.table.map.lock().expect("client table poisoned");
-        assert!(!g.contains_key(&key), "entry must be evicted");
+        assert!(
+            !g.contains_key(&SessionKey::unpinned(&key)),
+            "entry must be evicted"
+        );
     }
 
     // `clear` drops everything in one call. Install several
@@ -2435,7 +2467,7 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         .map
         .lock()
         .expect("client table poisoned")
-        .insert(key.clone(), session);
+        .insert(SessionKey::unpinned(&key), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -2467,7 +2499,7 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
     // Eviction landed on the client's own table.
     let g = client.table.map.lock().expect("client table poisoned");
     assert!(
-        g.get(&key).is_none(),
+        g.get(&SessionKey::unpinned(&key)).is_none(),
         "fail-fast eviction must remove the entry from the per-client table",
     );
     drop(g);
@@ -2480,7 +2512,7 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         .lock()
         .expect("default session table poisoned");
     assert!(
-        g.get(&key).is_none(),
+        g.get(&SessionKey::unpinned(&key)).is_none(),
         "per-client query must not touch the default table",
     );
 }
@@ -2902,8 +2934,8 @@ fn make_test_session_with_cookies(
 /// the predicate never becomes true; that is a real test failure
 /// (a regression that prevents the singleflight from registering
 /// or that loses waiter references) rather than a hang.
-fn default_sf_key(host_port: &str) -> SingleflightKey {
-    SingleflightKey {
+fn default_sf_key(host_port: &str) -> SessionKey {
+    SessionKey {
         host_port: host_port.to_owned(),
         verification_time: None,
     }
@@ -2911,7 +2943,7 @@ fn default_sf_key(host_port: &str) -> SingleflightKey {
 
 fn await_singleflight_state_for_policy<F>(
     table: &SessionTable,
-    key: &SingleflightKey,
+    key: &SessionKey,
     timeout: Duration,
     predicate: F,
 ) where
@@ -4802,7 +4834,7 @@ fn run_leader_with_faulting_install_read(
     );
     let key = session_key(&spec);
     assert!(
-        !lock_recover(&table.map).contains_key(&key),
+        !lock_recover(&table.map).contains_key(&SessionKey::unpinned(&key)),
         "a faulted install must not leave the session in the table",
     );
     assert!(
@@ -5047,7 +5079,7 @@ fn warm_cookies_leader_refuses_zero_cookie_session() {
     let key = session_key(&spec);
     let g = table.map.lock().expect("session table poisoned");
     assert!(
-        !g.contains_key(&key),
+        !g.contains_key(&SessionKey::unpinned(&key)),
         "leader installed a 0-cookie session despite the defensive refusal",
     );
 }
@@ -6389,7 +6421,7 @@ fn prune_sessions_drops_entries_past_the_idle_ttl() {
     let now = BootInstant::from_micros(10 * ttl_micros);
     let mut map = HashMap::new();
     map.insert(
-        "expired.invalid:4460".to_owned(),
+        SessionKey::unpinned("expired.invalid:4460"),
         make_test_session_at(
             "expired.invalid",
             1,
@@ -6397,7 +6429,7 @@ fn prune_sessions_drops_entries_past_the_idle_ttl() {
         ),
     );
     map.insert(
-        "fresh.invalid:4460".to_owned(),
+        SessionKey::unpinned("fresh.invalid:4460"),
         make_test_session_at(
             "fresh.invalid",
             2,
@@ -6408,11 +6440,11 @@ fn prune_sessions_drops_entries_past_the_idle_ttl() {
     prune_sessions(&mut map, now, 0).expect("in-order stamps under one generation");
 
     assert!(
-        !map.contains_key("expired.invalid:4460"),
+        !map.contains_key(&SessionKey::unpinned("expired.invalid:4460")),
         "an entry idle for the full TTL must be evicted",
     );
     assert!(
-        map.contains_key("fresh.invalid:4460"),
+        map.contains_key(&SessionKey::unpinned("fresh.invalid:4460")),
         "an entry one second short of the TTL must survive",
     );
 }
@@ -6433,7 +6465,7 @@ fn prune_sessions_evicts_least_recently_used_to_make_install_room() {
         let host = format!("lru-{i}.invalid");
         let age = i64::try_from(i).expect("index fits in i64") * 1_000_000;
         map.insert(
-            format!("{host}:4460"),
+            SessionKey::unpinned(&format!("{host}:4460")),
             make_test_session_at(
                 &host,
                 i as u64 + 1,
@@ -6451,11 +6483,11 @@ fn prune_sessions_evicts_least_recently_used_to_make_install_room() {
     );
     let oldest = format!("lru-{}.invalid:4460", SESSION_TABLE_CAP - 1);
     assert!(
-        !map.contains_key(&oldest),
+        !map.contains_key(&SessionKey::unpinned(&oldest)),
         "the least-recently-used entry must be the eviction victim",
     );
     assert!(
-        map.contains_key("lru-0.invalid:4460"),
+        map.contains_key(&SessionKey::unpinned("lru-0.invalid:4460")),
         "the most-recently-used entry must survive",
     );
 }
@@ -6472,7 +6504,7 @@ fn prune_sessions_retires_entries_from_a_foreign_generation() {
     let ttl_micros = i64::try_from(SESSION_TABLE_IDLE_TTL.as_micros()).expect("TTL fits in i64");
     let mut map = HashMap::new();
     map.insert(
-        "foreign.invalid:4460".to_owned(),
+        SessionKey::unpinned("foreign.invalid:4460"),
         make_test_session_at(
             "foreign.invalid",
             1,
@@ -6482,7 +6514,7 @@ fn prune_sessions_retires_entries_from_a_foreign_generation() {
     crate::nts::boottime::invalidate_generation();
     let now = BootInstant::from_micros(10 * ttl_micros);
     map.insert(
-        "live.invalid:4460".to_owned(),
+        SessionKey::unpinned("live.invalid:4460"),
         make_test_session_at(
             "live.invalid",
             2,
@@ -6493,11 +6525,11 @@ fn prune_sessions_retires_entries_from_a_foreign_generation() {
     prune_sessions(&mut map, now, 0).expect("a foreign entry is retired, not a fault");
 
     assert!(
-        !map.contains_key("foreign.invalid:4460"),
+        !map.contains_key(&SessionKey::unpinned("foreign.invalid:4460")),
         "an entry stamped under a retired generation must be dropped",
     );
     assert!(
-        map.contains_key("live.invalid:4460"),
+        map.contains_key(&SessionKey::unpinned("live.invalid:4460")),
         "an entry stamped under the live generation must survive",
     );
 }
@@ -6516,7 +6548,7 @@ fn prune_sessions_reports_a_regressed_now() {
     let now = BootInstant::from_micros(10 * ttl_micros);
     let mut map = HashMap::new();
     map.insert(
-        "ahead.invalid:4460".to_owned(),
+        SessionKey::unpinned("ahead.invalid:4460"),
         make_test_session_at(
             "ahead.invalid",
             1,
@@ -6524,7 +6556,7 @@ fn prune_sessions_reports_a_regressed_now() {
         ),
     );
     map.insert(
-        "fresh.invalid:4460".to_owned(),
+        SessionKey::unpinned("fresh.invalid:4460"),
         make_test_session_at(
             "fresh.invalid",
             2,
@@ -6538,11 +6570,11 @@ fn prune_sessions_reports_a_regressed_now() {
         "got {fault:?}"
     );
     assert!(
-        !map.contains_key("ahead.invalid:4460"),
+        !map.contains_key(&SessionKey::unpinned("ahead.invalid:4460")),
         "the regressed entry must be dropped",
     );
     assert!(
-        map.contains_key("fresh.invalid:4460"),
+        map.contains_key(&SessionKey::unpinned("fresh.invalid:4460")),
         "an in-order entry must survive the failed sweep",
     );
 }
@@ -6609,7 +6641,7 @@ fn reinstalling_a_cached_key_evicts_nothing() {
     );
     for spec in &specs {
         assert!(
-            g.contains_key(&session_key(spec)),
+            g.contains_key(&SessionKey::unpinned(&session_key(spec))),
             "an overwrite must not evict {}",
             spec.host,
         );
@@ -6651,7 +6683,9 @@ fn checkout_cache_hit_refreshes_the_lru_stamp() {
         .expect("cached session with cookies must serve the checkout");
 
     let g = table.map.lock().expect("test session table poisoned");
-    let s = g.get(&key).expect("session must still be cached");
+    let s = g
+        .get(&SessionKey::unpinned(&key))
+        .expect("session must still be cached");
     assert!(
         s.atime > stale,
         "a successful cookie draw must refresh the LRU stamp",
@@ -6702,7 +6736,7 @@ fn checkout_drops_a_session_idle_past_the_ttl_instead_of_serving_it() {
     );
     let g = table.map.lock().expect("test session table poisoned");
     assert!(
-        !g.contains_key(&key),
+        !g.contains_key(&SessionKey::unpinned(&key)),
         "the expired entry must be dropped, releasing its keys and jar",
     );
 }
@@ -9481,8 +9515,10 @@ fn session_table_cache_enforces_verification_time_policy() {
         port: 4460,
     };
     let floor1 = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+    let floor_mid = UnixTime::since_unix_epoch(Duration::from_secs(1_750_000_000));
     let floor2 = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
     let at_least_1 = Some(VerificationTimePolicy::AtLeast(floor1));
+    let at_least_mid = Some(VerificationTimePolicy::AtLeast(floor_mid));
     let at_least_2 = Some(VerificationTimePolicy::AtLeast(floor2));
     let exact_2 = Some(VerificationTimePolicy::Exact(floor2));
 
@@ -9522,16 +9558,53 @@ fn session_table_cache_enforces_verification_time_policy() {
     // Lower-floor cache must miss AtLeast(floor2).
     run(at_least_2);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    // Higher-floor cache satisfies lower-floor AtLeast(floor1) with 0 handshakes.
-    let ctx = run(at_least_1);
+    // Exact-key hit: AtLeast(floor1) hits its own still-cached gen 2 session.
+    let ctx_exact_key = run(at_least_1);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(ctx.session_generation, 3);
-    // Exact(floor2) misses AtLeast(floor2) cache.
+    assert_eq!(ctx_exact_key.session_generation, 2);
+    // Higher-floor fallback hit: AtLeast(floor_mid) has no exact key yet, so it
+    // hits the higher-floor AtLeast(floor2) gen 3 session with 0 handshakes.
+    let ctx_higher = run(at_least_mid);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ctx_higher.session_generation, 3);
+    // Exact(floor2) misses AtLeast(floor2) cache and installs under its own key.
     run(exact_2);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    // AtLeast(floor1) misses Exact(floor2) cache even though floor2 > floor1.
-    run(at_least_1);
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    // Because the table is policy-scoped, Exact(floor2) did not overwrite
+    // AtLeast(floor2), so AtLeast(floor_mid) still hits gen 3 (0 extra handshakes).
+    let ctx_preserved = run(at_least_mid);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(ctx_preserved.session_generation, 3);
+
+    // On a fresh table seeded ONLY with Exact(floor2), AtLeast(floor1) MUST
+    // NOT reuse Exact(floor2) even though floor2 > floor1.
+    let exact_only_table = SessionTable::new();
+    exact_only_table.install(&spec, make_policy_session(&spec.host, 99, 4, exact_2));
+    let exact_only_calls = AtomicUsize::new(0);
+    let hs = |s: &NtsServerSpec,
+              _: BootInstant,
+              _: usize,
+              _: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        exact_only_calls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            make_policy_session(&s.host, 100, 4, at_least_1),
+            KePhaseTimings::default(),
+        ))
+    };
+    let (ctx_fresh, _) = exact_only_table
+        .checkout_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            at_least_1,
+            &hs,
+            &|| false,
+        )
+        .expect("atLeast must not reuse Exact cache");
+    assert_eq!(exact_only_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx_fresh.session_generation, 100);
 }
 
 /// Two concurrent `AtLeast(floor)` callers with the same floor collapse
@@ -9546,7 +9619,7 @@ fn singleflight_coalesces_matching_at_least_floor() {
     let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_700_000_000),
     )));
-    let sf_key = SingleflightKey {
+    let sf_key = SessionKey {
         host_port: session_key(&spec),
         verification_time: floor,
     };
@@ -9791,4 +9864,211 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
     release.release();
     let low_res = low.join().expect("low").expect("low warm ok");
     assert_eq!(low_res.fresh_cookies, 4);
+}
+
+fn spawn_blocking_policy_leader(
+    table: &Arc<SessionTable>,
+    spec: &NtsServerSpec,
+    policy: Option<VerificationTimePolicy>,
+    generation: u64,
+    calls: &Arc<AtomicUsize>,
+    entered: &Arc<BoundedRelease>,
+    release: &BoundedRelease,
+) -> thread::JoinHandle<Result<(QueryContext, KePhaseTimings), NtsError>> {
+    let table_clone = Arc::clone(table);
+    let spec_clone = spec.clone();
+    let calls_clone = Arc::clone(calls);
+    let entered_clone = Arc::clone(entered);
+    let release_handle = release.handle();
+    thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |sp: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            entered_clone.release();
+            release_handle
+                .wait_release(Duration::from_secs(5))
+                .expect("release");
+            Ok((
+                make_policy_session(&sp.host, generation, 4, policy),
+                KePhaseTimings::default(),
+            ))
+        };
+        table_clone.checkout_with_policy_and_android_init(
+            &clock,
+            &spec_clone,
+            test_deadline_5s(&clock),
+            4,
+            policy,
+            &hs,
+            &|| false,
+        )
+    })
+}
+
+/// Regression test for two concurrent incompatible leaders with a delayed
+/// query waiter:
+/// 1. Leader A (`AtLeast(floor2)`) starts and Waiter A (`AtLeast(floor2)`)
+///    parks on Leader A's singleflight slot.
+/// 2. Leader B (`None`, incompatible) runs concurrently on its own slot.
+/// 3. Leader A succeeds (`gen 40`, 4 cookies), then Leader B succeeds
+///    (`gen 41`, 4 cookies) into the same `SessionTable`.
+/// 4. Because `SessionTable::map` is policy-scoped (`SessionKey`), Leader B
+///    does NOT overwrite Leader A's session: both Waiter A and a later
+///    delayed `AtLeast(floor2)` caller draw cookies from `gen 40` with
+///    **0 extra handshakes**.
+#[test]
+fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_leader() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let spec = NtsServerSpec {
+        host: "vt-coexist.example".into(),
+        port: 4460,
+    };
+    let floor2 = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_800_000_000),
+    )));
+    let sf_key_a = SessionKey::new(session_key(&spec), floor2);
+    let table = Arc::new(SessionTable::new());
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let a_entered = Arc::new(BoundedRelease::new());
+    let a_release = BoundedRelease::new();
+    let b_entered = Arc::new(BoundedRelease::new());
+    let b_release = BoundedRelease::new();
+
+    let leader_a =
+        spawn_blocking_policy_leader(&table, &spec, floor2, 40, &a_calls, &a_entered, &a_release);
+    let leader_b =
+        spawn_blocking_policy_leader(&table, &spec, None, 41, &b_calls, &b_entered, &b_release);
+
+    a_entered
+        .handle()
+        .wait_release(Duration::from_secs(5))
+        .expect("a entered");
+    b_entered
+        .handle()
+        .wait_release(Duration::from_secs(5))
+        .expect("b entered");
+
+    // Waiter A parks on Leader A's slot and must NOT run a handshake.
+    let tw = Arc::clone(&table);
+    let sw = spec.clone();
+    let waiter_a = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |_: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            panic!("waiter A must reuse leader A's session, not start a second handshake");
+        };
+        tw.checkout_with_policy_and_android_init(
+            &clock,
+            &sw,
+            test_deadline_5s(&clock),
+            4,
+            floor2,
+            &hs,
+            &|| false,
+        )
+    });
+    await_singleflight_state_for_policy(&table, &sf_key_a, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 3)
+    });
+
+    a_release.release();
+    let (ctx_a, _) = leader_a.join().expect("leader A").expect("leader A ok");
+    b_release.release();
+    let (ctx_b, _) = leader_b.join().expect("leader B").expect("leader B ok");
+    let (ctx_w, _) = waiter_a.join().expect("waiter A").expect("waiter A ok");
+    assert_eq!(
+        (ctx_a.session_generation, ctx_b.session_generation),
+        (40, 41)
+    );
+    assert_eq!(ctx_w.session_generation, 40);
+    assert_eq!(
+        (
+            a_calls.load(Ordering::SeqCst),
+            b_calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+
+    // A later delayed `AtLeast(floor2)` caller STILL hits Leader A's cached session.
+    let clock = SequentialReader::bind();
+    let panic_hs = |_: &NtsServerSpec,
+                    _: BootInstant,
+                    _: usize,
+                    _: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        panic!("delayed caller must hit Leader A's still-cached session");
+    };
+    let (ctx_delayed, _) = table
+        .checkout_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            floor2,
+            &panic_hs,
+            &|| false,
+        )
+        .expect("delayed AtLeast caller hits gen 40");
+    assert_eq!(ctx_delayed.session_generation, 40);
+}
+
+/// Generation-aware `deposit_cookies` / `evict_session` and host-wide
+/// `invalidate` work cleanly when multiple policies coexist in
+/// `SessionTable::map` for the same host.
+#[test]
+fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let spec = NtsServerSpec {
+        host: "vt-ops.example".into(),
+        port: 4460,
+    };
+    let host_port = session_key(&spec);
+    let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_800_000_000),
+    )));
+    let table = SessionTable::new();
+    table.install(&spec, make_policy_session(&spec.host, 100, 1, None));
+    table.install(&spec, make_policy_session(&spec.host, 101, 1, floor));
+
+    // Deposit targets only gen 101 (AtLeast), leaving gen 100 (None) at 1 cookie.
+    table.deposit_cookies(&host_port, 101, vec![Zeroizing::new(vec![9, 9])]);
+    {
+        let g = table.map.lock().expect("table lock");
+        assert_eq!(
+            g.get(&SessionKey::new(host_port.clone(), None))
+                .expect("unpinned present")
+                .cookies_remaining(),
+            1,
+        );
+        assert_eq!(
+            g.get(&SessionKey::new(host_port.clone(), floor))
+                .expect("atLeast present")
+                .cookies_remaining(),
+            2,
+        );
+    }
+
+    // Evicting gen 100 drops ONLY the unpinned entry; gen 101 survives.
+    table.evict_session(&host_port, 100);
+    {
+        let g = table.map.lock().expect("table lock");
+        assert!(g.get(&SessionKey::new(host_port.clone(), None)).is_none());
+        assert!(g.get(&SessionKey::new(host_port.clone(), floor)).is_some());
+    }
+
+    // Re-install unpinned, then verify `invalidate(spec)` drops BOTH policies.
+    table.install(&spec, make_policy_session(&spec.host, 102, 1, None));
+    assert!(table.invalidate(&spec));
+    assert!(!table.invalidate(&spec));
+    assert!(table.map.lock().expect("table lock").is_empty());
 }

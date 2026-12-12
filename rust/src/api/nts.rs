@@ -1928,18 +1928,42 @@ fn verification_time_satisfies(
     }
 }
 
-/// Partition key for [`SessionTable::inflight`]. Including the resolved
-/// verification-time policy guarantees that concurrent handshakes with
-/// different policies (e.g. an unpinned caller vs an `AtLeast` caller,
-/// or a lower floor vs a higher floor) never coalesce onto the same
-/// singleflight slot — preventing both weak-leader satisfaction and
-/// cross-policy failure propagation — while concurrent callers with the
-/// same `(host:port, verification_time)` still collapse onto one
-/// handshake.
+/// Cache and singleflight key for [`SessionTable`]. Partitioning both
+/// `SessionTable::map` and `SessionTable::inflight` by
+/// `(host:port, verification_time)` guarantees that:
+///
+/// - Concurrent handshakes with distinct policies (e.g. an unpinned caller
+///   vs an `AtLeast` caller, or a lower floor vs a higher floor) never
+///   coalesce onto the same singleflight slot — preventing both weak-leader
+///   satisfaction and cross-policy failure propagation.
+/// - Two concurrent incompatible leaders finishing out of order never
+///   overwrite each other's freshly harvested cookie pool in
+///   `SessionTable::map`, so a delayed waiter always finds its own leader's
+///   session on wake.
+/// - Concurrent callers with the same `(host:port, verification_time)`
+///   still collapse onto one handshake, and a higher-floor cached session
+///   still satisfies an equal-or-lower-floor `AtLeast` query.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SingleflightKey {
+struct SessionKey {
     host_port: String,
     verification_time: Option<VerificationTimePolicy>,
+}
+
+impl SessionKey {
+    fn new(host_port: String, verification_time: Option<VerificationTimePolicy>) -> Self {
+        Self {
+            host_port,
+            verification_time,
+        }
+    }
+
+    #[cfg(test)]
+    fn unpinned(host_port: &str) -> Self {
+        Self {
+            host_port: host_port.to_owned(),
+            verification_time: None,
+        }
+    }
 }
 
 impl Session {
@@ -2294,13 +2318,13 @@ impl HandshakeSlot {
 /// against the slot until their per-call deadline elapses.
 struct LeaderGuard<'a> {
     table: &'a SessionTable,
-    key: SingleflightKey,
+    key: SessionKey,
     slot: Arc<HandshakeSlot>,
     completed: bool,
 }
 
 impl<'a> LeaderGuard<'a> {
-    fn new(table: &'a SessionTable, key: SingleflightKey, slot: Arc<HandshakeSlot>) -> Self {
+    fn new(table: &'a SessionTable, key: SessionKey, slot: Arc<HandshakeSlot>) -> Self {
         Self {
             table,
             key,
@@ -2578,7 +2602,7 @@ const SESSION_TABLE_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// install (the harvested session is dropped, zeroizing its keys)
 /// rather than stamping a new entry on a clock that just failed.
 fn prune_sessions(
-    map: &mut HashMap<String, Session>,
+    map: &mut HashMap<SessionKey, Session>,
     now: BootInstant,
     cap_headroom: usize,
 ) -> Result<(), ClockFault> {
@@ -2637,7 +2661,7 @@ fn prune_sessions(
 /// pull `SessionTable` into the bindable surface.
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) struct SessionTable {
-    map: Mutex<HashMap<String, Session>>,
+    map: Mutex<HashMap<SessionKey, Session>>,
     /// Per-key singleflight registry. Holds an `Arc<HandshakeSlot>` for
     /// every `(host:port, verification_time)` whose handshake is
     /// currently in flight, so concurrent `checkout` / `warm_cookies`
@@ -2648,7 +2672,7 @@ pub(crate) struct SessionTable {
     /// leader's `complete` step (see `LeaderGuard`); the `map` and
     /// `inflight` mutexes are deliberately *not* held simultaneously
     /// to avoid lock-order discipline.
-    inflight: Mutex<HashMap<SingleflightKey, Arc<HandshakeSlot>>>,
+    inflight: Mutex<HashMap<SessionKey, Arc<HandshakeSlot>>>,
     /// Short-lived replay guard over accepted-response Unique
     /// Identifiers (NTS-40 / Finding #2). See [`SeenUidCache`] for the
     /// threat model. Its mutex is independent of `map` / `inflight`
@@ -2927,7 +2951,7 @@ fn default_session_table() -> &'static SessionTable {
 /// the default client's inner mutex under the original name. Gated to
 /// `#[cfg(test)]` so it is dead-stripped from release builds.
 #[cfg(test)]
-fn sessions() -> &'static Mutex<HashMap<String, Session>> {
+fn sessions() -> &'static Mutex<HashMap<SessionKey, Session>> {
     &default_session_table().map
 }
 
@@ -3543,7 +3567,7 @@ impl SessionTable {
     /// `self.inflight` → `slot.result`.
     fn elect_or_join(
         &self,
-        key: &SingleflightKey,
+        key: &SessionKey,
         retry_origin: Option<&Arc<HandshakeSlot>>,
         mut can_reuse_completed: impl FnMut() -> bool,
     ) -> Role {
@@ -3749,10 +3773,7 @@ impl SessionTable {
         is_android_init_ready: &dyn Fn() -> bool,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
         let key = session_key(spec);
-        let inflight_key = SingleflightKey {
-            host_port: key.clone(),
-            verification_time,
-        };
+        let cache_key = SessionKey::new(key.clone(), verification_time);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
         loop {
@@ -3771,45 +3792,66 @@ impl SessionTable {
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
                 // Enforce the idle TTL and post-JNI-bootstrap retirement
-                // before serving. `prune_sessions` runs only on installs, so
-                // without this check a table that went quiet past the TTL
-                // would serve the stale session on the next draw and refresh
-                // its `atime` — the entry would never age out and the
-                // secret-retention bound would not hold for the
-                // query-after-long-idle shape the TTL exists for. Similarly,
-                // an Android `PlatformWithFallback` session established
-                // before `PlatformInit.init` succeeded (and therefore pinned
-                // to `webpki-roots`) is retired on the first draw after
-                // `android_init_ready` flips true so cookie replenishment
-                // cannot keep it off the OS trust store indefinitely.
-                // Scoped to the looked-up key so the hot path stays O(1);
-                // the full sweep still happens on install. Removing under
-                // the `map` lock alone is the same discipline `invalidate`
-                // and `evict_session` use. With the entry gone, the cache
-                // lookup below misses and the caller falls through to a
-                // re-handshake. An entry stamped under a retired generation
-                // is foreign — its age cannot be established — and is
-                // removed the same way, never served; an `atime` ahead of
-                // `now` under the same generation is a regression and fails
-                // the checkout.
-                let retire = match g.get(&key) {
-                    Some(s) => match now.checked_duration_since(s.atime) {
-                        Ok(age) => {
-                            age >= SESSION_TABLE_IDLE_TTL
-                                || (s.retire_on_android_platform_init && android_init_ready)
-                        }
-                        Err(ClockFault::GenerationChanged { .. }) => true,
-                        Err(fault) => return Err(session_fault(fault)),
-                    },
-                    None => false,
-                };
-                if retire {
-                    g.remove(&key);
-                }
-                if let Some(s) = g.get_mut(&key) {
-                    if s.cookies_remaining() > 0
-                        && verification_time_satisfies(s.verification_time, verification_time)
+                // before serving, across every cached entry for this host
+                // that satisfies this caller's verification-time policy.
+                // `prune_sessions` runs only on installs, so without this
+                // check a table that went quiet past the TTL would serve
+                // the stale session on the next draw and refresh its
+                // `atime`. An entry stamped under a retired generation is
+                // foreign — its age cannot be established — and is removed
+                // the same way, never served; an `atime` ahead of `now`
+                // under the same generation is a regression and fails the
+                // checkout.
+                let mut to_retire: Vec<SessionKey> = Vec::new();
+                for (k, s) in g.iter() {
+                    if k.host_port != key
+                        || !verification_time_satisfies(s.verification_time, verification_time)
                     {
+                        continue;
+                    }
+                    match now.checked_duration_since(s.atime) {
+                        Ok(age) => {
+                            if age >= SESSION_TABLE_IDLE_TTL
+                                || (s.retire_on_android_platform_init && android_init_ready)
+                            {
+                                to_retire.push(k.clone());
+                            }
+                        }
+                        Err(ClockFault::GenerationChanged { .. }) => to_retire.push(k.clone()),
+                        Err(fault) => return Err(session_fault(fault)),
+                    }
+                }
+                for stale_key in to_retire {
+                    g.remove(&stale_key);
+                }
+
+                // Prefer the exact `(host:port, verification_time)` entry
+                // when it has cookies; otherwise (for `AtLeast`), fall back
+                // to the highest-floor satisfying session for this host
+                // that still holds cookies.
+                let hit_key = if g.get(&cache_key).is_some_and(|s| {
+                    s.cookies_remaining() > 0
+                        && verification_time_satisfies(s.verification_time, verification_time)
+                }) {
+                    Some(cache_key.clone())
+                } else {
+                    g.iter()
+                        .filter(|(k, s)| {
+                            k.host_port == key
+                                && s.cookies_remaining() > 0
+                                && verification_time_satisfies(
+                                    s.verification_time,
+                                    verification_time,
+                                )
+                        })
+                        .max_by_key(|(_, s)| match s.verification_time {
+                            Some(VerificationTimePolicy::AtLeast(f)) => f.as_secs(),
+                            _ => 0,
+                        })
+                        .map(|(k, _)| k.clone())
+                };
+                if let Some(hit_key) = hit_key {
+                    if let Some(s) = g.get_mut(&hit_key) {
                         // `cookies_remaining > 0` implies `take` returns
                         // `Some` (both read the same queue under the
                         // same `map` lock), so this should not surface
@@ -3849,14 +3891,14 @@ impl SessionTable {
             // is already published, so a `false -> true` flip plus retry
             // completion between Phase A and election still shares that retry.
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&inflight_key, retry_origin.as_ref(), || {
+            let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 android_init_ready || is_android_init_ready()
             });
 
             match role {
                 Role::Leader(slot) => {
                     drop(retry_origin);
-                    let mut guard = LeaderGuard::new(self, inflight_key.clone(), slot);
+                    let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
                     // Check the caller's wall-clock budget before this
                     // handshake attempt. Re-leader cases — a thread that
                     // wakes as a waiter, finds the cookie pool drained,
@@ -3992,7 +4034,7 @@ impl SessionTable {
                                 // replaces in place, and demanding
                                 // headroom there would evict an
                                 // unrelated LRU entry for nothing.
-                                let headroom = usize::from(!g.contains_key(&key));
+                                let headroom = usize::from(!g.contains_key(&cache_key));
                                 if let Err(fault) = prune_sessions(&mut g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
@@ -4002,8 +4044,9 @@ impl SessionTable {
                                 }
                                 let mut session = session;
                                 session.atime = now;
-                                g.insert(key.clone(), session);
-                                let s = g.get_mut(&key).expect("just inserted under this key");
+                                g.insert(cache_key.clone(), session);
+                                let s =
+                                    g.get_mut(&cache_key).expect("just inserted under this key");
                                 s.jar
                                     .take()
                                     .map(|cookie| (build_query_context(s, cookie), ()))
@@ -4254,10 +4297,7 @@ impl SessionTable {
         is_android_init_ready: &dyn Fn() -> bool,
     ) -> Result<WarmCookiesResult, NtsError> {
         let key = session_key(spec);
-        let inflight_key = SingleflightKey {
-            host_port: key.clone(),
-            verification_time,
-        };
+        let cache_key = SessionKey::new(key, verification_time);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
         let mut observed_android_init_ready = false;
@@ -4279,16 +4319,16 @@ impl SessionTable {
             // pre-bootstrap outcome and links onto the slot's shared
             // `post_init_successor` (or replaces a `no_attempt_deadline`
             // successor, including when a caller joined a retry successor
-            // directly via `inflight[inflight_key]`).
+            // directly via `inflight[cache_key]`).
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&inflight_key, retry_origin.as_ref(), || {
+            let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 observed_android_init_ready || is_android_init_ready()
             });
 
             match role {
                 Role::Leader(slot) => {
                     drop(retry_origin);
-                    let mut guard = LeaderGuard::new(self, inflight_key.clone(), slot);
+                    let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
                     // Pre-handshake budget exhaustion surfaces `DnsTimeout`,
                     // not `KeRecordIo`: no record I/O has happened on this
                     // thread yet, and the next phase that *would* have run
@@ -4376,7 +4416,7 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                let headroom = usize::from(!g.contains_key(&key));
+                                let headroom = usize::from(!g.contains_key(&cache_key));
                                 if let Err(fault) = prune_sessions(&mut g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
@@ -4386,7 +4426,7 @@ impl SessionTable {
                                 }
                                 let mut session = session;
                                 session.atime = now;
-                                g.insert(key.clone(), session);
+                                g.insert(cache_key.clone(), session);
                             }
                             // Publish the leader's harvested count
                             // and trust-backend on the singleflight
@@ -4555,12 +4595,10 @@ impl SessionTable {
             return;
         }
         let mut guard = lock_recover(&self.map);
-        if let Some(session) = guard.get_mut(spec_key) {
-            if session.generation != expected_generation {
-                // Session has been replaced since checkout; these cookies
-                // are bound to keys we no longer hold. Discard.
-                return;
-            }
+        if let Some((_, session)) = guard
+            .iter_mut()
+            .find(|(k, s)| k.host_port == spec_key && s.generation == expected_generation)
+        {
             session.jar.put_many(cookies);
         }
     }
@@ -4590,23 +4628,17 @@ impl SessionTable {
     /// for the same host through a redundant re-handshake.
     fn evict_session(&self, spec_key: &str, expected_generation: u64) {
         let mut guard = lock_recover(&self.map);
-        if let Some(session) = guard.get(spec_key) {
-            if session.generation == expected_generation {
-                guard.remove(spec_key);
-            }
+        let match_key = guard
+            .iter()
+            .find(|(k, s)| k.host_port == spec_key && s.generation == expected_generation)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = match_key {
+            guard.remove(&k);
         }
     }
 
-    /// Replace any existing entry for `spec`'s `host:port` with `session`.
-    /// Test-only since 4.0.0: `nts_warm_cookies_inner` now installs
-    /// through [`Self::warm_cookies_with`]'s singleflight leader path,
-    /// which inserts under the `map` lock and then publishes the
-    /// leader's harvested count on the singleflight slot, so cache
-    /// installation and slot publication land in a fixed
-    /// install-then-publish order even though they occur under
-    /// different mutexes. The cache-layer unit tests still use this
-    /// shim to seed the table directly without standing up a faux
-    /// NTS-KE responder.
+    /// Replace any existing entry for `(spec's host:port,
+    /// session.verification_time)` with `session`.
     #[cfg(test)]
     fn install(&self, spec: &NtsServerSpec, session: Session) {
         // `prune_sessions` compares each cached `Session::atime` against
@@ -4614,17 +4646,22 @@ impl SessionTable {
         // generation, so callers must hold `test_sync::shared()` (or
         // `exclusive()`) across the fixture.
         crate::nts::boottime::test_sync::assert_held_for("SessionTable::install");
-        let key = session_key(spec);
+        let key = SessionKey::new(session_key(spec), session.verification_time);
         let mut g = lock_recover(&self.map);
         let headroom = usize::from(!g.contains_key(&key));
         prune_sessions(&mut g, BootInstant::now(), headroom).expect("test install clock");
         g.insert(key, session);
     }
 
-    /// Drop the cached session for `spec`'s `host:port`. Returns whether
-    /// an entry was actually removed.
+    /// Drop every cached session for `spec`'s `host:port` (across all
+    /// verification-time policies). Returns whether at least one entry
+    /// was actually removed.
     fn invalidate(&self, spec: &NtsServerSpec) -> bool {
-        lock_recover(&self.map).remove(&session_key(spec)).is_some()
+        let host_port = session_key(spec);
+        let mut g = lock_recover(&self.map);
+        let before = g.len();
+        g.retain(|k, _| k.host_port != host_port);
+        g.len() < before
     }
 
     /// Drop every cached session.
@@ -5540,6 +5577,25 @@ where
 /// this path, so the `Ntp` phase is implicitly zero and not
 /// represented.
 ///
+/// Bridge ABI epoch marker for the 13.0 wire layout (introduced when
+/// `Option<i64>` verification timestamps became the tagged
+/// `Option<VerificationTime>` enum on [`nts_query`],
+/// [`nts_warm_cookies`], [`NtsClient::query`], and
+/// [`NtsClient::warm_cookies`]).
+///
+/// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
+/// function names rather than full parameter layouts, so changing a
+/// parameter type in place left the hash unchanged (`-179750661`),
+/// allowing a pre-13.0 native library to pass `NtsRustLib.init()` and
+/// then misread the enum-tagged SSE frame. Exporting this versioned
+/// symbol rotates the generated `rustContentHash` so `NtsRustLib.init()`
+/// (and `NtsBridge.ensureInitialized()`) rejects any pre-13.0 native
+/// library immediately at initialization time.
+#[flutter_rust_bridge::frb(sync)]
+pub fn nts_bridge_abi_v13() -> u32 {
+    13
+}
+
 /// `verification_time` carries the identical semantics as on
 /// [`nts_query`]: `Exact(ms)` pins the certificate validity-window check
 /// unconditionally, `AtLeast(ms)` enforces `max(now, floor)` at

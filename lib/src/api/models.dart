@@ -857,22 +857,39 @@ enum CryptoPolicy {
 /// and `9999-12-31T23:59:59Z`; out-of-range values fail before FFI
 /// dispatch with [NtsError.invalidSpec].
 ///
-/// **Verifier scope:** `WebPkiServerVerifier` ([TrustMode.bundledOnly],
-/// [TrustMode.custom], and Linux platform modes) strictly honours the
-/// resolved timestamp. On Apple, Windows, and Android platform trust
-/// modes (`rustls-platform-verifier`), the resolved timestamp is
-/// forwarded to the OS verifier (`SecTrustSetVerifyDate`, Windows
-/// `FILETIME`, Android JNI verification time), while OS-level OCSP or
-/// revocation caching remains OS-dependent. Chain-of-trust, hostname,
-/// and signature checks are unaffected by either variant.
+/// **Verifier scope and platform behaviour:**
+/// - `WebPkiServerVerifier` ([TrustMode.bundledOnly], [TrustMode.custom],
+///   and Linux platform modes) strictly enforces the resolved timestamp
+///   across the full certificate chain (leaf, intermediates, and trust
+///   anchors).
+/// - On Apple (`SecTrustSetVerifyDate`) and Windows (`FILETIME` on
+///   `CertGetCertificateChain`), the resolved timestamp is forwarded to
+///   the OS full-chain verifier, while OS-level OCSP/revocation caching
+///   remains OS-dependent.
+/// - On Android, `X509TrustManagerExtensions.checkServerTrusted` has no
+///   verification-time parameter and checks intermediates and trust
+///   anchors against the device clock (only the leaf is checked against
+///   the supplied timestamp). Therefore, whenever a non-null
+///   [VerificationTime] is supplied on Android,
+///   [TrustMode.platformWithFallback] routes the handshake to
+///   `WebPkiServerVerifier` (`webpki-roots`, reporting
+///   [TrustBackend.webpkiRoots]) so full-chain verification honours the
+///   requested timestamp, and [TrustMode.platformOnly] fails closed with
+///   [NtsError.trustBackendUnavailable] rather than silently leaving
+///   intermediate validation tied to the device clock.
+///
+/// Chain-of-trust, hostname, and signature checks are unaffected by
+/// either variant.
 ///
 /// **Session-cache and singleflight isolation:** cached sessions and
-/// in-flight singleflight handshakes enforce verification-time
+/// in-flight singleflight handshakes are partitioned by
+/// `(host:port, verificationTime)` and enforce verification-time
 /// compatibility. An unpinned (`null`) or [VerificationTime.exact]
-/// session never satisfies a [VerificationTime.atLeast] caller, and a
-/// lower-floor session never satisfies a higher-floor caller; a
-/// higher-floor cached session does satisfy an equal-or-lower-floor
-/// [VerificationTime.atLeast] caller.
+/// session never satisfies a [VerificationTime.atLeast] caller, a
+/// lower-floor session never satisfies a higher-floor caller, a
+/// higher-floor cached session satisfies an equal-or-lower-floor
+/// [VerificationTime.atLeast] caller, and concurrent incompatible
+/// leaders never overwrite each other's cached cookies.
 sealed class VerificationTime {
   const VerificationTime._();
 

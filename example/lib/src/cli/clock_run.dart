@@ -104,7 +104,7 @@ String? clockModeArgsError({
 const int kMaxVerificationTimeMs = 253402300799000;
 
 final RegExp _verificationTimeShape = RegExp(
-  r'^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?'
+  r'^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?'
   r'([Zz]|[+-]\d{2}(?::?\d{2})?)$',
 );
 
@@ -155,7 +155,7 @@ final RegExp _verificationTimeShape = RegExp(
   // Day 0 of the next month is the last day of this one.
   if (day < 1 || day > DateTime.utc(year, month + 1, 0).day) return refusal;
   if (hour > 23 || minute > 59 || second > 59) return refusal;
-  final zone = m[7]!;
+  final zone = m[8]!;
   if (zone.length > 1) {
     final digits = zone.substring(1).replaceAll(':', '');
     final offsetHours = int.parse(digits.substring(0, 2));
@@ -166,14 +166,30 @@ final RegExp _verificationTimeShape = RegExp(
   }
   final parsed = DateTime.tryParse(value);
   if (parsed == null || !parsed.isUtc) return refusal;
+  // `DateTime.tryParse` silently discards fractional digits past the 6th
+  // (sub-microsecond precision). For `--min-verification-time`
+  // (`ceilingSubMs == true`), any non-zero digit past microsecond 6 means
+  // the true instant is strictly above `parsed`, so it must round upward
+  // rather than weakening the requested floor or slipping past the
+  // year-9999 ceiling.
+  final frac = m[7];
+  final hasSubMicroNonZero =
+      frac != null &&
+      frac.length > 6 &&
+      frac.substring(6).contains(RegExp('[1-9]'));
   // Match the package's exact boundary conversion (truncate sub-ms for
   // exact, ceiling sub-ms for atLeast) so CLI and package agree on
   // every boundary instant.
   final us = parsed.microsecondsSinceEpoch;
   if (us < 0) return outOfRange;
-  final ms = ceilingSubMs ? (us + 999) ~/ 1000 : parsed.millisecondsSinceEpoch;
+  final ms = ceilingSubMs
+      ? (us + 999 + (hasSubMicroNonZero ? 1 : 0)) ~/ 1000
+      : parsed.millisecondsSinceEpoch;
   if (ms > kMaxVerificationTimeMs) return outOfRange;
-  return (time: parsed, error: null);
+  final result = (ceilingSubMs && hasSubMicroNonZero)
+      ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true)
+      : parsed;
+  return (time: result, error: null);
 }
 
 /// Parse the mutually exclusive `--verification-time` and

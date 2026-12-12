@@ -30,14 +30,23 @@ tarball.
   - Omitting `verificationTime` (`null`) keeps the default live-clock
     behaviour unchanged.
 
-  Cached sessions and in-flight singleflight handshakes enforce
-  verification-time compatibility: an unpinned (`null`) or `exact` session
-  never satisfies an `atLeast` caller, a lower floor never satisfies a
-  higher floor, and a higher floor satisfies an equal-or-lower floor.
-  `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux platform) strictly
-  honours the resolved timestamp; on Apple, Windows, and Android platform
-  modes the resolved timestamp is forwarded to the OS verifier while
-  OS-level revocation/OCSP caching remains OS-dependent.
+  Both the session cache and in-flight singleflight registry are
+  policy-scoped (`(host:port, verificationTime)`): an unpinned (`null`) or
+  `exact` session never satisfies an `atLeast` caller, a lower floor never
+  satisfies a higher floor, a higher floor satisfies an equal-or-lower
+  floor, and concurrent incompatible leaders never overwrite each other's
+  cached cookies. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
+  platform) strictly honours the resolved timestamp across the full chain,
+  and Apple/Windows platform verifiers receive it for full-chain evaluation
+  while OS-level revocation/OCSP caching remains OS-dependent. On Android,
+  because `X509TrustManagerExtensions.checkServerTrusted` ties
+  intermediate and root validity checks to the device clock, supplying a
+  non-null `VerificationTime` routes `platformWithFallback` to
+  `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails
+  closed on `platformOnly` with `NtsError.trustBackendUnavailable`. The
+  bridge ABI content hash is rotated (`nts_bridge_abi_v13`) so
+  `NtsRustLib.init()` rejects pre-13.0 native libraries at initialization
+  time.
 
   `example/bin/nts_cli.dart` adds `--min-verification-time <t>` (mutually
   exclusive with `--verification-time`, exit `64`), emitting

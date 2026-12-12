@@ -433,6 +433,42 @@ void main() {
         );
         expect(badMin.policy, isNull);
         expect(badMin.error, contains('--min-verification-time'));
+
+        // Sub-microsecond fractional digits (>6 decimals): `DateTime.tryParse`
+        // discards them, so `--min-verification-time` must round any non-zero
+        // digit past the 6th upward rather than weakening the floor or
+        // accepting an instant past the year-9999 ceiling.
+        final nanoFloor = parseVerificationTimeArgs(
+          exactRaw: null,
+          minRaw: '2026-01-01T00:00:00.0000001Z',
+        );
+        expect(nanoFloor.error, isNull);
+        expect(
+          nanoFloor.policy,
+          VerificationTime.atLeast(DateTime.utc(2026, 1, 1, 0, 0, 0, 1)),
+        );
+
+        // Trailing zeros past the 6th decimal do NOT bump the floor.
+        final nanoZeroFloor = parseVerificationTimeArgs(
+          exactRaw: null,
+          minRaw: '2026-01-01T00:00:00.000000000Z',
+        );
+        expect(nanoZeroFloor.error, isNull);
+        expect(
+          nanoZeroFloor.policy,
+          VerificationTime.atLeast(DateTime.utc(2026)),
+        );
+
+        // Sub-microsecond non-zero past the year-9999 ceiling is rejected.
+        final nanoPastCeiling = parseVerificationTimeArgs(
+          exactRaw: null,
+          minRaw: '9999-12-31T23:59:59.0000001Z',
+        );
+        expect(nanoPastCeiling.policy, isNull);
+        expect(
+          nanoPastCeiling.error,
+          contains('between 1970-01-01T00:00:00Z and 9999-12-31T23:59:59Z'),
+        );
       });
 
       test('rejects date-only values and a space-separated zone', () {

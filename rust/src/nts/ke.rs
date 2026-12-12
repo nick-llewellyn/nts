@@ -1862,6 +1862,14 @@ fn maybe_wrap_time_override(
 const ANDROID_JNI_UNINITIALIZED_REASON: &str =
     "Android JNI platform verifier was not initialized (PlatformInit.init did not run or failed)";
 
+#[cfg(any(target_os = "android", test))]
+const ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON: &str =
+    "Android platform verifier (X509TrustManagerExtensions.checkServerTrusted) \
+     cannot enforce a custom verificationTime across the full certificate chain \
+     (only the leaf is checked against the supplied timestamp while intermediates \
+     and trust anchors remain tied to the device clock); use TrustMode.bundledOnly \
+     or TrustMode.custom";
+
 /// Core of Android's [`build_tls_config_inner`], parameterised over the
 /// JNI-bootstrap flag and native verifier builder so the exact uninitialized-
 /// JNI fallback and `PlatformOnly` refusal paths are unit-tested on non-Android
@@ -1903,6 +1911,45 @@ where
             None,
             false,
         ));
+    }
+    // Android's `rustls-platform-verifier` checks only the end-entity leaf
+    // against the supplied `UnixTime` (`endEntity.checkValidity`); full-chain
+    // `X509TrustManagerExtensions.checkServerTrusted` has no timestamp
+    // parameter and validates intermediates and trust anchors against the
+    // device clock. With a rolled-back RTC, that can accept a chain whose
+    // intermediate expired at the requested floor (when the leaf is valid at
+    // both times) or reject a valid chain as not-yet-valid.
+    //
+    // Therefore, whenever an explicit `VerificationTime` policy (`Exact` or
+    // `AtLeast`) is supplied on Android:
+    // - `PlatformOnly` fails closed with `TrustBackendUnavailable` rather
+    //   than silently bypassing full-chain verification or downgrading away
+    //   from the OS trust store.
+    // - `PlatformWithFallback` falls back to `WebPkiServerVerifier`
+    //   (`webpki-roots`), which enforces `effective_now` across the entire
+    //   chain, reporting `KeTrustBackend::WebpkiRoots` accurately (with
+    //   `fallback_due_to_uninit_android_jni = false` so post-init
+    //   retirement never switches the session back to the platform verifier).
+    if verification_time_override.is_some() {
+        return match trust_mode {
+            KeTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
+                platform_only_unavailable(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
+                None,
+                false,
+            )),
+            KeTrustMode::PlatformWithFallback => Ok((
+                Arc::new(build_webpki_only_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
+                KeTrustBackend::WebpkiRoots,
+                None,
+                false,
+            )),
+            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => {
+                unreachable!("BundledOnly and Custom are handled by early returns above")
+            }
+        };
     }
     // `build_native` consumes `trust_mode` (the hybrid verifier stores it for
     // per-handshake fallback gating), so capture a cheap `Arc`-refcount clone
