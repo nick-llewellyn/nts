@@ -8642,19 +8642,21 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
                 dl,
                 cap,
                 policy.clone(),
-                Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
-                    Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
-                ))),
+                None,
                 rep,
                 |req, clk| {
                     let mut loopback_req = req.clone();
                     loopback_req.deadline = None;
+                    let test_time =
+                        Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                            Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
+                        )));
                     let outcome =
-                        perform_handshake_with_tls_builder(&loopback_req, clk, |_, cp, vt| {
+                        perform_handshake_with_tls_builder(&loopback_req, clk, |_, cp, _| {
                             let mut build = build_tls_config_with_policy(
                                 KeTrustMode::Custom(CustomRootsBytes::new(test_ca_der())),
                                 cp,
-                                vt,
+                                test_time,
                             )?;
                             build.initial_backend = KeTrustBackend::WebpkiRoots;
                             build.fallback_due_to_uninit_android_jni = true;
@@ -8665,14 +8667,15 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
                 },
             )?;
             assert!(session.retire_on_android_platform_init);
+            assert_eq!(session.verification_time, None);
             session.jar.put_many(vec![Zeroizing::new(vec![0xBB; 16])]);
             Ok((session, timings))
         } else {
             Ok((platform_session(&s.host, 2, 4), KePhaseTimings::default()))
         }
     };
-    let (ctx1, _) = table
-        .checkout_with_android_init(
+    let checkout_now = || {
+        table.checkout_with_android_init(
             &clock,
             &ok_spec,
             test_deadline_5s(&clock),
@@ -8680,21 +8683,27 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
             &do_hs,
             &|| init_ready.load(Ordering::SeqCst),
         )
-        .expect("pre-init loopback checkout");
+    };
+    let (ctx1, _) = checkout_now().expect("pre-init loopback checkout");
     assert_eq!(ctx1.trust_backend, TrustBackend::WebpkiRoots);
     ok_server.join().expect("ok loopback server");
 
+    // While `init_ready` is still false, a follow-up checkout MUST hit the
+    // cached pre-init session (proving the second handshake below is driven
+    // by post-init retirement, not a policy mismatch cache miss).
+    let (ctx_cached, _) = checkout_now().expect("pre-init follow-up checkout hits cache");
+    assert_eq!(ctx_cached.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(hs_calls.load(Ordering::SeqCst), 1);
+
+    // Replenish one cookie so post-init checkout has a non-empty jar to retire.
+    table.deposit_cookies(
+        &session_key(&ok_spec),
+        ctx1.session_generation,
+        vec![Zeroizing::new(vec![0xCC; 16])],
+    );
+
     init_ready.store(true, Ordering::SeqCst);
-    let (ctx2, _) = table
-        .checkout_with_android_init(
-            &clock,
-            &ok_spec,
-            test_deadline_5s(&clock),
-            4,
-            &do_hs,
-            &|| init_ready.load(Ordering::SeqCst),
-        )
-        .expect("post-init checkout retires loopback pre-init session");
+    let (ctx2, _) = checkout_now().expect("post-init checkout retires loopback pre-init session");
     assert_eq!(ctx2.trust_backend, TrustBackend::Platform);
     assert_eq!(hs_calls.load(Ordering::SeqCst), 2);
 }
