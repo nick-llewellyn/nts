@@ -1361,4 +1361,34 @@ mod tests {
             );
         }
     }
+
+    /// `WindowsFiletimeBoundsVerifier` guards only `verify_server_cert`;
+    /// the signature-verification and supported-scheme methods must forward
+    /// verbatim to the inner verifier.
+    #[test]
+    fn windows_filetime_bounds_verifier_delegates_non_now_methods_to_inner() {
+        let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+        let verifier = WindowsFiletimeBoundsVerifier::new(inner.clone());
+        let (leaf, _intermediates, _server_name, _now) = dummy_args();
+        let dss = sample_dss();
+
+        assert!(
+            matches!(
+                verifier.verify_tls12_signature(b"msg", &leaf, &dss),
+                Err(Error::PeerIncompatible(
+                    PeerIncompatible::Tls12NotOfferedOrEnabled
+                ))
+            ),
+            "tls12 signature verdict must come from the inner verifier",
+        );
+        assert!(
+            verifier.verify_tls13_signature(b"msg", &leaf, &dss).is_ok(),
+            "tls13 signature verdict must come from the inner verifier",
+        );
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            inner.supported_verify_schemes(),
+            "supported schemes must be the inner verifier's set verbatim",
+        );
+    }
 }

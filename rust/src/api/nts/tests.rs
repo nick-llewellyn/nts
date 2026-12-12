@@ -10071,3 +10071,47 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     assert!(!table.invalidate(&spec));
     assert!(table.map.lock().expect("table lock").is_empty());
 }
+
+/// Phase A retirement on `checkout` drops a cached entry stamped under a
+/// retired clock generation (`ClockFault::GenerationChanged`) instead of
+/// serving it, and falls through to a fresh handshake.
+#[test]
+fn checkout_retires_foreign_generation_session_and_rehandshakes() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    let spec = NtsServerSpec {
+        host: "vt-foreign-gen.example".into(),
+        port: 4460,
+    };
+    let table = SessionTable::new();
+    table.install(&spec, make_policy_session(&spec.host, 200, 4, None));
+
+    // Advance the clock generation so the cached entry's `atime` is foreign.
+    crate::nts::boottime::invalidate_generation();
+
+    let clock = SequentialReader::bind();
+    let calls = AtomicUsize::new(0);
+    let hs = |s: &NtsServerSpec,
+              _: BootInstant,
+              _: usize,
+              _: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            make_policy_session(&s.host, 201, 4, None),
+            KePhaseTimings::default(),
+        ))
+    };
+    let (ctx, _) = table
+        .checkout_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            None,
+            &hs,
+            &|| false,
+        )
+        .expect("foreign-generation entry must be retired and re-handshaken");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.session_generation, 201);
+}

@@ -3826,29 +3826,31 @@ impl SessionTable {
                 }
 
                 // Prefer the exact `(host:port, verification_time)` entry
-                // when it has cookies; otherwise (for `AtLeast`), fall back
-                // to the highest-floor satisfying session for this host
-                // that still holds cookies.
+                // when it has cookies; for `AtLeast`, fall back to the
+                // highest-floor satisfying session for this host that still
+                // holds cookies (`None` and `Exact` only match their exact
+                // `cache_key` above, so skip the scan on cache miss).
                 let hit_key = if g.get(&cache_key).is_some_and(|s| {
                     s.cookies_remaining() > 0
                         && verification_time_satisfies(s.verification_time, verification_time)
                 }) {
                     Some(cache_key.clone())
-                } else {
+                } else if let Some(VerificationTimePolicy::AtLeast(req_floor)) = verification_time {
                     g.iter()
-                        .filter(|(k, s)| {
-                            k.host_port == key
-                                && s.cookies_remaining() > 0
-                                && verification_time_satisfies(
-                                    s.verification_time,
-                                    verification_time,
-                                )
+                        .filter_map(|(k, s)| match s.verification_time {
+                            Some(VerificationTimePolicy::AtLeast(est_floor))
+                                if k.host_port == key
+                                    && s.cookies_remaining() > 0
+                                    && est_floor.as_secs() >= req_floor.as_secs() =>
+                            {
+                                Some((est_floor.as_secs(), k))
+                            }
+                            _ => None,
                         })
-                        .max_by_key(|(_, s)| match s.verification_time {
-                            Some(VerificationTimePolicy::AtLeast(f)) => f.as_secs(),
-                            _ => 0,
-                        })
-                        .map(|(k, _)| k.clone())
+                        .max_by_key(|(floor_secs, _)| *floor_secs)
+                        .map(|(_, k)| k.clone())
+                } else {
+                    None
                 };
                 if let Some(hit_key) = hit_key {
                     if let Some(s) = g.get_mut(&hit_key) {
