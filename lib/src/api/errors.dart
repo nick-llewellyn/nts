@@ -334,10 +334,15 @@ sealed class NtsError implements Exception {
 ///   "single error surface" contract honest.
 /// - **Rust API entry point (`rust/src/api/nts.rs::validate`).**
 ///   The Rust-side validator still catches the residual shapes
-///   the wrapper does not check (e.g. empty `spec.host`) and
-///   serves as the load-bearing guard for callers that bypass the
-///   wrapper (direct Rust API consumers, in-tree integration
-///   tests). Its `port` and `timeout` checks remain in place as
+///   the wrapper does not check (e.g. empty `spec.host`, or a
+///   `spec.host` the TLS layer cannot use as a server name:
+///   whitespace, a URL or `host:port`, a non-ASCII name that is not
+///   punycode) and serves as the load-bearing guard for callers
+///   that bypass the wrapper (direct Rust API consumers, in-tree
+///   integration tests). **New in 13.0:** a host that is not a
+///   valid server name is reported here, before any I/O. Earlier
+///   releases reported it as [NtsErrorKeProtocol] after the
+///   handshake had started; only an empty host was `invalidSpec`. Its `port` and `timeout` checks remain in place as
 ///   defence-in-depth, even though the wrapper now front-loads
 ///   them.
 final class NtsErrorInvalidSpec extends NtsError {

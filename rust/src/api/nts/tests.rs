@@ -21,6 +21,189 @@ fn validate_rejects_zero_port() {
     assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
 }
 
+/// A host the TLS layer cannot use as a server name is bad caller input,
+/// the same class as an empty host, and is `InvalidSpec` up front rather
+/// than a `KeProtocol` failure after the handshake has started.
+#[test]
+fn validate_rejects_a_host_that_is_not_a_valid_tls_server_name() {
+    let too_long_label = format!("{}.example.com", "a".repeat(64));
+    for host in [
+        "bad host",
+        " ",
+        " example.com",
+        "example.com ",
+        "http://example.com",
+        "example.com:4460",
+        "[::1]",
+        "a..b",
+        "-lead.com",
+        "b\u{fc}cher.de",
+        "tab\there",
+        too_long_label.as_str(),
+    ] {
+        let err = validate(&NtsServerSpec {
+            host: host.to_owned(),
+            port: 4460,
+        })
+        .unwrap_err();
+        match err {
+            NtsError::InvalidSpec(m) => {
+                assert_eq!(m, INVALID_HOST_MESSAGE, "{host:?}");
+                assert!(m.contains("valid TLS server name"), "{m}");
+                assert!(
+                    m.contains("punycode"),
+                    "say how to fix a non-ASCII name: {m}"
+                );
+            }
+            other => panic!("{host:?}: expected InvalidSpec, got {other:?}"),
+        }
+    }
+}
+
+/// Everything a real NTS-KE server can be reached by must still pass,
+/// including shapes that look odd but that the TLS layer accepts.
+#[test]
+fn validate_accepts_hosts_the_tls_layer_accepts() {
+    let longest_label = format!("{}.example.com", "a".repeat(63));
+    for host in [
+        "time.cloudflare.com",
+        "UPPER.Example.COM",
+        "localhost",
+        "a",
+        "example.com.",
+        "xn--bcher-kva.de",
+        "host_with_underscore",
+        "127.0.0.1",
+        "::1",
+        "2001:db8::1",
+        longest_label.as_str(),
+    ] {
+        validate(&NtsServerSpec {
+            host: host.to_owned(),
+            port: 4460,
+        })
+        .unwrap_or_else(|e| panic!("{host:?} must be accepted: {e:?}"));
+    }
+}
+
+/// `validate` must refuse exactly the hosts the handshake refuses. The
+/// handshake builds its server name with `ServerName::try_from`, and so
+/// does `validate`, so the two verdicts cannot diverge; this pins that
+/// across the awkward shapes so a future change to either side is caught.
+#[test]
+fn validate_agrees_with_the_handshake_server_name_parser() {
+    let long_label = format!("{}.example.com", "a".repeat(64));
+    let hosts = [
+        "time.cloudflare.com",
+        "127.0.0.1",
+        "::1",
+        "[::1]",
+        "bad host",
+        "example.com.",
+        "a..b",
+        "-lead.com",
+        "trail-.com",
+        "host_with_underscore",
+        "http://example.com",
+        "example.com:4460",
+        "b\u{fc}cher.de",
+        "xn--bcher-kva.de",
+        "999.1.1.1",
+        "1.2.3",
+        "UPPER.Example.COM",
+        "tab\there",
+        long_label.as_str(),
+    ];
+    for host in hosts {
+        let validated = validate(&NtsServerSpec {
+            host: host.to_owned(),
+            port: 4460,
+        })
+        .is_ok();
+        let handshake_accepts = ServerName::try_from(host).is_ok();
+        assert_eq!(validated, handshake_accepts, "{host:?}");
+    }
+}
+
+/// Both entry points classify it as `InvalidSpec` and leave no cache entry.
+/// (That the check runs first, rather than being mapped late by the
+/// handshake, is pinned by the cached-session test below.)
+#[test]
+fn query_and_warm_report_an_invalid_host_as_invalid_spec() {
+    let table = SessionTable::new();
+    let spec = || NtsServerSpec {
+        host: "bad host".to_owned(),
+        port: 4460,
+    };
+    let policy = || HandshakePolicy::standard(KeTrustMode::BundledOnly);
+
+    match super::nts_query_inner(&table, spec(), 1000, 1, policy(), false, None) {
+        Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("query: expected InvalidSpec, got {other:?}"),
+    }
+    match super::nts_warm_cookies_inner(&table, spec(), 1000, 1, policy(), false, None) {
+        Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("warm: expected InvalidSpec, got {other:?}"),
+    }
+    assert!(
+        table.map.lock().unwrap().is_empty(),
+        "an invalid host must not leave a session-table entry"
+    );
+}
+
+/// The check runs before the session cache is consulted, so a bad host
+/// can never be served from, or reach, an established session. A cache
+/// entry cannot exist for such a host in practice; planting one is how
+/// to tell "rejected up front" from "rejected later by the handshake",
+/// because the late path would have found it and carried on.
+#[test]
+fn an_invalid_host_is_rejected_before_the_session_cache_is_consulted() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = SessionTable::new();
+    let host = "bad host";
+    let spec = || NtsServerSpec {
+        host: host.to_owned(),
+        port: 4460,
+    };
+    table.install(
+        &spec(),
+        make_test_session_with_cookies(host, 4460, next_session_generation(), 1),
+    );
+    let policy = || HandshakePolicy::standard(KeTrustMode::BundledOnly);
+
+    match super::nts_query_inner(&table, spec(), 1000, 1, policy(), false, None) {
+        Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("query: expected InvalidSpec before the cache, got {other:?}"),
+    }
+    match super::nts_warm_cookies_inner(&table, spec(), 1000, 1, policy(), false, None) {
+        Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("warm: expected InvalidSpec before the cache, got {other:?}"),
+    }
+}
+
+#[test]
+fn nts_client_rejects_an_invalid_host_via_validate() {
+    let client = NtsClient::new();
+    let spec = NtsServerSpec {
+        host: "http://example.com".to_owned(),
+        port: 4460,
+    };
+    match client.query(spec, 1000, 1, None) {
+        Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("expected InvalidSpec, got {other:?}"),
+    }
+}
+
+/// A caller that reaches the handshake without `validate` still gets the
+/// same classification, not `KeProtocol`.
+#[test]
+fn handshake_time_invalid_server_name_maps_to_invalid_spec() {
+    match NtsError::from(KeError::InvalidServerName) {
+        NtsError::InvalidSpec(m) => assert_eq!(m, INVALID_HOST_MESSAGE),
+        other => panic!("expected InvalidSpec, got {other:?}"),
+    }
+}
+
 /// `None` (no override) and any in-range non-negative epoch-ms value are
 /// valid `verificationTimeMs` inputs and must pass
 /// `validate_verification_time_ms`. The year-9999 ceiling is inclusive.

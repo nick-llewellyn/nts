@@ -683,6 +683,13 @@ controls include:
   (a stratum-1 GPS receiver on a corporate VLAN) and the library
   has no way to tell those apart from a callsite that's being
   exploited.
+- **Malformed names are refused for you** — a host that cannot be a
+  TLS server name (whitespace, a URL or `host:port`, a non-ASCII name
+  that is not punycode, a bracketed IPv6 literal) is rejected as
+  `NtsError.invalidSpec` before any DNS lookup or connection (new in
+  13.0; earlier releases reported these as `NtsError.keProtocol`).
+  That is syntax only: it says nothing about *which* valid names are
+  acceptable, which is the allowlist's job.
 - **Constrain the port** — the wrapper rejects ports outside
   `1..65535` as `NtsError.invalidSpec`, but every value inside that
   range is reachable. If your threat model requires it, gate the

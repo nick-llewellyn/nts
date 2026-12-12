@@ -4345,6 +4345,29 @@ pub(crate) mod loopback_preferred_aeads {
         let _ = server_thread.join();
     }
 
+    /// A host the TLS layer cannot use as a server name is refused before
+    /// anything is connected (port 1 is never dialled), and a caller that
+    /// reaches the handshake without the API-level check still sees it as
+    /// bad input (`InvalidSpec`), not a protocol failure.
+    #[test]
+    fn perform_handshake_rejects_a_host_that_is_not_a_valid_server_name() {
+        let clock = SequentialReader::bind();
+        let mut req = make_loopback_ke_request(1, decode_hex(TEST_CA_DER_HEX));
+        req.host = "bad host".to_owned();
+
+        let err =
+            perform_handshake(&req, &clock).expect_err("a host with a space is not a server name");
+
+        assert!(matches!(err.error, KeError::InvalidServerName), "{err:?}");
+        assert!(
+            matches!(
+                crate::api::nts::NtsError::from(err),
+                crate::api::nts::NtsError::InvalidSpec(_)
+            ),
+            "must surface as InvalidSpec"
+        );
+    }
+
     #[test]
     fn strict_pq_rejects_request_with_only_128bit_aeads_before_connecting() {
         let clock = SequentialReader::bind();

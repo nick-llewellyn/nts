@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::UnixTime;
+use rustls::pki_types::{ServerName, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadError, AeadKey};
@@ -1613,6 +1613,12 @@ impl From<KeError> for NtsError {
             // construction failure from a genuine TLS / KE protocol
             // failure without inspecting free-form diagnostic strings.
             KeError::TrustBackendUnavailable(m) => Self::TrustBackendUnavailable(m),
+            // A host the TLS layer cannot use as a server name is bad
+            // caller input, the same class as an empty host. `validate`
+            // catches it before any I/O on every public entry point;
+            // this arm keeps the classification the same for a caller
+            // that reaches the handshake without it.
+            KeError::InvalidServerName => Self::InvalidSpec(INVALID_HOST_MESSAGE.into()),
             other => Self::KeProtocol {
                 message: other.to_string(),
                 trust_backend: None,
@@ -2851,12 +2857,29 @@ fn session_key(spec: &NtsServerSpec) -> String {
     format!("{}:{}", spec.host, spec.port)
 }
 
+/// Text of the `InvalidSpec` raised for a host the TLS layer cannot use
+/// as a server name. One constant so the up-front check in [`validate`]
+/// and the handshake-time mapping in `From<KeError>` cannot drift apart.
+const INVALID_HOST_MESSAGE: &str = "host is not a valid TLS server name: use a DNS name \
+     (letters, digits, hyphens and dots; punycode for non-ASCII names) or an IP address";
+
 fn validate(spec: &NtsServerSpec) -> Result<(), NtsError> {
     if spec.host.is_empty() {
         return Err(NtsError::InvalidSpec("host must be non-empty".into()));
     }
     if spec.port == 0 {
         return Err(NtsError::InvalidSpec("port must be non-zero".into()));
+    }
+    // The host doubles as the TLS server name (SNI and certificate
+    // matching), and the handshake refuses one that does not parse. That
+    // is a problem with the caller's input, not with the server's
+    // protocol behaviour, so it is reported here as `InvalidSpec`, before
+    // any DNS or network work, rather than surfacing later as a
+    // `KeProtocol` failure. It is checked with the same parser the
+    // handshake uses, so this rejects exactly the hosts the handshake
+    // would have refused and no others.
+    if ServerName::try_from(spec.host.as_str()).is_err() {
+        return Err(NtsError::InvalidSpec(INVALID_HOST_MESSAGE.into()));
     }
     Ok(())
 }
