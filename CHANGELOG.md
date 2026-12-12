@@ -151,6 +151,18 @@ tarball.
   engine rejects, and checks structure, not X.509.
   ([#467](https://github.com/nick-llewellyn/nts/pull/467))
 
+- **The example mock refuses strict-policy hosts with the engine's wording.**
+  Under `--mock --crypto-policy strict-post-quantum`, a host outside the
+  known post-quantum set was refused with `mock: peer <host> does not support
+  strict post-quantum ML-KEM / 256-bit policy`, so mock demos and tests did
+  not show what a real server produces, and a script matching on `support the
+  strict post-quantum policy` missed it. The refusal now reads as the real
+  one does for a server that rejects the handshake with an alert, still a
+  `Network` error. The mock covers only that case, not the bare-close or
+  `KeProtocol` AEAD refusals; `example/CLI_GUIDE.md` says so. The package and
+  the Rust crate are unchanged.
+  ([#469](https://github.com/nick-llewellyn/nts/pull/469))
+
 ## 12.0.0
 
 ### Breaking

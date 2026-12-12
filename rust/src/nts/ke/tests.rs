@@ -2428,6 +2428,31 @@ mod error_translation {
         }
     }
 
+    /// The whole message for a server that rejects the strict ClientHello with
+    /// a `handshake_failure` alert, compared to the text in
+    /// `testdata/strict_pq_alert_refusal.txt`. The example app's mock bridge
+    /// (`example/lib/src/mock_api.dart`) imitates this message, and its Dart
+    /// test compares against the same file, so a change to the wording here
+    /// fails this test, and once the file is updated fails the mock's until
+    /// the mock follows. The other tests check fragments, which would let the
+    /// mock go stale unnoticed.
+    #[test]
+    fn strict_pq_alert_refusal_matches_the_text_the_example_mock_uses() {
+        let alert = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        );
+        let (_, msg) = io_message(tls_phase_io_to_ke(
+            alert,
+            KeCryptoPolicy::StrictPostQuantum,
+            true,
+        ));
+        assert_eq!(
+            msg,
+            include_str!("testdata/strict_pq_alert_refusal.txt").trim_end(),
+        );
+    }
+
     /// The AEAD re-labelling is narrow: the standard policy, an AEAD ID we
     /// cannot place, and unrelated errors all pass through untouched.
     #[test]

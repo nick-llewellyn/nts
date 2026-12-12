@@ -383,6 +383,15 @@ class MockNtsApi implements NtsRustLibApi {
   /// so mock-mode demos and widget tests can exercise both Standard
   /// (PQ negotiated when supported, classical fallback otherwise) and
   /// StrictPostQuantum (fails closed on classical-only hosts).
+  ///
+  /// A host outside the PQ set stands in for a classical-only server, which
+  /// the real engine sees as a `handshake_failure` alert. The refusal reads
+  /// as the engine's does ([_kStrictPqAlertRefusal]) and is a
+  /// [NtsError.network], like the real one. The mock does not simulate the
+  /// other two strict-policy failures: a server that hangs up without an
+  /// alert (worded `server may not support ...`) and one that completes the
+  /// ML-KEM handshake but offers no 256-bit NTS AEAD (a
+  /// [NtsError.keProtocol]).
   bool _resolveCryptoForClient(
     NtsClient that, {
     required String host,
@@ -392,14 +401,24 @@ class MockNtsApi implements NtsRustLibApi {
     final supportsPq = isKnownPostQuantumHost(host);
     if (policy == CryptoPolicy.strictPostQuantum && !supportsPq) {
       throw NtsError.network(
-        message:
-            'mock: peer $host does not support strict post-quantum ML-KEM / '
-            '256-bit policy',
+        message: _kStrictPqAlertRefusal,
         trustBackend: backend,
       );
     }
     return supportsPq;
   }
+
+  /// The engine's message for a server that turns the strict ClientHello
+  /// down with a `handshake_failure` alert: `strict_pq_refusal_message` in
+  /// `rust/src/nts/ke.rs` with the alert text the TLS layer reports. The
+  /// text is kept in step by one shared file,
+  /// `rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt`: a Rust test
+  /// compares the engine's output to it and `test/mock_api_test.dart`
+  /// compares this constant to it, so a change on either side fails a test.
+  static const String _kStrictPqAlertRefusal =
+      'server does not appear to support the strict post-quantum policy '
+      '(ML-KEM key exchange with a 256-bit TLS 1.3 cipher suite): it '
+      'rejected the TLS handshake (received fatal alert: HandshakeFailure)';
 
   // Pure DTO factories: these are shared by both the singleton and
   // per-client paths and intentionally do NOT touch

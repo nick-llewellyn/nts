@@ -1,12 +1,20 @@
-// Unit tests for `MockNtsApi` singleton trust-status accounting.
+// Unit tests for `MockNtsApi`: singleton trust-status accounting and the
+// strict post-quantum refusal wording.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 // ignore: depend_on_referenced_packages
 import 'package:nts/src/ffi/api/nts.dart'
-    show NtsError_Authentication, NtsServerSpec, TrustBackend;
+    show
+        CryptoPolicy,
+        NtsError_Authentication,
+        NtsError_Network,
+        NtsServerSpec,
+        TrustBackend,
+        TrustMode;
 import 'package:nts_example/src/mock_api.dart' show MockNtsApi;
 
 /// Deterministic [Random] that always returns zero so `nextInt(200) == 0`
@@ -20,6 +28,28 @@ class _FixedZeroRandom implements Random {
 
   @override
   int nextInt(int max) => 0;
+}
+
+/// The text in `rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt`, found
+/// by walking up from the working directory (the tests run from `example/`).
+String _readSharedAlertRefusal() {
+  const relative = ['rust', 'src', 'nts', 'ke', 'testdata'];
+  var dir = Directory.current.absolute;
+  for (var i = 0; i < 6; i++) {
+    final file = File(
+      [
+        dir.path,
+        ...relative,
+        'strict_pq_alert_refusal.txt',
+      ].join(Platform.pathSeparator),
+    );
+    if (file.existsSync()) return file.readAsStringSync().trim();
+    dir = dir.parent;
+  }
+  throw StateError(
+    'rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt not found above '
+    '${Directory.current.path}',
+  );
 }
 
 void main() {
@@ -52,6 +82,113 @@ void main() {
       expect(after.defaultBackendCustomCount.toInt(), 0);
       expect(after.androidPlatformInitSucceeded, isFalse);
       expect(after.androidHybridFallbackCount.toInt(), 0);
+    });
+  });
+
+  group('MockNtsApi strict post-quantum refusal', () {
+    // The engine's message for a server that turns the strict ClientHello
+    // down with a `handshake_failure` alert. It lives in one file that the
+    // Rust test `strict_pq_alert_refusal_matches_the_text_the_example_mock_uses`
+    // compares the engine's output to, and this group compares the mock's to,
+    // so neither side can change the wording without the other's test failing.
+    final realAlertRefusal = _readSharedAlertRefusal();
+
+    // Catalog hosts, as the mock classifies them through
+    // `kKnownPostQuantumHosts`.
+    const classicalHost = 'time.cloudflare.com';
+    const pqHost = 'time.xargs.org';
+
+    NtsServerSpec spec(String host) => NtsServerSpec(host: host, port: 4460);
+
+    test('a classical-only host is refused with the engine wording, as '
+        'Network, on both client entry points', () async {
+      final api = MockNtsApi(random: _FixedZeroRandom());
+      final client = api.crateApiNtsNtsClientWithPolicy(
+        trustMode: const TrustMode.platformWithFallback(),
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+
+      final entryPoints = <String, Future<Object?> Function()>{
+        'query': () => api.crateApiNtsNtsClientQuery(
+          that: client,
+          spec: spec(classicalHost),
+          timeoutMs: 5000,
+          dnsConcurrencyCap: 4,
+        ),
+        'warmCookies': () => api.crateApiNtsNtsClientWarmCookies(
+          that: client,
+          spec: spec(classicalHost),
+          timeoutMs: 5000,
+          dnsConcurrencyCap: 4,
+        ),
+      };
+      for (final entry in entryPoints.entries) {
+        final error = await entry.value().then<Object?>(
+          (_) => null,
+          onError: (Object e) => e,
+        );
+        expect(error, isA<NtsError_Network>(), reason: entry.key);
+        final network = error! as NtsError_Network;
+        expect(network.message, realAlertRefusal, reason: entry.key);
+        // The real engine attributes a post-build failure to the trust
+        // backend; the mock does too.
+        expect(network.trustBackend, isNotNull, reason: entry.key);
+      }
+    });
+
+    test('the refusal carries the substring the guide tells callers to '
+        'match on', () async {
+      final api = MockNtsApi(random: _FixedZeroRandom());
+      final client = api.crateApiNtsNtsClientWithPolicy(
+        trustMode: const TrustMode.platformWithFallback(),
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+
+      await expectLater(
+        api.crateApiNtsNtsClientQuery(
+          that: client,
+          spec: spec(classicalHost),
+          timeoutMs: 5000,
+          dnsConcurrencyCap: 4,
+        ),
+        throwsA(
+          isA<NtsError_Network>().having(
+            (e) => e.message,
+            'message',
+            contains('support the strict post-quantum policy'),
+          ),
+        ),
+      );
+    });
+
+    test('a known post-quantum host still succeeds under the strict policy, '
+        'and the standard policy never refuses', () async {
+      final api = MockNtsApi(random: _FixedZeroRandom());
+      final strict = api.crateApiNtsNtsClientWithPolicy(
+        trustMode: const TrustMode.platformWithFallback(),
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+      final standard = api.crateApiNtsNtsClientWithPolicy(
+        trustMode: const TrustMode.platformWithFallback(),
+        cryptoPolicy: CryptoPolicy.standard,
+      );
+
+      final pq = await api.crateApiNtsNtsClientQuery(
+        that: strict,
+        spec: spec(pqHost),
+        timeoutMs: 5000,
+        dnsConcurrencyCap: 4,
+      );
+      expect(pq.tlsKeyExchangeGroup, 0x11ec);
+      expect(pq.aeadId, 17);
+
+      final classical = await api.crateApiNtsNtsClientQuery(
+        that: standard,
+        spec: spec(classicalHost),
+        timeoutMs: 5000,
+        dnsConcurrencyCap: 4,
+      );
+      expect(classical.tlsKeyExchangeGroup, 0x001d);
     });
   });
 }
