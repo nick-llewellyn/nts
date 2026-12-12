@@ -21,6 +21,7 @@ import 'package:nts/nts.dart'
         StrictClockError,
         StrictSyncedTime,
         TrustBackend,
+        VerificationTime,
         kDefaultBridgeConcurrencyCap,
         kDefaultDnsConcurrencyCap,
         ntsGetTime,
@@ -107,11 +108,12 @@ final RegExp _verificationTimeShape = RegExp(
   r'([Zz]|[+-]\d{2}(?::?\d{2})?)$',
 );
 
-/// Parse a `--verification-time` value: an ISO-8601 instant that names
-/// its zone (`2026-06-01T00:00:00Z`, `…+02:00`). A value without a zone
-/// is rejected because it would be read in the machine's local zone,
-/// which is the ambiguity this option exists to remove. Returns the
-/// parsed UTC instant, or the reason it was refused.
+/// Parse a `--verification-time` or `--min-verification-time` value: an
+/// ISO-8601 instant that names its zone (`2026-06-01T00:00:00Z`,
+/// `…+02:00`). A value without a zone is rejected because it would be
+/// read in the machine's local zone, which is the ambiguity this option
+/// exists to remove. Returns the parsed UTC instant, or the reason it
+/// was refused.
 ///
 /// The calendar fields are checked here as well as parsed, because
 /// `DateTime.tryParse` rolls an impossible date over silently
@@ -120,18 +122,25 @@ final RegExp _verificationTimeShape = RegExp(
 /// The instant must also lie within the range the package accepts
 /// (the Unix epoch to [kMaxVerificationTimeMs]); checking it here makes
 /// a bad value one usage error instead of the same failure from every
-/// host in the run.
-({DateTime? time, String? error}) parseVerificationTime(String value) {
-  const outOfRange = (
+/// host in the run. When [ceilingSubMs] is true (`--min-verification-time`),
+/// sub-millisecond fractional digits round up to the next millisecond,
+/// matching [VerificationTime.atLeast] so even `1 µs` past the year-9999
+/// ceiling is caught up front.
+({DateTime? time, String? error}) parseVerificationTime(
+  String value, {
+  String optionName = '--verification-time',
+  bool ceilingSubMs = false,
+}) {
+  final outOfRange = (
     time: null,
     error:
-        '--verification-time must lie between 1970-01-01T00:00:00Z and '
+        '$optionName must lie between 1970-01-01T00:00:00Z and '
         '9999-12-31T23:59:59Z',
   );
-  const refusal = (
+  final refusal = (
     time: null,
     error:
-        '--verification-time must be an ISO-8601 instant that names its '
+        '$optionName must be an ISO-8601 instant that names its '
         'zone, for example 2026-06-01T00:00:00Z',
   );
   final m = _verificationTimeShape.firstMatch(value);
@@ -157,11 +166,46 @@ final RegExp _verificationTimeShape = RegExp(
   }
   final parsed = DateTime.tryParse(value);
   if (parsed == null || !parsed.isUtc) return refusal;
-  // The package converts with `toUtc().millisecondsSinceEpoch`; test the
-  // same quantity so a fractional second just past the bound is caught.
-  final ms = parsed.millisecondsSinceEpoch;
-  if (ms < 0 || ms > kMaxVerificationTimeMs) return outOfRange;
+  // Match the package's exact boundary conversion (truncate sub-ms for
+  // exact, ceiling sub-ms for atLeast) so CLI and package agree on
+  // every boundary instant.
+  final us = parsed.microsecondsSinceEpoch;
+  if (us < 0) return outOfRange;
+  final ms = ceilingSubMs ? (us + 999) ~/ 1000 : parsed.millisecondsSinceEpoch;
+  if (ms > kMaxVerificationTimeMs) return outOfRange;
   return (time: parsed, error: null);
+}
+
+/// Parse the mutually exclusive `--verification-time` and
+/// `--min-verification-time` options into a [VerificationTime] policy,
+/// or return the usage error.
+({VerificationTime? policy, String? error}) parseVerificationTimeArgs({
+  required String? exactRaw,
+  required String? minRaw,
+}) {
+  if (exactRaw != null && minRaw != null) {
+    return (
+      policy: null,
+      error:
+          '--verification-time and --min-verification-time cannot be used '
+          'together',
+    );
+  }
+  if (exactRaw != null) {
+    final parsed = parseVerificationTime(exactRaw);
+    if (parsed.error != null) return (policy: null, error: parsed.error);
+    return (policy: VerificationTime.exact(parsed.time!), error: null);
+  }
+  if (minRaw != null) {
+    final parsed = parseVerificationTime(
+      minRaw,
+      optionName: '--min-verification-time',
+      ceilingSubMs: true,
+    );
+    if (parsed.error != null) return (policy: null, error: parsed.error);
+    return (policy: VerificationTime.atLeast(parsed.time!), error: null);
+  }
+  return (policy: null, error: null);
 }
 
 /// Where the clock-mode helpers write. `bin/nts_cli.dart`'s output sink
@@ -221,7 +265,7 @@ Future<NtsSyncedTime?> runLegacyHost(
   ClockRunReporter out, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   String source = 'nts_get_time',
 }) async {
   out.start(source, spec.host, 'Starting getTime');
@@ -260,7 +304,7 @@ Future<StrictRun?> runStrictHost(
   required NtsClient? client,
   required StrictClockContext context,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   String source = 'nts_get_time_strict',
 }) async {
   out.start(source, spec.host, 'Starting getTimeStrict');
@@ -319,7 +363,7 @@ Future<void> runCompareHost(
   required NtsClient? client,
   required StrictClockContext context,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
 }) async {
   const source = 'nts_compare_clocks';
   out.start(

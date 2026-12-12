@@ -23,7 +23,9 @@ import 'package:nts/nts.dart'
         StrictClockContext,
         StrictClockError,
         StrictClockInvalidationReason,
-        TrustBackend;
+        TrustBackend,
+        VerificationTime,
+        VerificationTimeExact;
 import 'package:nts_example/src/cli/clock_run.dart';
 import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/clock_mode.dart';
@@ -325,12 +327,12 @@ void main() {
       test('draws its range where the package draws it', () async {
         // `kMaxVerificationTimeMs` mirrors a private constant, so ask the
         // package itself to validate the boundary values and require the
-        // CLI to agree with it on every one.
+        // CLI to agree with it on every one (both exact and atLeast).
         final client = NtsClient();
         addTearDown(client.dispose);
-        Future<NtsError?> verdict(DateTime t) async {
+        Future<NtsError?> verdict(VerificationTime vt) async {
           try {
-            await client.query(spec: pqHost, verificationTime: t);
+            await client.query(spec: pqHost, verificationTime: vt);
             return null;
           } on NtsError catch (e) {
             return e;
@@ -348,16 +350,89 @@ void main() {
           (kMaxVerificationTimeMs + 1, false),
         ]) {
           final t = at(ms);
-          final cli = parseVerificationTime(iso(t));
-          final package = await verdict(t);
-          expect(cli.time != null, accepted, reason: 'CLI at $ms ms');
-          expect(
-            package == null,
-            accepted,
-            reason: 'package at $ms ms: $package',
+          final cliExact = parseVerificationTimeArgs(
+            exactRaw: iso(t),
+            minRaw: null,
           );
-          if (!accepted) expect(package, isA<NtsErrorInvalidSpec>());
+          final pkgExact = await verdict(VerificationTime.exact(t));
+          expect(cliExact.policy != null, accepted, reason: 'CLI exact $ms ms');
+          expect(
+            pkgExact == null,
+            accepted,
+            reason: 'package exact $ms ms: $pkgExact',
+          );
+          if (!accepted) expect(pkgExact, isA<NtsErrorInvalidSpec>());
+
+          final cliMin = parseVerificationTimeArgs(
+            exactRaw: null,
+            minRaw: iso(t),
+          );
+          final pkgMin = await verdict(VerificationTime.atLeast(t));
+          expect(cliMin.policy != null, accepted, reason: 'CLI min $ms ms');
+          expect(
+            pkgMin == null,
+            accepted,
+            reason: 'package min $ms ms: $pkgMin',
+          );
+          if (!accepted) expect(pkgMin, isA<NtsErrorInvalidSpec>());
         }
+
+        // Sub-millisecond past the year-9999 ceiling: exact truncates to
+        // the ceiling (accepted), whereas atLeast rounds up past it
+        // (rejected by both CLI and package).
+        const subMsPastMax = '9999-12-31T23:59:59.000001Z';
+        final subMsDt = DateTime.parse(subMsPastMax);
+        expect(
+          parseVerificationTimeArgs(
+            exactRaw: subMsPastMax,
+            minRaw: null,
+          ).policy,
+          isA<VerificationTimeExact>(),
+        );
+        expect(await verdict(VerificationTime.exact(subMsDt)), isNull);
+        expect(
+          parseVerificationTimeArgs(exactRaw: null, minRaw: subMsPastMax).error,
+          contains('--min-verification-time'),
+        );
+        expect(
+          await verdict(VerificationTime.atLeast(subMsDt)),
+          isA<NtsErrorInvalidSpec>(),
+        );
+      });
+
+      test('parseVerificationTimeArgs rejects passing both options and maps '
+          'each option to its policy variant', () {
+        final none = parseVerificationTimeArgs(exactRaw: null, minRaw: null);
+        expect(none.policy, isNull);
+        expect(none.error, isNull);
+
+        final exact = parseVerificationTimeArgs(
+          exactRaw: '2026-06-01T00:00:00Z',
+          minRaw: null,
+        );
+        expect(exact.error, isNull);
+        expect(exact.policy, VerificationTime.exact(DateTime.utc(2026, 6)));
+
+        final min = parseVerificationTimeArgs(
+          exactRaw: null,
+          minRaw: '2026-06-01T00:00:00Z',
+        );
+        expect(min.error, isNull);
+        expect(min.policy, VerificationTime.atLeast(DateTime.utc(2026, 6)));
+
+        final both = parseVerificationTimeArgs(
+          exactRaw: '2026-06-01T00:00:00Z',
+          minRaw: '2026-06-01T00:00:00Z',
+        );
+        expect(both.policy, isNull);
+        expect(both.error, contains('cannot be used together'));
+
+        final badMin = parseVerificationTimeArgs(
+          exactRaw: null,
+          minRaw: '2026-06-01T00:00:00',
+        );
+        expect(badMin.policy, isNull);
+        expect(badMin.error, contains('--min-verification-time'));
       });
 
       test('rejects date-only values and a space-separated zone', () {

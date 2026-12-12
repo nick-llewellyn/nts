@@ -43,19 +43,69 @@ const int _kU32Max = 0xFFFFFFFF;
 // FFI hop.
 const int _kMaxVerificationTimeMs = 253402300799000;
 
-// --- verification-instant conversion ----------------------------------
+// --- verification-time policy resolution ------------------------------
 
-// Collapses the public `DateTime?` verification instant onto the
-// epoch-ms `int?` the rest of the pipeline (and the FFI shape) uses.
-int? _verificationMs(DateTime? verificationTime) =>
-    verificationTime?.toUtc().millisecondsSinceEpoch;
+typedef _ResolvedVerificationTime = ({bool isAtLeast, int ms});
 
-// Re-wraps a resolved epoch-ms verification instant as a UTC `DateTime`
-// for forwarding through the underlying wrappers (used by the getTime
-// orchestration entry points).
-DateTime? _verificationInstant(int? resolvedMs) => resolvedMs == null
-    ? null
-    : DateTime.fromMillisecondsSinceEpoch(resolvedMs, isUtc: true);
+// Validates and collapses the public `VerificationTime?` onto the
+// epoch-ms pair the FFI layer carries.
+//
+// - Pre-epoch timestamps (including sub-millisecond negative instants
+//   such as `-1 µs`) are rejected before rounding so ceiling arithmetic
+//   for `AtLeast` cannot turn a negative sub-ms instant into `0 ms`.
+// - `VerificationTimeExact` truncates sub-millisecond microseconds to
+//   whole milliseconds (historic behaviour).
+// - `VerificationTimeAtLeast` rounds sub-millisecond microseconds **up**
+//   to the next whole millisecond (matching Rust's whole-second ceiling)
+//   so the effective lower bound is never weakened below `floor`.
+_ResolvedVerificationTime? _resolveVerificationTime(
+  VerificationTime? verificationTime,
+) {
+  if (verificationTime == null) return null;
+  final utc = verificationTime.timestamp.toUtc();
+  final us = utc.microsecondsSinceEpoch;
+  if (us < 0) {
+    final ms = utc.millisecondsSinceEpoch;
+    throw NtsError.invalidSpec(
+      message:
+          'verificationTime resolves to $ms ms ($us µs), which is '
+          'before the Unix epoch; it must be a non-negative '
+          'epoch-milliseconds instant',
+    );
+  }
+  final bool isAtLeast;
+  final int ms;
+  switch (verificationTime) {
+    case VerificationTimeExact():
+      isAtLeast = false;
+      ms = utc.millisecondsSinceEpoch;
+    case VerificationTimeAtLeast():
+      isAtLeast = true;
+      ms = (us + 999) ~/ 1000;
+  }
+  if (ms > _kMaxVerificationTimeMs) {
+    throw NtsError.invalidSpec(
+      message:
+          'verificationTime resolves to $ms ms, which '
+          'exceeds $_kMaxVerificationTimeMs (9999-12-31T23:59:59Z); it '
+          'must be a plausible epoch-milliseconds instant',
+    );
+  }
+  return (isAtLeast: isAtLeast, ms: ms);
+}
+
+// Re-wraps a resolved verification-time policy as a canonical UTC
+// `VerificationTime` (whole-ms precision, idempotent under re-resolution)
+// for forwarding through the underlying wrappers in `getTime`.
+VerificationTime? _canonicalVerificationTime(
+  _ResolvedVerificationTime? resolved,
+) {
+  if (resolved == null) return null;
+  final instant = DateTime.fromMillisecondsSinceEpoch(resolved.ms, isUtc: true);
+  return resolved.isAtLeast
+      ? VerificationTime.atLeast(instant)
+      : VerificationTime.exact(instant);
+}
 
 // --- ABI-mismatch interception ----------------------------------------
 //
@@ -138,22 +188,21 @@ Future<T> _dispatch<T>({
   required Duration timeout,
   required int dnsConcurrencyCap,
   required int bridgeConcurrencyCap,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   required StrictClockContext? context,
   required Future<T> Function(
     ffi.NtsServerSpec ffiSpec,
     int ffiTimeoutMs,
-    PlatformInt64? ffiVerificationMs,
+    ffi.VerificationTime? ffiVerificationTime,
   )
   call,
 }) async {
-  final resolvedVerificationMs = _verificationMs(verificationTime);
-  _validateRanges(
+  final resolvedVerificationTime = _validateRanges(
     spec: spec,
     timeout: timeout,
     dnsConcurrencyCap: dnsConcurrencyCap,
     bridgeConcurrencyCap: bridgeConcurrencyCap,
-    verificationTimeMs: resolvedVerificationMs,
+    verificationTime: verificationTime,
   );
   return _withBridgeSlot(
     bridgeConcurrencyCap: bridgeConcurrencyCap,
@@ -164,7 +213,7 @@ Future<T> _dispatch<T>({
         return await call(
           _ffiSpec(spec),
           _ffiTimeoutMs(remainingTimeout),
-          _ffiVerificationTime(resolvedVerificationMs),
+          _ffiVerificationTime(resolvedVerificationTime),
         );
       } on ffi.NtsError catch (err, stack) {
         // Preserve the original FFI-side stack trace through the
@@ -231,12 +280,12 @@ void _validateTrustPolicy({
   }
 }
 
-void _validateRanges({
+_ResolvedVerificationTime? _validateRanges({
   required NtsServerSpec spec,
   required Duration timeout,
   required int dnsConcurrencyCap,
   required int bridgeConcurrencyCap,
-  int? verificationTimeMs,
+  VerificationTime? verificationTime,
 }) {
   _validateSpec(spec);
   if (timeout < const Duration(milliseconds: 1) ||
@@ -265,29 +314,7 @@ void _validateRanges({
           '($kDefaultBridgeConcurrencyCap) to inherit the package default',
     );
   }
-  // The resolved verification instant is an epoch-milliseconds value:
-  // the Rust side maps it to a `UnixTime` via `Duration::from_millis(u64)`,
-  // so a negative value cannot encode a real instant. Reject it here with
-  // the same `invalidSpec` surface as the other range checks rather than
-  // letting it silently fall back to the system clock on the Rust side.
-  if (verificationTimeMs != null) {
-    if (verificationTimeMs < 0) {
-      throw NtsError.invalidSpec(
-        message:
-            'verificationTime resolves to $verificationTimeMs ms, which is '
-            'before the Unix epoch; it must be a non-negative '
-            'epoch-milliseconds instant',
-      );
-    }
-    if (verificationTimeMs > _kMaxVerificationTimeMs) {
-      throw NtsError.invalidSpec(
-        message:
-            'verificationTime resolves to $verificationTimeMs ms, which '
-            'exceeds $_kMaxVerificationTimeMs (9999-12-31T23:59:59Z); it '
-            'must be a plausible epoch-milliseconds instant',
-      );
-    }
-  }
+  return _resolveVerificationTime(verificationTime);
 }
 
 // `getTime` validation front-loads the same checks its underlying
@@ -296,12 +323,13 @@ void _validateRanges({
 // (rather than after a successful handshake has already replaced the
 // cached session). The tuning knobs themselves are internal constants
 // and need no range check.
-void _validateGetTime({required NtsServerSpec spec, int? verificationTimeMs}) {
-  _validateRanges(
-    spec: spec,
-    timeout: _kGetTimeTimeout,
-    dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-    bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
-  );
-}
+_ResolvedVerificationTime? _validateGetTime({
+  required NtsServerSpec spec,
+  VerificationTime? verificationTime,
+}) => _validateRanges(
+  spec: spec,
+  timeout: _kGetTimeTimeout,
+  dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+  bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
+  verificationTime: verificationTime,
+);

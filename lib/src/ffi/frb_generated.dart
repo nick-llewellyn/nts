@@ -98,7 +98,7 @@ abstract class NtsRustLibApi extends BaseApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   TrustMode crateApiNtsNtsClientTrustMode({required NtsClient that});
@@ -108,7 +108,7 @@ abstract class NtsRustLibApi extends BaseApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   NtsClient crateApiNtsNtsClientWithPolicy({
@@ -132,7 +132,7 @@ abstract class NtsRustLibApi extends BaseApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   NtsStrictClockReading crateApiNtsNtsStrictClockRead({
@@ -145,7 +145,7 @@ abstract class NtsRustLibApi extends BaseApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   });
 
   Future<PhaseTimings> crateApiNtsPhaseTimingsDefault();
@@ -285,7 +285,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -298,7 +298,10 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           sse_encode_box_autoadd_nts_server_spec(spec, serializer);
           sse_encode_u_32(timeoutMs, serializer);
           sse_encode_u_32(dnsConcurrencyCap, serializer);
-          sse_encode_opt_box_autoadd_i_64(verificationTimeMs, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -311,13 +314,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeErrorData: sse_decode_nts_error,
         ),
         constMeta: kCrateApiNtsNtsClientQueryConstMeta,
-        argValues: [
-          that,
-          spec,
-          timeoutMs,
-          dnsConcurrencyCap,
-          verificationTimeMs,
-        ],
+        argValues: [that, spec, timeoutMs, dnsConcurrencyCap, verificationTime],
         apiImpl: this,
       ),
     );
@@ -330,7 +327,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       'spec',
       'timeoutMs',
       'dnsConcurrencyCap',
-      'verificationTimeMs',
+      'verificationTime',
     ],
   );
 
@@ -369,7 +366,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -382,7 +379,10 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           sse_encode_box_autoadd_nts_server_spec(spec, serializer);
           sse_encode_u_32(timeoutMs, serializer);
           sse_encode_u_32(dnsConcurrencyCap, serializer);
-          sse_encode_opt_box_autoadd_i_64(verificationTimeMs, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -395,13 +395,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeErrorData: sse_decode_nts_error,
         ),
         constMeta: kCrateApiNtsNtsClientWarmCookiesConstMeta,
-        argValues: [
-          that,
-          spec,
-          timeoutMs,
-          dnsConcurrencyCap,
-          verificationTimeMs,
-        ],
+        argValues: [that, spec, timeoutMs, dnsConcurrencyCap, verificationTime],
         apiImpl: this,
       ),
     );
@@ -415,7 +409,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           'spec',
           'timeoutMs',
           'dnsConcurrencyCap',
-          'verificationTimeMs',
+          'verificationTime',
         ],
       );
 
@@ -597,7 +591,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -606,7 +600,10 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           sse_encode_box_autoadd_nts_server_spec(spec, serializer);
           sse_encode_u_32(timeoutMs, serializer);
           sse_encode_u_32(dnsConcurrencyCap, serializer);
-          sse_encode_opt_box_autoadd_i_64(verificationTimeMs, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -619,7 +616,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeErrorData: sse_decode_nts_error,
         ),
         constMeta: kCrateApiNtsNtsQueryConstMeta,
-        argValues: [spec, timeoutMs, dnsConcurrencyCap, verificationTimeMs],
+        argValues: [spec, timeoutMs, dnsConcurrencyCap, verificationTime],
         apiImpl: this,
       ),
     );
@@ -627,7 +624,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
   TaskConstMeta get kCrateApiNtsNtsQueryConstMeta => const TaskConstMeta(
     debugName: 'nts_query',
-    argNames: ['spec', 'timeoutMs', 'dnsConcurrencyCap', 'verificationTimeMs'],
+    argNames: ['spec', 'timeoutMs', 'dnsConcurrencyCap', 'verificationTime'],
   );
 
   @override
@@ -685,7 +682,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -694,7 +691,10 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           sse_encode_box_autoadd_nts_server_spec(spec, serializer);
           sse_encode_u_32(timeoutMs, serializer);
           sse_encode_u_32(dnsConcurrencyCap, serializer);
-          sse_encode_opt_box_autoadd_i_64(verificationTimeMs, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -707,7 +707,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeErrorData: sse_decode_nts_error,
         ),
         constMeta: kCrateApiNtsNtsWarmCookiesConstMeta,
-        argValues: [spec, timeoutMs, dnsConcurrencyCap, verificationTimeMs],
+        argValues: [spec, timeoutMs, dnsConcurrencyCap, verificationTime],
         apiImpl: this,
       ),
     );
@@ -715,7 +715,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
   TaskConstMeta get kCrateApiNtsNtsWarmCookiesConstMeta => const TaskConstMeta(
     debugName: 'nts_warm_cookies',
-    argNames: ['spec', 'timeoutMs', 'dnsConcurrencyCap', 'verificationTimeMs'],
+    argNames: ['spec', 'timeoutMs', 'dnsConcurrencyCap', 'verificationTime'],
   );
 
   @override
@@ -826,6 +826,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   int dco_decode_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
+  }
+
+  @protected
+  VerificationTime dco_decode_box_autoadd_verification_time(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_verification_time(raw);
   }
 
   @protected
@@ -1102,6 +1108,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  VerificationTime? dco_decode_opt_box_autoadd_verification_time(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_verification_time(raw);
+  }
+
+  @protected
   PhaseTimings dco_decode_phase_timings(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1174,6 +1186,21 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   BigInt dco_decode_usize(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeU64(raw);
+  }
+
+  @protected
+  VerificationTime dco_decode_verification_time(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return VerificationTime_Exact(dco_decode_i_64(raw[1]));
+      case 1:
+        return VerificationTime_AtLeast(dco_decode_i_64(raw[1]));
+      default:
+        throw Exception(
+          'flutter_rust_bridge generated codec: unexpected enum variant tag in DCO wire format: ${raw[0]}',
+        );
+    }
   }
 
   @protected
@@ -1265,6 +1292,14 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_16(deserializer));
+  }
+
+  @protected
+  VerificationTime sse_decode_box_autoadd_verification_time(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_verification_time(deserializer));
   }
 
   @protected
@@ -1639,6 +1674,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  VerificationTime? sse_decode_opt_box_autoadd_verification_time(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_verification_time(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   PhaseTimings sse_decode_phase_timings(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     final var_dnsMicros = sse_decode_i_64(deserializer);
@@ -1716,6 +1764,25 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   BigInt sse_decode_usize(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getBigUint64();
+  }
+
+  @protected
+  VerificationTime sse_decode_verification_time(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    final tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        final var_field0 = sse_decode_i_64(deserializer);
+        return VerificationTime_Exact(var_field0);
+      case 1:
+        final var_field0 = sse_decode_i_64(deserializer);
+        return VerificationTime_AtLeast(var_field0);
+      default:
+        throw UnimplementedError(
+          'flutter_rust_bridge generated codec: unexpected enum variant tag: $tag_',
+        );
+    }
   }
 
   @protected
@@ -1818,6 +1885,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_16(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_verification_time(
+    VerificationTime self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_verification_time(self, serializer);
   }
 
   @protected
@@ -2136,6 +2212,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_verification_time(
+    VerificationTime? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_verification_time(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_phase_timings(PhaseTimings self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_64(self.dnsMicros, serializer);
@@ -2200,6 +2289,22 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putBigUint64(self);
   }
+
+  @protected
+  void sse_encode_verification_time(
+    VerificationTime self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case VerificationTime_Exact(field0: final field0):
+        sse_encode_i_32(0, serializer);
+        sse_encode_i_64(field0, serializer);
+      case VerificationTime_AtLeast(field0: final field0):
+        sse_encode_i_32(1, serializer);
+        sse_encode_i_64(field0, serializer);
+    }
+  }
 }
 
 @sealed
@@ -2262,13 +2367,13 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientQuery(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 
   /// Trust-anchor policy this client was constructed with. Useful
@@ -2291,12 +2396,12 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    PlatformInt64? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientWarmCookies(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 }

@@ -46,10 +46,10 @@ import 'package:nts/src/ffi/frb_generated.io.dart' show NtsRustLibWire;
 class _RecordingApi implements NtsRustLibApi {
   int? lastQueryTimeoutMs;
   int? lastQueryDnsCap;
-  int? lastQueryVerificationTimeMs;
+  ffi.VerificationTime? lastQueryVerificationTime;
   int? lastWarmTimeoutMs;
   int? lastWarmDnsCap;
-  int? lastWarmVerificationTimeMs;
+  ffi.VerificationTime? lastWarmVerificationTime;
   int dnsPoolStatsCalls = 0;
   // Pinned FFI values returned by the mock. Tests assert that the
   // wrapper converts these into the matching public DTOs.
@@ -100,11 +100,11 @@ class _RecordingApi implements NtsRustLibApi {
   ffi.NtsClient? lastClientQueryThat;
   int? lastClientQueryTimeoutMs;
   int? lastClientQueryDnsCap;
-  int? lastClientQueryVerificationTimeMs;
+  ffi.VerificationTime? lastClientQueryVerificationTime;
   ffi.NtsClient? lastClientWarmThat;
   int? lastClientWarmTimeoutMs;
   int? lastClientWarmDnsCap;
-  int? lastClientWarmVerificationTimeMs;
+  ffi.VerificationTime? lastClientWarmVerificationTime;
   ffi.NtsClient? lastClientInvalidateThat;
   ffi.NtsServerSpec? lastClientInvalidateSpec;
   ffi.NtsClient? lastClientClearThat;
@@ -150,10 +150,10 @@ class _RecordingApi implements NtsRustLibApi {
   void reset() {
     lastQueryTimeoutMs = null;
     lastQueryDnsCap = null;
-    lastQueryVerificationTimeMs = null;
+    lastQueryVerificationTime = null;
     lastWarmTimeoutMs = null;
     lastWarmDnsCap = null;
-    lastWarmVerificationTimeMs = null;
+    lastWarmVerificationTime = null;
     dnsPoolStatsCalls = 0;
     nextSample = _ffiSample();
     nextWarm = _ffiWarm(0);
@@ -169,11 +169,11 @@ class _RecordingApi implements NtsRustLibApi {
     lastClientQueryThat = null;
     lastClientQueryTimeoutMs = null;
     lastClientQueryDnsCap = null;
-    lastClientQueryVerificationTimeMs = null;
+    lastClientQueryVerificationTime = null;
     lastClientWarmThat = null;
     lastClientWarmTimeoutMs = null;
     lastClientWarmDnsCap = null;
-    lastClientWarmVerificationTimeMs = null;
+    lastClientWarmVerificationTime = null;
     lastClientInvalidateThat = null;
     lastClientInvalidateSpec = null;
     lastClientClearThat = null;
@@ -262,12 +262,12 @@ class _RecordingApi implements NtsRustLibApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     queryDispatches++;
     lastQueryTimeoutMs = timeoutMs;
     lastQueryDnsCap = dnsConcurrencyCap;
-    lastQueryVerificationTimeMs = verificationTimeMs;
+    lastQueryVerificationTime = verificationTime;
     queryTimeouts.add(timeoutMs);
     return _queryEndpoint();
   }
@@ -277,11 +277,11 @@ class _RecordingApi implements NtsRustLibApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     lastWarmTimeoutMs = timeoutMs;
     lastWarmDnsCap = dnsConcurrencyCap;
-    lastWarmVerificationTimeMs = verificationTimeMs;
+    lastWarmVerificationTime = verificationTime;
     return _asyncEndpoint(() => nextWarm);
   }
 
@@ -506,12 +506,12 @@ class _RecordingApi implements NtsRustLibApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     lastClientQueryThat = that;
     lastClientQueryTimeoutMs = timeoutMs;
     lastClientQueryDnsCap = dnsConcurrencyCap;
-    lastClientQueryVerificationTimeMs = verificationTimeMs;
+    lastClientQueryVerificationTime = verificationTime;
     queryTimeouts.add(timeoutMs);
     return _queryEndpoint();
   }
@@ -522,12 +522,12 @@ class _RecordingApi implements NtsRustLibApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) {
     lastClientWarmThat = that;
     lastClientWarmTimeoutMs = timeoutMs;
     lastClientWarmDnsCap = dnsConcurrencyCap;
-    lastClientWarmVerificationTimeMs = verificationTimeMs;
+    lastClientWarmVerificationTime = verificationTime;
     return _asyncEndpoint(() => nextWarm);
   }
 
@@ -595,13 +595,13 @@ class _FakeFfiNtsClient implements ffi.NtsClient {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientQuery(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 
   @override
@@ -609,13 +609,13 @@ class _FakeFfiNtsClient implements ffi.NtsClient {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientWarmCookies(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 
   // Mirrors FRB's `Droppable.dispose`, which guards on `isDisposed` so
@@ -1052,100 +1052,222 @@ void main() {
 
     test('ntsQuery defaults verificationTime to null (system clock)', () async {
       await ntsQuery(spec: spec);
-      expect(api.lastQueryVerificationTimeMs, isNull);
+      expect(api.lastQueryVerificationTime, isNull);
     });
 
-    test('ntsQuery converts verificationTime to epoch-ms at the FFI '
-        'boundary', () async {
+    test('VerificationTime sealed variants expose equality, timestamp, and '
+        'exhaustive matching', () {
+      final t1 = DateTime.utc(2026, 12, 12);
+      final t2 = DateTime.utc(2027);
+      final exact = VerificationTime.exact(t1);
+      final atLeast = VerificationTime.atLeast(t1);
+
+      expect(exact, VerificationTime.exact(t1));
+      expect(exact.hashCode, VerificationTime.exact(t1).hashCode);
+      expect(exact, isNot(VerificationTime.exact(t2)));
+      expect(exact, isNot(atLeast));
+      expect(exact.timestamp, t1);
+      expect(exact.toString(), contains('VerificationTime.exact'));
+
+      expect(atLeast, VerificationTime.atLeast(t1));
+      expect(atLeast.hashCode, VerificationTime.atLeast(t1).hashCode);
+      expect(atLeast, isNot(VerificationTime.atLeast(t2)));
+      expect(atLeast.timestamp, t1);
+      expect(atLeast.toString(), contains('VerificationTime.atLeast'));
+
+      String describe(VerificationTime vt) => switch (vt) {
+        VerificationTimeExact(:final instant) => 'exact:${instant.year}',
+        VerificationTimeAtLeast(:final floor) => 'atLeast:${floor.year}',
+      };
+      expect(describe(exact), 'exact:2026');
+      expect(describe(atLeast), 'atLeast:2026');
+    });
+
+    test('ntsQuery converts VerificationTime.exact and .atLeast to epoch-ms '
+        'at the FFI boundary', () async {
+      final dt = DateTime.fromMillisecondsSinceEpoch(
+        1_700_000_000_000,
+        isUtc: true,
+      );
+      await ntsQuery(spec: spec, verificationTime: VerificationTime.exact(dt));
+      expect(
+        api.lastQueryVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+      );
+
       await ntsQuery(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(
-          1_700_000_000_000,
-          isUtc: true,
-        ),
+        verificationTime: VerificationTime.atLeast(dt),
       );
-      expect(api.lastQueryVerificationTimeMs, 1_700_000_000_000);
+      expect(
+        api.lastQueryVerificationTime,
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(1_700_000_000_000)),
+      );
     });
+
+    test(
+      'ntsQuery truncates sub-ms for exact and ceilings sub-ms for atLeast',
+      () async {
+        final subMs = DateTime.fromMicrosecondsSinceEpoch(
+          1_700_000_000_000_001,
+          isUtc: true,
+        );
+        await ntsQuery(
+          spec: spec,
+          verificationTime: VerificationTime.exact(subMs),
+        );
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+        );
+
+        await ntsQuery(
+          spec: spec,
+          verificationTime: VerificationTime.atLeast(subMs),
+        );
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.atLeast(
+            PlatformInt64Util.from(1_700_000_000_001),
+          ),
+        );
+      },
+    );
 
     test(
       'ntsQuery normalizes a non-UTC verificationTime via toUtc()',
       () async {
         // A local-zone DateTime carries the same instant; the resolved
-        // epoch-ms must be zone-independent.
+        // epoch-ms must be zone-independent for both variants.
         final local = DateTime.fromMillisecondsSinceEpoch(1_700_000_000_000);
-        await ntsQuery(spec: spec, verificationTime: local);
-        expect(api.lastQueryVerificationTimeMs, 1_700_000_000_000);
+        await ntsQuery(
+          spec: spec,
+          verificationTime: VerificationTime.exact(local),
+        );
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+        );
+
+        await ntsQuery(
+          spec: spec,
+          verificationTime: VerificationTime.atLeast(local),
+        );
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.atLeast(
+            PlatformInt64Util.from(1_700_000_000_000),
+          ),
+        );
       },
     );
 
     test('ntsQuery accepts verificationTime at the epoch as valid', () async {
+      final epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
       await ntsQuery(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        verificationTime: VerificationTime.exact(epoch),
       );
-      expect(api.lastQueryVerificationTimeMs, 0);
+      expect(
+        api.lastQueryVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(0)),
+      );
+      await ntsQuery(
+        spec: spec,
+        verificationTime: VerificationTime.atLeast(epoch),
+      );
+      expect(
+        api.lastQueryVerificationTime,
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(0)),
+      );
     });
 
-    test('ntsQuery rejects a pre-epoch verificationTime with '
-        'NtsError.invalidSpec', () async {
-      await expectLater(
-        ntsQuery(
-          spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            -1,
-            isUtc: true,
-          ),
+    test('ntsQuery rejects a pre-epoch verificationTime (including -1 µs) '
+        'with NtsError.invalidSpec for both variants', () async {
+      for (final vt in [
+        VerificationTime.exact(
+          DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
         ),
-        throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
-            contains('resolves to -1 ms, which is before the Unix epoch'),
-          ),
+        VerificationTime.atLeast(
+          DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
         ),
-      );
-      // Rejected before any FFI dispatch.
-      expect(api.lastQueryVerificationTimeMs, isNull);
-      expect(api.lastQueryTimeoutMs, isNull);
+        VerificationTime.atLeast(
+          DateTime.fromMicrosecondsSinceEpoch(-1, isUtc: true),
+        ),
+      ]) {
+        await expectLater(
+          ntsQuery(spec: spec, verificationTime: vt),
+          throwsA(
+            isA<NtsErrorInvalidSpec>().having(
+              (e) => e.message,
+              'message',
+              contains('before the Unix epoch'),
+            ),
+          ),
+        );
+        // Rejected before any FFI dispatch.
+        expect(api.lastQueryVerificationTime, isNull);
+        expect(api.lastQueryTimeoutMs, isNull);
+      }
     });
 
     test(
       'ntsQuery accepts verificationTime at the year-9999 ceiling',
       () async {
+        final maxDt = DateTime.fromMillisecondsSinceEpoch(
+          253402300799000,
+          isUtc: true,
+        );
         await ntsQuery(
           spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            253402300799000,
-            isUtc: true,
-          ),
+          verificationTime: VerificationTime.exact(maxDt),
         );
-        expect(api.lastQueryVerificationTimeMs, 253402300799000);
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.exact(PlatformInt64Util.from(253402300799000)),
+        );
+        await ntsQuery(
+          spec: spec,
+          verificationTime: VerificationTime.atLeast(maxDt),
+        );
+        expect(
+          api.lastQueryVerificationTime,
+          ffi.VerificationTime.atLeast(PlatformInt64Util.from(253402300799000)),
+        );
       },
     );
 
     test('ntsQuery rejects a verificationTime above the year-9999 ceiling '
-        'with NtsError.invalidSpec', () async {
+        'with NtsError.invalidSpec for both variants', () async {
       // Mirrors MAX_VERIFICATION_TIME_MS in rust/src/api/nts.rs so a
       // far-future instant carries a wrapper-authored message instead
-      // of a Rust-authored one after a futile FFI hop.
-      await expectLater(
-        ntsQuery(
-          spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            253402300799001,
-            isUtc: true,
-          ),
+      // of a Rust-authored one after a futile FFI hop. For `atLeast`,
+      // even 1 µs past the ceiling rounds up past 9999-12-31T23:59:59Z
+      // and is rejected.
+      for (final vt in [
+        VerificationTime.exact(
+          DateTime.fromMillisecondsSinceEpoch(253402300799001, isUtc: true),
         ),
-        throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
-            contains('exceeds 253402300799000 (9999-12-31T23:59:59Z)'),
-          ),
+        VerificationTime.atLeast(
+          DateTime.fromMillisecondsSinceEpoch(253402300799001, isUtc: true),
         ),
-      );
-      expect(api.lastQueryVerificationTimeMs, isNull);
-      expect(api.lastQueryTimeoutMs, isNull);
+        VerificationTime.atLeast(
+          DateTime.fromMicrosecondsSinceEpoch(253402300799000001, isUtc: true),
+        ),
+      ]) {
+        await expectLater(
+          ntsQuery(spec: spec, verificationTime: vt),
+          throwsA(
+            isA<NtsErrorInvalidSpec>().having(
+              (e) => e.message,
+              'message',
+              contains('exceeds 253402300799000 (9999-12-31T23:59:59Z)'),
+            ),
+          ),
+        );
+        expect(api.lastQueryVerificationTime, isNull);
+        expect(api.lastQueryTimeoutMs, isNull);
+      }
     });
 
     test('ntsQuery rejects a blank host with NtsError.invalidSpec', () async {
@@ -1271,26 +1393,37 @@ void main() {
 
     test('ntsWarmCookies forwards verificationTime and rejects pre-epoch '
         'instants', () async {
+      final dt = DateTime.fromMillisecondsSinceEpoch(
+        1_700_000_000_000,
+        isUtc: true,
+      );
       await ntsWarmCookies(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(
-          1_700_000_000_000,
-          isUtc: true,
-        ),
+        verificationTime: VerificationTime.exact(dt),
       );
-      expect(api.lastWarmVerificationTimeMs, 1_700_000_000_000);
+      expect(
+        api.lastWarmVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+      );
+      await ntsWarmCookies(
+        spec: spec,
+        verificationTime: VerificationTime.atLeast(dt),
+      );
+      expect(
+        api.lastWarmVerificationTime,
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(1_700_000_000_000)),
+      );
       api.reset();
       await expectLater(
         ntsWarmCookies(
           spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            -5,
-            isUtc: true,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.fromMillisecondsSinceEpoch(-5, isUtc: true),
           ),
         ),
         throwsA(isA<NtsErrorInvalidSpec>()),
       );
-      expect(api.lastWarmVerificationTimeMs, isNull);
+      expect(api.lastWarmVerificationTime, isNull);
     });
 
     test('ntsDnsPoolStats is synchronous and converts the FFI struct', () {
@@ -2414,26 +2547,37 @@ void main() {
     test('query forwards verificationTime and rejects pre-epoch '
         'instants', () async {
       final client = NtsClient();
+      final dt = DateTime.fromMillisecondsSinceEpoch(
+        1_700_000_000_000,
+        isUtc: true,
+      );
       await client.query(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(
-          1_700_000_000_000,
-          isUtc: true,
-        ),
+        verificationTime: VerificationTime.exact(dt),
       );
-      expect(api.lastClientQueryVerificationTimeMs, 1_700_000_000_000);
+      expect(
+        api.lastClientQueryVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+      );
+      await client.query(
+        spec: spec,
+        verificationTime: VerificationTime.atLeast(dt),
+      );
+      expect(
+        api.lastClientQueryVerificationTime,
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(1_700_000_000_000)),
+      );
       api.reset();
       await expectLater(
         client.query(
           spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            -1,
-            isUtc: true,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
           ),
         ),
         throwsA(isA<NtsErrorInvalidSpec>()),
       );
-      expect(api.lastClientQueryVerificationTimeMs, isNull);
+      expect(api.lastClientQueryVerificationTime, isNull);
     });
 
     test('warmCookies forwards spec, defaults, and the FFI outcome', () async {
@@ -2460,26 +2604,37 @@ void main() {
     test('warmCookies forwards verificationTime and rejects pre-epoch '
         'instants', () async {
       final client = NtsClient();
+      final dt = DateTime.fromMillisecondsSinceEpoch(
+        1_700_000_000_000,
+        isUtc: true,
+      );
       await client.warmCookies(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(
-          1_700_000_000_000,
-          isUtc: true,
-        ),
+        verificationTime: VerificationTime.exact(dt),
       );
-      expect(api.lastClientWarmVerificationTimeMs, 1_700_000_000_000);
+      expect(
+        api.lastClientWarmVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(1_700_000_000_000)),
+      );
+      await client.warmCookies(
+        spec: spec,
+        verificationTime: VerificationTime.atLeast(dt),
+      );
+      expect(
+        api.lastClientWarmVerificationTime,
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(1_700_000_000_000)),
+      );
       api.reset();
       await expectLater(
         client.warmCookies(
           spec: spec,
-          verificationTime: DateTime.fromMillisecondsSinceEpoch(
-            -1,
-            isUtc: true,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
           ),
         ),
         throwsA(isA<NtsErrorInvalidSpec>()),
       );
-      expect(api.lastClientWarmVerificationTimeMs, isNull);
+      expect(api.lastClientWarmVerificationTime, isNull);
     });
 
     test('invalidate forwards the spec and returns the FFI bool', () {
@@ -3304,7 +3459,9 @@ void main() {
       api.nextWarm = _ffiWarm(8);
       await ntsGetTime(
         spec: spec,
-        verificationTime: DateTime.fromMillisecondsSinceEpoch(42, isUtc: true),
+        verificationTime: VerificationTime.exact(
+          DateTime.fromMillisecondsSinceEpoch(42, isUtc: true),
+        ),
       );
       // The warm draws from the shared 8000ms budget, so the
       // forwarded deadline is that total minus the (tiny, ceilinged)
@@ -3313,10 +3470,73 @@ void main() {
       // tuning cannot drift if the wrapper defaults ever change.
       expect(api.lastWarmTimeoutMs, inInclusiveRange(7900, 8000));
       expect(api.lastWarmDnsCap, kDefaultDnsConcurrencyCap);
-      expect(api.lastWarmVerificationTimeMs, 42);
+      expect(
+        api.lastWarmVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(42)),
+      );
       expect(api.queryDispatches, 8);
       expect(api.lastQueryDnsCap, kDefaultDnsConcurrencyCap);
-      expect(api.lastQueryVerificationTimeMs, 42);
+      expect(
+        api.lastQueryVerificationTime,
+        ffi.VerificationTime.exact(PlatformInt64Util.from(42)),
+      );
+
+      // VerificationTime.atLeast (with sub-ms precision, ceilinged once and
+      // forwarded idempotently without double-rounding) reaches warm + burst
+      // on both top-level and client getTime / getTimeStrict.
+      api.reset();
+      api.nextWarm = _ffiWarm(2);
+      final floor = VerificationTime.atLeast(
+        DateTime.fromMicrosecondsSinceEpoch(42_001, isUtc: true),
+      );
+      final expectedFfiFloor = ffi.VerificationTime.atLeast(
+        PlatformInt64Util.from(43),
+      );
+      await ntsGetTime(spec: spec, verificationTime: floor);
+      expect(api.lastWarmVerificationTime, expectedFfiFloor);
+      expect(api.lastQueryVerificationTime, expectedFfiFloor);
+
+      final ctx = StrictClockContext.resolveForTesting();
+      final client = NtsClient();
+      api.reset();
+      api.nextWarm = _ffiWarm(2);
+      api.queryScript = [
+        () => _ffiSample(
+          recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+          recvClockGeneration: api.strictGeneration,
+          recvClockBackend: _RecordingApi.strictBackend,
+        ),
+        () => _ffiSample(
+          recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+          recvClockGeneration: api.strictGeneration,
+          recvClockBackend: _RecordingApi.strictBackend,
+        ),
+      ];
+      await ntsGetTimeStrict(spec: spec, context: ctx, verificationTime: floor);
+      expect(api.lastWarmVerificationTime, expectedFfiFloor);
+      expect(api.lastQueryVerificationTime, expectedFfiFloor);
+
+      api.reset();
+      api.nextWarm = _ffiWarm(2);
+      api.queryScript = [
+        () => _ffiSample(
+          recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+          recvClockGeneration: api.strictGeneration,
+          recvClockBackend: _RecordingApi.strictBackend,
+        ),
+        () => _ffiSample(
+          recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+          recvClockGeneration: api.strictGeneration,
+          recvClockBackend: _RecordingApi.strictBackend,
+        ),
+      ];
+      await client.getTimeStrict(
+        spec: spec,
+        context: ctx,
+        verificationTime: floor,
+      );
+      expect(api.lastClientWarmVerificationTime, expectedFfiFloor);
+      expect(api.lastClientQueryVerificationTime, expectedFfiFloor);
     });
 
     test('warm and burst draw down one shared total budget', () async {
@@ -3444,12 +3664,30 @@ void main() {
     });
 
     test('a pre-epoch verificationTime is rejected before any FFI '
-        'dispatch on both entry points', () async {
+        'dispatch on all getTime entry points', () async {
       final client = NtsClient();
-      final preEpoch = DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true);
+      final ctx = StrictClockContext.resolveForTesting();
+      final preEpochExact = VerificationTime.exact(
+        DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
+      );
+      final preEpochFloor = VerificationTime.atLeast(
+        DateTime.fromMillisecondsSinceEpoch(-1, isUtc: true),
+      );
       for (final mint in <Future<Object?> Function()>[
-        () => ntsGetTime(spec: spec, verificationTime: preEpoch),
-        () => client.getTime(spec: spec, verificationTime: preEpoch),
+        () => ntsGetTime(spec: spec, verificationTime: preEpochExact),
+        () => client.getTime(spec: spec, verificationTime: preEpochExact),
+        () => ntsGetTime(spec: spec, verificationTime: preEpochFloor),
+        () => client.getTime(spec: spec, verificationTime: preEpochFloor),
+        () => ntsGetTimeStrict(
+          spec: spec,
+          context: ctx,
+          verificationTime: preEpochFloor,
+        ),
+        () => client.getTimeStrict(
+          spec: spec,
+          context: ctx,
+          verificationTime: preEpochFloor,
+        ),
       ]) {
         await expectLater(
           mint(),

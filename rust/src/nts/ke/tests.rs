@@ -80,10 +80,15 @@ mod tls_config {
     fn build_tls_config_bundled_only_with_time_override_succeeds() {
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
-        let build = build_tls_config(KeTrustMode::BundledOnly, Some(override_time))
-            .expect("config builds with time override");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::WebpkiRoots);
+        for policy in [
+            VerificationTimePolicy::Exact(override_time),
+            VerificationTimePolicy::AtLeast(override_time),
+        ] {
+            let build = build_tls_config(KeTrustMode::BundledOnly, Some(policy))
+                .expect("config builds with verification time policy");
+            assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
+            assert_eq!(build.initial_backend, KeTrustBackend::WebpkiRoots);
+        }
     }
 
     #[test]
@@ -3400,9 +3405,9 @@ pub(crate) mod loopback_preferred_aeads {
             dns_concurrency_cap: crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
             trust_mode: KeTrustMode::Custom(CustomRootsBytes::new(ca_der)),
             crypto_policy: KeCryptoPolicy::Standard,
-            verification_time_override: Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
-            ))),
+            verification_time_override: Some(VerificationTimePolicy::Exact(
+                UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)),
+            )),
             phase_reporter: None,
         }
     }
@@ -4148,8 +4153,8 @@ pub(crate) mod loopback_preferred_aeads {
         let build = build_tls_config_with_policy(
             KeTrustMode::Custom(CustomRootsBytes::new(decode_hex(TEST_CA_DER_HEX))),
             KeCryptoPolicy::StrictPostQuantum,
-            Some(UnixTime::since_unix_epoch(Duration::from_secs(
-                TEST_VERIFY_TIME_SECS,
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_secs(TEST_VERIFY_TIME_SECS),
             ))),
         )
         .expect("strict client config");
@@ -4303,6 +4308,97 @@ pub(crate) mod loopback_preferred_aeads {
                 && msg.contains("it rejected the TLS handshake")
                 && !msg.contains("transient network drop"),
             "expected the firm alert wording, got {msg}",
+        );
+    }
+
+    /// End-to-end X.509 verification against the real `WebPkiServerVerifier`
+    /// wrapped by `TimeOverrideVerifier::with_policy`, pinning the exact
+    /// security difference between `Exact` and `AtLeast` against a real
+    /// certificate chain (`TEST_LEAF_DER_HEX`, valid 2026-12-05 .. 2027-12-05):
+    ///
+    /// - Rolled-back RTC (`2020-01-01`) + `AtLeast(in-window)` clamps up to
+    ///   the floor and accepts the valid certificate.
+    /// - Valid RTC (`in-window`) + `AtLeast(post-expiry)` clamps up to the
+    ///   floor and rejects the expired certificate as `Expired`.
+    /// - Post-expiry RTC (`2028-01-01`) + `AtLeast(in-window)` keeps the live
+    ///   RTC (`now > floor`) and rejects the expired certificate as `Expired`,
+    ///   whereas `Exact(in-window)` unconditionally discards `now` and accepts.
+    #[test]
+    fn webpki_verifier_enforces_at_least_floor_without_masking_live_expiry() {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(decode_hex(TEST_CA_DER_HEX)))
+            .expect("add test CA");
+        let inner: Arc<dyn ServerCertVerifier> =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), nts_crypto_provider())
+                .build()
+                .expect("build webpki verifier");
+        let leaf = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let server_name = ServerName::try_from("127.0.0.1").expect("IP server name");
+
+        // Certificate validity window: 2026-12-05 .. 2027-12-05.
+        let rolled_back_now = UnixTime::since_unix_epoch(Duration::from_secs(1_577_836_800)); // 2020-01-01T00:00:00Z
+        let in_window = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)); // 2027-01-15T08:00:00Z
+        let post_expiry = UnixTime::since_unix_epoch(Duration::from_secs(1_830_297_600)); // 2028-01-01T00:00:00Z
+
+        // 1. Rolled-back RTC + AtLeast(in_window) -> clamped up -> accepted.
+        let at_least_in_window = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::AtLeast(in_window),
+        );
+        assert!(
+            at_least_in_window
+                .verify_server_cert(&leaf, &[], &server_name, &[], rolled_back_now)
+                .is_ok(),
+            "rolled-back RTC must clamp up to the in-window floor and accept",
+        );
+
+        // 2. Post-expiry RTC + AtLeast(in_window) -> live now wins -> Expired.
+        let live_expired =
+            at_least_in_window.verify_server_cert(&leaf, &[], &server_name, &[], post_expiry);
+        let live_expired_ok = match live_expired {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => true,
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time,
+                ..
+            })) => time == post_expiry,
+            _ => false,
+        };
+        assert!(
+            live_expired_ok,
+            "AtLeast(in_window) must keep live post-expiry now and reject Expired",
+        );
+
+        // Contrast: Exact(in_window) with the same post-expiry RTC accepts.
+        let exact_in_window = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::Exact(in_window),
+        );
+        assert!(
+            exact_in_window
+                .verify_server_cert(&leaf, &[], &server_name, &[], post_expiry)
+                .is_ok(),
+            "Exact(in_window) discards post-expiry now and accepts",
+        );
+
+        // 3. In-window RTC + AtLeast(post_expiry) -> floor wins -> Expired.
+        let at_least_post_expiry = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(
+            inner,
+            VerificationTimePolicy::AtLeast(post_expiry),
+        );
+        let floor_expired =
+            at_least_post_expiry.verify_server_cert(&leaf, &[], &server_name, &[], in_window);
+        let floor_expired_ok = match floor_expired {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => true,
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext {
+                time,
+                ..
+            })) => time == post_expiry,
+            _ => false,
+        };
+        assert!(
+            floor_expired_ok,
+            "AtLeast(post_expiry) must clamp up to floor and reject Expired",
         );
     }
 

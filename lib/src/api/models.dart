@@ -837,6 +837,119 @@ enum CryptoPolicy {
   strictPostQuantum,
 }
 
+/// Policy controlling the timestamp against which the NTS-KE TLS server
+/// certificate's validity window (`notBefore`/`notAfter`) is checked.
+///
+/// Pass `null` (the default on every entry point) to use rustls's live
+/// system clock with no override or floor. Supply one of the two
+/// variants when the device's real-time clock cannot be trusted:
+///
+/// - [VerificationTime.exact] — replaces rustls's live `now`
+///   unconditionally with a fixed UTC instant (cold-start clock-skew
+///   rescue when a skewed RTC rejects an in-window certificate).
+/// - [VerificationTime.atLeast] — clamps rustls's live `now` up to at
+///   least a verified UTC lower bound (`max(system_now, floor)`) inside
+///   TLS certificate verification, defending against RTC rollback
+///   without freezing the upper bound across DNS/TCP connect.
+///
+/// The wrapped [DateTime] is interpreted in UTC (non-UTC values are
+/// converted via `toUtc()`) and must lie between `1970-01-01T00:00:00Z`
+/// and `9999-12-31T23:59:59Z`; out-of-range values fail before FFI
+/// dispatch with [NtsError.invalidSpec].
+///
+/// **Verifier scope:** `WebPkiServerVerifier` ([TrustMode.bundledOnly],
+/// [TrustMode.custom], and Linux platform modes) strictly honours the
+/// resolved timestamp. On Apple, Windows, and Android platform trust
+/// modes (`rustls-platform-verifier`), the resolved timestamp is
+/// forwarded to the OS verifier (`SecTrustSetVerifyDate`, Windows
+/// `FILETIME`, Android JNI verification time), while OS-level OCSP or
+/// revocation caching remains OS-dependent. Chain-of-trust, hostname,
+/// and signature checks are unaffected by either variant.
+///
+/// **Session-cache and singleflight isolation:** cached sessions and
+/// in-flight singleflight handshakes enforce verification-time
+/// compatibility. An unpinned (`null`) or [VerificationTime.exact]
+/// session never satisfies a [VerificationTime.atLeast] caller, and a
+/// lower-floor session never satisfies a higher-floor caller; a
+/// higher-floor cached session does satisfy an equal-or-lower-floor
+/// [VerificationTime.atLeast] caller.
+sealed class VerificationTime {
+  const VerificationTime._();
+
+  /// Pin certificate verification unconditionally to [instant]
+  /// (interpreted in UTC), replacing the system clock.
+  ///
+  /// Sub-second precision is truncated to whole seconds at the TLS
+  /// verifier (`UnixTime`).
+  const factory VerificationTime.exact(DateTime instant) =
+      VerificationTimeExact;
+
+  /// Enforce a lower-bound floor on certificate verification: uses
+  /// `max(system_now, floor)` inside TLS verification, with [floor]
+  /// interpreted in UTC.
+  ///
+  /// Sub-second precision is rounded **up** (to whole milliseconds at
+  /// FFI dispatch and to whole seconds at the TLS verifier's `UnixTime`)
+  /// so the effective verification instant is never earlier than
+  /// [floor].
+  const factory VerificationTime.atLeast(DateTime floor) =
+      VerificationTimeAtLeast;
+
+  /// The timestamp carried by this policy ([VerificationTimeExact.instant]
+  /// or [VerificationTimeAtLeast.floor]).
+  DateTime get timestamp;
+}
+
+/// Variant of [VerificationTime]: replaces rustls's live `now`
+/// unconditionally with [instant].
+final class VerificationTimeExact extends VerificationTime {
+  /// The fixed timestamp (interpreted in UTC) substituted for the
+  /// system clock during TLS certificate verification.
+  final DateTime instant;
+
+  /// Pin TLS certificate verification to [instant].
+  const VerificationTimeExact(this.instant) : super._();
+
+  @override
+  DateTime get timestamp => instant;
+
+  @override
+  int get hashCode => Object.hash(VerificationTimeExact, instant);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is VerificationTimeExact && instant == other.instant);
+
+  @override
+  String toString() => 'VerificationTime.exact($instant)';
+}
+
+/// Variant of [VerificationTime]: enforces `max(system_now, floor)` at
+/// TLS certificate-verification time.
+final class VerificationTimeAtLeast extends VerificationTime {
+  /// The verified UTC lower bound enforced during TLS certificate
+  /// verification.
+  final DateTime floor;
+
+  /// Clamp TLS certificate verification to at least [floor].
+  const VerificationTimeAtLeast(this.floor) : super._();
+
+  @override
+  DateTime get timestamp => floor;
+
+  @override
+  int get hashCode => Object.hash(VerificationTimeAtLeast, floor);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is VerificationTimeAtLeast && floor == other.floor);
+
+  @override
+  String toString() => 'VerificationTime.atLeast($floor)';
+}
+
 /// Process-global trust-anchor diagnostic snapshot returned by
 /// `ntsTrustStatus()`.
 ///

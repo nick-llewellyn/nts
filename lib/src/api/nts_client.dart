@@ -197,7 +197,7 @@ class NtsClient {
     Duration timeout = kDefaultTimeout,
     int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
     StrictClockContext? context,
   }) => _dispatch(
     spec: spec,
@@ -206,12 +206,12 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicSample(
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
       await _inner.query(
         spec: ffiSpec,
         timeoutMs: ffiTimeoutMs,
         dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTimeMs: ffiVerificationMs,
+        verificationTime: ffiVerificationTime,
       ),
     ),
   );
@@ -240,7 +240,7 @@ class NtsClient {
     Duration timeout = kDefaultTimeout,
     int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
     StrictClockContext? context,
   }) => _dispatch(
     spec: spec,
@@ -249,12 +249,12 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicWarm(
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
       await _inner.warmCookies(
         spec: ffiSpec,
         timeoutMs: ffiTimeoutMs,
         dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTimeMs: ffiVerificationMs,
+        verificationTime: ffiVerificationTime,
       ),
     ),
   );
@@ -281,7 +281,7 @@ class NtsClient {
   /// call).
   Future<NtsSyncedTime> getTime({
     required NtsServerSpec spec,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
   }) =>
       _getTimeFor(spec: spec, verificationTime: verificationTime, client: this);
 
@@ -294,7 +294,7 @@ class NtsClient {
   Future<StrictSyncedTime> getTimeStrict({
     required NtsServerSpec spec,
     required StrictClockContext context,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
   }) => _getTimeStrictFor(
     spec: spec,
     context: context,

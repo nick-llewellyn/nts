@@ -38,7 +38,8 @@ import 'package:nts/src/ffi/api/nts.dart'
         TrustMode_BundledOnly,
         TrustMode_Custom,
         TrustMode_PlatformOnly,
-        TrustMode_PlatformWithFallback;
+        TrustMode_PlatformWithFallback,
+        VerificationTime;
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib, NtsRustLibApi;
 
 import 'data/post_quantum_hosts.dart' show isKnownPostQuantumHost;
@@ -161,7 +162,7 @@ class MockNtsApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async {
     // Simulate a realistic TLS+UDP RTT so the UI feels live.
     final rttMs = 25 + _random.nextInt(40);
@@ -194,7 +195,7 @@ class MockNtsApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 80));
     _recordSingletonBackend(TrustBackend.platform);
@@ -257,7 +258,7 @@ class MockNtsApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async {
     final rttMs = 25 + _random.nextInt(40);
     await Future<void>.delayed(Duration(milliseconds: rttMs));
@@ -280,7 +281,7 @@ class MockNtsApi implements NtsRustLibApi {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 80));
     final backend = _resolveBackendForClient(that);
@@ -514,13 +515,13 @@ class _FakeMockNtsClient implements NtsClient {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientQuery(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 
   @override
@@ -528,13 +529,13 @@ class _FakeMockNtsClient implements NtsClient {
     required NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    VerificationTime? verificationTime,
   }) => NtsRustLib.instance.api.crateApiNtsNtsClientWarmCookies(
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
     dnsConcurrencyCap: dnsConcurrencyCap,
-    verificationTimeMs: verificationTimeMs,
+    verificationTime: verificationTime,
   );
 
   @override

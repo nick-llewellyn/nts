@@ -204,39 +204,124 @@ fn handshake_time_invalid_server_name_maps_to_invalid_spec() {
     }
 }
 
-/// `None` (no override) and any in-range non-negative epoch-ms value are
-/// valid `verificationTimeMs` inputs and must pass
-/// `validate_verification_time_ms`. The year-9999 ceiling is inclusive.
+/// `None` and any in-range non-negative epoch-ms value for both `Exact`
+/// and `AtLeast` must pass `validate_verification_time`. The year-9999
+/// ceiling is inclusive.
 #[test]
-fn validate_verification_time_ms_accepts_none_and_non_negative() {
-    assert!(validate_verification_time_ms(None).is_ok());
-    assert!(validate_verification_time_ms(Some(0)).is_ok());
-    assert!(validate_verification_time_ms(Some(1_700_000_000_000)).is_ok());
-    assert!(validate_verification_time_ms(Some(MAX_VERIFICATION_TIME_MS)).is_ok());
+fn validate_verification_time_accepts_none_and_in_range_variants() {
+    assert_eq!(validate_verification_time(None).unwrap(), None);
+    for ms in [0, 1_700_000_000_000, MAX_VERIFICATION_TIME_MS] {
+        assert_eq!(
+            validate_verification_time(Some(VerificationTime::Exact(ms))).unwrap(),
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_secs((ms as u64) / 1000)
+            ))),
+        );
+        assert_eq!(
+            validate_verification_time(Some(VerificationTime::AtLeast(ms))).unwrap(),
+            Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+                Duration::from_secs((ms as u64).div_ceil(1000))
+            ))),
+        );
+    }
 }
 
-/// A negative `verificationTimeMs` cannot denote a real instant. The
-/// Rust entry points must reject it with `InvalidSpec` rather than
-/// silently falling back to the system clock, matching the Dart
-/// wrapper's `invalidSpec` rejection (nts-lc03 / NTS-33 review follow-up).
+/// Sub-second millisecond handling: `Exact` truncates down to whole
+/// seconds (historic behaviour), whereas `AtLeast` rounds UP to whole
+/// seconds so `effective_now >= floor` always holds.
 #[test]
-fn validate_verification_time_ms_rejects_negative() {
-    let err = validate_verification_time_ms(Some(-1)).unwrap_err();
-    assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
-    let err = validate_verification_time_ms(Some(i64::MIN)).unwrap_err();
-    assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
+fn validate_verification_time_rounds_at_least_up_and_exact_down() {
+    assert_eq!(
+        validate_verification_time(Some(VerificationTime::Exact(1_999))).unwrap(),
+        Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+            Duration::from_secs(1)
+        ))),
+    );
+    assert_eq!(
+        validate_verification_time(Some(VerificationTime::AtLeast(0))).unwrap(),
+        Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+            Duration::from_secs(0)
+        ))),
+    );
+    assert_eq!(
+        validate_verification_time(Some(VerificationTime::AtLeast(1))).unwrap(),
+        Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+            Duration::from_secs(1)
+        ))),
+    );
+    assert_eq!(
+        validate_verification_time(Some(VerificationTime::AtLeast(1_000))).unwrap(),
+        Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+            Duration::from_secs(1)
+        ))),
+    );
+    assert_eq!(
+        validate_verification_time(Some(VerificationTime::AtLeast(1_001))).unwrap(),
+        Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+            Duration::from_secs(2)
+        ))),
+    );
 }
 
-/// A `verificationTimeMs` above the year-9999 ceiling cannot denote a real
-/// instant and would feed an absurd timestamp into the
-/// `Duration::from_millis` conversion on the security-relevant time path.
-/// The validator must reject it with `InvalidSpec` (nts-j0jm / NTS-39).
+/// Negative timestamps cannot denote a real instant for either variant.
 #[test]
-fn validate_verification_time_ms_rejects_above_maximum() {
-    let err = validate_verification_time_ms(Some(MAX_VERIFICATION_TIME_MS + 1)).unwrap_err();
-    assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
-    let err = validate_verification_time_ms(Some(i64::MAX)).unwrap_err();
-    assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
+fn validate_verification_time_rejects_negative() {
+    for vt in [
+        VerificationTime::Exact(-1),
+        VerificationTime::Exact(i64::MIN),
+        VerificationTime::AtLeast(-1),
+        VerificationTime::AtLeast(i64::MIN),
+    ] {
+        let err = validate_verification_time(Some(vt)).unwrap_err();
+        assert!(matches!(err, NtsError::InvalidSpec(_)), "{vt:?} -> {err:?}");
+    }
+}
+
+/// Timestamps above the year-9999 ceiling must be rejected for both variants.
+#[test]
+fn validate_verification_time_rejects_above_maximum() {
+    for vt in [
+        VerificationTime::Exact(MAX_VERIFICATION_TIME_MS + 1),
+        VerificationTime::Exact(i64::MAX),
+        VerificationTime::AtLeast(MAX_VERIFICATION_TIME_MS + 1),
+        VerificationTime::AtLeast(i64::MAX),
+    ] {
+        let err = validate_verification_time(Some(vt)).unwrap_err();
+        assert!(matches!(err, NtsError::InvalidSpec(_)), "{vt:?} -> {err:?}");
+    }
+}
+
+/// Full truth table for `verification_time_satisfies`: ensures weaker,
+/// unpinned, or differently-pinned cached sessions never satisfy a
+/// stricter caller.
+#[test]
+fn verification_time_satisfies_truth_table() {
+    let t1 = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+    let t2 = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+    let exact1 = Some(VerificationTimePolicy::Exact(t1));
+    let exact2 = Some(VerificationTimePolicy::Exact(t2));
+    let floor1 = Some(VerificationTimePolicy::AtLeast(t1));
+    let floor2 = Some(VerificationTimePolicy::AtLeast(t2));
+
+    // required = None
+    assert!(verification_time_satisfies(None, None));
+    assert!(!verification_time_satisfies(exact1, None));
+    assert!(!verification_time_satisfies(floor1, None));
+
+    // required = Exact
+    assert!(!verification_time_satisfies(None, exact1));
+    assert!(verification_time_satisfies(exact1, exact1));
+    assert!(!verification_time_satisfies(exact2, exact1));
+    assert!(!verification_time_satisfies(floor1, exact1));
+    assert!(!verification_time_satisfies(floor2, exact1));
+
+    // required = AtLeast
+    assert!(!verification_time_satisfies(None, floor1));
+    assert!(!verification_time_satisfies(exact1, floor1));
+    assert!(!verification_time_satisfies(exact2, floor1));
+    assert!(verification_time_satisfies(floor1, floor1));
+    assert!(verification_time_satisfies(floor2, floor1));
+    assert!(!verification_time_satisfies(floor1, floor2));
 }
 
 /// Pins the FFI-default behaviour for `dns_concurrency_cap`: a `0`
@@ -909,6 +994,7 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         tls_cipher_suite: None,
         atime: BootInstant::now(),
         retire_on_android_platform_init: false,
+        verification_time: None,
     }
 }
 
@@ -2816,8 +2902,19 @@ fn make_test_session_with_cookies(
 /// the predicate never becomes true; that is a real test failure
 /// (a regression that prevents the singleflight from registering
 /// or that loses waiter references) rather than a hang.
-fn await_singleflight_state<F>(table: &SessionTable, key: &str, timeout: Duration, predicate: F)
-where
+fn default_sf_key(host_port: &str) -> SingleflightKey {
+    SingleflightKey {
+        host_port: host_port.to_owned(),
+        verification_time: None,
+    }
+}
+
+fn await_singleflight_state_for_policy<F>(
+    table: &SessionTable,
+    key: &SingleflightKey,
+    timeout: Duration,
+    predicate: F,
+) where
     F: Fn(Option<&Arc<HandshakeSlot>>) -> bool,
 {
     let deadline = Instant::now() + timeout;
@@ -2839,6 +2936,13 @@ where
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn await_singleflight_state<F>(table: &SessionTable, key: &str, timeout: Duration, predicate: F)
+where
+    F: Fn(Option<&Arc<HandshakeSlot>>) -> bool,
+{
+    await_singleflight_state_for_policy(table, &default_sf_key(key), timeout, predicate);
 }
 
 /// Absolute strict deadline `budget` from now on `clock`, for the
@@ -4633,7 +4737,7 @@ fn warm_cookies_entry_read_fault_is_admission_before_any_handshake() {
         other => panic!("expected ClockFault(Admission, SyscallFailed 5, None); got {other:?}"),
     }
     assert!(
-        !lock_recover(&table.inflight).contains_key(&session_key(&spec)),
+        !lock_recover(&table.inflight).contains_key(&default_sf_key(&session_key(&spec))),
         "an entry-read fault must not leave an inflight slot behind",
     );
 }
@@ -4702,7 +4806,7 @@ fn run_leader_with_faulting_install_read(
         "a faulted install must not leave the session in the table",
     );
     assert!(
-        !lock_recover(&table.inflight).contains_key(&key),
+        !lock_recover(&table.inflight).contains_key(&default_sf_key(&key)),
         "a faulted install must not leave an inflight slot behind",
     );
     err
@@ -4832,7 +4936,7 @@ fn warm_cookies_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
         .lock()
         .expect("inflight singleflight map poisoned");
     assert!(
-        !g.contains_key(&key),
+        !g.contains_key(&default_sf_key(&key)),
         "inflight slot leaked after budget-exhaustion path",
     );
 }
@@ -4892,7 +4996,7 @@ fn checkout_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
         .lock()
         .expect("inflight singleflight map poisoned");
     assert!(
-        !g.contains_key(&key),
+        !g.contains_key(&default_sf_key(&key)),
         "inflight slot leaked after checkout budget-exhaustion path",
     );
 }
@@ -5267,7 +5371,7 @@ fn nts_client_strict_pq_warm_cookies_succeeds_with_pq_256bit_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect("StrictPostQuantum NtsClient::warm_cookies must succeed with PQ + 256-bit peer");
     let warm_server_res = warm_server.join().expect("warm KE server thread");
@@ -5370,7 +5474,7 @@ fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect("StrictPostQuantum NtsClient::query must succeed with PQ + 256-bit peer");
     let query_server_res = ntp_server.join().expect("NTP server thread");
@@ -5421,7 +5525,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum warm_cookies must reject classical-only server");
     assert!(
@@ -5444,7 +5548,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum empty-cache query must reject classical-only server");
     assert!(
@@ -5474,7 +5578,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect("Standard policy must accept classical-only X25519 server");
     std_server.join().expect("standard control server");
@@ -5509,7 +5613,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum warm_cookies must reject AES-128-only TLS server");
     assert!(
@@ -5531,7 +5635,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum empty-cache query must reject AES-128-only TLS server");
     assert!(
@@ -5576,7 +5680,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum warm_cookies must reject 128-bit AEAD selection");
     assert!(
@@ -5598,7 +5702,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
             },
             5_000,
             64,
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
         )
         .expect_err("StrictPostQuantum empty-cache query must reject 128-bit AEAD selection");
     assert!(
@@ -7064,7 +7168,10 @@ fn checkout_post_init_waiters_discard_pre_init_ok_session_and_collapse_onto_one_
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
     let pre_slot_ptr = {
         let g = lock_recover(&table.inflight);
-        Arc::as_ptr(g.get(&key).expect("pre-init slot registered")) as usize
+        Arc::as_ptr(
+            g.get(&default_sf_key(&key))
+                .expect("pre-init slot registered"),
+        ) as usize
     };
 
     let waiters: Vec<_> = (0..3)
@@ -7540,7 +7647,9 @@ fn run_warm_delayed_post_init_case(retry_succeeds: bool) {
     pre_rel.release();
     assert!(leader.join().expect("leader").is_ok());
     let fast_res = fast.join().expect("fast waiter");
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let delayed_res = delayed.join().expect("delayed waiter");
     if retry_succeeds {
@@ -7639,7 +7748,9 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
     pre_rel.release();
     assert_eq!(leader.join().expect("leader").is_ok(), !pre_leader_fails);
     let fast_res = fast.join().expect("fast waiter");
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let delayed_res = delayed.join().expect("delayed waiter");
     for res in [fast_res, delayed_res] {
@@ -7942,7 +8053,9 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
     });
     pre_rel.release();
     assert!(leader.join().expect("pre leader").is_ok());
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
 
     // Start an independent post-bootstrap leader while both waiters are gated.
     let (at, aspec, ac) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
@@ -7977,7 +8090,9 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
         6
     );
     assert_eq!(w1.join().expect("w1").expect("adopted ok").fresh_cookies, 6);
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
 
     // Release w2 after the adopted slot left `inflight`; it must still reuse it.
     w2_rel.release();
@@ -8131,7 +8246,9 @@ fn checkout_false_to_true_readiness_transition_links_successor_for_delayed_sibli
     pre_rel.release();
     assert!(leader.join().expect("leader").is_ok());
     let w1_res = transitioning_w1.join().expect("w1");
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let w2_res = delayed_w2.join().expect("w2");
     for res in [w1_res, w2_res] {
@@ -8260,7 +8377,7 @@ fn run_joined_expired_successor_case(is_warm: bool) {
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
     let pre_slot_ptr = {
         let g = lock_recover(&table.inflight);
-        Arc::as_ptr(g.get(&key).expect("pre slot")) as usize
+        Arc::as_ptr(g.get(&default_sf_key(&key)).expect("pre slot")) as usize
     };
 
     let w1 = spawn_gated_expiring_leader(
@@ -8322,7 +8439,9 @@ fn run_joined_expired_successor_case(is_warm: bool) {
             .expect("joined waiter recovers after attached successor expires"),
         TrustBackend::Platform
     );
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     w3_rel.release();
     assert_eq!(
         w3.join()
@@ -8424,7 +8543,9 @@ fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after
     assert!(leader.join().expect("leader").is_ok());
     let w1_res = draining_w1.join().expect("w1");
     assert!(init_ready.load(Ordering::SeqCst));
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let w2_res = delayed_w2.join().expect("w2");
     for res in [w1_res, w2_res] {
@@ -8487,7 +8608,9 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
                 dl,
                 cap,
                 policy.clone(),
-                Some(TEST_VERIFY_TIME_MS),
+                Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                    Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
+                ))),
                 rep,
                 |req, clk| {
                     let mut loopback_req = req.clone();
@@ -8570,7 +8693,9 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
             test_deadline_5s(&clock),
             4,
             policy.clone(),
-            Some(TEST_VERIFY_TIME_MS),
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
+            ))),
             None,
             |req, clk| {
                 let mut loopback_req = req.clone();
@@ -8698,7 +8823,9 @@ fn checkout_never_ready_waiter_does_not_reuse_completed_successor_error() {
             trust_backend: Some(TrustBackend::WebpkiRoots),
         })
     ));
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let (ctx2, _) = delayed_w2
         .join()
@@ -8802,7 +8929,9 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
             trust_backend: Some(TrustBackend::WebpkiRoots),
         })
     ));
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
 
     init_ready.store(true, Ordering::SeqCst);
     delay_rel.release();
@@ -8893,7 +9022,9 @@ fn checkout_rechecks_readiness_in_election_to_share_completed_post_init_retry() 
     pre_rel.release();
     assert!(leader.join().expect("leader").is_ok());
     let w1_res = retrying_w1.join().expect("w1");
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     delay_rel.release();
     let w2_res = stale_phase_a_w2.join().expect("w2");
     for res in [w1_res, w2_res] {
@@ -9007,7 +9138,11 @@ fn run_multi_hop_chain_case(delayed_is_warm: bool) {
         s0_rel.handle(),
     );
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
-    let s0_ptr = Arc::as_ptr(lock_recover(&table.inflight).get(&key).expect("s0")) as usize;
+    let s0_ptr = Arc::as_ptr(
+        lock_recover(&table.inflight)
+            .get(&default_sf_key(&key))
+            .expect("s0"),
+    ) as usize;
 
     // L1 wakes from S0 while init_ready == false, misses the drained cache,
     // and links pre-bootstrap round S1 onto S0.post_init_successor.
@@ -9057,7 +9192,9 @@ fn run_multi_hop_chain_case(delayed_is_warm: bool) {
     s1_rel.release();
     assert!(l1.join().expect("l1").is_ok());
     let s2_res = s1_retrying.join().expect("s1_retrying");
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
 
     s0_waiter_rel.release();
     s1_waiter_rel.release();
@@ -9141,7 +9278,7 @@ fn run_direct_joined_retry_slot_expiry_case(is_warm: bool) {
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
     let pre_slot_ptr = {
         let g = lock_recover(&table.inflight);
-        Arc::as_ptr(g.get(&key).expect("pre slot")) as usize
+        Arc::as_ptr(g.get(&default_sf_key(&key)).expect("pre slot")) as usize
     };
 
     let w1 = spawn_gated_expiring_leader(
@@ -9202,7 +9339,9 @@ fn run_direct_joined_retry_slot_expiry_case(is_warm: bool) {
             .expect("direct caller joining retry slot must recover from no-attempt timeout"),
         TrustBackend::Platform
     );
-    assert!(lock_recover(&table.inflight).get(&key).is_none());
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
     w3_rel.release();
     assert_eq!(
         w3.join()
@@ -9314,4 +9453,342 @@ fn unrelated_waiter_does_not_retry_non_retry_slot_no_attempt_deadline() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
     run_unrelated_non_retry_no_attempt_case(false);
     run_unrelated_non_retry_no_attempt_case(true);
+}
+
+fn make_policy_session(
+    host: &str,
+    generation: u64,
+    cookies: usize,
+    verification_time: Option<VerificationTimePolicy>,
+) -> Session {
+    let mut s = make_test_session_with_cookies(host, 123, generation, cookies);
+    s.verification_time = verification_time;
+    s
+}
+
+/// SessionTable Phase A cache-hit enforcement:
+/// - Unpinned (`None`) cache does NOT satisfy `AtLeast(floor)`.
+/// - Lower-floor `AtLeast(f1)` cache does NOT satisfy `AtLeast(f2 > f1)`.
+/// - Higher-floor `AtLeast(f2)` cache DOES satisfy `AtLeast(f1 <= f2)`.
+/// - `Exact(t)` cache does NOT satisfy `AtLeast(floor)` (even when `t >= floor`),
+///   and `AtLeast(f2)` cache does NOT satisfy `Exact(f2)`.
+#[test]
+fn session_table_cache_enforces_verification_time_policy() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let clock = SequentialReader::bind();
+    let spec = NtsServerSpec {
+        host: "vt-cache.example".into(),
+        port: 4460,
+    };
+    let floor1 = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+    let floor2 = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+    let at_least_1 = Some(VerificationTimePolicy::AtLeast(floor1));
+    let at_least_2 = Some(VerificationTimePolicy::AtLeast(floor2));
+    let exact_2 = Some(VerificationTimePolicy::Exact(floor2));
+
+    let table = SessionTable::new();
+    let calls = AtomicUsize::new(0);
+    let run = |policy: Option<VerificationTimePolicy>| -> QueryContext {
+        let hs = |s: &NtsServerSpec,
+                  _dl: BootInstant,
+                  _cap: usize,
+                  _rep: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            Ok((
+                make_policy_session(&s.host, n, 4, policy),
+                KePhaseTimings::default(),
+            ))
+        };
+        table
+            .checkout_with_policy_and_android_init(
+                &clock,
+                &spec,
+                test_deadline_5s(&clock),
+                4,
+                policy,
+                &hs,
+                &|| false,
+            )
+            .expect("checkout")
+            .0
+    };
+
+    run(None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Unpinned cache must miss AtLeast(floor1).
+    run(at_least_1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Lower-floor cache must miss AtLeast(floor2).
+    run(at_least_2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // Higher-floor cache satisfies lower-floor AtLeast(floor1) with 0 handshakes.
+    let ctx = run(at_least_1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ctx.session_generation, 3);
+    // Exact(floor2) misses AtLeast(floor2) cache.
+    run(exact_2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    // AtLeast(floor1) misses Exact(floor2) cache even though floor2 > floor1.
+    run(at_least_1);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+/// Two concurrent `AtLeast(floor)` callers with the same floor collapse
+/// onto a single singleflight handshake.
+#[test]
+fn singleflight_coalesces_matching_at_least_floor() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let spec = NtsServerSpec {
+        host: "vt-sf-same.example".into(),
+        port: 4460,
+    };
+    let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_700_000_000),
+    )));
+    let sf_key = SingleflightKey {
+        host_port: session_key(&spec),
+        verification_time: floor,
+    };
+    let table = Arc::new(SessionTable::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(BoundedRelease::new());
+    let release = BoundedRelease::new();
+
+    let t1 = Arc::clone(&table);
+    let c1 = Arc::clone(&calls);
+    let e1 = Arc::clone(&entered);
+    let r1 = release.handle();
+    let s1 = spec.clone();
+    let h1 = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |s: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            c1.fetch_add(1, Ordering::SeqCst);
+            e1.release();
+            r1.wait_release(Duration::from_secs(5)).expect("release");
+            Ok((
+                make_policy_session(&s.host, 10, 4, floor),
+                KePhaseTimings::default(),
+            ))
+        };
+        t1.checkout_with_policy_and_android_init(
+            &clock,
+            &s1,
+            test_deadline_5s(&clock),
+            4,
+            floor,
+            &hs,
+            &|| false,
+        )
+    });
+
+    entered
+        .handle()
+        .wait_release(Duration::from_secs(5))
+        .expect("entered");
+    let t2 = Arc::clone(&table);
+    let c2 = Arc::clone(&calls);
+    let s2 = spec.clone();
+    let h2 = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |_: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            c2.fetch_add(1, Ordering::SeqCst);
+            panic!("same-floor waiter must coalesce onto leader");
+        };
+        t2.checkout_with_policy_and_android_init(
+            &clock,
+            &s2,
+            test_deadline_5s(&clock),
+            4,
+            floor,
+            &hs,
+            &|| false,
+        )
+    });
+
+    await_singleflight_state_for_policy(&table, &sf_key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) >= 3)
+    });
+    release.release();
+
+    assert!(h1.join().expect("leader").is_ok());
+    assert!(h2.join().expect("waiter").is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// An in-flight unpinned (`None`) leader that fails (e.g. `NotValidYet`
+/// on a rolled-back RTC) must NOT block or fail a concurrent
+/// `AtLeast(floor)` caller on the same host.
+#[test]
+fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let spec = NtsServerSpec {
+        host: "vt-sf-unpinned.example".into(),
+        port: 4460,
+    };
+    let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_800_000_000),
+    )));
+    let table = Arc::new(SessionTable::new());
+    let entered = Arc::new(BoundedRelease::new());
+    let release = BoundedRelease::new();
+
+    let t1 = Arc::clone(&table);
+    let e1 = Arc::clone(&entered);
+    let r1 = release.handle();
+    let s1 = spec.clone();
+    let unpinned = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |_: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            e1.release();
+            r1.wait_release(Duration::from_secs(5)).expect("release");
+            Err(HandshakeSlotErr::non_retriable(NtsError::KeProtocol {
+                message: "simulated NotValidYet on rolled-back RTC".into(),
+                trust_backend: Some(TrustBackend::WebpkiRoots),
+            }))
+        };
+        t1.checkout_with_policy_and_android_init(
+            &clock,
+            &s1,
+            test_deadline_5s(&clock),
+            4,
+            None,
+            &hs,
+            &|| false,
+        )
+    });
+
+    entered
+        .handle()
+        .wait_release(Duration::from_secs(5))
+        .expect("entered");
+    let clock = SequentialReader::bind();
+    let al_calls = AtomicUsize::new(0);
+    let hs_al = |s: &NtsServerSpec,
+                 _: BootInstant,
+                 _: usize,
+                 _: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        al_calls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            make_policy_session(&s.host, 20, 4, floor),
+            KePhaseTimings::default(),
+        ))
+    };
+    let (ctx, _) = table
+        .checkout_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            floor,
+            &hs_al,
+            &|| false,
+        )
+        .expect("AtLeast caller must succeed independently of in-flight unpinned failure");
+    assert_eq!(al_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.session_generation, 20);
+
+    release.release();
+    assert!(unpinned.join().expect("unpinned").is_err());
+}
+
+/// An in-flight lower-floor `warm_cookies` leader must NOT satisfy a
+/// concurrent higher-floor `warm_cookies` caller.
+#[test]
+fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let spec = NtsServerSpec {
+        host: "vt-sf-floors.example".into(),
+        port: 4460,
+    };
+    let floor1 = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_700_000_000),
+    )));
+    let floor2 = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_800_000_000),
+    )));
+    let table = Arc::new(SessionTable::new());
+    let entered = Arc::new(BoundedRelease::new());
+    let release = BoundedRelease::new();
+
+    let t1 = Arc::clone(&table);
+    let e1 = Arc::clone(&entered);
+    let r1 = release.handle();
+    let s1 = spec.clone();
+    let low = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let hs = |s: &NtsServerSpec,
+                  _: BootInstant,
+                  _: usize,
+                  _: Option<&PhaseReporter>|
+         -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+            e1.release();
+            r1.wait_release(Duration::from_secs(5)).expect("release");
+            Ok((
+                make_policy_session(&s.host, 30, 4, floor1),
+                KePhaseTimings::default(),
+            ))
+        };
+        t1.warm_cookies_with_policy_and_android_init(
+            &clock,
+            &s1,
+            test_deadline_5s(&clock),
+            4,
+            floor1,
+            &hs,
+            &|| false,
+        )
+    });
+
+    entered
+        .handle()
+        .wait_release(Duration::from_secs(5))
+        .expect("entered");
+    let clock = SequentialReader::bind();
+    let high_calls = AtomicUsize::new(0);
+    let hs_high = |s: &NtsServerSpec,
+                   _: BootInstant,
+                   _: usize,
+                   _: Option<&PhaseReporter>|
+     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        high_calls.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            make_policy_session(&s.host, 31, 6, floor2),
+            KePhaseTimings::default(),
+        ))
+    };
+    let high_res = table
+        .warm_cookies_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            floor2,
+            &hs_high,
+            &|| false,
+        )
+        .expect("higher-floor warm must run its own handshake");
+    assert_eq!(high_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(high_res.fresh_cookies, 6);
+
+    release.release();
+    let low_res = low.join().expect("low").expect("low warm ok");
+    assert_eq!(low_res.fresh_cookies, 4);
 }
