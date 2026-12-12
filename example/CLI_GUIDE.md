@@ -258,11 +258,7 @@ variant depends on which stage rejected the handshake:
 The three messages above (an alert, a bare close, an AEAD refusal) all
 contain `support the strict post-quantum policy`; match on that rather
 than on the full text. Other failures keep their own messages: a
-`protocol_version` alert, a timeout, a certificate failure. This is
-what the real engine says. Under `--mock` the simulator uses its own
-wording for a strict refusal (`mock: peer … does not support strict
-post-quantum ML-KEM / 256-bit policy`), which does not contain that
-substring, so a script that matches on it will miss mock refusals.
+`protocol_version` alert, a timeout, a certificate failure.
 
 A host that only speaks TLS 1.2, or is not an NTS server at all, can
 fail under `standard` as well, possibly at a different stage: a
@@ -271,10 +267,15 @@ then fail the NTS protocol check. So the strict message cannot tell "no
 ML-KEM" from "no TLS 1.3": rerun with `--crypto-policy standard` to
 compare.
 
-Under `--mock`, the simulator mirrors that fail-closed split: known PQ
+Under `--mock`, the simulator mirrors the fail-closed split: known PQ
 catalog hosts succeed with `X25519MLKEM768` and
 `AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
-under `strict-post-quantum`.
+under `strict-post-quantum`, using the same message the real engine
+gives for a server that rejects the handshake with an alert (so the
+substring above matches). The simulator reproduces only that first
+case. It never produces the hedged `server may not support …` wording
+for a bare close, and never the `KeProtocol` AEAD refusal, so those two
+need a real server to see.
 
 ## Clock modes
 
