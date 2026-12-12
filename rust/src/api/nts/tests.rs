@@ -315,12 +315,15 @@ fn verification_time_satisfies_truth_table() {
     assert!(!verification_time_satisfies(floor1, exact1));
     assert!(!verification_time_satisfies(floor2, exact1));
 
-    // required = AtLeast
+    // required = AtLeast (strictly requires the exact matching floor: neither
+    // a lower floor nor a higher floor satisfies a different floor, since a
+    // higher floor could accept a cert whose notBefore is not yet valid at the
+    // lower floor under a rolled-back clock)
     assert!(!verification_time_satisfies(None, floor1));
     assert!(!verification_time_satisfies(exact1, floor1));
     assert!(!verification_time_satisfies(exact2, floor1));
     assert!(verification_time_satisfies(floor1, floor1));
-    assert!(verification_time_satisfies(floor2, floor1));
+    assert!(!verification_time_satisfies(floor2, floor1));
     assert!(!verification_time_satisfies(floor1, floor2));
 }
 
@@ -9502,7 +9505,9 @@ fn make_policy_session(
 /// SessionTable Phase A cache-hit enforcement:
 /// - Unpinned (`None`) cache does NOT satisfy `AtLeast(floor)`.
 /// - Lower-floor `AtLeast(f1)` cache does NOT satisfy `AtLeast(f2 > f1)`.
-/// - Higher-floor `AtLeast(f2)` cache DOES satisfy `AtLeast(f1 <= f2)`.
+/// - Higher-floor `AtLeast(f2)` cache does NOT satisfy `AtLeast(f_mid < f2)`
+///   (prevents accepting a cert not yet valid at `f_mid` on a rolled-back RTC).
+/// - Matching-floor `AtLeast(f1)` cache DOES hit its own entry (0 handshakes).
 /// - `Exact(t)` cache does NOT satisfy `AtLeast(floor)` (even when `t >= floor`),
 ///   and `AtLeast(f2)` cache does NOT satisfy `Exact(f2)`.
 #[test]
@@ -9561,19 +9566,19 @@ fn session_table_cache_enforces_verification_time_policy() {
     let ctx_exact_key = run(at_least_1);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(ctx_exact_key.session_generation, 2);
-    // Higher-floor fallback hit: AtLeast(floor_mid) has no exact key yet, so it
-    // hits the higher-floor AtLeast(floor2) gen 3 session with 0 handshakes.
-    let ctx_higher = run(at_least_mid);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(ctx_higher.session_generation, 3);
+    // Distinct lower floor (floor_mid < floor2) MUST NOT reuse higher-floor
+    // AtLeast(floor2): triggers its own handshake (gen 4).
+    let ctx_mid = run(at_least_mid);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(ctx_mid.session_generation, 4);
     // Exact(floor2) misses AtLeast(floor2) cache and installs under its own key.
     run(exact_2);
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     // Because the table is policy-scoped, Exact(floor2) did not overwrite
-    // AtLeast(floor2), so AtLeast(floor_mid) still hits gen 3 (0 extra handshakes).
+    // AtLeast(floor_mid), so AtLeast(floor_mid) still hits gen 4 (0 extra handshakes).
     let ctx_preserved = run(at_least_mid);
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert_eq!(ctx_preserved.session_generation, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(ctx_preserved.session_generation, 4);
 
     // On a fresh table seeded ONLY with Exact(floor2), AtLeast(floor1) MUST
     // NOT reuse Exact(floor2) even though floor2 > floor1.

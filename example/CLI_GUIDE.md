@@ -137,8 +137,8 @@ only way to tell from the outside which one was taken.
 
 | Mode | Trusts |
 | ---- | ------ |
-| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, and per-chain for a narrow set of known shapes. |
-| `platform-only` | The OS trust store, and nothing else. Fails rather than falling back. |
+| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, on Android when JNI bootstrap has not succeeded or when `--verification-time` / `--min-verification-time` is passed, and per-chain for a narrow set of known shapes. |
+| `platform-only` | The OS trust store, and nothing else. Fails (`TrustBackendUnavailable`) rather than falling back (including on Android when `--verification-time` or `--min-verification-time` is passed). |
 | `bundled-only` | Only the roots shipped inside the engine. Ignores the OS store entirely, including any corporate CA installed on the machine. |
 | `custom` | Only the certificates in the file you pass to `--custom-roots`. |
 
@@ -151,8 +151,9 @@ modes:
   `KeProtocol` error naming an unknown issuer — the handshake got far
   enough to check the certificate and rejected it.
 - `platform-only` can fail before any network traffic happens, on a
-  platform where the OS verifier cannot be constructed at all. That
-  case reports `TrustBackendUnavailable`.
+  platform where the OS verifier cannot be constructed at all (or on
+  Android when `--verification-time` / `--min-verification-time` is
+  passed). That case reports `TrustBackendUnavailable`.
 
 `--require-trust-backend` is a separate question: not "what may this
 run trust?" but "what did it actually end up trusting?". It is worth

@@ -280,16 +280,19 @@ Future<NtsTimeSample> ntsQuery({
 /// [NtsClient] today); read [NtsSyncedTime.trustBackend] for
 /// per-call attribution.
 ///
-/// `verificationTime` carries the same cold-start clock-skew-rescue
-/// semantics documented on [ntsQuery] and is forwarded to every
-/// underlying call. All arguments are validated up front on the same
-/// terms as [ntsQuery] (out-of-range values surface as
-/// [NtsError.invalidSpec] before any FFI dispatch).
+/// `verificationTime` carries the same [VerificationTime] policy
+/// semantics ([VerificationTime.exact] or [VerificationTime.atLeast])
+/// documented on [ntsQuery] and is forwarded to every underlying call.
+/// All arguments are validated up front on the same terms as [ntsQuery]
+/// (out-of-range values surface as [NtsError.invalidSpec] before any
+/// FFI dispatch).
 ///
 /// State effects match calling the two lower-level functions yourself:
 /// with the default trust policy the handshake replaces any cached
-/// session for `spec` in the process-wide default client's table, and
-/// each burst query spends one of the newly delivered cookies. With a
+/// session for `(spec, verificationTime)` in the process-wide default
+/// client's table (leaving sessions cached under other
+/// [VerificationTime] policies for the same host intact), and each
+/// burst query spends one of the newly delivered cookies. With a
 /// non-default policy the session lives in the call-scoped client's
 /// table instead and is discarded with it; the default client's table
 /// is left untouched.
@@ -419,7 +422,9 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 
 /// Force a fresh NTS-KE handshake against `spec` and return the cookie
 /// count along with the per-phase wall-clock breakdown of the handshake.
-/// Replaces any cached session for that spec.
+/// Replaces any cached session for `(spec, verificationTime)` while
+/// leaving sessions cached under other [VerificationTime] policies for
+/// the same host intact.
 ///
 /// `timeout`, `dnsConcurrencyCap`, and `bridgeConcurrencyCap` carry
 /// the same semantics as on [ntsQuery] and default to

@@ -2369,19 +2369,20 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
   CryptoPolicy cryptoPolicy() =>
       NtsRustLib.instance.api.crateApiNtsNtsClientCryptoPolicy(that: this);
 
-  /// Drop the cached session for `spec`'s `host:port`, if any.
-  /// Returns `true` if an entry was removed, `false` if no session
-  /// was cached for that key. The next `query` or `warm_cookies`
-  /// (`query` / `warmCookies` on the Dart side) for that spec
-  /// triggers a fresh NTS-KE handshake.
+  /// Drop every cached session for `spec`'s `host:port` across all
+  /// [`VerificationTime`] policies, if any. Returns `true` if at least
+  /// one entry was removed, `false` if no session was cached for that
+  /// host:port. The next `query` or `warm_cookies` (`query` /
+  /// `warmCookies` on the Dart side) for that spec triggers a fresh
+  /// NTS-KE handshake.
   ///
   /// Does not validate `spec`. An invalid spec (empty host or zero
   /// port) trivially has no cached session and returns `false`.
   ///
   /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
   /// invalidation does not pay an isolate-hop round-trip; the
-  /// underlying operation is one mutex acquisition and one
-  /// `HashMap::remove`.
+  /// underlying operation is one mutex acquisition and a
+  /// `HashMap::retain` over the bounded (≤64-entry) table.
   bool invalidate({required NtsServerSpec spec}) => NtsRustLib.instance.api
       .crateApiNtsNtsClientInvalidate(that: this, spec: spec);
 

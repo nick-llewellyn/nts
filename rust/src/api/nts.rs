@@ -32,16 +32,17 @@
 //! `invalidate(spec)` / `clear()` cache mutators marked
 //! `#[flutter_rust_bridge::frb(sync)]` so callers can drop sessions
 //! without paying an isolate-hop round-trip. Each `NtsClient` owns
-//! one private `SessionTable` — a `Mutex<HashMap<String, Session>>`
-//! keyed by `host:port` — and that table is the only persistent
-//! NTS-protocol state the bridge maintains. Two `NtsClient`
-//! instances never share table state with each other or with the
-//! process-wide default. The table is bounded: at most
-//! `SESSION_TABLE_CAP` entries, evicted least-recently-used, and
-//! each entry dropped once idle for `SESSION_TABLE_IDLE_TTL`, so a
-//! long-lived process that rotates through many servers does not
-//! retain keys and cookies for all of them. `invalidate` / `clear`
-//! remain the eager controls.
+//! one private `SessionTable` — a `Mutex<HashMap<SessionKey, Session>>`
+//! keyed by `(host:port, verification_time)` — and that table is the
+//! only persistent NTS-protocol state the bridge maintains. Two
+//! `NtsClient` instances never share table state with each other or
+//! with the process-wide default. The table is bounded: at most
+//! `SESSION_TABLE_CAP` (64) entries across all hosts and policies,
+//! evicted least-recently-used, and each entry dropped once idle for
+//! `SESSION_TABLE_IDLE_TTL` (24 hours), so a long-lived process that
+//! rotates through many servers or advancing `AtLeast` floors stays
+//! memory-bounded. `invalidate` (which removes all policy entries for
+//! a host) and `clear` remain the eager controls.
 //!
 //! `nts_dns_pool_stats` (`ntsDnsPoolStats` on the Dart side) is also
 //! exposed from this module as a synchronous diagnostic snapshot of
@@ -1899,33 +1900,24 @@ struct Session {
 /// Whether a cached session established under `established` may safely
 /// satisfy a caller requesting `required`.
 ///
-/// - `None` (live system clock) is satisfied only by `None` — an `Exact`
-///   or `AtLeast` override from another caller does not leak onto a
-///   default live-clock query.
-/// - `Some(Exact(req))` is satisfied only by `Some(Exact(est))` with
-///   `est == req`.
-/// - `Some(AtLeast(req_floor))` is satisfied only by
-///   `Some(AtLeast(est_floor))` with `est_floor >= req_floor`: neither
-///   an unpinned (`None`) session (system clock may have been rolled
-///   back below `req_floor`) nor an `Exact` session (ignored live `now`
-///   and could accept a certificate expired against live `now`) can
-///   satisfy a lower-bound floor.
+/// Requires exact policy equality (`established == required`):
+/// - `None` (live system clock) matches only `None`.
+/// - `Some(Exact(t))` matches only `Some(Exact(t))`.
+/// - `Some(AtLeast(floor))` matches only `Some(AtLeast(floor))`.
+///
+/// Neither a lower floor nor a higher floor satisfies a different
+/// `AtLeast` floor: a lower floor could accept a certificate expired at
+/// the higher floor, and a higher floor could accept a certificate whose
+/// `notBefore` is not yet valid at the lower floor under a rolled-back
+/// clock (for example, RTC in 2020 with a cert valid starting in 2024:
+/// `AtLeast(2025)` accepts it, whereas `AtLeast(2021)` would reject it
+/// as `NotValidYet`). Exact-policy matching keeps Phase A cache lookup
+/// O(1) and aligned with the `SessionKey` singleflight partition.
 fn verification_time_satisfies(
     established: Option<VerificationTimePolicy>,
     required: Option<VerificationTimePolicy>,
 ) -> bool {
-    match required {
-        None => established.is_none(),
-        Some(VerificationTimePolicy::Exact(req)) => {
-            established == Some(VerificationTimePolicy::Exact(req))
-        }
-        Some(VerificationTimePolicy::AtLeast(req_floor)) => match established {
-            Some(VerificationTimePolicy::AtLeast(est_floor)) => {
-                est_floor.as_secs() >= req_floor.as_secs()
-            }
-            None | Some(VerificationTimePolicy::Exact(_)) => false,
-        },
-    }
+    established == required
 }
 
 /// Cache and singleflight key for [`SessionTable`]. Partitioning both
@@ -1933,16 +1925,25 @@ fn verification_time_satisfies(
 /// `(host:port, verification_time)` guarantees that:
 ///
 /// - Concurrent handshakes with distinct policies (e.g. an unpinned caller
-///   vs an `AtLeast` caller, or a lower floor vs a higher floor) never
-///   coalesce onto the same singleflight slot — preventing both weak-leader
-///   satisfaction and cross-policy failure propagation.
+///   vs an `AtLeast` caller, or two distinct `AtLeast` floors) never
+///   coalesce onto the same singleflight slot — preventing weak-leader
+///   satisfaction, cross-floor `NotValidYet` leakage, and cross-policy
+///   failure propagation.
 /// - Two concurrent incompatible leaders finishing out of order never
 ///   overwrite each other's freshly harvested cookie pool in
 ///   `SessionTable::map`, so a delayed waiter always finds its own leader's
 ///   session on wake.
 /// - Concurrent callers with the same `(host:port, verification_time)`
-///   still collapse onto one handshake, and a higher-floor cached session
-///   still satisfies an equal-or-lower-floor `AtLeast` query.
+///   still collapse onto one handshake and hit cache in O(1).
+///
+/// Note on capacity: a caller that advances its `AtLeast` floor on every
+/// sync against the same host installs a new entry per distinct floor,
+/// leaving older floor entries in the shared 64-entry `SessionTable`
+/// until idle expiry (24 h), LRU eviction, or an explicit
+/// `NtsClient::invalidate(spec)` (which clears every policy entry for
+/// that host). Older entries are intentionally retained until then so
+/// in-flight queries and delayed waiters on those floors do not lose
+/// their sessions or cookie deposits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionKey {
     host_port: String,
@@ -2102,10 +2103,10 @@ impl WarmCookiesResult {
 
 /// Recover the inner `MutexGuard` from a poisoned mutex instead of
 /// panicking. Every mutex in this module protects a cache or
-/// singleflight registry — `SessionTable.map` (a `HashMap<String,
-/// Session>` keyed by `host:port`), `SessionTable.inflight` (a
-/// `HashMap<String, Arc<HandshakeSlot>>` registering in-flight
-/// leaders), and `HandshakeSlot.result` (an `Option<Result<…>>`
+/// singleflight registry — `SessionTable.map` (a `HashMap<SessionKey,
+/// Session>` keyed by `(host:port, verification_time)`),
+/// `SessionTable.inflight` (a `HashMap<SessionKey, Arc<HandshakeSlot>>`
+/// registering in-flight leaders), and `HandshakeSlot.result` (an
 /// holding the leader's publish slot). None of these data structures
 /// carry an invariant whose violation by a mid-update panic could
 /// produce silently-wrong NTS behaviour: at worst the cache holds a
@@ -2632,14 +2633,18 @@ fn prune_sessions(
     Ok(())
 }
 
-/// Per-host session table keyed by `host:port` so two specs with
-/// different KE ports stay isolated even when they share a hostname.
+/// Per-host, policy-scoped session table keyed by `(host:port,
+/// verification_time)` so two specs with different KE ports — or calls
+/// with distinct [`VerificationTime`] policies — stay isolated even when
+/// they share a hostname.
 ///
-/// Bounded: at most [`SESSION_TABLE_CAP`] entries, each dropped once
-/// idle for [`SESSION_TABLE_IDLE_TTL`]. See [`prune_sessions`] for the
-/// eviction policy. [`invalidate`](Self::invalidate) and
-/// [`clear`](Self::clear) remain the eager controls for callers that
-/// want a session gone immediately.
+/// Bounded: at most [`SESSION_TABLE_CAP`] (64) entries total across all
+/// hosts and verification-time policies, each dropped once idle for
+/// [`SESSION_TABLE_IDLE_TTL`] (24 hours). See [`prune_sessions`] for the
+/// eviction policy. Advancing an `AtLeast` floor over time creates new
+/// keys per floor until old entries age out, are LRU-evicted, or are
+/// cleared via [`invalidate`](Self::invalidate) (which drops all policy
+/// entries for a host) or [`clear`](Self::clear).
 ///
 /// Each [`NtsClient`] owns one `SessionTable`; the convenience
 /// top-level entry points ([`nts_query`], [`nts_warm_cookies`])
@@ -2875,19 +2880,20 @@ impl NtsClient {
         )
     }
 
-    /// Drop the cached session for `spec`'s `host:port`, if any.
-    /// Returns `true` if an entry was removed, `false` if no session
-    /// was cached for that key. The next `query` or `warm_cookies`
-    /// (`query` / `warmCookies` on the Dart side) for that spec
-    /// triggers a fresh NTS-KE handshake.
+    /// Drop every cached session for `spec`'s `host:port` across all
+    /// [`VerificationTime`] policies, if any. Returns `true` if at least
+    /// one entry was removed, `false` if no session was cached for that
+    /// host:port. The next `query` or `warm_cookies` (`query` /
+    /// `warmCookies` on the Dart side) for that spec triggers a fresh
+    /// NTS-KE handshake.
     ///
     /// Does not validate `spec`. An invalid spec (empty host or zero
     /// port) trivially has no cached session and returns `false`.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
     /// invalidation does not pay an isolate-hop round-trip; the
-    /// underlying operation is one mutex acquisition and one
-    /// `HashMap::remove`.
+    /// underlying operation is one mutex acquisition and a
+    /// `HashMap::retain` over the bounded (≤64-entry) table.
     #[flutter_rust_bridge::frb(sync)]
     pub fn invalidate(&self, spec: NtsServerSpec) -> bool {
         self.table.invalidate(&spec)
@@ -3792,68 +3798,34 @@ impl SessionTable {
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
                 // Enforce the idle TTL and post-JNI-bootstrap retirement
-                // before serving, across every cached entry for this host
-                // that satisfies this caller's verification-time policy.
-                // `prune_sessions` runs only on installs, so without this
-                // check a table that went quiet past the TTL would serve
-                // the stale session on the next draw and refresh its
-                // `atime`. An entry stamped under a retired generation is
-                // foreign — its age cannot be established — and is removed
-                // the same way, never served; an `atime` ahead of `now`
-                // under the same generation is a regression and fails the
-                // checkout.
-                let mut to_retire: Vec<SessionKey> = Vec::new();
-                for (k, s) in g.iter() {
-                    if k.host_port != key
-                        || !verification_time_satisfies(s.verification_time, verification_time)
-                    {
-                        continue;
-                    }
-                    match now.checked_duration_since(s.atime) {
+                // before serving, scoped O(1) to the looked-up `cache_key`
+                // (`(host:port, verification_time)`). `prune_sessions` runs
+                // only on installs, so without this check a table that went
+                // quiet past the TTL would serve the stale session on the
+                // next draw and refresh its `atime`. An entry stamped under
+                // a retired generation is foreign — its age cannot be
+                // established — and is removed the same way, never served;
+                // an `atime` ahead of `now` under the same generation is a
+                // regression and fails the checkout.
+                let retire = match g.get(&cache_key) {
+                    Some(s) => match now.checked_duration_since(s.atime) {
                         Ok(age) => {
-                            if age >= SESSION_TABLE_IDLE_TTL
+                            age >= SESSION_TABLE_IDLE_TTL
                                 || (s.retire_on_android_platform_init && android_init_ready)
-                            {
-                                to_retire.push(k.clone());
-                            }
                         }
-                        Err(ClockFault::GenerationChanged { .. }) => to_retire.push(k.clone()),
+                        Err(ClockFault::GenerationChanged { .. }) => true,
                         Err(fault) => return Err(session_fault(fault)),
-                    }
-                }
-                for stale_key in to_retire {
-                    g.remove(&stale_key);
+                    },
+                    None => false,
+                };
+                if retire {
+                    g.remove(&cache_key);
                 }
 
-                // Prefer the exact `(host:port, verification_time)` entry
-                // when it has cookies; for `AtLeast`, fall back to the
-                // highest-floor satisfying session for this host that still
-                // holds cookies (`None` and `Exact` only match their exact
-                // `cache_key` above, so skip the scan on cache miss).
-                let hit_key = if g.get(&cache_key).is_some_and(|s| {
-                    s.cookies_remaining() > 0
+                if let Some(s) = g.get_mut(&cache_key) {
+                    if s.cookies_remaining() > 0
                         && verification_time_satisfies(s.verification_time, verification_time)
-                }) {
-                    Some(cache_key.clone())
-                } else if let Some(VerificationTimePolicy::AtLeast(req_floor)) = verification_time {
-                    g.iter()
-                        .filter_map(|(k, s)| match s.verification_time {
-                            Some(VerificationTimePolicy::AtLeast(est_floor))
-                                if k.host_port == key
-                                    && s.cookies_remaining() > 0
-                                    && est_floor.as_secs() >= req_floor.as_secs() =>
-                            {
-                                Some((est_floor.as_secs(), k))
-                            }
-                            _ => None,
-                        })
-                        .max_by_key(|(floor_secs, _)| *floor_secs)
-                        .map(|(_, k)| k.clone())
-                } else {
-                    None
-                };
-                if let Some(hit_key) = hit_key {
-                    if let Some(s) = g.get_mut(&hit_key) {
+                    {
                         // `cookies_remaining > 0` implies `take` returns
                         // `Some` (both read the same queue under the
                         // same `map` lock), so this should not surface

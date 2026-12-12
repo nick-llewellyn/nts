@@ -607,14 +607,19 @@ enum TrustBackend {
   /// rejected and the static bundle was authoritative for this chain.
   platformWithHybridFallback,
 
-  /// [TrustMode.bundledOnly] was selected, or `build_with_native_verifier`
-  /// failed at TLS-config construction time (or, on Android, the JNI
-  /// bootstrap had not succeeded) under [TrustMode.platformWithFallback],
-  /// so the static `webpki-roots` bundle authenticated the chain
-  /// end-to-end. Loses visibility into MDM / user-installed roots; works
-  /// against the major public NTS providers but not against corporate
-  /// TLS-inspection appliances. See [TrustMode.platformOnly] for the opt-in
-  /// that surfaces build-time platform-verifier unavailability as
+  /// [TrustMode.bundledOnly] was selected, or under
+  /// [TrustMode.platformWithFallback] either `build_with_native_verifier`
+  /// failed at TLS-config construction time, Android JNI bootstrap had
+  /// not succeeded (12.0.0), or a non-null [VerificationTime] was
+  /// supplied on Android (13.0.0 — routed to `WebPkiServerVerifier`
+  /// because Android's `checkServerTrusted` checks intermediates and
+  /// trust anchors against the device clock), so the static
+  /// `webpki-roots` bundle authenticated the chain end-to-end. Loses
+  /// visibility into MDM / user-installed roots; works against the
+  /// major public NTS providers but not against corporate
+  /// TLS-inspection appliances. See [TrustMode.platformOnly] for the
+  /// opt-in that surfaces build-time platform-verifier unavailability
+  /// (and Android non-null [VerificationTime]) as
   /// `NtsErrorTrustBackendUnavailable` instead.
   webpkiRoots,
 
@@ -696,13 +701,14 @@ enum TrustBackend {
 /// hosts it should authenticate. See the "Reaching multiple trust
 /// domains" section of the README for a worked two-client example.
 enum TrustMode {
-  /// Consults the platform trust store first; if
-  /// `build_with_native_verifier` fails at TLS-config construction — or,
-  /// starting in 12.0.0 on Android, if the JNI bootstrap has not
-  /// succeeded — silently falls back to the bundled `webpki-roots`
-  /// static set. Default behaviour (build-time construction fallback
-  /// preserved across all releases prior to 3.0.0; Android missing-JNI
-  /// fallback added in 12.0.0).
+  /// Consults the platform trust store first; silently falls back to
+  /// the bundled `webpki-roots` static set if
+  /// `build_with_native_verifier` fails at TLS-config construction, if
+  /// Android JNI bootstrap has not succeeded (12.0.0), or if a non-null
+  /// [VerificationTime] is supplied on Android (13.0.0 — because
+  /// Android's `X509TrustManagerExtensions.checkServerTrusted` cannot
+  /// enforce a custom timestamp on intermediates or trust anchors).
+  /// Default behaviour.
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
@@ -721,12 +727,14 @@ enum TrustMode {
   ///
   /// Two distinct surfaces are gated:
   ///
-  /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android to also
-  ///    cover missing JNI bootstrap when `PlatformInit.init` has not
-  ///    succeeded): `build_with_native_verifier` failure or missing
-  ///    Android JNI bootstrap surfaces as
-  ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to the
-  ///    static bundle.
+  /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android for
+  ///    missing JNI bootstrap when `PlatformInit.init` has not
+  ///    succeeded, and in 13.0.0 on Android whenever a non-null
+  ///    [VerificationTime] is supplied, since Android's
+  ///    `checkServerTrusted` ties intermediate/root checks to the
+  ///    device clock): each condition surfaces as
+  ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to
+  ///    the static bundle.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
@@ -839,6 +847,8 @@ enum CryptoPolicy {
 
 /// Policy controlling the timestamp against which the NTS-KE TLS server
 /// certificate's validity window (`notBefore`/`notAfter`) is checked.
+/// New in 13.0.0 (replaces the bare `DateTime? verificationTime`
+/// parameter).
 ///
 /// Pass `null` (the default on every entry point) to use rustls's live
 /// system clock with no override or floor. Supply one of the two
@@ -873,7 +883,8 @@ enum CryptoPolicy {
 ///   `2185-07-21T23:34:33Z` fail closed before reaching the OS verifier
 ///   to avoid an upstream `u64` `FILETIME` overflow (use
 ///   [TrustMode.bundledOnly] or [TrustMode.custom] for later dates).
-/// - On Android, `X509TrustManagerExtensions.checkServerTrusted` has no
+/// - On Android (new in 13.0.0),
+///   `X509TrustManagerExtensions.checkServerTrusted` has no
 ///   verification-time parameter and checks intermediates and trust
 ///   anchors against the device clock (only the leaf is checked against
 ///   the supplied timestamp). Therefore, whenever a non-null
@@ -885,18 +896,25 @@ enum CryptoPolicy {
 ///   closed with [NtsError.trustBackendUnavailable] rather than silently
 ///   leaving intermediate validation tied to the device clock.
 ///
-/// Chain-of-trust, hostname, and signature checks are unaffected by
-/// either variant.
+/// Pre-1970 system clocks are handled without panicking inside rustls's
+/// time provider: with a non-null [VerificationTime], pre-epoch readings
+/// clamp to Unix epoch `0` so [VerificationTime.exact] /
+/// [VerificationTime.atLeast] still run; with `null`, pre-epoch readings
+/// fail cleanly with a TLS time error. Chain-of-trust, hostname, and
+/// signature checks are unaffected by either variant.
 ///
 /// **Session-cache and singleflight isolation:** cached sessions and
-/// in-flight singleflight handshakes are partitioned by
-/// `(host:port, verificationTime)` and enforce verification-time
-/// compatibility. An unpinned (`null`) or [VerificationTime.exact]
-/// session never satisfies a [VerificationTime.atLeast] caller, a
-/// lower-floor session never satisfies a higher-floor caller, a
-/// higher-floor cached session satisfies an equal-or-lower-floor
-/// [VerificationTime.atLeast] caller, and concurrent incompatible
-/// leaders never overwrite each other's cached cookies.
+/// in-flight singleflight handshakes are partitioned by exact
+/// `(host:port, verificationTime)` policy (`established == required`):
+/// neither an unpinned (`null`), an [VerificationTime.exact], a lower
+/// floor, nor a higher floor reuses a session established under a
+/// different policy (a higher floor could accept a certificate whose
+/// `notBefore` is not yet valid at a lower floor under a rolled-back
+/// clock), and concurrent incompatible leaders never overwrite each
+/// other's cached cookies. Advancing an `atLeast` floor over time
+/// allocates a separate cache entry per distinct floor within the
+/// 64-entry LRU / 24-hour TTL table; call `NtsClient.invalidate(spec)`
+/// to eagerly clear all policy entries for a host.
 sealed class VerificationTime {
   const VerificationTime._();
 

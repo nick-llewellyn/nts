@@ -4580,6 +4580,96 @@ pub(crate) mod loopback_preferred_aeads {
         );
     }
 
+    /// Full loopback TLS 1.3 NTS-KE handshake test under a pre-1970 system
+    /// clock (`1969-12-31T00:00:00Z`), proving that
+    /// `PreEpochSafeTimeProvider` prevents `rustls`'s `UnixTime::now()` panic
+    /// across all verification-time modes:
+    /// - `Exact(in_window)` succeeds end-to-end.
+    /// - `AtLeast(in_window)` clamps `max(0, in_window)` and succeeds.
+    /// - `AtLeast(post_expiry)` clamps `max(0, post_expiry)` and rejects the
+    ///   certificate as expired.
+    /// - `None` (unpinned) fails cleanly with `FailedToGetCurrentTime`
+    ///   instead of panicking.
+    #[test]
+    fn pre_epoch_clock_full_loopback_handshake_rescues_exact_and_at_least_without_panicking() {
+        let ca_der = decode_hex(TEST_CA_DER_HEX);
+        let pre_epoch_clock = std::time::UNIX_EPOCH - Duration::from_secs(86_400);
+        let in_window = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS));
+        let post_expiry = UnixTime::since_unix_epoch(Duration::from_secs(1_830_297_600)); // 2028-01-01
+
+        let run_case = |policy: Option<VerificationTimePolicy>| -> Result<KeOutcome, KeFailure> {
+            let (port, server_thread) = spawn_ke_server_full(
+                nts_crypto_provider(),
+                decode_hex(TEST_LEAF_DER_HEX),
+                decode_hex(TEST_LEAF_KEY_DER_HEX),
+                OFFERED_AEAD_IDS,
+                aead::AES_SIV_CMAC_512,
+                KEY_LEN_SIV_512,
+                vec![0xE1u8; 64],
+            );
+            let clock = SequentialReader::bind();
+            let mut req = make_loopback_ke_request(port, ca_der.clone());
+            req.verification_time_override = policy;
+            let res = perform_handshake_with_tls_builder(&req, &clock, |_, cp, vt| {
+                let tp = Arc::new(PreEpochSafeTimeProvider::with_fixed_system_time(
+                    vt.is_some(),
+                    pre_epoch_clock,
+                ));
+                let cfg = build_with_custom_roots_and_time_provider(&ca_der, cp, vt, tp)?;
+                Ok(TlsConfigBuild {
+                    config: Arc::new(cfg),
+                    initial_backend: KeTrustBackend::Custom,
+                    fallback_due_to_uninit_android_jni: false,
+                    #[cfg(target_os = "android")]
+                    hybrid: None,
+                })
+            });
+            let _ = server_thread.join();
+            res
+        };
+
+        // 1. Exact(in_window) rescues pre-1970 clock.
+        let exact_ok = run_case(Some(VerificationTimePolicy::Exact(in_window)))
+            .expect("Exact(in_window) must complete full handshake on pre-1970 clock");
+        assert_eq!(exact_ok.aead_id, aead::AES_SIV_CMAC_512);
+
+        // 2. AtLeast(in_window) rescues pre-1970 clock.
+        let at_least_ok = run_case(Some(VerificationTimePolicy::AtLeast(in_window)))
+            .expect("AtLeast(in_window) must complete full handshake on pre-1970 clock");
+        assert_eq!(at_least_ok.aead_id, aead::AES_SIV_CMAC_512);
+
+        // 3. AtLeast(post_expiry) clamps up to post_expiry and rejects Expired.
+        let expired_err = run_case(Some(VerificationTimePolicy::AtLeast(post_expiry)))
+            .expect_err("AtLeast(post_expiry) must reject expired leaf on pre-1970 clock");
+        assert!(
+            matches!(
+                &expired_err.error,
+                KeError::Io(io) if matches!(
+                    io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::Expired
+                            | rustls::CertificateError::ExpiredContext { .. }
+                    ))
+                )
+            ),
+            "expected Expired TLS error, got {expired_err:?}",
+        );
+
+        // 4. Unpinned (`None`) on pre-1970 clock fails cleanly with FailedToGetCurrentTime (no panic).
+        let unpinned_err = run_case(None)
+            .expect_err("unpinned handshake on pre-1970 clock must fail cleanly without panicking");
+        assert!(
+            matches!(
+                &unpinned_err.error,
+                KeError::Io(io) if matches!(
+                    io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::FailedToGetCurrentTime)
+                )
+            ),
+            "expected FailedToGetCurrentTime, got {unpinned_err:?}",
+        );
+    }
+
     #[test]
     fn strict_pq_loopback_rejects_aes128_only_tls_cipher_suite_server() {
         let ca_der = decode_hex(TEST_CA_DER_HEX);

@@ -685,11 +685,12 @@ arithmetic silently absorbed into the offset.
 
 ## Session ownership and the `NtsClient` handle
 
-Per-host session state — the negotiated AEAD keys, NTPv4 destination,
-and cookie jar handed back by an NTS-KE handshake — lives in a
-`SessionTable` keyed by `host:port`. The table is the only persistent
-state the bridge maintains; everything else is derived from it on
-demand.
+Per-host, policy-scoped session state — the negotiated AEAD keys,
+NTPv4 destination, and cookie jar handed back by an NTS-KE handshake —
+lives in a `SessionTable` keyed by `SessionKey`
+(`(host:port, Option<VerificationTimePolicy>)`). The table is the only
+persistent state the bridge maintains; everything else is derived from
+it on demand.
 
 Two ways to own a `SessionTable`:
 
@@ -705,7 +706,8 @@ Two ways to own a `SessionTable`:
    whose `SessionTable` is empty and shares no state with the default
    client or with any other `NtsClient`. The handle exposes the same
    `query` / `warm_cookies` operations plus `invalidate(spec)`
-   (drops one cached session, returns `bool`) and `clear()` (drops
+   (drops every cached session for `spec`'s `host:port` across all
+   `VerificationTime` policies, returns `bool`) and `clear()` (drops
    every cached session). On the Dart side the handle also exposes
    `dispose()`, which releases the underlying `RustOpaque` — and with
    it the whole `SessionTable` — at a caller-chosen moment instead of
@@ -736,12 +738,19 @@ itself is `pub(crate)` and FRB-ignored — Dart only ever sees
 Every `SessionTable` — the process-wide default included — is
 bounded on two axes:
 
-- **Capacity.** At most `SESSION_TABLE_CAP` (64) entries. Installing a
-  *new* host into a full table evicts the least-recently-used entry,
-  ranked by the `Session::atime` stamp that each successful cookie
-  draw refreshes. Re-installing a host already cached — the
-  re-handshake that follows cookie exhaustion — replaces in place and
-  evicts nothing.
+- **Capacity.** At most `SESSION_TABLE_CAP` (64) entries across all
+  `(host:port, verification_time)` keys. Installing a *new* key into a
+  full table evicts the least-recently-used entry, ranked by the
+  `Session::atime` stamp that each successful cookie draw refreshes.
+  Re-installing a `(host:port, verification_time)` key already cached
+  — the re-handshake that follows cookie exhaustion under the same
+  policy — replaces in place and evicts nothing. A caller that
+  advances an `AtLeast` floor on every sync against the same host
+  allocates a new key per distinct floor; older floor entries remain
+  in the shared 64-entry table (preserving delayed waiters and
+  generation-matched cookie deposits) until idle expiry, LRU eviction,
+  or an explicit `invalidate(spec)` (which clears every policy entry
+  for that host).
 - **Idle TTL.** An entry not drawn from within
   `SESSION_TABLE_IDLE_TTL` (24 hours) is dropped. The stamp is a
   `BootInstant`, so idle time keeps accruing while the device is
@@ -749,8 +758,8 @@ bounded on two axes:
 
 `prune_sessions` applies both on each install — a full sweep, kept
 off the hot path because its LRU pass is a linear scan. The TTL is
-additionally checked per-key on the cache-hit path, at the cost of
-one comparison against the entry already looked up. Without that
+additionally checked per-key on the cache-hit path (O(1) lookup on
+`SessionKey`, one comparison against the entry looked up). Without that
 second check the TTL would not bind the case it exists for: a
 process that goes quiet past the TTL and then queries the same host
 performs no install, so it would draw from the stale session and
@@ -778,24 +787,31 @@ client does not survive the call.
 ## Singleflight: collapsing concurrent cold queries
 
 Each `SessionTable` carries a per-key singleflight registry
-(`inflight: Mutex<HashMap<String, Arc<HandshakeSlot>>>`) alongside
-the session map. The registry guarantees that concurrent
-`SessionTable::checkout` calls against the same `host:port` collapse
-onto exactly one in-flight `establish_session` call rather than
-each running their own duplicate KE handshake.
+(`inflight: Mutex<HashMap<SessionKey, Arc<HandshakeSlot>>>`) alongside
+the policy-scoped session map (`map: Mutex<HashMap<SessionKey, Session>>`).
+The registry guarantees that concurrent `SessionTable::checkout` and
+`SessionTable::warm_cookies` calls against the same `(host:port,
+verification_time)` key collapse onto exactly one in-flight
+`establish_session` call rather than each running their own duplicate
+KE handshake, while calls with distinct verification-time policies
+remain isolated and never satisfy, fail, or overwrite one another.
 
-The role-election loop in `checkout_with_android_init` (the production
-loop invoked by `checkout`, with `checkout_with` as a test-only wrapper)
-runs three phases per iteration:
+The role-election loop in `checkout_with_policy_and_android_init` (the
+production loop invoked by `checkout`, with `checkout_with` and
+`checkout_with_android_init` as test-only wrappers) runs three phases
+per iteration:
 
 1. **Cache hit (`map` lock briefly).** If the table holds a session
-   for `host:port` with at least one cookie remaining (and neither
-   expired by the idle TTL nor retired by late Android JNI
-   bootstrap), pop a cookie and return immediately. The `map` lock
-   is dropped before any singleflight bookkeeping so a slow leader on
-   another key cannot serialise unrelated cache hits behind itself.
+   for the exact `SessionKey` (`(host:port, verification_time)`) with
+   at least one cookie remaining (and neither expired by the idle TTL
+   nor retired by late Android JNI bootstrap), pop a cookie and return
+   immediately. Exact policy matching prevents both weaker-policy reuse
+   and higher-floor `NotValidYet` leakage onto lower-floor callers on a
+   rolled-back clock. The `map` lock is dropped before any singleflight
+   bookkeeping so a slow leader on another key cannot serialise
+   unrelated cache hits behind itself.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
-   a fresh `Arc<HandshakeSlot>` keyed by `host:port` to become the
+   a fresh `Arc<HandshakeSlot>` keyed by `SessionKey` to become the
    leader; on a colliding key, clone the existing slot and become a
    waiter. For a waiter waking from a retirable pre-bootstrap slot,
    `elect_or_join` walks and path-compresses the `post_init_successor`
@@ -869,20 +885,16 @@ Three invariants make the loop converge:
   single bucket for "stuck waiting on a KE handshake we did not
   run ourselves") and returns immediately.
 
-Three things explicitly *not* coalesced:
+Things explicitly *not* coalesced:
 
-- **`nts_warm_cookies`** runs its own `establish_session` outside
-  the singleflight loop. Its documented contract is "force a fresh
-  handshake" and silently coalescing it with an unrelated query's
-  handshake would defeat that intent. A concurrent
-  `nts_warm_cookies` + `ntsQuery` against the same host therefore
-  still races the install, same as pre-3.2; the singleflight does
-  not make that race worse.
-- **Concurrent queries against different `host:port` keys** keep
-  running fully in parallel. The singleflight registry keys off
-  `session_key(spec)`, so two distinct keys each elect their own
-  leader; the existing "don't serialise unrelated hosts" property
-  from pre-3.2 is preserved.
+- **Concurrent calls against different `host:port` keys or different
+  `VerificationTime` policies** keep running fully in parallel. The
+  singleflight registry keys off `SessionKey` (`(host:port,
+  verification_time)`), so distinct hosts and distinct verification-time
+  policies each elect their own leader; both `checkout` and
+  `warm_cookies` share the same `inflight` key space so concurrent calls
+  with the *same* `(host:port, verification_time)` collapse onto one
+  handshake.
 - **Per-`NtsClient` scoping** is preserved end-to-end. The
   singleflight registry lives on `SessionTable`, not globally, so
   two `NtsClient` instances never share leader-election state with
@@ -918,13 +930,16 @@ The four resolutions (`TrustBackend`):
   are documented at the call site there. Indicates the platform
   verifier's view was rejected and the static bundle was
   authoritative for this chain.
-- **`webpkiRoots`** — `TrustMode.bundledOnly` was selected, or
-  `build_with_native_verifier` failed at TLS-config construction time
-  (including on Android when the JNI bootstrap has not succeeded) under
-  `TrustMode.platformWithFallback`, so the static bundle authenticated
-  the chain end-to-end. Loses visibility into MDM / user-installed
-  roots; works against the major public NTS providers but not
-  against corporate TLS-inspection appliances.
+- **`webpkiRoots`** — `TrustMode.bundledOnly` was selected, or under
+  `TrustMode.platformWithFallback` either `build_with_native_verifier`
+  failed at TLS-config construction time, Android JNI bootstrap had not
+  succeeded (12.0.0), or a non-null `VerificationTime` was supplied on
+  Android (13.0.0 — routed to `WebPkiServerVerifier` because Android's
+  `checkServerTrusted` checks intermediates and trust anchors against
+  the device clock), so the static bundle authenticated the chain
+  end-to-end. Loses visibility into MDM / user-installed roots; works
+  against the major public NTS providers but not against corporate
+  TLS-inspection appliances.
 - **`custom`** — the chain was authenticated end-to-end against a
   caller-supplied root bundle passed as `customRoots` on the
   `NtsClient` constructor. The anchor set is fully caller-controlled;
@@ -934,24 +949,29 @@ The four trust-mode policies (`TrustMode`, set at `NtsClient`
 construction):
 
 - **`platformWithFallback`** (default) — pre-3.0 behaviour (extended
-  in 12.0.0 on Android to cover missing JNI bootstrap). If
-  `build_with_native_verifier` fails at TLS-config construction (or, on
-  Android, if the JNI bootstrap has not succeeded), fall back silently
-  to the `webpki-roots` static bundle and surface the resolution as
+  in 12.0.0 on Android for missing JNI bootstrap, and in 13.0.0 on
+  Android when a non-null `VerificationTime` is supplied). If
+  `build_with_native_verifier` fails at TLS-config construction, if
+  Android JNI bootstrap has not succeeded, or if a non-null
+  `VerificationTime` is supplied on Android (where
+  `X509TrustManagerExtensions.checkServerTrusted` ties intermediate and
+  root checks to the device clock), fall back silently to the
+  `webpki-roots` static bundle and surface the resolution as
   `TrustBackend.webpkiRoots` on the next handshake. Once Android's JNI
-  bootstrap later succeeds, cached pre-bootstrap sessions are retired on
-  their next checkout — even when cookies remain — triggering a fresh
-  KE handshake that retries platform verification (and may still fall
-  back to bundled roots if native-verifier construction fails). No new
-  error variant is reachable. Appropriate for the broadest connectivity,
-  including corporate/MDM networks where the platform store contains
-  privately-installed roots.
+  bootstrap later succeeds, cached pre-bootstrap unpinned sessions are
+  retired on their next checkout — even when cookies remain — triggering
+  a fresh KE handshake that retries platform verification (sessions
+  routed to `webpki-roots` because of a non-null `VerificationTime` are
+  not retired on JNI init). No new error variant is reachable.
+  Appropriate for the broadest connectivity, including corporate/MDM
+  networks where the platform store contains privately-installed roots.
   **Security note:** the platform store is also the vector through
   which TLS-inspection appliances present intercepting
   certificates; see the trust-anchor selection guidance below.
 - **`platformOnly`** — refuses the silent fallback. If
-  `build_with_native_verifier` fails at TLS-config construction (or, on
-  Android, if the JNI bootstrap has not succeeded), the handshake is
+  `build_with_native_verifier` fails at TLS-config construction, if
+  Android JNI bootstrap has not succeeded (12.0.0), or if a non-null
+  `VerificationTime` is supplied on Android (13.0.0), the handshake is
   aborted with `NtsError::TrustBackendUnavailable` carrying the
   underlying diagnostic text. Appropriate when
   a pinned corporate CA or MDM-installed root is the load-bearing

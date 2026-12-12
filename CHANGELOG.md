@@ -31,21 +31,28 @@ tarball.
     behaviour unchanged.
 
   Both the session cache and in-flight singleflight registry are
-  policy-scoped (`(host:port, verificationTime)`): an unpinned (`null`) or
-  `exact` session never satisfies an `atLeast` caller, a lower floor never
-  satisfies a higher floor, a higher floor satisfies an equal-or-lower
-  floor, and concurrent incompatible leaders never overwrite each other's
-  cached cookies. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
+  policy-scoped (`(host:port, verificationTime)`) with exact policy
+  matching: neither an unpinned (`null`), an `exact`, a lower floor, nor
+  a higher floor reuses a session established under a different policy
+  (preventing both weaker-policy reuse and higher-floor `NotValidYet`
+  leakage onto lower-floor callers under a rolled-back clock), and
+  concurrent incompatible leaders never overwrite each other's cached
+  cookies. `warmCookies` / `getTime` replace only the matching policy's
+  entry while `invalidate(spec)` clears every policy entry for that host.
+  Pre-1970 system clocks are handled without panicking inside rustls's
+  time provider. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
   platform) strictly honours the resolved timestamp on leaf and
   intermediate certificates (`rustls-webpki` does not check trust-anchor
-  validity windows, including for `customRoots`), and Apple/Windows
-  platform verifiers receive it for full-chain evaluation while OS-level
-  revocation/OCSP caching remains OS-dependent. On Android, because `X509TrustManagerExtensions.checkServerTrusted` ties
-  intermediate and root validity checks to the device clock, supplying a
-  non-null `VerificationTime` routes `platformWithFallback` to
-  `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails
-  closed on `platformOnly` with `NtsError.trustBackendUnavailable`. The
-  bridge ABI content hash is rotated (`nts_bridge_abi_v13`) so
+  validity windows, including for `customRoots`); Apple (`SecTrustSetVerifyDate`)
+  and Windows (`FILETIME`, failing closed past `2185-07-21T23:34:33Z` to
+  guard against upstream `u64` overflow) receive it for full-chain
+  evaluation while OS-level revocation/OCSP caching remains OS-dependent.
+  On Android, because `X509TrustManagerExtensions.checkServerTrusted`
+  ties intermediate and root validity checks to the device clock,
+  supplying a non-null `VerificationTime` routes `platformWithFallback`
+  to `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and
+  fails closed on `platformOnly` with `NtsError.trustBackendUnavailable`.
+  The bridge ABI content hash is rotated (`nts_bridge_abi_v13`) so
   `NtsRustLib.init()` rejects pre-13.0 native libraries at initialization
   time.
 
@@ -54,14 +61,33 @@ tarball.
   `min_verification_time` in `--json` records.
 
   **Caller impact / migration:**
-  - **Affected:** callers that pass a non-null `verificationTime:` argument
-    (source break: `DateTime` is no longer accepted directly), and direct
-    Rust callers of `crate::api::nts::{nts_query, nts_warm_cookies}` or
-    `NtsClient::{query, warm_cookies}`.
-  - **Not affected:** callers that omit `verificationTime` or pass `null`.
+  - **Affected:**
+    - Callers that pass a non-null `verificationTime:` argument (source
+      break: `DateTime` is no longer accepted directly), and direct Rust
+      callers of `crate::api::nts::{nts_query, nts_warm_cookies}` or
+      `NtsClient::{query, warm_cookies}`.
+    - Android callers using a non-null `VerificationTime`: under
+      `TrustMode.platformWithFallback`, handshakes now authenticate via
+      `webpki-roots` (`TrustBackend.webpkiRoots`, losing platform/MDM
+      roots); under `TrustMode.platformOnly`, handshakes now fail closed
+      with `NtsError.trustBackendUnavailable` instead of leaving
+      intermediate checks tied to the device clock.
+    - Callers that previously mixed pinned and unpinned (`null`) calls on
+      the same client and relied on sharing one cached session (for
+      example warming with `verificationTime` then querying with `null`):
+      each policy now maintains its own cache entry, so follow-up calls
+      must pass the same `VerificationTime` to reuse that session.
+  - **Not affected:** callers that omit `verificationTime` (or pass
+    `null`) on clients that never mix pinned and unpinned policies for
+    the same host.
   - **Migration:** wrap existing `DateTime` overrides in
-    `VerificationTime.exact(dt)` to preserve exact-pinning semantics, or
-    use `VerificationTime.atLeast(floor)` for RTC-rollback floor clamping.
+    `VerificationTime.exact(dt)` (or switch RTC-rollback callers to
+    `VerificationTime.atLeast(floor)`). On Android, use
+    `TrustMode.bundledOnly` or `TrustMode.custom` when private/custom
+    roots must pair with a non-null `VerificationTime` (or expect
+    `TrustBackend.webpkiRoots` under `platformWithFallback`), and pass
+    the same `VerificationTime` to follow-up queries that should reuse a
+    warmed session.
   ([#470](https://github.com/nick-llewellyn/nts/pull/470))
 
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,

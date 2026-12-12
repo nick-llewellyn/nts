@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::boottime::{BootInstant, ClockFault, SequentialReader};
 use super::dns::{resolve_with_global, system_lookup, SPAWN_FAILED_PREFIX};
-use super::hybrid_verifier::VerificationTimePolicy;
+use super::hybrid_verifier::{PreEpochSafeTimeProvider, VerificationTimePolicy};
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
@@ -2092,6 +2092,14 @@ fn build_tls_config_inner(
     }
 }
 
+fn client_config_builder(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    time_provider: Arc<dyn rustls::time_provider::TimeProvider>,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, rustls::Error> {
+    ClientConfig::builder_with_details(provider, time_provider)
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+}
+
 #[cfg(target_os = "android")]
 fn build_with_native_verifier_android(
     trust_mode: KeTrustMode,
@@ -2106,8 +2114,10 @@ fn build_with_native_verifier_android(
 > {
     use crate::nts::hybrid_verifier::HybridVerifier;
     let provider = crypto_policy.crypto_provider();
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
+    let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
+        verification_time_override.is_some(),
+    ));
+    let builder = client_config_builder(provider.clone(), time_provider)?;
     let hybrid = Arc::new(HybridVerifier::new(trust_mode, provider)?);
     // Install a (possibly time-override-wrapped) dyn-coerced clone, but
     // still return the bare `hybrid` Arc so `perform_handshake` can
@@ -2136,8 +2146,10 @@ fn build_with_native_verifier(
     // explicit `aws-lc-rs` provider invariants intact.
     use rustls_platform_verifier::Verifier as PlatformVerifier;
     let provider = crypto_policy.crypto_provider();
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
+    let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
+        verification_time_override.is_some(),
+    ));
+    let builder = client_config_builder(provider.clone(), time_provider)?;
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
     #[cfg(target_os = "windows")]
     let verifier: Arc<dyn ServerCertVerifier> =
@@ -2175,11 +2187,12 @@ fn build_with_webpki_roots(
                 KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
             })?;
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
-        .map_err(|e| {
-            KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}"))
-        })?;
+    let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
+        verification_time_override.is_some(),
+    ));
+    let builder = client_config_builder(provider, time_provider).map_err(|e| {
+        KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}"))
+    })?;
     Ok(builder
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -2279,6 +2292,23 @@ fn build_with_custom_roots(
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
+    let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
+        verification_time_override.is_some(),
+    ));
+    build_with_custom_roots_and_time_provider(
+        bytes,
+        crypto_policy,
+        verification_time_override,
+        time_provider,
+    )
+}
+
+fn build_with_custom_roots_and_time_provider(
+    bytes: &[u8],
+    crypto_policy: KeCryptoPolicy,
+    verification_time_override: Option<VerificationTimePolicy>,
+    time_provider: Arc<dyn rustls::time_provider::TimeProvider>,
+) -> Result<ClientConfig, KeError> {
     let mut roots = RootCertStore::empty();
 
     // PEM detection: treat the input as PEM whenever the UTF-8 view
@@ -2359,8 +2389,7 @@ fn build_with_custom_roots(
                 ))
             })?;
     let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+    let mut cfg = client_config_builder(provider, time_provider)
         .map_err(|e| KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)

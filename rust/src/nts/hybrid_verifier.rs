@@ -505,6 +505,72 @@ impl ServerCertVerifier for TimeOverrideVerifier {
     }
 }
 
+/// [`rustls::time_provider::TimeProvider`] that handles pre-1970 system
+/// clocks without panicking.
+///
+/// rustls's default `DefaultTimeProvider` delegates to `UnixTime::now()`,
+/// which unwraps `SystemTime::now().duration_since(UNIX_EPOCH)` and panics
+/// *before* `ServerCertVerifier::verify_server_cert` is ever invoked. That
+/// would crash both `VerificationTimePolicy::Exact` and
+/// `VerificationTimePolicy::AtLeast` whenever a device boots with a
+/// pre-1970 RTC (e.g. a dead RTC battery reading `1969-12-31`).
+///
+/// - When the clock is at or after `UNIX_EPOCH`, returns `Some(UnixTime)`
+///   verbatim so `AtLeast` preserves live upper-bound expiry enforcement.
+/// - When the clock is before `UNIX_EPOCH` and `clamp_pre_epoch_to_zero`
+///   is `true` (an explicit [`VerificationTimePolicy`] is installed),
+///   returns `Some(UnixTime(0))` so rustls enters [`TimeOverrideVerifier`],
+///   where `Exact(t)` substitutes `t` and `AtLeast(floor)` clamps
+///   `max(0, floor) = floor`.
+/// - When the clock is before `UNIX_EPOCH` and `clamp_pre_epoch_to_zero`
+///   is `false` (unpinned call), returns `None` so rustls fails cleanly
+///   with `rustls::Error::FailedToGetCurrentTime` instead of panicking.
+#[derive(Debug)]
+pub(crate) struct PreEpochSafeTimeProvider {
+    clamp_pre_epoch_to_zero: bool,
+    #[cfg(test)]
+    clock_override: Option<std::time::SystemTime>,
+}
+
+impl PreEpochSafeTimeProvider {
+    pub(crate) fn new(clamp_pre_epoch_to_zero: bool) -> Self {
+        Self {
+            clamp_pre_epoch_to_zero,
+            #[cfg(test)]
+            clock_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixed_system_time(
+        clamp_pre_epoch_to_zero: bool,
+        now: std::time::SystemTime,
+    ) -> Self {
+        Self {
+            clamp_pre_epoch_to_zero,
+            clock_override: Some(now),
+        }
+    }
+}
+
+impl rustls::time_provider::TimeProvider for PreEpochSafeTimeProvider {
+    fn current_time(&self) -> Option<UnixTime> {
+        #[cfg(test)]
+        let now = self
+            .clock_override
+            .unwrap_or_else(std::time::SystemTime::now);
+        #[cfg(not(test))]
+        let now = std::time::SystemTime::now();
+        match now.duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => Some(UnixTime::since_unix_epoch(elapsed)),
+            Err(_) if self.clamp_pre_epoch_to_zero => {
+                Some(UnixTime::since_unix_epoch(std::time::Duration::ZERO))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 /// Maximum Unix timestamp (whole seconds) that upstream
 /// `rustls-platform-verifier 0.7.1`'s Windows backend can convert to a
 /// Windows `FILETIME` without overflowing `u64`.
@@ -1389,6 +1455,40 @@ mod tests {
             verifier.supported_verify_schemes(),
             inner.supported_verify_schemes(),
             "supported schemes must be the inner verifier's set verbatim",
+        );
+    }
+
+    /// `PreEpochSafeTimeProvider` never panics on a pre-1970 system clock:
+    /// - When clamping is enabled (explicit `VerificationTimePolicy`),
+    ///   pre-epoch readings return `Some(UnixTime(0))` so rustls proceeds
+    ///   to `TimeOverrideVerifier` where `Exact(t)` / `AtLeast(floor)` runs.
+    /// - When clamping is disabled (unpinned call), pre-epoch readings
+    ///   return `None` so rustls fails cleanly with `FailedToGetCurrentTime`.
+    /// - Post-epoch readings pass through verbatim so `AtLeast` keeps live
+    ///   upper-bound expiry enforcement.
+    #[test]
+    fn pre_epoch_safe_time_provider_handles_pre_and_post_epoch_clocks() {
+        use rustls::time_provider::TimeProvider;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let pre_epoch = UNIX_EPOCH - Duration::from_secs(86_400);
+        let post_epoch = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        let clamped = PreEpochSafeTimeProvider::with_fixed_system_time(true, pre_epoch);
+        assert_eq!(
+            clamped.current_time(),
+            Some(UnixTime::since_unix_epoch(Duration::ZERO)),
+        );
+
+        let unpinned = PreEpochSafeTimeProvider::with_fixed_system_time(false, pre_epoch);
+        assert_eq!(unpinned.current_time(), None);
+
+        let live = PreEpochSafeTimeProvider::with_fixed_system_time(true, post_epoch);
+        assert_eq!(
+            live.current_time(),
+            Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                1_800_000_000
+            ))),
         );
     }
 }

@@ -147,8 +147,8 @@ void main() {
       expect(c.toString(), contains('host empty'));
     });
 
-    test('NtsRustLib.init() rejects a pre-13.0 native library whose '
-        'content hash matches the pre-VerificationTime wire layout', () async {
+    test('NtsRustLib.instance.rustContentHash rotated away from pre-13.0 '
+        'wire layout', () {
       // The 12.0.0 bridge content hash (before `Option<i64>` became the
       // tagged `Option<VerificationTime>` enum). Versioning the exported
       // bridge surface (`nts_bridge_abi_v13`) rotates `rustContentHash` so
@@ -156,55 +156,64 @@ void main() {
       // misinterpreting the new SSE argument frame.
       const pre13ContentHash = -179750661;
       expect(NtsRustLib.instance.rustContentHash, isNot(pre13ContentHash));
+    });
 
-      // Compile a 2-line real shared library exporting only the pre-13.0
-      // `frb_get_rust_content_hash` symbol and pass it through the real
-      // `ExternalLibrary.open` -> `NtsRustLib.init` path.
-      if (!Platform.isMacOS && !Platform.isLinux) return;
-      final tmp = Directory.systemTemp.createTempSync('nts_abi_guard_');
-      try {
-        final src = File('${tmp.path}/old_abi.c')
-          ..writeAsStringSync(
-            '#include <stdint.h>\n'
-            'int32_t frb_get_rust_content_hash(void) { return $pre13ContentHash; }\n',
-          );
-        final libPath = Platform.isMacOS
-            ? '${tmp.path}/libold_abi.dylib'
-            : '${tmp.path}/libold_abi.so';
-        final compile = Process.runSync('cc', [
-          if (Platform.isMacOS) '-dynamiclib' else ...['-shared', '-fPIC'],
-          '-o',
-          libPath,
-          src.path,
-        ]);
-        expect(
-          compile.exitCode,
-          0,
-          reason: 'compiling test shim failed: ${compile.stderr}',
-        );
-
-        NtsRustLib.dispose();
+    test(
+      'NtsRustLib.init() rejects a pre-13.0 native library whose content '
+      'hash matches the pre-VerificationTime wire layout',
+      () async {
+        const pre13ContentHash = -179750661;
+        // Compile a 2-line real shared library exporting only the pre-13.0
+        // `frb_get_rust_content_hash` symbol and pass it through the real
+        // `ExternalLibrary.open` -> `NtsRustLib.init` path.
+        final tmp = Directory.systemTemp.createTempSync('nts_abi_guard_');
         try {
-          await expectLater(
-            NtsRustLib.init(externalLibrary: ExternalLibrary.open(libPath)),
-            throwsA(
-              isA<StateError>().having(
-                (e) => e.message,
-                'message',
-                allOf(
-                  contains('Content hash on Dart side'),
-                  contains('Rust side ($pre13ContentHash)'),
+          final src = File('${tmp.path}/old_abi.c')
+            ..writeAsStringSync(
+              '#include <stdint.h>\n'
+              'int32_t frb_get_rust_content_hash(void) { return $pre13ContentHash; }\n',
+            );
+          final libPath = Platform.isMacOS
+              ? '${tmp.path}/libold_abi.dylib'
+              : '${tmp.path}/libold_abi.so';
+          final compile = Process.runSync('cc', [
+            if (Platform.isMacOS) '-dynamiclib' else ...['-shared', '-fPIC'],
+            '-o',
+            libPath,
+            src.path,
+          ]);
+          expect(
+            compile.exitCode,
+            0,
+            reason: 'compiling test shim failed: ${compile.stderr}',
+          );
+
+          NtsRustLib.dispose();
+          try {
+            await expectLater(
+              NtsRustLib.init(externalLibrary: ExternalLibrary.open(libPath)),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  allOf(
+                    contains('Content hash on Dart side'),
+                    contains('Rust side ($pre13ContentHash)'),
+                  ),
                 ),
               ),
-            ),
-          );
-          expect(NtsRustLib.instance.initialized, isFalse);
+            );
+            expect(NtsRustLib.instance.initialized, isFalse);
+          } finally {
+            NtsRustLib.initMock(api: _FakeNtsRustLibApi());
+          }
         } finally {
-          NtsRustLib.initMock(api: _FakeNtsRustLibApi());
+          tmp.deleteSync(recursive: true);
         }
-      } finally {
-        tmp.deleteSync(recursive: true);
-      }
-    });
+      },
+      skip: !Platform.isMacOS && !Platform.isLinux
+          ? 'Requires POSIX cc on macOS/Linux to compile temporary shared library'
+          : false,
+    );
   });
 }
