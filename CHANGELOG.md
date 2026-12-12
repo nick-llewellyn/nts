@@ -10,6 +10,50 @@ tarball.
 
 ### Breaking
 
+- **Sealed `VerificationTime` policy replaces `DateTime? verificationTime` and adds `VerificationTime.atLeast` floor-clamping.**
+  The `verificationTime` parameter on all eight public entry points
+  (`ntsQuery`, `ntsWarmCookies`, `ntsGetTime`, `ntsGetTimeStrict`, and the
+  four `NtsClient` equivalents) now takes the sealed `VerificationTime?`
+  policy type (Rust FFI: `Option<VerificationTime>` replacing
+  `Option<i64>`):
+  - `VerificationTime.exact(DateTime)` (`VerificationTimeExact`) pins TLS
+    certificate validity checks unconditionally to the supplied UTC instant
+    (existing cold-start clock-skew rescue behaviour; sub-second precision
+    truncated).
+  - `VerificationTime.atLeast(DateTime)` (`VerificationTimeAtLeast`)
+    enforces `max(system_now, floor)` inside TLS certificate verification,
+    so consumers defending against RTC rollback can clamp a rolled-back
+    clock up to a verified UTC lower bound without freezing upper-bound
+    expiry across DNS/TCP connect. Sub-second precision rounds up (to whole
+    milliseconds at FFI dispatch and whole seconds at `UnixTime`) so the
+    effective instant is never earlier than the floor.
+  - Omitting `verificationTime` (`null`) keeps the default live-clock
+    behaviour unchanged.
+
+  Cached sessions and in-flight singleflight handshakes enforce
+  verification-time compatibility: an unpinned (`null`) or `exact` session
+  never satisfies an `atLeast` caller, a lower floor never satisfies a
+  higher floor, and a higher floor satisfies an equal-or-lower floor.
+  `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux platform) strictly
+  honours the resolved timestamp; on Apple, Windows, and Android platform
+  modes the resolved timestamp is forwarded to the OS verifier while
+  OS-level revocation/OCSP caching remains OS-dependent.
+
+  `example/bin/nts_cli.dart` adds `--min-verification-time <t>` (mutually
+  exclusive with `--verification-time`, exit `64`), emitting
+  `min_verification_time` in `--json` records.
+
+  **Caller impact / migration:**
+  - **Affected:** callers that pass a non-null `verificationTime:` argument
+    (source break: `DateTime` is no longer accepted directly), and direct
+    Rust callers of `crate::api::nts::{nts_query, nts_warm_cookies}` or
+    `NtsClient::{query, warm_cookies}`.
+  - **Not affected:** callers that omit `verificationTime` or pass `null`.
+  - **Migration:** wrap existing `DateTime` overrides in
+    `VerificationTime.exact(dt)` to preserve exact-pinning semantics, or
+    use `VerificationTime.atLeast(floor)` for RTC-rollback floor clamping.
+  ([#470](https://github.com/nick-llewellyn/nts/pull/470))
+
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
   name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as
