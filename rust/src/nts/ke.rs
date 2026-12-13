@@ -1057,6 +1057,8 @@ pub enum KeError {
     NonCriticalNextProtocol,
     /// The server returned an empty protocol subset (RFC 8915 §4.1.2).
     NoCommonProtocol,
+    /// The server selected one protocol ID, but not NTPv4 (ID `0`), the
+    /// only protocol this client offers.
     UnofferedProtocol(u16),
     /// One record with multiple IDs, not a duplicate record. This client
     /// only offers NTPv4, so even a repeated ID is not a single selection.

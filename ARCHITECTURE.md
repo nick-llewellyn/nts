@@ -231,6 +231,16 @@ the earlier `ring` provider:
   margin when the server negotiates a 256-bit AEAD (a server may still
   select the offered AES-128 baseline, preserving RFC 8915
   interoperability).
+- **Response selection.** `validate_response` accepts a reply only if
+  its single critical Next Protocol record lists exactly `[0]` (NTPv4,
+  the only protocol offered) and its single AEAD Algorithm record
+  lists exactly one ID the client offered; that record's Critical bit
+  is optional. An extra or repeated ID, an unoffered ID, or a
+  duplicate or missing record fails as `KeError` (`NtsError.keProtocol`),
+  under both crypto policies. An empty AEAD list is reported as
+  `AeadNegotiationRefused`, distinct from `MissingAead`. The README's
+  "NTS-KE response selection" bullet states the policy and its RFC 8915
+  basis.
 - **Telemetry.** `perform_handshake` reads
   `conn.negotiated_key_exchange_group()` and
   `conn.negotiated_cipher_suite()` after the TLS handshake completes
