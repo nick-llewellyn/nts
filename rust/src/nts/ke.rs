@@ -2565,10 +2565,7 @@ where
             .map_err(attribute)?;
     }
 
-    let mut tcp = DeadlineTransport {
-        tcp,
-        deadline: deadline.as_ref(),
-    };
+    let mut tcp = DeadlineTransport::new(tcp, deadline.as_ref());
     let request = build_request(&offered_aeads);
     // Time the TLS handshake + initial request write. In TLS 1.3,
     // rustls drives the ClientHello/ServerHello/Finished round-trip
@@ -2911,17 +2908,46 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 
 /// One rustls stream call can perform several partial reads and writes.
 /// Refresh below rustls, including during handshake and close_notify.
+///
+/// rustls's `Stream::write` discards the error of the transport write it
+/// attempts after buffering application data, and a strict clock fault
+/// retires the reader's generation, so the next operation would read
+/// `GenerationChanged` rather than the fault that caused it. The first
+/// fault is therefore kept and returned again by every later operation.
 struct DeadlineTransport<'a> {
     tcp: TcpStream,
     deadline: Option<&'a Deadline<'a>>,
+    fault: Option<(ClockFault, i64)>,
 }
 
-impl DeadlineTransport<'_> {
-    fn arm(&self) -> std::io::Result<()> {
-        if let Some(d) = self.deadline {
-            d.apply_to(&self.tcp)?;
+impl<'a> DeadlineTransport<'a> {
+    fn new(tcp: TcpStream, deadline: Option<&'a Deadline<'a>>) -> Self {
+        Self {
+            tcp,
+            deadline,
+            fault: None,
         }
-        Ok(())
+    }
+
+    fn arm(&mut self) -> std::io::Result<()> {
+        if let Some((fault, generation)) = self.fault {
+            return Err(std::io::Error::other(KeError::ClockFault {
+                fault,
+                generation,
+            }));
+        }
+        let Some(d) = self.deadline else {
+            return Ok(());
+        };
+        d.apply_to(&self.tcp)
+            .map_err(|e| match e.downcast::<KeError>() {
+                Ok(KeError::ClockFault { fault, generation }) => {
+                    self.fault = Some((fault, generation));
+                    std::io::Error::other(KeError::ClockFault { fault, generation })
+                }
+                Ok(other) => std::io::Error::other(other),
+                Err(e) => e,
+            })
     }
 }
 

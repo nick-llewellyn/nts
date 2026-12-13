@@ -2058,10 +2058,7 @@ mod deadline {
             || {
                 let clock = SequentialReader::bind();
                 let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
-                let mut transport = DeadlineTransport {
-                    tcp,
-                    deadline: Some(&d),
-                };
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
                 let mut pair = [0; 2];
                 transport.read_exact(&mut pair).unwrap();
                 assert_eq!(&pair, b"xx");
@@ -2080,10 +2077,7 @@ mod deadline {
     #[test]
     fn transport_refreshes_writes_and_stops_at_expiry() {
         with_socket_budget(|d, tcp, mut peer, elapsed| {
-            let mut transport = DeadlineTransport {
-                tcp,
-                deadline: Some(d),
-            };
+            let mut transport = DeadlineTransport::new(tcp, Some(d));
             peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             transport.write_all(b"a").unwrap();
             assert_socket_budget(&transport.tcp, 300);
@@ -2129,10 +2123,7 @@ mod deadline {
                 let clock = SequentialReader::bind();
                 let bound = clock.generation();
                 let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
-                let mut transport = DeadlineTransport {
-                    tcp,
-                    deadline: Some(&d),
-                };
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
                 match test(&mut transport) {
                     KeError::ClockFault {
                         fault: ClockFault::Regression { previous, observed },
@@ -2194,6 +2185,76 @@ mod deadline {
         });
     }
 
+    /// rustls's `Stream::write` discards the error of the transport write it
+    /// attempts after buffering application data. A clock fault raised while
+    /// the request is being sent is therefore swallowed there, and the
+    /// following flush would reach a reader the fault has already retired
+    /// and report only the resulting `GenerationChanged`. The transport must
+    /// remember the first fault and replay it, so the original is reported.
+    /// The handshake is completed on a calm clock first, so the fault lands
+    /// during application-data transmission rather than the handshake.
+    #[test]
+    fn clock_fault_while_sending_the_request_is_replayed_on_the_next_flush() {
+        use super::loopback_preferred_aeads::{
+            spawn_reject_ke_server, test_ca_der, TEST_VERIFY_TIME_MS,
+        };
+        use crate::nts::boottime::{generation, test_sync, with_raw_override, RawSample};
+        use rustls::pki_types::{ServerName, UnixTime};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _exclusive = test_sync::exclusive();
+        let (port, server) = spawn_reject_ke_server();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let build = build_tls_config(
+            KeTrustMode::Custom(CustomRootsBytes::new(test_ca_der())),
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
+            ))),
+        )
+        .unwrap();
+        let mut conn = ClientConnection::new(
+            build.config,
+            ServerName::try_from("127.0.0.1").unwrap().to_owned(),
+        )
+        .unwrap();
+        let regress = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = regress.clone();
+        with_raw_override(
+            move || {
+                let sec = if flag.load(Ordering::SeqCst) { 90 } else { 100 };
+                Ok(RawSample::Linux { sec, nsec: 0 })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let bound = clock.generation();
+                let d = Deadline::new(&clock, Duration::from_secs(5)).unwrap();
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
+                let mut stream = Stream::new(&mut conn, &mut transport);
+                stream.flush().expect("TLS completes on a calm clock");
+                assert!(!stream.conn.is_handshaking());
+                regress.store(true, Ordering::SeqCst);
+                stream
+                    .write_all(b"request")
+                    .expect("rustls drops the transport error of its post-buffer write");
+                for _ in 0..2 {
+                    let err = stream.flush().unwrap_err();
+                    match phase_io_to_ke(err, KeTimeoutPhase::Tls) {
+                        KeError::ClockFault {
+                            fault: ClockFault::Regression { previous, observed },
+                            generation: carried,
+                        } => {
+                            assert_eq!((previous, observed), (100_000_000, 90_000_000));
+                            assert_eq!(carried, bound);
+                        }
+                        other => panic!("the original clock fault was lost: {other:?}"),
+                    }
+                }
+                assert_ne!(generation(), bound, "the fault retired the generation");
+            },
+        );
+        server.join().unwrap();
+    }
+
     /// `close_notify` is sent best effort once the keys exist, but a strict
     /// clock fault raised while arming that write is not an I/O failure: it
     /// must be reported, with the reader's generation, rather than dropped
@@ -2206,10 +2267,7 @@ mod deadline {
             send_close_notify_best_effort(&mut conn, t).unwrap_err()
         });
         with_socket_budget(|d, tcp, _, elapsed| {
-            let mut transport = DeadlineTransport {
-                tcp,
-                deadline: Some(d),
-            };
+            let mut transport = DeadlineTransport::new(tcp, Some(d));
             elapsed.set(500);
             let mut conn = handshaking_connection();
             send_close_notify_best_effort(&mut conn, &mut transport).unwrap();

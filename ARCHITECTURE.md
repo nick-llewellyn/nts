@@ -292,11 +292,15 @@ I/O paths:
   re-arming crosses rustls's `io::Result` boundary wrapped in an
   `io::Error`; `phase_io_to_ke` downcasts it, so it stays a typed
   `KeError::ClockFault` carrying the reader's generation and is not
-  reported as a generic I/O failure. The closing `close_notify` flush
-  goes through the same wrapper: its I/O errors are best effort and
-  dropped, but a clock fault there fails the handshake with the
-  original fault instead of surfacing later as an unattributed
-  generation change at install time.
+  reported as a generic I/O failure. The transport keeps the first such
+  fault and returns it from every later operation: rustls's
+  `Stream::write` discards the error of the transport write it attempts
+  after buffering application data, and a retired generation would
+  otherwise make the next flush report only `GenerationChanged`. The
+  closing `close_notify` flush goes through the same wrapper: its I/O
+  errors are best effort and dropped, but a clock fault there fails the
+  handshake with the original fault instead of surfacing later as an
+  unattributed generation change at install time.
 - `api::nts::UdpDeadline` mirrors the helper for `UdpSocket` with a
   `remaining_or_timeout()` accessor that short-circuits to
   `NtsError::Timeout` once the budget is exhausted (rather than
