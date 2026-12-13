@@ -15,16 +15,23 @@ part of 'nts.dart';
 ffi.NtsServerSpec _ffiSpec(NtsServerSpec spec) =>
     ffi.NtsServerSpec(host: spec.host, port: spec.port);
 
-// `verificationTimeMs` crosses the boundary as the FRB `PlatformInt64`
-// (the Rust side is `Option<i64>`). On the native platforms this package
-// targets (`web`/`wasm` are excluded — see `pubspec.yaml`) `PlatformInt64`
-// is an alias for `int`, so this conversion is an identity; routing
-// through `PlatformInt64Util.from` keeps the to-FFI boundary explicit and
-// correct independent of the FRB platform mapping, mirroring the
-// `.toInt()` calls used in the FFI -> public direction. Negative values
-// are rejected by `_validateRanges` before reaching here.
-PlatformInt64? _ffiVerificationTime(int? ms) =>
-    ms == null ? null : PlatformInt64Util.from(ms);
+// `VerificationTime` crosses the boundary as the FRB freezed enum
+// `ffi.VerificationTime` carrying a `PlatformInt64` epoch-milliseconds
+// payload (`Exact(i64)` or `AtLeast(i64)` on the Rust side). On the
+// native platforms this package targets (`web`/`wasm` are excluded —
+// see `pubspec.yaml`) `PlatformInt64` is an alias for `int`, so
+// `PlatformInt64Util.from` is an identity; keeping it explicit mirrors
+// the `.toInt()` calls used in the FFI -> public direction. Out-of-range
+// values are rejected by `_validateRanges` before reaching here.
+ffi.VerificationTime? _ffiVerificationTime(
+  _ResolvedVerificationTime? resolved,
+) {
+  if (resolved == null) return null;
+  final ms = PlatformInt64Util.from(resolved.ms);
+  return resolved.isAtLeast
+      ? ffi.VerificationTime.atLeast(ms)
+      : ffi.VerificationTime.exact(ms);
+}
 
 // Converts a resolved `Duration` budget to the FFI's millisecond `int`
 // with a *ceiling*, so a live sub-millisecond remainder is never rounded

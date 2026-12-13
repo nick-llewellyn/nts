@@ -58,7 +58,7 @@ typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
   Duration timeout,
   int dnsConcurrencyCap,
   int bridgeConcurrencyCap,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
   StrictClockContext? context,
 });
 
@@ -67,7 +67,7 @@ typedef _QueryEndpoint = Future<NtsTimeSample> Function({
   Duration timeout,
   int dnsConcurrencyCap,
   int bridgeConcurrencyCap,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
   StrictClockContext? context,
 });
 
@@ -85,13 +85,13 @@ typedef _BoundEndpoints = ({
 // here is what keeps the surfaces from drifting.
 _BoundEndpoints _bindGetTimeEndpoints({
   required NtsServerSpec spec,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   required NtsClient? client,
   required StrictClockContext? context,
 }) {
-  final resolvedVerificationMs = _verificationMs(verificationTime);
-  _validateGetTime(spec: spec, verificationTimeMs: resolvedVerificationMs);
-  final resolved = _verificationInstant(resolvedVerificationMs);
+  final resolved = _canonicalVerificationTime(
+    _validateGetTime(spec: spec, verificationTime: verificationTime),
+  );
   final _WarmEndpoint warmEndpoint = client == null
       ? ntsWarmCookies
       : client.warmCookies;
@@ -121,7 +121,7 @@ _BoundEndpoints _bindGetTimeEndpoints({
 // and `NtsClient.getTime` delegates here with an expression body.
 Future<NtsSyncedTime> _getTimeFor({
   required NtsServerSpec spec,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   NtsClient? client,
 }) async {
   final endpoints = _bindGetTimeEndpoints(
@@ -139,7 +139,7 @@ Future<NtsSyncedTime> _getTimeFor({
 Future<StrictSyncedTime> _getTimeStrictFor({
   required NtsServerSpec spec,
   required StrictClockContext context,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   NtsClient? client,
 }) async {
   final endpoints = _bindGetTimeEndpoints(

@@ -36,7 +36,8 @@ import 'package:nts/src/ffi/api/nts.dart'
         NtsWarmCookiesOutcome,
         PhaseTimings,
         TimeoutPhase,
-        TrustBackend;
+        TrustBackend,
+        VerificationTime;
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib;
 import 'package:nts_example/src/data/server_entry.dart' show NtsServerEntry;
 import 'package:nts_example/src/health/probe.dart';
@@ -920,7 +921,7 @@ class _ScriptedApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => _warm();
 
   /// Top-level counterpart, so a `client: null` probe reads the same
@@ -932,7 +933,7 @@ class _ScriptedApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => _warm();
 
   Future<ffi.NtsWarmCookiesOutcome> _warm() async {
@@ -952,7 +953,7 @@ class _ScriptedApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => _query();
 
   @override
@@ -960,7 +961,7 @@ class _ScriptedApi extends MockNtsApi {
     required ffi.NtsServerSpec spec,
     required int timeoutMs,
     required int dnsConcurrencyCap,
-    int? verificationTimeMs,
+    ffi.VerificationTime? verificationTime,
   }) => _query();
 
   Future<ffi.NtsTimeSample> _query() async {

@@ -80,6 +80,9 @@ import 'package:nts/nts.dart'
         StrictClockContext,
         TrustBackend,
         TrustMode,
+        VerificationTime,
+        VerificationTimeAtLeast,
+        VerificationTimeExact,
         kDefaultBridgeConcurrencyCap,
         kDefaultDnsConcurrencyCap,
         ntsDnsPoolStats,
@@ -184,8 +187,18 @@ ArgParser _buildParser() => ArgParser()
     'verification-time',
     help:
         'ISO-8601 instant, with a zone (for example '
-        '2026-06-01T00:00:00Z), to use as the time for certificate '
-        'validation instead of the device clock. Applies to every mode.',
+        '2026-06-01T00:00:00Z), to pin certificate validation to instead '
+        'of the device clock (VerificationTime.exact). Applies to every '
+        'mode. Cannot be combined with --min-verification-time.',
+  )
+  ..addOption(
+    'min-verification-time',
+    help:
+        'ISO-8601 instant, with a zone (for example '
+        '2026-06-01T00:00:00Z), enforcing a lower bound max(device_clock, '
+        'floor) during certificate validation (VerificationTime.atLeast). '
+        'Applies to every mode. Cannot be combined with '
+        '--verification-time.',
   )
   ..addFlag(
     'warm',
@@ -283,16 +296,15 @@ Future<void> main(List<String> argv) async {
     stderr.writeln('argument error: $clockArgsError');
     exit(64);
   }
-  final verificationTimeRaw = args['verification-time'] as String?;
-  DateTime? verificationTime;
-  if (verificationTimeRaw != null) {
-    final parsed = parseVerificationTime(verificationTimeRaw);
-    if (parsed.error != null) {
-      stderr.writeln('argument error: ${parsed.error}');
-      exit(64);
-    }
-    verificationTime = parsed.time;
+  final verificationTimeParsed = parseVerificationTimeArgs(
+    exactRaw: args['verification-time'] as String?,
+    minRaw: args['min-verification-time'] as String?,
+  );
+  if (verificationTimeParsed.error != null) {
+    stderr.writeln('argument error: ${verificationTimeParsed.error}');
+    exit(64);
   }
+  final verificationTime = verificationTimeParsed.policy;
 
   // Read the roots ahead of client construction so an unreadable path
   // is an argument error rather than a trust-policy one. Wiping this
@@ -387,8 +399,10 @@ Future<void> main(List<String> argv) async {
       if (requiredBackend != null)
         'required_trust_backend': requiredBackend.name,
       if (clockMode != null) 'clock_mode': clockMode.name,
-      if (verificationTime != null)
-        'verification_time': verificationTime.toIso8601String(),
+      if (verificationTime case VerificationTimeExact(:final instant))
+        'verification_time': instant.toIso8601String(),
+      if (verificationTime case VerificationTimeAtLeast(:final floor))
+        'min_verification_time': floor.toIso8601String(),
     },
   );
 
@@ -512,7 +526,7 @@ Future<void> _runClockHost(
   required NtsClient? client,
   required StrictClockContext? strictContext,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
 }) async {
   switch (mode) {
     case ClockMode.legacy:
@@ -553,7 +567,7 @@ Future<void> _runQuery(
   _Ctx ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   required int dnsConcurrencyCap,
   required int bridgeConcurrencyCap,
 }) async {
@@ -614,7 +628,7 @@ Future<void> _runWarm(
   _Ctx ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
-  required DateTime? verificationTime,
+  required VerificationTime? verificationTime,
   required int dnsConcurrencyCap,
   required int bridgeConcurrencyCap,
 }) async {

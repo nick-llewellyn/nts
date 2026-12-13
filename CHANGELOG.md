@@ -10,6 +10,104 @@ tarball.
 
 ### Breaking
 
+- **Sealed `VerificationTime` policy replaces `DateTime? verificationTime` and adds `VerificationTime.atLeast` floor-clamping.**
+  The `verificationTime` parameter on all eight public entry points
+  (`ntsQuery`, `ntsWarmCookies`, `ntsGetTime`, `ntsGetTimeStrict`, and the
+  four `NtsClient` equivalents) now takes the sealed `VerificationTime?`
+  policy type (Rust FFI: `Option<VerificationTime>` replacing
+  `Option<i64>`):
+  - `VerificationTime.exact(DateTime)` (`VerificationTimeExact`) pins TLS
+    certificate validity checks unconditionally to the supplied UTC instant
+    (existing cold-start clock-skew rescue behaviour; sub-second precision
+    truncated).
+  - `VerificationTime.atLeast(DateTime)` (`VerificationTimeAtLeast`)
+    enforces `max(system_now, floor)` inside TLS certificate verification,
+    so consumers defending against RTC rollback can clamp a rolled-back
+    clock up to a verified UTC lower bound without freezing upper-bound
+    expiry across DNS/TCP connect. Sub-second precision rounds up (to whole
+    milliseconds at FFI dispatch and whole seconds at `UnixTime`) so the
+    effective instant is never earlier than the floor.
+  - Omitting `verificationTime` (`null`) preserves the default live-clock
+    behaviour for normal post-1970 clocks within platform bounds; on a
+    pre-1970 clock, a fresh handshake now fails cleanly with
+    `NtsError.network` instead of panicking inside rustls, and on Windows
+    platform modes, clocks past `2185-07-21T23:34:33Z` fail closed.
+
+  Both the session cache and in-flight singleflight registry are
+  policy-scoped (`(host:port, verificationTime)`) with exact matching
+  over the **resolved whole-second policy after rounding** (`exact`
+  truncated to whole seconds; `atLeast` rounded up to whole seconds):
+  neither an unpinned (`null`), an `exact`, a lower whole-second floor,
+  nor a higher whole-second floor reuses a session established under a
+  different resolved policy (preventing both weaker-policy reuse and
+  higher-floor `NotValidYet` leakage onto lower-floor callers under a
+  rolled-back clock), and concurrent incompatible leaders never overwrite
+  each other's cached cookies (distinct sub-second inputs that round to
+  the same whole-second policy share a slot/entry because TLS verification
+  runs on whole-second `UnixTime`). `warmCookies` / `getTime` replace only
+  the matching resolved policy's entry while `invalidate(spec)` clears
+  every policy entry for that host.
+  Pre-1970 system clocks are handled without panicking inside rustls's
+  time provider. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
+  platform) strictly honours the resolved timestamp on leaf and
+  intermediate certificates (`rustls-webpki` does not check trust-anchor
+  validity windows, including for `customRoots`); Apple
+  (`SecTrustSetVerifyDate`, where upstream `rustls-platform-verifier`
+  rejects effective times before `2001-01-01T00:00:00Z` with
+  `FailedToGetCurrentTime` / `NtsError.network` in both platform modes
+  without construction-time fallback — use `bundledOnly` or `custom` for
+  earlier dates) and Windows (`FILETIME`, failing closed past
+  `2185-07-21T23:34:33Z` to guard against upstream `u64` overflow — use
+  `bundledOnly` or `custom` for later dates) receive it for full-chain
+  evaluation while OS-level revocation/OCSP caching remains OS-dependent.
+  On Android, because `X509TrustManagerExtensions.checkServerTrusted`
+  ties intermediate and root validity checks to the device clock,
+  supplying a non-null `VerificationTime` routes `platformWithFallback`
+  to `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and
+  fails closed on `platformOnly` with `NtsError.trustBackendUnavailable`.
+  The bridge ABI content hash is rotated (`nts_bridge_abi_v13`) so
+  `NtsRustLib.init()` rejects pre-13.0 native libraries at initialization
+  time.
+
+  `example/bin/nts_cli.dart` adds `--min-verification-time <t>` (mutually
+  exclusive with `--verification-time`, exit `64`), emitting
+  `min_verification_time` in `--json` records.
+
+  **Caller impact / migration:**
+  - **Affected:**
+    - Callers that pass a non-null `verificationTime:` argument (source
+      break: `DateTime` is no longer accepted directly), and direct Rust
+      callers of `crate::api::nts::{nts_query, nts_warm_cookies}` or
+      `NtsClient::{query, warm_cookies}`.
+    - Android callers using a non-null `VerificationTime`: under
+      `TrustMode.platformWithFallback`, handshakes now authenticate via
+      `webpki-roots` (`TrustBackend.webpkiRoots`, losing platform/MDM
+      roots); under `TrustMode.platformOnly`, handshakes now fail closed
+      with `NtsError.trustBackendUnavailable` instead of leaving
+      intermediate checks tied to the device clock.
+    - Callers that previously mixed pinned and unpinned (`null`) calls on
+      the same client and relied on sharing one cached session (for
+      example warming with `verificationTime` then querying with `null`):
+      each policy now maintains its own cache entry, so follow-up calls
+      must pass the same `VerificationTime` to reuse that session.
+  - **Not affected:** callers that omit `verificationTime` (or pass
+    `null`) on clients that never mix pinned and unpinned policies for
+    the same host, with normal post-1970 clocks within Windows's
+    `2185-07-21T23:34:33Z` ceiling (pre-1970 clocks now surface
+    `NtsError.network` instead of a rustls panic, and Windows platform
+    handshakes past `2185-07-21T23:34:33Z` now fail closed).
+  - **Migration:** wrap existing `DateTime` overrides in
+    `VerificationTime.exact(dt)` (or switch RTC-rollback callers to
+    `VerificationTime.atLeast(floor)`). On Android with a non-null
+    `VerificationTime`, use `TrustMode.custom` with `customRoots` when
+    private/enterprise CAs must be trusted (never `TrustMode.bundledOnly`,
+    which trusts only public `webpki-roots` and rejects private CAs); use
+    `TrustMode.bundledOnly` (or `TrustMode.platformWithFallback`, which
+    resolves to `TrustBackend.webpkiRoots`) for publicly trusted chains.
+    Pass the same `VerificationTime` to follow-up queries that should
+    reuse a warmed session.
+  ([#470](https://github.com/nick-llewellyn/nts/pull/470))
+
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
   name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as

@@ -351,9 +351,18 @@ Usage: nts_cli [options] <host> [<host>...]
                               with fixed concurrency caps.
                               [legacy, strict, compare]
     --verification-time       ISO-8601 instant, with a zone (for example
-                              2026-06-01T00:00:00Z), to use as the time for
-                              certificate validation instead of the device
-                              clock. Applies to every mode.
+                              2026-06-01T00:00:00Z), to pin certificate
+                              validation to instead of the device clock
+                              (VerificationTime.exact). Applies to every
+                              mode. Cannot be combined with
+                              --min-verification-time.
+    --min-verification-time   ISO-8601 instant, with a zone (for example
+                              2026-06-01T00:00:00Z), enforcing a lower
+                              bound max(device_clock, floor) during
+                              certificate validation
+                              (VerificationTime.atLeast). Applies to every
+                              mode. Cannot be combined with
+                              --verification-time.
 -w, --warm                    Run ntsWarmCookies instead of ntsQuery.
     --mock                    Use the in-memory mock bridge (no native dylib
                               required).
@@ -514,7 +523,7 @@ meaning.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | Bridge initialised; every host completed (success or failure)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a `--require-trust-backend` mismatch |
-| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, missing hosts, unreadable or unusable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
+| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags together, missing hosts, unreadable or unusable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | Bridge load failure (no dylib found, `NtsRustLib.init` threw)               |
 

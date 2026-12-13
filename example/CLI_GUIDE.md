@@ -48,7 +48,8 @@ starting points but in no way special.
 | `--crypto-policy <policy>` | Cryptographic policy for every handshake: `standard` (hybrid PQ preferred with classical fallback) or `strict-post-quantum` (ML-KEM key exchange, 256-bit TLS 1.3 cipher suites, and 256-bit NTS AEADs `[17, 31]` only). See [Crypto policy](#crypto-policy).                        | standard |
 | `--require-trust-backend <b>` | Assert that each handshake actually authenticated through this backend: `platform`, `platform-with-hybrid-fallback`, `webpki-roots`, or `custom`. A host that used a different one is reported as a failure instead of a success.                                              | —       |
 | `--clock-mode <mode>`      | Run the package's time calls instead of a raw query: `legacy` (`getTime`), `strict` (`getTimeStrict` on one resolved strict clock) or `compare` (both, plus a comparison line). Cannot be combined with `--warm`, `--timeout` or `--dns-cap`. See [Clock modes](#clock-modes). | off (raw query) |
-| `--verification-time <t>`  | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) to use for certificate validation instead of the device clock. Applies to every mode. See [Verification time](#verification-time). | device clock |
+| `--verification-time <t>`  | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) to pin certificate validation to instead of the device clock (`VerificationTime.exact`). Applies to every mode. Cannot be combined with `--min-verification-time`. See [Verification time](#verification-time). | device clock |
+| `--min-verification-time <t>` | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) enforcing a lower bound `max(device_clock, floor)` during certificate validation (`VerificationTime.atLeast`). Applies to every mode. Cannot be combined with `--verification-time`. See [Verification time](#verification-time). | device clock |
 | `-w`, `--warm`             | Run the cookie-warming pass instead of a time query. Useful before a burst of subsequent calls so they skip the handshake.                                           | off     |
 | `--mock`                   | Skip the real network and run against an in-memory simulator. Handy for trying the tool out, smoke-testing a script, or running where the engine isn't installed.    | off     |
 | `--json`                   | Emit one self-contained JSON object per line (NDJSON) instead of the human-readable log format. Successes go to stdout, failures to stderr, same as text mode.       | off     |
@@ -126,9 +127,12 @@ fvm dart run bin/nts_cli.dart --verification-time 2027-01-01T00:00:00Z \
 By default the tool asks the operating system's trust store to vouch
 for the server's certificate, and quietly falls back to the engine's
 own bundled root list along either of two paths: when the OS verifier
-cannot be constructed at all, which is decided once at TLS-config
-construction and is independent of the server's certificate, and
-per-chain for a few known-awkward certificate shapes. That is the most
+cannot be constructed at all (or on Android when JNI bootstrap has not
+succeeded or a verification-time flag is passed), which is decided once
+at TLS-config construction and is independent of the server's
+certificate, and on Android only (after JNI initialization and with
+neither verification-time flag supplied) per-chain for a few
+known-awkward certificate shapes. That is the most
 permissive setting, and it is what every run does when `--trust-mode`
 is omitted. Both paths are silent, which is what makes
 `--require-trust-backend` worth passing: the negotiated backend is the
@@ -136,8 +140,8 @@ only way to tell from the outside which one was taken.
 
 | Mode | Trusts |
 | ---- | ------ |
-| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, and per-chain for a narrow set of known shapes. |
-| `platform-only` | The OS trust store, and nothing else. Fails rather than falling back. |
+| `platform-with-fallback` | The OS trust store, falling back to the bundled roots when the OS verifier cannot be built at all, on Android when JNI bootstrap has not succeeded or when `--verification-time` / `--min-verification-time` is passed, and on Android only (after JNI initialization and without either verification-time flag) per-chain for a narrow set of known shapes. |
+| `platform-only` | The OS trust store, and nothing else. Fails (`TrustBackendUnavailable`) rather than falling back (including on Android when `--verification-time` or `--min-verification-time` is passed). |
 | `bundled-only` | Only the roots shipped inside the engine. Ignores the OS store entirely, including any corporate CA installed on the machine. |
 | `custom` | Only the certificates in the file you pass to `--custom-roots`. |
 
@@ -150,8 +154,9 @@ modes:
   `KeProtocol` error naming an unknown issuer — the handshake got far
   enough to check the certificate and rejected it.
 - `platform-only` can fail before any network traffic happens, on a
-  platform where the OS verifier cannot be constructed at all. That
-  case reports `TrustBackendUnavailable`.
+  platform where the OS verifier cannot be constructed at all (or on
+  Android when `--verification-time` / `--min-verification-time` is
+  passed). That case reports `TrustBackendUnavailable`.
 
 `--require-trust-backend` is a separate question: not "what may this
 run trust?" but "what did it actually end up trusting?". It is worth
@@ -317,7 +322,7 @@ concurrency caps, set by the package. So:
   to each host's budget.
 - Every other flag applies: `--trust-mode`, `--custom-roots`,
   `--crypto-policy`, `--require-trust-backend`, `--verification-time`,
-  `--port`, `--json` and `--exit-on-error`.
+  `--min-verification-time`, `--port`, `--json` and `--exit-on-error`.
 
 **The strict clock.** `strict` and `compare` resolve one strict clock
 per run, before any host is contacted, and print it:
@@ -349,19 +354,57 @@ did not survive.
 
 ## Verification time
 
-`--verification-time` sets the instant the engine uses to judge
-certificate validity, in place of the device clock. It exists for the
-case where the device clock is the thing you cannot trust yet, and for
-checking a certificate's validity on a chosen date. It affects only
-certificate validation; the time the server reports is unaffected.
+Two mutually exclusive flags control the timestamp the engine uses to
+judge certificate validity; both affect only certificate validation (the
+time the server reports is unaffected) and apply to every mode:
 
-The value must be a full ISO-8601 instant that names its zone
+- **`--verification-time <t>`** (`VerificationTime.exact`) replaces the
+  device clock unconditionally with `<t>`. Use it when the device clock
+  cannot be trusted yet (cold-start rescue) or when checking a
+  certificate's validity on a chosen date.
+- **`--min-verification-time <t>`** (`VerificationTime.atLeast`) enforces
+  `max(device_clock, <t>)` at TLS certificate-verification time. If the
+  device clock was rolled back behind `<t>`, validation clamps up to
+  `<t>`; if the device clock is already at or past `<t>`, live expiry
+  checks still run against the real clock without freezing it across
+  DNS/TCP connect. Passing both flags is a usage error (exit `64`).
+
+Each value must be a full ISO-8601 instant that names its zone
 (`2026-06-01T00:00:00Z`, `2026-06-01T02:00:00+02:00`). A value without
 a zone is refused, because it would be read in the machine's local zone,
 and so is a date that does not exist (`2026-02-30…`), rather than being
-rolled over to a different one. An instant outside the range the engine
-accepts (the Unix epoch to `9999-12-31T23:59:59Z`) is refused too. All of
-these are exit `64`, reported once rather than once per host.
+rolled over to a different one. The lower bound
+(`>= 1970-01-01T00:00:00Z`) is checked before rounding, so any pre-epoch
+instant (even `-1 µs` under `--min-verification-time`) is refused. The
+upper bound (`<= 9999-12-31T23:59:59.000Z`) is checked on the rounded
+millisecond value: `--verification-time` truncates sub-millisecond
+fractions (so instants up to `9999-12-31T23:59:59.000999Z` truncate into
+the bound and are accepted), whereas `--min-verification-time` rounds
+sub-second precision up (to whole milliseconds at FFI dispatch and whole
+seconds at TLS verification) so the floor is never weakened, which means
+any instant strictly past `9999-12-31T23:59:59.000Z` (even by 1 µs) is
+refused. All of these are exit `64`, reported once rather than once per
+host.
+
+`bundled-only` and `custom` modes (`WebPkiServerVerifier`), as well as
+Linux platform mode, strictly honour the resolved timestamp on the leaf
+and all intermediate certificates (`rustls-webpki` does not check
+trust-anchor validity windows, including for `--custom-roots`). On Apple
+and Windows platform modes the resolved timestamp is forwarded to the OS
+full-chain verifier, while OS-level OCSP or revocation caching remains
+OS-dependent. On Apple platform modes (`platform-with-fallback` and
+`platform-only`), effective times before `2001-01-01T00:00:00Z` fail in
+`rustls-platform-verifier` (`FailedToGetCurrentTime`, surfaced as a
+network error) without construction-time fallback; on Windows platform
+modes, effective times after `2185-07-21T23:34:33Z` fail closed before
+reaching the OS verifier to avoid an upstream `u64` `FILETIME` overflow
+(use `--trust-mode bundled-only` or `--trust-mode custom` for dates
+outside either OS bound). On Android, because
+`X509TrustManagerExtensions.checkServerTrusted` checks intermediates and
+roots against the device clock, passing `--verification-time` or
+`--min-verification-time` routes `platform-with-fallback` to
+`WebPkiServerVerifier` (reporting `webpkiRoots`) and fails closed on
+`platform-only` with `TrustBackendUnavailable`.
 
 A date outside the certificate's validity is reported as a certificate
 failure. The operating system's verifier words a not-yet-valid
@@ -534,7 +577,8 @@ invocation rather than any one handshake: `trust_mode` appears only
 when `--trust-mode` was passed, `crypto_policy` only when
 `--crypto-policy` was passed, `required_trust_backend` only when
 `--require-trust-backend` was, `clock_mode` only when `--clock-mode`
-was, and `verification_time` only when `--verification-time` was. A run
+was, `verification_time` only when `--verification-time` was, and
+`min_verification_time` only when `--min-verification-time` was. A run
 using none of those flags produces exactly the records it always has. When present they ride every record
 in the stream, including the trailing `dns_pool_stats` one, so a
 consumer can read the policy off whichever line it happens to hold.
@@ -603,7 +647,7 @@ mode.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | The engine started and every host completed (success or fail)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a trust-backend mismatch |
-| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode` or `--verification-time`, no hosts given, an unreadable or unusable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
+| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags given together, no hosts given, an unreadable or unusable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | The engine itself failed to start                                        |
 

@@ -32,16 +32,17 @@
 //! `invalidate(spec)` / `clear()` cache mutators marked
 //! `#[flutter_rust_bridge::frb(sync)]` so callers can drop sessions
 //! without paying an isolate-hop round-trip. Each `NtsClient` owns
-//! one private `SessionTable` — a `Mutex<HashMap<String, Session>>`
-//! keyed by `host:port` — and that table is the only persistent
-//! NTS-protocol state the bridge maintains. Two `NtsClient`
-//! instances never share table state with each other or with the
-//! process-wide default. The table is bounded: at most
-//! `SESSION_TABLE_CAP` entries, evicted least-recently-used, and
-//! each entry dropped once idle for `SESSION_TABLE_IDLE_TTL`, so a
-//! long-lived process that rotates through many servers does not
-//! retain keys and cookies for all of them. `invalidate` / `clear`
-//! remain the eager controls.
+//! one private `SessionTable` — a `Mutex<HashMap<SessionKey, Session>>`
+//! keyed by `(host:port, verification_time)` — and that table is the
+//! only persistent NTS-protocol state the bridge maintains. Two
+//! `NtsClient` instances never share table state with each other or
+//! with the process-wide default. The table is bounded: at most
+//! `SESSION_TABLE_CAP` (64) entries across all hosts and policies,
+//! evicted least-recently-used, and each entry dropped once idle for
+//! `SESSION_TABLE_IDLE_TTL` (24 hours), so a long-lived process that
+//! rotates through many servers or advancing `AtLeast` floors stays
+//! memory-bounded. `invalidate` (which removes all policy entries for
+//! a host) and `clear` remain the eager controls.
 //!
 //! `nts_dns_pool_stats` (`ntsDnsPoolStats` on the Dart side) is also
 //! exposed from this module as a synchronous diagnostic snapshot of
@@ -64,6 +65,7 @@ use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
 };
+use crate::nts::hybrid_verifier::VerificationTimePolicy;
 #[cfg(test)]
 use crate::nts::ke::OFFERED_AEAD_IDS;
 use crate::nts::ke::{
@@ -87,12 +89,12 @@ const PLACEHOLDERS_PER_QUERY: usize = 1;
 /// Difference between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_TO_UNIX_EPOCH_SECS: u64 = 2_208_988_800;
 
-/// Defensive ceiling for a caller-supplied `verification_time_ms`, set to
-/// `9999-12-31T23:59:59Z` in epoch milliseconds. Any plausible clock-skew
-/// override lands far below this; values above it cannot denote a real
-/// instant and are rejected before reaching the `Duration::from_millis`
-/// conversion in `establish_session`, keeping the security-relevant time
-/// path away from implausible inputs.
+/// Defensive ceiling for a caller-supplied [`VerificationTime`] instant
+/// (epoch milliseconds), set to `9999-12-31T23:59:59Z`. Any plausible
+/// clock-skew override or lower-bound floor lands far below this; values
+/// above it cannot denote a real instant and are rejected before reaching
+/// the `UnixTime` conversion in `validate_verification_time`, keeping the
+/// security-relevant time path away from implausible inputs.
 const MAX_VERIFICATION_TIME_MS: i64 = 253_402_300_799_000;
 
 /// Address of an NTS-KE endpoint.
@@ -1194,6 +1196,28 @@ impl From<KeCryptoPolicy> for CryptoPolicy {
     }
 }
 
+/// Caller-selected timestamp policy for NTS-KE TLS server-certificate
+/// validity-window (`notBefore`/`notAfter`) checks.
+///
+/// Passed as `Option<VerificationTime>` on [`nts_query`],
+/// [`nts_warm_cookies`], [`NtsClient::query`], and
+/// [`NtsClient::warm_cookies`]. `None` uses rustls's live system clock
+/// unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerificationTime {
+    /// Replace rustls's live `now` unconditionally with the supplied
+    /// epoch-milliseconds instant (cold-start clock-skew rescue).
+    /// Sub-second milliseconds are truncated to whole seconds when
+    /// converted to `UnixTime`.
+    Exact(i64),
+    /// Enforce a lower-bound floor on rustls's live `now` at TLS
+    /// certificate-verification time (`max(system_now, floor)`). Defends
+    /// against RTC rollback without freezing the upper bound across
+    /// DNS/TCP connect. Sub-second milliseconds are rounded **up** to
+    /// the next whole second so `effective_now >= floor` always holds.
+    AtLeast(i64),
+}
+
 /// Internal bundle pairing a client's immutable trust-anchor and
 /// cryptographic policies for plumbing into `establish_session`.
 #[derive(Clone, Debug)]
@@ -1864,6 +1888,88 @@ struct Session {
     /// non-Android targets, and sessions established after JNI
     /// bootstrap.
     retire_on_android_platform_init: bool,
+    /// Certificate verification-time policy under which this session's
+    /// NTS-KE TLS handshake was established (`None` = live system clock,
+    /// `Some(Exact(t))` = pinned override, `Some(AtLeast(f))` = floor
+    /// clamp). Enforced on cache hits via [`verification_time_satisfies`]
+    /// so a weaker or differently-pinned cached session cannot satisfy a
+    /// stricter caller.
+    verification_time: Option<VerificationTimePolicy>,
+}
+
+/// Whether a cached session established under `established` may safely
+/// satisfy a caller requesting `required`.
+///
+/// Requires exact policy equality (`established == required`):
+/// - `None` (live system clock) matches only `None`.
+/// - `Some(Exact(t))` matches only `Some(Exact(t))`.
+/// - `Some(AtLeast(floor))` matches only `Some(AtLeast(floor))`.
+///
+/// Neither a lower floor nor a higher floor satisfies a different
+/// `AtLeast` floor: a lower floor could accept a certificate expired at
+/// the higher floor, and a higher floor could accept a certificate whose
+/// `notBefore` is not yet valid at the lower floor under a rolled-back
+/// clock (for example, RTC in 2020 with a cert valid starting in 2024:
+/// `AtLeast(2025)` accepts it, whereas `AtLeast(2021)` would reject it
+/// as `NotValidYet`). Exact-policy matching keeps Phase A cache lookup
+/// O(1) and aligned with the `SessionKey` singleflight partition.
+fn verification_time_satisfies(
+    established: Option<VerificationTimePolicy>,
+    required: Option<VerificationTimePolicy>,
+) -> bool {
+    established == required
+}
+
+/// Cache and singleflight key for [`SessionTable`]. Partitioning both
+/// `SessionTable::map` and `SessionTable::inflight` by
+/// `(host:port, verification_time)` — where `verification_time` is the
+/// **resolved whole-second** `Option<VerificationTimePolicy>` after
+/// rounding (`Exact` truncated to whole seconds; `AtLeast` rounded up to
+/// whole seconds) — guarantees that:
+///
+/// - Concurrent handshakes with distinct resolved policies (e.g. an
+///   unpinned caller vs an `AtLeast` caller, or two distinct whole-second
+///   `AtLeast` floors) never coalesce onto the same singleflight slot —
+///   preventing weak-leader satisfaction, cross-floor `NotValidYet`
+///   leakage, and cross-policy failure propagation.
+/// - Two concurrent incompatible leaders finishing out of order never
+///   overwrite each other's freshly harvested cookie pool in
+///   `SessionTable::map`, so a delayed waiter always finds its own leader's
+///   session on wake.
+/// - Concurrent callers resolving to the same `(host:port,
+///   verification_time)` — including distinct sub-second inputs that round
+///   to the same whole-second policy, which evaluate identical whole-second
+///   `UnixTime` checks — collapse onto one handshake and hit cache in O(1).
+///
+/// Note on capacity: a caller that advances its `AtLeast` floor on every
+/// sync against the same host installs a new entry per distinct floor,
+/// leaving older floor entries in the shared 64-entry `SessionTable`
+/// until idle expiry (24 h), LRU eviction, or an explicit
+/// `NtsClient::invalidate(spec)` (which clears every policy entry for
+/// that host). Older entries are intentionally retained until then so
+/// in-flight queries and delayed waiters on those floors do not lose
+/// their sessions or cookie deposits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionKey {
+    host_port: String,
+    verification_time: Option<VerificationTimePolicy>,
+}
+
+impl SessionKey {
+    fn new(host_port: String, verification_time: Option<VerificationTimePolicy>) -> Self {
+        Self {
+            host_port,
+            verification_time,
+        }
+    }
+
+    #[cfg(test)]
+    fn unpinned(host_port: &str) -> Self {
+        Self {
+            host_port: host_port.to_owned(),
+            verification_time: None,
+        }
+    }
 }
 
 impl Session {
@@ -2002,10 +2108,10 @@ impl WarmCookiesResult {
 
 /// Recover the inner `MutexGuard` from a poisoned mutex instead of
 /// panicking. Every mutex in this module protects a cache or
-/// singleflight registry — `SessionTable.map` (a `HashMap<String,
-/// Session>` keyed by `host:port`), `SessionTable.inflight` (a
-/// `HashMap<String, Arc<HandshakeSlot>>` registering in-flight
-/// leaders), and `HandshakeSlot.result` (an `Option<Result<…>>`
+/// singleflight registry — `SessionTable.map` (a `HashMap<SessionKey,
+/// Session>` keyed by `(host:port, verification_time)`),
+/// `SessionTable.inflight` (a `HashMap<SessionKey, Arc<HandshakeSlot>>`
+/// registering in-flight leaders), and `HandshakeSlot.result` (an
 /// holding the leader's publish slot). None of these data structures
 /// carry an invariant whose violation by a mid-update panic could
 /// produce silently-wrong NTS behaviour: at worst the cache holds a
@@ -2218,13 +2324,13 @@ impl HandshakeSlot {
 /// against the slot until their per-call deadline elapses.
 struct LeaderGuard<'a> {
     table: &'a SessionTable,
-    key: String,
+    key: SessionKey,
     slot: Arc<HandshakeSlot>,
     completed: bool,
 }
 
 impl<'a> LeaderGuard<'a> {
-    fn new(table: &'a SessionTable, key: String, slot: Arc<HandshakeSlot>) -> Self {
+    fn new(table: &'a SessionTable, key: SessionKey, slot: Arc<HandshakeSlot>) -> Self {
         Self {
             table,
             key,
@@ -2502,7 +2608,7 @@ const SESSION_TABLE_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// install (the harvested session is dropped, zeroizing its keys)
 /// rather than stamping a new entry on a clock that just failed.
 fn prune_sessions(
-    map: &mut HashMap<String, Session>,
+    map: &mut HashMap<SessionKey, Session>,
     now: BootInstant,
     cap_headroom: usize,
 ) -> Result<(), ClockFault> {
@@ -2532,14 +2638,18 @@ fn prune_sessions(
     Ok(())
 }
 
-/// Per-host session table keyed by `host:port` so two specs with
-/// different KE ports stay isolated even when they share a hostname.
+/// Per-host, policy-scoped session table keyed by `(host:port,
+/// verification_time)` so two specs with different KE ports — or calls
+/// with distinct [`VerificationTime`] policies — stay isolated even when
+/// they share a hostname.
 ///
-/// Bounded: at most [`SESSION_TABLE_CAP`] entries, each dropped once
-/// idle for [`SESSION_TABLE_IDLE_TTL`]. See [`prune_sessions`] for the
-/// eviction policy. [`invalidate`](Self::invalidate) and
-/// [`clear`](Self::clear) remain the eager controls for callers that
-/// want a session gone immediately.
+/// Bounded: at most [`SESSION_TABLE_CAP`] (64) entries total across all
+/// hosts and verification-time policies, each dropped once idle for
+/// [`SESSION_TABLE_IDLE_TTL`] (24 hours). See [`prune_sessions`] for the
+/// eviction policy. Advancing an `AtLeast` floor over time creates new
+/// keys per floor until old entries age out, are LRU-evicted, or are
+/// cleared via [`invalidate`](Self::invalidate) (which drops all policy
+/// entries for a host) or [`clear`](Self::clear).
 ///
 /// Each [`NtsClient`] owns one `SessionTable`; the convenience
 /// top-level entry points ([`nts_query`], [`nts_warm_cookies`])
@@ -2561,16 +2671,18 @@ fn prune_sessions(
 /// pull `SessionTable` into the bindable surface.
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) struct SessionTable {
-    map: Mutex<HashMap<String, Session>>,
+    map: Mutex<HashMap<SessionKey, Session>>,
     /// Per-key singleflight registry. Holds an `Arc<HandshakeSlot>` for
-    /// every `host:port` whose handshake is currently in flight, so
-    /// concurrent `checkout` calls against the same key park on the
-    /// existing slot instead of each running their own duplicate KE
-    /// handshake. The inflight slot is removed atomically with the
+    /// every `(host:port, verification_time)` whose handshake is
+    /// currently in flight, so concurrent `checkout` / `warm_cookies`
+    /// calls against the same key and verification-time policy park on
+    /// the existing slot instead of each running their own duplicate KE
+    /// handshake, while distinct verification-time policies stay
+    /// isolated. The inflight slot is removed atomically with the
     /// leader's `complete` step (see `LeaderGuard`); the `map` and
     /// `inflight` mutexes are deliberately *not* held simultaneously
     /// to avoid lock-order discipline.
-    inflight: Mutex<HashMap<String, Arc<HandshakeSlot>>>,
+    inflight: Mutex<HashMap<SessionKey, Arc<HandshakeSlot>>>,
     /// Short-lived replay guard over accepted-response Unique
     /// Identifiers (NTS-40 / Finding #2). See [`SeenUidCache`] for the
     /// threat model. Its mutex is independent of `map` / `inflight`
@@ -2740,7 +2852,7 @@ impl NtsClient {
         spec: NtsServerSpec,
         timeout_ms: u32,
         dns_concurrency_cap: u32,
-        verification_time_ms: Option<i64>,
+        verification_time: Option<VerificationTime>,
     ) -> Result<NtsTimeSample, NtsError> {
         nts_query_inner(
             &self.table,
@@ -2749,7 +2861,7 @@ impl NtsClient {
             dns_concurrency_cap,
             self.handshake_policy(),
             self.is_default,
-            verification_time_ms,
+            verification_time,
         )
     }
 
@@ -2760,7 +2872,7 @@ impl NtsClient {
         spec: NtsServerSpec,
         timeout_ms: u32,
         dns_concurrency_cap: u32,
-        verification_time_ms: Option<i64>,
+        verification_time: Option<VerificationTime>,
     ) -> Result<NtsWarmCookiesOutcome, NtsError> {
         nts_warm_cookies_inner(
             &self.table,
@@ -2769,23 +2881,24 @@ impl NtsClient {
             dns_concurrency_cap,
             self.handshake_policy(),
             self.is_default,
-            verification_time_ms,
+            verification_time,
         )
     }
 
-    /// Drop the cached session for `spec`'s `host:port`, if any.
-    /// Returns `true` if an entry was removed, `false` if no session
-    /// was cached for that key. The next `query` or `warm_cookies`
-    /// (`query` / `warmCookies` on the Dart side) for that spec
-    /// triggers a fresh NTS-KE handshake.
+    /// Drop every cached session for `spec`'s `host:port` across all
+    /// [`VerificationTime`] policies, if any. Returns `true` if at least
+    /// one entry was removed, `false` if no session was cached for that
+    /// host:port. The next `query` or `warm_cookies` (`query` /
+    /// `warmCookies` on the Dart side) for that spec triggers a fresh
+    /// NTS-KE handshake.
     ///
     /// Does not validate `spec`. An invalid spec (empty host or zero
     /// port) trivially has no cached session and returns `false`.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
     /// invalidation does not pay an isolate-hop round-trip; the
-    /// underlying operation is one mutex acquisition and one
-    /// `HashMap::remove`.
+    /// underlying operation is one mutex acquisition and a
+    /// `HashMap::retain` over the bounded (≤64-entry) table.
     #[flutter_rust_bridge::frb(sync)]
     pub fn invalidate(&self, spec: NtsServerSpec) -> bool {
         self.table.invalidate(&spec)
@@ -2849,7 +2962,7 @@ fn default_session_table() -> &'static SessionTable {
 /// the default client's inner mutex under the original name. Gated to
 /// `#[cfg(test)]` so it is dead-stripped from release builds.
 #[cfg(test)]
-fn sessions() -> &'static Mutex<HashMap<String, Session>> {
+fn sessions() -> &'static Mutex<HashMap<SessionKey, Session>> {
     &default_session_table().map
 }
 
@@ -2884,38 +2997,56 @@ fn validate(spec: &NtsServerSpec) -> Result<(), NtsError> {
     Ok(())
 }
 
-/// Reject a caller-supplied `verification_time_ms` that cannot denote a
-/// real instant. The override is an epoch-milliseconds count converted
-/// to a `UnixTime` via `Duration::from_millis(u64)` in
-/// `establish_session`, so a negative value is meaningless. The Dart
-/// wrapper already rejects negatives before dispatch (surfacing
-/// `NtsError.invalidSpec`); enforcing the same rule here gives direct
-/// Rust/FFI callers identical semantics and stops a negative from
-/// silently falling back to the system clock — a fallback whose
-/// visibility otherwise depended on whether a cached session existed.
+/// Validate and resolve a caller-supplied [`VerificationTime`] into the
+/// crate-internal [`VerificationTimePolicy`] used by TLS certificate
+/// verification, singleflight partitioning, and session-cache checks.
 ///
-/// An implausibly large value is rejected too: anything above
-/// `MAX_VERIFICATION_TIME_MS` (the year-9999 ceiling) cannot denote a
-/// real instant and would otherwise feed an absurd timestamp into the
-/// `Duration::from_millis` conversion on this security-relevant path.
-/// `None` and any in-range non-negative value pass through unchanged.
-fn validate_verification_time_ms(verification_time_ms: Option<i64>) -> Result<(), NtsError> {
-    if let Some(ms) = verification_time_ms {
-        if ms < 0 {
-            return Err(NtsError::InvalidSpec(format!(
-                "verificationTimeMs {ms} is negative; it must be a non-negative \
-                 count of milliseconds since the Unix epoch"
-            )));
-        }
-        if ms > MAX_VERIFICATION_TIME_MS {
-            return Err(NtsError::InvalidSpec(format!(
-                "verificationTimeMs {ms} exceeds the maximum of \
-                 {MAX_VERIFICATION_TIME_MS} (9999-12-31T23:59:59Z); it must be \
-                 a plausible count of milliseconds since the Unix epoch"
-            )));
-        }
+/// Both [`VerificationTime::Exact`] and [`VerificationTime::AtLeast`]
+/// carry an epoch-milliseconds count that must lie in
+/// `0..=MAX_VERIFICATION_TIME_MS` (`1970-01-01T00:00:00Z` through
+/// `9999-12-31T23:59:59Z`). Negative or above-ceiling values fail up
+/// front with [`NtsError::InvalidSpec`].
+///
+/// `rustls_pki_types::UnixTime` stores whole seconds:
+/// - `Exact(ms)` truncates sub-second milliseconds (`ms / 1000`),
+///   matching the historic `verificationTimeMs` behaviour.
+/// - `AtLeast(ms)` rounds **up** to the next whole second
+///   (`ms.div_ceil(1000)`) so `effective_now >= floor` always holds and
+///   a sub-second floor is never silently weakened. Because
+///   `MAX_VERIFICATION_TIME_MS` is an exact multiple of 1000, the
+///   ceiling never exceeds `9999-12-31T23:59:59Z`.
+fn validate_verification_time(
+    verification_time: Option<VerificationTime>,
+) -> Result<Option<VerificationTimePolicy>, NtsError> {
+    let Some(vt) = verification_time else {
+        return Ok(None);
+    };
+    let (label, ms, is_at_least) = match vt {
+        VerificationTime::Exact(ms) => ("verificationTime (exact)", ms, false),
+        VerificationTime::AtLeast(ms) => ("verificationTime (atLeast)", ms, true),
+    };
+    if ms < 0 {
+        return Err(NtsError::InvalidSpec(format!(
+            "{label} {ms} ms is negative; it must be a non-negative \
+             count of milliseconds since the Unix epoch"
+        )));
     }
-    Ok(())
+    if ms > MAX_VERIFICATION_TIME_MS {
+        return Err(NtsError::InvalidSpec(format!(
+            "{label} {ms} ms exceeds the maximum of \
+             {MAX_VERIFICATION_TIME_MS} (9999-12-31T23:59:59Z); it must be \
+             a plausible count of milliseconds since the Unix epoch"
+        )));
+    }
+    let ms_u64 = ms as u64;
+    let policy = if is_at_least {
+        VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(Duration::from_secs(
+            ms_u64.div_ceil(1000),
+        )))
+    } else {
+        VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(Duration::from_millis(ms_u64)))
+    };
+    Ok(Some(policy))
 }
 
 fn effective_timeout(timeout_ms: u32) -> Duration {
@@ -3141,7 +3272,7 @@ fn establish_session(
     deadline: BootInstant,
     dns_concurrency_cap: usize,
     policy: HandshakePolicy,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTimePolicy>,
     reporter: Option<&PhaseReporter>,
 ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
     establish_session_with_handshake(
@@ -3150,7 +3281,7 @@ fn establish_session(
         deadline,
         dns_concurrency_cap,
         policy,
-        verification_time_ms,
+        verification_time,
         reporter,
         perform_handshake,
     )
@@ -3166,23 +3297,13 @@ fn establish_session_with_handshake<F>(
     deadline: BootInstant,
     dns_concurrency_cap: usize,
     policy: HandshakePolicy,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTimePolicy>,
     reporter: Option<&PhaseReporter>,
     run_handshake: F,
 ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr>
 where
     F: FnOnce(&KeRequest, &SequentialReader) -> Result<KeOutcome, KeFailure>,
 {
-    // Convert the optional caller-supplied epoch-ms override into the
-    // `UnixTime` the TLS verifier expects. Negative values are rejected
-    // upstream at both entry points — the Dart wrapper
-    // (`NtsError.invalidSpec`) and `validate_verification_time_ms` on
-    // the Rust query / warm-cookie paths — so the `try_from` below is
-    // belt-and-suspenders: a negative cannot reach here, and were one
-    // to, it would map to `None` (system clock) rather than wrapping.
-    let verification_time_override = verification_time_ms
-        .and_then(|ms| u64::try_from(ms).ok())
-        .map(|ms| UnixTime::since_unix_epoch(Duration::from_millis(ms)));
     let req = KeRequest {
         host: spec.host.clone(),
         port: spec.port,
@@ -3191,7 +3312,7 @@ where
         dns_concurrency_cap,
         trust_mode: policy.trust_mode,
         crypto_policy: policy.crypto_policy,
-        verification_time_override,
+        verification_time_override: verification_time,
         phase_reporter: reporter.cloned(),
     };
     let outcome: KeOutcome = run_handshake(&req, clock)
@@ -3281,6 +3402,7 @@ where
         // retired rather than served.
         atime: BootInstant::UNSTAMPED,
         retire_on_android_platform_init,
+        verification_time,
     };
     Ok((session, outcome.phase_timings))
 }
@@ -3456,7 +3578,7 @@ impl SessionTable {
     /// `self.inflight` → `slot.result`.
     fn elect_or_join(
         &self,
-        key: &str,
+        key: &SessionKey,
         retry_origin: Option<&Arc<HandshakeSlot>>,
         mut can_reuse_completed: impl FnMut() -> bool,
     ) -> Role {
@@ -3489,7 +3611,7 @@ impl SessionTable {
                 (Arc::clone(active), Role::Waiter(Arc::clone(active)))
             } else {
                 let slot = Arc::new(HandshakeSlot::new_retry_successor());
-                g.insert(key.to_owned(), Arc::clone(&slot));
+                g.insert(key.clone(), Arc::clone(&slot));
                 (Arc::clone(&slot), Role::Leader(slot))
             };
             for node in visited {
@@ -3503,7 +3625,7 @@ impl SessionTable {
             Role::Waiter(Arc::clone(slot))
         } else {
             let slot = Arc::new(HandshakeSlot::new());
-            g.insert(key.to_owned(), Arc::clone(&slot));
+            g.insert(key.clone(), Arc::clone(&slot));
             Role::Leader(slot)
         }
     }
@@ -3519,15 +3641,15 @@ impl SessionTable {
     /// that parked on a concurrent leader's singleflight slot — only
     /// the leader observes its own handshake's phase timings.
     ///
-    /// Concurrent cold queries against the same `host:port` collapse
-    /// onto one `establish_session` call: the first caller becomes
-    /// the singleflight leader, runs the handshake without holding
-    /// any lock, and publishes the result; concurrent callers park
-    /// on the slot bounded by their own per-call `deadline`,
-    /// then re-enter the cookie-take phase against the freshly
-    /// installed session. Concurrent callers against *different*
-    /// `host:port` keys remain fully parallel — the singleflight
-    /// keys off `session_key(spec)`, not off the table itself.
+    /// Concurrent cold queries against the same `(host:port,
+    /// verification_time)` collapse onto one `establish_session` call:
+    /// the first caller becomes the singleflight leader, runs the
+    /// handshake without holding any lock, and publishes the result;
+    /// concurrent callers park on the slot bounded by their own
+    /// per-call `deadline`, then re-enter the cookie-take phase against
+    /// the freshly installed session. Concurrent callers against
+    /// *different* `host:port` keys or *different* `verification_time`
+    /// policies remain fully parallel and isolated.
     fn checkout(
         &self,
         clock: &SequentialReader,
@@ -3535,23 +3657,16 @@ impl SessionTable {
         deadline: BootInstant,
         dns_concurrency_cap: usize,
         policy: HandshakePolicy,
-        verification_time_ms: Option<i64>,
+        verification_time: Option<VerificationTimePolicy>,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
-        self.checkout_with_android_init(
+        self.checkout_with_policy_and_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
+            verification_time,
             &|s, d, c, reporter| {
-                establish_session(
-                    clock,
-                    s,
-                    d,
-                    c,
-                    policy.clone(),
-                    verification_time_ms,
-                    reporter,
-                )
+                establish_session(clock, s, d, c, policy.clone(), verification_time, reporter)
             },
             &android_platform_init_ready,
         )
@@ -3588,11 +3703,12 @@ impl SessionTable {
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
-        self.checkout_with_android_init(
+        self.checkout_with_policy_and_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
+            None,
             &|s, d, c, reporter| {
                 do_handshake(s, d, c, reporter).map_err(HandshakeSlotErr::non_retriable)
             },
@@ -3600,10 +3716,34 @@ impl SessionTable {
         )
     }
 
+    /// Test helper delegating to [`Self::checkout_with_policy_and_android_init`]
+    /// with `verification_time = None`.
+    #[cfg(test)]
+    fn checkout_with_android_init(
+        &self,
+        clock: &SequentialReader,
+        spec: &NtsServerSpec,
+        deadline: BootInstant,
+        dns_concurrency_cap: usize,
+        do_handshake: &ClassifiedHandshakeFn<'_>,
+        is_android_init_ready: &dyn Fn() -> bool,
+    ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
+        self.checkout_with_policy_and_android_init(
+            clock,
+            spec,
+            deadline,
+            dns_concurrency_cap,
+            None,
+            do_handshake,
+            is_android_init_ready,
+        )
+    }
+
     /// Inner implementation of [`Self::checkout`], parameterised over the
-    /// classified handshake callback and `is_android_init_ready` probe so host
-    /// unit tests can drive post-bootstrap singleflight behaviour without
-    /// mutating process-global `TRUST_STATE`.
+    /// verification-time policy, classified handshake callback, and
+    /// `is_android_init_ready` probe so host unit tests can drive
+    /// verification-time isolation and post-bootstrap singleflight
+    /// behaviour without mutating process-global `TRUST_STATE`.
     ///
     /// When `is_android_init_ready()` is `true`, any cached session marked
     /// `retire_on_android_platform_init` is dropped on checkout, and any
@@ -3628,16 +3768,23 @@ impl SessionTable {
                   body so reviewers can verify the discipline at the call \
                   site"
     )]
-    fn checkout_with_android_init(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal singleflight checkout driver parameterised over \
+                  verification-time policy and test seams"
+    )]
+    fn checkout_with_policy_and_android_init(
         &self,
         clock: &SequentialReader,
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
+        verification_time: Option<VerificationTimePolicy>,
         do_handshake: &ClassifiedHandshakeFn<'_>,
         is_android_init_ready: &dyn Fn() -> bool,
     ) -> Result<(QueryContext, KePhaseTimings), NtsError> {
         let key = session_key(spec);
+        let cache_key = SessionKey::new(key.clone(), verification_time);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
         loop {
@@ -3656,28 +3803,16 @@ impl SessionTable {
                 // `atime` written under this lock.
                 let now = clock.instant().map_err(&session_fault)?;
                 // Enforce the idle TTL and post-JNI-bootstrap retirement
-                // before serving. `prune_sessions` runs only on installs, so
-                // without this check a table that went quiet past the TTL
-                // would serve the stale session on the next draw and refresh
-                // its `atime` — the entry would never age out and the
-                // secret-retention bound would not hold for the
-                // query-after-long-idle shape the TTL exists for. Similarly,
-                // an Android `PlatformWithFallback` session established
-                // before `PlatformInit.init` succeeded (and therefore pinned
-                // to `webpki-roots`) is retired on the first draw after
-                // `android_init_ready` flips true so cookie replenishment
-                // cannot keep it off the OS trust store indefinitely.
-                // Scoped to the looked-up key so the hot path stays O(1);
-                // the full sweep still happens on install. Removing under
-                // the `map` lock alone is the same discipline `invalidate`
-                // and `evict_session` use. With the entry gone, the cache
-                // lookup below misses and the caller falls through to a
-                // re-handshake. An entry stamped under a retired generation
-                // is foreign — its age cannot be established — and is
-                // removed the same way, never served; an `atime` ahead of
-                // `now` under the same generation is a regression and fails
-                // the checkout.
-                let retire = match g.get(&key) {
+                // before serving, scoped O(1) to the looked-up `cache_key`
+                // (`(host:port, verification_time)`). `prune_sessions` runs
+                // only on installs, so without this check a table that went
+                // quiet past the TTL would serve the stale session on the
+                // next draw and refresh its `atime`. An entry stamped under
+                // a retired generation is foreign — its age cannot be
+                // established — and is removed the same way, never served;
+                // an `atime` ahead of `now` under the same generation is a
+                // regression and fails the checkout.
+                let retire = match g.get(&cache_key) {
                     Some(s) => match now.checked_duration_since(s.atime) {
                         Ok(age) => {
                             age >= SESSION_TABLE_IDLE_TTL
@@ -3689,10 +3824,13 @@ impl SessionTable {
                     None => false,
                 };
                 if retire {
-                    g.remove(&key);
+                    g.remove(&cache_key);
                 }
-                if let Some(s) = g.get_mut(&key) {
-                    if s.cookies_remaining() > 0 {
+
+                if let Some(s) = g.get_mut(&cache_key) {
+                    if s.cookies_remaining() > 0
+                        && verification_time_satisfies(s.verification_time, verification_time)
+                    {
                         // `cookies_remaining > 0` implies `take` returns
                         // `Some` (both read the same queue under the
                         // same `map` lock), so this should not surface
@@ -3732,14 +3870,14 @@ impl SessionTable {
             // is already published, so a `false -> true` flip plus retry
             // completion between Phase A and election still shares that retry.
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&key, retry_origin.as_ref(), || {
+            let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 android_init_ready || is_android_init_ready()
             });
 
             match role {
                 Role::Leader(slot) => {
                     drop(retry_origin);
-                    let mut guard = LeaderGuard::new(self, key.clone(), slot);
+                    let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
                     // Check the caller's wall-clock budget before this
                     // handshake attempt. Re-leader cases — a thread that
                     // wakes as a waiter, finds the cookie pool drained,
@@ -3875,7 +4013,7 @@ impl SessionTable {
                                 // replaces in place, and demanding
                                 // headroom there would evict an
                                 // unrelated LRU entry for nothing.
-                                let headroom = usize::from(!g.contains_key(&key));
+                                let headroom = usize::from(!g.contains_key(&cache_key));
                                 if let Err(fault) = prune_sessions(&mut g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
@@ -3885,8 +4023,9 @@ impl SessionTable {
                                 }
                                 let mut session = session;
                                 session.atime = now;
-                                g.insert(key.clone(), session);
-                                let s = g.get_mut(&key).expect("just inserted under this key");
+                                g.insert(cache_key.clone(), session);
+                                let s =
+                                    g.get_mut(&cache_key).expect("just inserted under this key");
                                 s.jar
                                     .take()
                                     .map(|cookie| (build_query_context(s, cookie), ()))
@@ -4061,11 +4200,12 @@ impl SessionTable {
         dns_concurrency_cap: usize,
         do_handshake: &HandshakeFn<'_>,
     ) -> Result<WarmCookiesResult, NtsError> {
-        self.warm_cookies_with_android_init(
+        self.warm_cookies_with_policy_and_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
+            None,
             &|s, d, c, reporter| {
                 do_handshake(s, d, c, reporter).map_err(HandshakeSlotErr::non_retriable)
             },
@@ -4073,10 +4213,36 @@ impl SessionTable {
         )
     }
 
+    /// Test helper delegating to
+    /// [`Self::warm_cookies_with_policy_and_android_init`] with
+    /// `verification_time = None`.
+    #[cfg(test)]
+    fn warm_cookies_with_android_init(
+        &self,
+        clock: &SequentialReader,
+        spec: &NtsServerSpec,
+        deadline: BootInstant,
+        dns_concurrency_cap: usize,
+        do_handshake: &ClassifiedHandshakeFn<'_>,
+        is_android_init_ready: &dyn Fn() -> bool,
+    ) -> Result<WarmCookiesResult, NtsError> {
+        self.warm_cookies_with_policy_and_android_init(
+            clock,
+            spec,
+            deadline,
+            dns_concurrency_cap,
+            None,
+            do_handshake,
+            is_android_init_ready,
+        )
+    }
+
     /// Inner implementation of [`Self::warm_cookies`], parameterised over the
-    /// classified handshake callback and `is_android_init_ready` probe so host
-    /// tests can exercise post-bootstrap waiters collapsing behind an in-flight
-    /// pre-bootstrap leader without mutating process-global `TRUST_STATE`.
+    /// verification-time policy, classified handshake callback, and
+    /// `is_android_init_ready` probe so host tests can exercise
+    /// verification-time singleflight isolation and post-bootstrap waiters
+    /// collapsing behind an in-flight pre-bootstrap leader without mutating
+    /// process-global `TRUST_STATE`.
     ///
     /// A post-bootstrap waiter (`is_android_init_ready() == true`) that wakes
     /// from a retirable pre-bootstrap outcome (`retire_on_android_platform_init`
@@ -4090,20 +4256,27 @@ impl SessionTable {
         clippy::too_many_lines,
         reason = "singleflight forced-handshake role election and waiter retry \
                   loop on pre-bootstrap Android slots; mirrors \
-                  `checkout_with_android_init` so lock ordering (`inflight` \
-                  and `map` never held simultaneously) and per-call deadline \
-                  anchoring stay auditable at one site"
+                  `checkout_with_policy_and_android_init` so lock ordering \
+                  (`inflight` and `map` never held simultaneously) and \
+                  per-call deadline anchoring stay auditable at one site"
     )]
-    fn warm_cookies_with_android_init(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal singleflight warm-cookies driver parameterised over \
+                  verification-time policy and test seams"
+    )]
+    fn warm_cookies_with_policy_and_android_init(
         &self,
         clock: &SequentialReader,
         spec: &NtsServerSpec,
         deadline: BootInstant,
         dns_concurrency_cap: usize,
+        verification_time: Option<VerificationTimePolicy>,
         do_handshake: &ClassifiedHandshakeFn<'_>,
         is_android_init_ready: &dyn Fn() -> bool,
     ) -> Result<WarmCookiesResult, NtsError> {
         let key = session_key(spec);
+        let cache_key = SessionKey::new(key, verification_time);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
         let mut observed_android_init_ready = false;
@@ -4125,16 +4298,16 @@ impl SessionTable {
             // pre-bootstrap outcome and links onto the slot's shared
             // `post_init_successor` (or replaces a `no_attempt_deadline`
             // successor, including when a caller joined a retry successor
-            // directly via `inflight[key]`).
+            // directly via `inflight[cache_key]`).
             let retry_origin = retry_from_slot.take();
-            let role = self.elect_or_join(&key, retry_origin.as_ref(), || {
+            let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 observed_android_init_ready || is_android_init_ready()
             });
 
             match role {
                 Role::Leader(slot) => {
                     drop(retry_origin);
-                    let mut guard = LeaderGuard::new(self, key.clone(), slot);
+                    let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
                     // Pre-handshake budget exhaustion surfaces `DnsTimeout`,
                     // not `KeRecordIo`: no record I/O has happened on this
                     // thread yet, and the next phase that *would* have run
@@ -4222,7 +4395,7 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                let headroom = usize::from(!g.contains_key(&key));
+                                let headroom = usize::from(!g.contains_key(&cache_key));
                                 if let Err(fault) = prune_sessions(&mut g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
@@ -4232,7 +4405,7 @@ impl SessionTable {
                                 }
                                 let mut session = session;
                                 session.atime = now;
-                                g.insert(key.clone(), session);
+                                g.insert(cache_key.clone(), session);
                             }
                             // Publish the leader's harvested count
                             // and trust-backend on the singleflight
@@ -4318,8 +4491,9 @@ impl SessionTable {
         }
     }
 
-    /// Production wrapper around [`Self::warm_cookies_with_android_init`] that
-    /// binds the handshake closure to the real [`establish_session`].
+    /// Production wrapper around
+    /// [`Self::warm_cookies_with_policy_and_android_init`] that binds the
+    /// handshake closure to the real [`establish_session`].
     fn warm_cookies(
         &self,
         clock: &SequentialReader,
@@ -4327,23 +4501,16 @@ impl SessionTable {
         deadline: BootInstant,
         dns_concurrency_cap: usize,
         policy: HandshakePolicy,
-        verification_time_ms: Option<i64>,
+        verification_time: Option<VerificationTimePolicy>,
     ) -> Result<WarmCookiesResult, NtsError> {
-        self.warm_cookies_with_android_init(
+        self.warm_cookies_with_policy_and_android_init(
             clock,
             spec,
             deadline,
             dns_concurrency_cap,
+            verification_time,
             &|s, d, c, reporter| {
-                establish_session(
-                    clock,
-                    s,
-                    d,
-                    c,
-                    policy.clone(),
-                    verification_time_ms,
-                    reporter,
-                )
+                establish_session(clock, s, d, c, policy.clone(), verification_time, reporter)
             },
             &android_platform_init_ready,
         )
@@ -4407,12 +4574,10 @@ impl SessionTable {
             return;
         }
         let mut guard = lock_recover(&self.map);
-        if let Some(session) = guard.get_mut(spec_key) {
-            if session.generation != expected_generation {
-                // Session has been replaced since checkout; these cookies
-                // are bound to keys we no longer hold. Discard.
-                return;
-            }
+        if let Some((_, session)) = guard
+            .iter_mut()
+            .find(|(k, s)| k.host_port == spec_key && s.generation == expected_generation)
+        {
             session.jar.put_many(cookies);
         }
     }
@@ -4442,23 +4607,17 @@ impl SessionTable {
     /// for the same host through a redundant re-handshake.
     fn evict_session(&self, spec_key: &str, expected_generation: u64) {
         let mut guard = lock_recover(&self.map);
-        if let Some(session) = guard.get(spec_key) {
-            if session.generation == expected_generation {
-                guard.remove(spec_key);
-            }
+        let match_key = guard
+            .iter()
+            .find(|(k, s)| k.host_port == spec_key && s.generation == expected_generation)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = match_key {
+            guard.remove(&k);
         }
     }
 
-    /// Replace any existing entry for `spec`'s `host:port` with `session`.
-    /// Test-only since 4.0.0: `nts_warm_cookies_inner` now installs
-    /// through [`Self::warm_cookies_with`]'s singleflight leader path,
-    /// which inserts under the `map` lock and then publishes the
-    /// leader's harvested count on the singleflight slot, so cache
-    /// installation and slot publication land in a fixed
-    /// install-then-publish order even though they occur under
-    /// different mutexes. The cache-layer unit tests still use this
-    /// shim to seed the table directly without standing up a faux
-    /// NTS-KE responder.
+    /// Replace any existing entry for `(spec's host:port,
+    /// session.verification_time)` with `session`.
     #[cfg(test)]
     fn install(&self, spec: &NtsServerSpec, session: Session) {
         // `prune_sessions` compares each cached `Session::atime` against
@@ -4466,17 +4625,22 @@ impl SessionTable {
         // generation, so callers must hold `test_sync::shared()` (or
         // `exclusive()`) across the fixture.
         crate::nts::boottime::test_sync::assert_held_for("SessionTable::install");
-        let key = session_key(spec);
+        let key = SessionKey::new(session_key(spec), session.verification_time);
         let mut g = lock_recover(&self.map);
         let headroom = usize::from(!g.contains_key(&key));
         prune_sessions(&mut g, BootInstant::now(), headroom).expect("test install clock");
         g.insert(key, session);
     }
 
-    /// Drop the cached session for `spec`'s `host:port`. Returns whether
-    /// an entry was actually removed.
+    /// Drop every cached session for `spec`'s `host:port` (across all
+    /// verification-time policies). Returns whether at least one entry
+    /// was actually removed.
     fn invalidate(&self, spec: &NtsServerSpec) -> bool {
-        lock_recover(&self.map).remove(&session_key(spec)).is_some()
+        let host_port = session_key(spec);
+        let mut g = lock_recover(&self.map);
+        let before = g.len();
+        g.retain(|k, _| k.host_port != host_port);
+        g.len() < before
     }
 
     /// Drop every cached session.
@@ -4870,19 +5034,17 @@ where
 /// share the same in-flight pool: the effective ceiling at any moment is
 /// whichever caller is currently being admitted.
 ///
-/// `verification_time_ms`, when `Some`, overrides the `now` timestamp
-/// the certificate verifier reads, expressed as milliseconds since the
-/// Unix epoch. It must be non-negative — a negative value returns
-/// `NtsError::InvalidSpec` (see `validate_verification_time_ms`). It
-/// pins every time-based check the verifier derives from that timestamp
-/// — chiefly the validity window (`notBefore`/`notAfter`), plus any
-/// other check the verifier consults `now` for (e.g. stapled-OCSP
-/// timing) — while the non-temporal checks (signature, hostname, chain)
-/// do not consult `now` and continue to use the inner verifier
-/// unchanged. `None` uses the system clock, which
-/// is the normal behaviour. This exists to break the cold-start
-/// clock-skew deadlock where a wrong system clock would otherwise reject
-/// an in-window certificate as expired or not-yet-valid.
+/// `verification_time`, when `Some`, adjusts the `now` timestamp the
+/// certificate verifier reads:
+/// - [`VerificationTime::Exact`] pins it unconditionally to the supplied
+///   epoch-milliseconds instant (cold-start clock-skew rescue).
+/// - [`VerificationTime::AtLeast`] clamps rustls's live `now` up to at
+///   least the supplied epoch-milliseconds floor (`max(now, floor)`),
+///   defending against RTC rollback without freezing the upper bound.
+///
+/// Both variants require a non-negative instant at or below
+/// `9999-12-31T23:59:59Z`; out-of-range values return
+/// [`NtsError::InvalidSpec`]. `None` uses the live system clock.
 ///
 /// The returned [`NtsTimeSample`] exposes the raw protocol primitives, not a
 /// finished synchronized clock. `utc_unix_micros` is the server transmit
@@ -4903,9 +5065,9 @@ pub fn nts_query(
     spec: NtsServerSpec,
     timeout_ms: u32,
     dns_concurrency_cap: u32,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTime>,
 ) -> Result<NtsTimeSample, NtsError> {
-    default_nts_client().query(spec, timeout_ms, dns_concurrency_cap, verification_time_ms)
+    default_nts_client().query(spec, timeout_ms, dns_concurrency_cap, verification_time)
 }
 
 /// Implementation shared by [`nts_query`] (which delegates to the
@@ -4985,7 +5147,7 @@ fn nts_query_inner(
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTime>,
 ) -> Result<NtsTimeSample, NtsError> {
     nts_query_inner_using(
         table,
@@ -4994,7 +5156,7 @@ fn nts_query_inner(
         dns_concurrency_cap,
         policy,
         is_default_client,
-        verification_time_ms,
+        verification_time,
         system_lookup,
     )
 }
@@ -5036,14 +5198,14 @@ fn nts_query_inner_using<F>(
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTime>,
     lookup: F,
 ) -> Result<NtsTimeSample, NtsError>
 where
     F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
     validate(&spec)?;
-    validate_verification_time_ms(verification_time_ms)?;
+    let verification_time = validate_verification_time(verification_time)?;
     let timeout = effective_timeout(timeout_ms);
     let cap = effective_dns_concurrency_cap(dns_concurrency_cap);
     let key = session_key(&spec);
@@ -5074,7 +5236,7 @@ where
     let started = clock.instant().map_err(&admission_fault)?;
     let deadline = started.checked_add(timeout).map_err(&admission_fault)?;
     let (ctx, ke_timings) =
-        table.checkout(&clock, &spec, deadline, cap, policy, verification_time_ms)?;
+        table.checkout(&clock, &spec, deadline, cap, policy, verification_time)?;
     let session_generation = ctx.session_generation;
     if is_default_client {
         crate::nts::trust_state::TRUST_STATE.record_default_backend(ctx.trust_backend.into());
@@ -5380,9 +5542,30 @@ where
     })
 }
 
+/// Bridge ABI epoch marker for the 13.0 wire layout (introduced when
+/// `Option<i64>` verification timestamps became the tagged
+/// `Option<VerificationTime>` enum on [`nts_query`],
+/// [`nts_warm_cookies`], [`NtsClient::query`], and
+/// [`NtsClient::warm_cookies`]).
+///
+/// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
+/// function names rather than full parameter layouts, so changing a
+/// parameter type in place left the hash unchanged (`-179750661`),
+/// allowing a pre-13.0 native library to pass `NtsRustLib.init()` and
+/// then misread the enum-tagged SSE frame. Exporting this versioned
+/// symbol rotates the generated `rustContentHash` so `NtsRustLib.init()`
+/// (and `NtsBridge.ensureInitialized()`) rejects any pre-13.0 native
+/// library immediately at initialization time.
+#[flutter_rust_bridge::frb(sync)]
+pub fn nts_bridge_abi_v13() -> u32 {
+    13
+}
+
 /// Force a fresh NTS-KE handshake against `spec` and return the
 /// cookie count along with the per-phase wall-clock breakdown.
-/// Replaces any cached session for that spec.
+/// Replaces any cached session for `spec` under the matching
+/// `verification_time` policy (sessions cached under other
+/// verification-time policies for the same host stay isolated).
 ///
 /// `timeout_ms` and `dns_concurrency_cap` carry the same semantics
 /// as on `nts_query` (Dart: `ntsQuery`); pass `0` for either to
@@ -5394,21 +5577,17 @@ where
 /// this path, so the `Ntp` phase is implicitly zero and not
 /// represented.
 ///
-/// `verification_time_ms` carries the identical semantics as on
-/// [`nts_query`]: when `Some` it substitutes the supplied
-/// epoch-milliseconds instant for the system clock as the `now` the
-/// certificate verifier reads (must be non-negative; a negative returns
-/// `NtsError::InvalidSpec`), pinning every time-based check the verifier
-/// derives from `now` — chiefly the validity window — while the
-/// non-temporal checks (signature, hostname, chain) are left intact.
-/// `None` uses the system clock.
+/// `verification_time` carries the identical semantics as on
+/// [`nts_query`]: `Exact(ms)` pins the certificate validity-window check
+/// unconditionally, `AtLeast(ms)` enforces `max(now, floor)` at
+/// verification time, and `None` uses the live system clock.
 pub fn nts_warm_cookies(
     spec: NtsServerSpec,
     timeout_ms: u32,
     dns_concurrency_cap: u32,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTime>,
 ) -> Result<NtsWarmCookiesOutcome, NtsError> {
-    default_nts_client().warm_cookies(spec, timeout_ms, dns_concurrency_cap, verification_time_ms)
+    default_nts_client().warm_cookies(spec, timeout_ms, dns_concurrency_cap, verification_time)
 }
 
 /// Implementation shared by [`nts_warm_cookies`] (default-client
@@ -5426,15 +5605,16 @@ fn nts_warm_cookies_inner(
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
-    verification_time_ms: Option<i64>,
+    verification_time: Option<VerificationTime>,
 ) -> Result<NtsWarmCookiesOutcome, NtsError> {
     validate(&spec)?;
-    validate_verification_time_ms(verification_time_ms)?;
+    let verification_time = validate_verification_time(verification_time)?;
     let timeout = effective_timeout(timeout_ms);
     let cap = effective_dns_concurrency_cap(dns_concurrency_cap);
     // Route through `SessionTable::warm_cookies` so concurrent forced
-    // refreshes against the same `host:port` collapse onto one KE
-    // handshake via the singleflight machinery shared with `checkout`.
+    // refreshes against the same `(host:port, verification_time)`
+    // collapse onto one KE handshake via the singleflight machinery
+    // shared with `checkout`.
     // The leader runs a fresh handshake, installs its session, and
     // publishes its harvested cookie count + resolved trust-backend +
     // KE warning codes
@@ -5462,7 +5642,7 @@ fn nts_warm_cookies_inner(
         ke_warnings,
         tls_key_exchange_group,
         tls_cipher_suite,
-    } = table.warm_cookies(&clock, &spec, deadline, cap, policy, verification_time_ms)?;
+    } = table.warm_cookies(&clock, &spec, deadline, cap, policy, verification_time)?;
     if is_default_client {
         crate::nts::trust_state::TRUST_STATE.record_default_backend(trust_backend.into());
     }

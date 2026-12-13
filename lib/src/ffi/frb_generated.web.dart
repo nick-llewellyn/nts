@@ -70,6 +70,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
+  VerificationTime dco_decode_box_autoadd_verification_time(dynamic raw);
+
+  @protected
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw);
 
   @protected
@@ -130,6 +133,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
+  VerificationTime? dco_decode_opt_box_autoadd_verification_time(dynamic raw);
+
+  @protected
   PhaseTimings dco_decode_phase_timings(dynamic raw);
 
   @protected
@@ -155,6 +161,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   BigInt dco_decode_usize(dynamic raw);
+
+  @protected
+  VerificationTime dco_decode_verification_time(dynamic raw);
 
   @protected
   NtsClient
@@ -203,6 +212,11 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  VerificationTime sse_decode_box_autoadd_verification_time(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ClockFaultStage sse_decode_clock_fault_stage(SseDeserializer deserializer);
@@ -273,6 +287,11 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  VerificationTime? sse_decode_opt_box_autoadd_verification_time(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhaseTimings sse_decode_phase_timings(SseDeserializer deserializer);
 
   @protected
@@ -298,6 +317,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
+  VerificationTime sse_decode_verification_time(SseDeserializer deserializer);
 
   @protected
   void
@@ -358,6 +380,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_verification_time(
+    VerificationTime self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_clock_fault_stage(
@@ -453,6 +481,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_verification_time(
+    VerificationTime? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phase_timings(PhaseTimings self, SseSerializer serializer);
 
   @protected
@@ -478,6 +512,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_verification_time(
+    VerificationTime self,
+    SseSerializer serializer,
+  );
 }
 
 // Section: wire_class

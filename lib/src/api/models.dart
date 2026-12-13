@@ -607,14 +607,19 @@ enum TrustBackend {
   /// rejected and the static bundle was authoritative for this chain.
   platformWithHybridFallback,
 
-  /// [TrustMode.bundledOnly] was selected, or `build_with_native_verifier`
-  /// failed at TLS-config construction time (or, on Android, the JNI
-  /// bootstrap had not succeeded) under [TrustMode.platformWithFallback],
-  /// so the static `webpki-roots` bundle authenticated the chain
-  /// end-to-end. Loses visibility into MDM / user-installed roots; works
-  /// against the major public NTS providers but not against corporate
-  /// TLS-inspection appliances. See [TrustMode.platformOnly] for the opt-in
-  /// that surfaces build-time platform-verifier unavailability as
+  /// [TrustMode.bundledOnly] was selected, or under
+  /// [TrustMode.platformWithFallback] either `build_with_native_verifier`
+  /// failed at TLS-config construction time, Android JNI bootstrap had
+  /// not succeeded (12.0.0), or a non-null [VerificationTime] was
+  /// supplied on Android (13.0.0 — routed to `WebPkiServerVerifier`
+  /// because Android's `checkServerTrusted` checks intermediates and
+  /// trust anchors against the device clock), so the static
+  /// `webpki-roots` bundle authenticated the chain end-to-end. Loses
+  /// visibility into MDM / user-installed roots; works against the
+  /// major public NTS providers but not against corporate
+  /// TLS-inspection appliances. See [TrustMode.platformOnly] for the
+  /// opt-in that surfaces build-time platform-verifier unavailability
+  /// (and Android non-null [VerificationTime]) as
   /// `NtsErrorTrustBackendUnavailable` instead.
   webpkiRoots,
 
@@ -651,8 +656,9 @@ enum TrustBackend {
 /// platform backend is successfully constructed (the resolved
 /// [TrustBackend] for that handshake is [TrustBackend.platform]); if
 /// `build_with_native_verifier` fails at TLS-config construction — or on
-/// Android, if the JNI bootstrap has not succeeded — and the client falls
-/// back to the bundled `webpki-roots` set, the platform store is not
+/// Android, if the JNI bootstrap has not succeeded or a non-null
+/// [VerificationTime] is supplied (13.0.0) — and the client falls back
+/// to the bundled `webpki-roots` set, the platform store is not
 /// consulted on that handshake and the inspection-CA exposure does not
 /// apply.
 ///
@@ -696,13 +702,14 @@ enum TrustBackend {
 /// hosts it should authenticate. See the "Reaching multiple trust
 /// domains" section of the README for a worked two-client example.
 enum TrustMode {
-  /// Consults the platform trust store first; if
-  /// `build_with_native_verifier` fails at TLS-config construction — or,
-  /// starting in 12.0.0 on Android, if the JNI bootstrap has not
-  /// succeeded — silently falls back to the bundled `webpki-roots`
-  /// static set. Default behaviour (build-time construction fallback
-  /// preserved across all releases prior to 3.0.0; Android missing-JNI
-  /// fallback added in 12.0.0).
+  /// Consults the platform trust store first; silently falls back to
+  /// the bundled `webpki-roots` static set if
+  /// `build_with_native_verifier` fails at TLS-config construction, if
+  /// Android JNI bootstrap has not succeeded (12.0.0), or if a non-null
+  /// [VerificationTime] is supplied on Android (13.0.0 — because
+  /// Android's `X509TrustManagerExtensions.checkServerTrusted` cannot
+  /// enforce a custom timestamp on intermediates or trust anchors).
+  /// Default behaviour.
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
@@ -721,12 +728,14 @@ enum TrustMode {
   ///
   /// Two distinct surfaces are gated:
   ///
-  /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android to also
-  ///    cover missing JNI bootstrap when `PlatformInit.init` has not
-  ///    succeeded): `build_with_native_verifier` failure or missing
-  ///    Android JNI bootstrap surfaces as
-  ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to the
-  ///    static bundle.
+  /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android for
+  ///    missing JNI bootstrap when `PlatformInit.init` has not
+  ///    succeeded, and in 13.0.0 on Android whenever a non-null
+  ///    [VerificationTime] is supplied, since Android's
+  ///    `checkServerTrusted` ties intermediate/root checks to the
+  ///    device clock): each condition surfaces as
+  ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to
+  ///    the static bundle.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
@@ -835,6 +844,181 @@ enum CryptoPolicy {
   /// certificates, rather than requiring ML-DSA-only certificate
   /// chains.
   strictPostQuantum,
+}
+
+/// Policy controlling the timestamp against which the NTS-KE TLS server
+/// certificate's validity window (`notBefore`/`notAfter`) is checked.
+/// New in 13.0.0 (replaces the bare `DateTime? verificationTime`
+/// parameter).
+///
+/// Pass `null` (the default on every entry point) to use rustls's live
+/// system clock with no override or floor. Supply one of the two
+/// variants when the device's real-time clock cannot be trusted:
+///
+/// - [VerificationTime.exact] — replaces rustls's live `now`
+///   unconditionally with a fixed UTC instant (cold-start clock-skew
+///   rescue when a skewed RTC rejects an in-window certificate).
+/// - [VerificationTime.atLeast] — clamps rustls's live `now` up to at
+///   least a verified UTC lower bound (`max(system_now, floor)`) inside
+///   TLS certificate verification, defending against RTC rollback
+///   without freezing the upper bound across DNS/TCP connect.
+///
+/// The wrapped [DateTime] is interpreted in UTC (non-UTC values are
+/// converted via `toUtc()`). The lower bound (`>= 1970-01-01T00:00:00Z`)
+/// is checked **before** rounding, so any pre-epoch instant (even `-1 µs`
+/// under [VerificationTime.atLeast]) is rejected. The upper bound
+/// (`<= 9999-12-31T23:59:59.000Z`) is checked on the rounded millisecond
+/// value: because [VerificationTime.exact] truncates sub-millisecond
+/// fractions, instants up to `9999-12-31T23:59:59.000999Z` truncate into
+/// the bound and are accepted, whereas [VerificationTime.atLeast] rounds
+/// sub-millisecond fractions up so any instant strictly after
+/// `9999-12-31T23:59:59.000Z` (even by 1 µs) is rejected. Out-of-range
+/// values fail before FFI dispatch with [NtsError.invalidSpec].
+///
+/// **Verifier scope and platform behaviour:**
+/// - `WebPkiServerVerifier` ([TrustMode.bundledOnly], [TrustMode.custom],
+///   and Linux platform modes) strictly enforces the resolved timestamp
+///   on the end-entity leaf and all intermediate certificates. Per
+///   RFC 5280 §6.1, `rustls-webpki` does **not** check trust-anchor
+///   validity windows: bundled `webpki-roots` are pre-parsed trust
+///   anchors and caller-supplied `customRoots` are reduced to
+///   subject/SPKI/name constraints without `notBefore`/`notAfter`, so
+///   an expired custom root anchor is not rejected by [VerificationTime].
+/// - On Apple (`SecTrustSetVerifyDate`) and Windows (`FILETIME` on
+///   `CertGetCertificateChain`), the resolved timestamp is forwarded to
+///   the OS full-chain verifier, while OS-level OCSP/revocation caching
+///   remains OS-dependent. On Apple platform modes
+///   ([TrustMode.platformWithFallback] and [TrustMode.platformOnly]),
+///   upstream `rustls-platform-verifier` rejects effective times before
+///   `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` (surfaced as
+///   [NtsError.network]) before OS chain evaluation, with no
+///   construction-time fallback — so an `exact` instant before 2001 (or
+///   an `atLeast` floor before 2001 on a pre-2001 clock) passes
+///   argument validation but fails in both platform modes; use
+///   [TrustMode.bundledOnly] or [TrustMode.custom] for earlier dates.
+///   On Windows platform modes, timestamps after
+///   `2185-07-21T23:34:33Z` fail closed before reaching the OS verifier
+///   to avoid an upstream `u64` `FILETIME` overflow (use
+///   [TrustMode.bundledOnly] or [TrustMode.custom] for later dates).
+/// - On Android (new in 13.0.0),
+///   `X509TrustManagerExtensions.checkServerTrusted` has no
+///   verification-time parameter and checks intermediates and trust
+///   anchors against the device clock (only the leaf is checked against
+///   the supplied timestamp). Therefore, whenever a non-null
+///   [VerificationTime] is supplied on Android,
+///   [TrustMode.platformWithFallback] routes the handshake to
+///   `WebPkiServerVerifier` (`webpki-roots`, reporting
+///   [TrustBackend.webpkiRoots]) so leaf and intermediate verification
+///   honours the requested timestamp, and [TrustMode.platformOnly] fails
+///   closed with [NtsError.trustBackendUnavailable] rather than silently
+///   leaving intermediate validation tied to the device clock.
+///
+/// Pre-1970 system clocks are handled without panicking inside rustls's
+/// time provider: with a non-null [VerificationTime], pre-epoch readings
+/// clamp to Unix epoch `0` so [VerificationTime.exact] /
+/// [VerificationTime.atLeast] still run; with `null`, pre-epoch readings
+/// fail cleanly with a TLS time error (surfaced as [NtsError.network])
+/// instead of panicking. Chain-of-trust, hostname, and signature checks
+/// are unaffected by either variant.
+///
+/// **Session-cache and singleflight isolation:** cached sessions and
+/// in-flight singleflight handshakes are partitioned by exact
+/// `(host:port, verificationTime)` equality over the **resolved
+/// whole-second policy after rounding** (`exact` truncated to whole
+/// seconds; `atLeast` rounded up to whole seconds): neither an unpinned
+/// (`null`), an [VerificationTime.exact], a lower whole-second floor,
+/// nor a higher whole-second floor reuses a session established under a
+/// different resolved policy (a higher floor could accept a certificate
+/// whose `notBefore` is not yet valid at a lower floor under a
+/// rolled-back clock), and concurrent incompatible leaders never
+/// overwrite each other's cached cookies. Distinct sub-second inputs
+/// that round to the same whole-second policy (for example
+/// `atLeast(100 ms)` and `atLeast(900 ms)`, which both resolve to
+/// `atLeast(1 s)`) share the same cache entry and singleflight slot,
+/// because TLS certificate verification operates on whole-second
+/// `UnixTime` and evaluates identical checks for both. Advancing an
+/// `atLeast` floor to new whole seconds over time allocates a separate
+/// cache entry per distinct resolved floor within the 64-entry LRU /
+/// 24-hour TTL table; call `NtsClient.invalidate(spec)` to eagerly
+/// clear all policy entries for a host.
+sealed class VerificationTime {
+  const VerificationTime._();
+
+  /// Pin certificate verification unconditionally to [instant]
+  /// (interpreted in UTC), replacing the system clock.
+  ///
+  /// Sub-second precision is truncated to whole seconds at the TLS
+  /// verifier (`UnixTime`).
+  const factory VerificationTime.exact(DateTime instant) =
+      VerificationTimeExact;
+
+  /// Enforce a lower-bound floor on certificate verification: uses
+  /// `max(system_now, floor)` inside TLS verification, with [floor]
+  /// interpreted in UTC.
+  ///
+  /// Sub-second precision is rounded **up** (to whole milliseconds at
+  /// FFI dispatch and to whole seconds at the TLS verifier's `UnixTime`)
+  /// so the effective verification instant is never earlier than
+  /// [floor].
+  const factory VerificationTime.atLeast(DateTime floor) =
+      VerificationTimeAtLeast;
+
+  /// The timestamp carried by this policy ([VerificationTimeExact.instant]
+  /// or [VerificationTimeAtLeast.floor]).
+  DateTime get timestamp;
+}
+
+/// Variant of [VerificationTime]: replaces rustls's live `now`
+/// unconditionally with [instant].
+final class VerificationTimeExact extends VerificationTime {
+  /// The fixed timestamp (interpreted in UTC) substituted for the
+  /// system clock during TLS certificate verification.
+  final DateTime instant;
+
+  /// Pin TLS certificate verification to [instant].
+  const VerificationTimeExact(this.instant) : super._();
+
+  @override
+  DateTime get timestamp => instant;
+
+  @override
+  int get hashCode =>
+      Object.hash(VerificationTimeExact, instant.microsecondsSinceEpoch);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is VerificationTimeExact &&
+          instant.isAtSameMomentAs(other.instant));
+
+  @override
+  String toString() => 'VerificationTime.exact($instant)';
+}
+
+/// Variant of [VerificationTime]: enforces `max(system_now, floor)` at
+/// TLS certificate-verification time.
+final class VerificationTimeAtLeast extends VerificationTime {
+  /// The verified UTC lower bound enforced during TLS certificate
+  /// verification.
+  final DateTime floor;
+
+  /// Clamp TLS certificate verification to at least [floor].
+  const VerificationTimeAtLeast(this.floor) : super._();
+
+  @override
+  DateTime get timestamp => floor;
+
+  @override
+  int get hashCode =>
+      Object.hash(VerificationTimeAtLeast, floor.microsecondsSinceEpoch);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is VerificationTimeAtLeast && floor.isAtSameMomentAs(other.floor));
+
+  @override
+  String toString() => 'VerificationTime.atLeast($floor)';
 }
 
 /// Process-global trust-anchor diagnostic snapshot returned by

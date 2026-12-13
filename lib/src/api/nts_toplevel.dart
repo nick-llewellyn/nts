@@ -117,30 +117,28 @@ part of 'nts.dart';
 /// microsecond precision of the typed parameters does not survive
 /// dispatch: a `timeout` with a sub-millisecond component is rounded
 /// **up** to the next whole millisecond (the budget is never shortened
-/// by conversion), and a `verificationTime` with sub-millisecond
-/// precision is **truncated** to whole milliseconds since the Unix
-/// epoch. Neither loss is observable in practice — the wire protocol
-/// and certificate validity windows operate at far coarser
-/// granularity — but callers deriving these values arithmetically
-/// should not expect microseconds to round-trip.
+/// by conversion), a [VerificationTime.exact] instant is **truncated**
+/// to whole milliseconds (and whole seconds at the TLS verifier's
+/// `UnixTime`), and a [VerificationTime.atLeast] floor is rounded
+/// **up** to the next whole millisecond (and whole second at the TLS
+/// verifier) so the effective lower bound is never weaker than the
+/// supplied floor.
 ///
-/// `verificationTime`, when non-null, overrides the timestamp used to
-/// check the NTS-KE server certificate's validity window
-/// (`notBefore`/`notAfter`) — interpreted in UTC (a non-UTC `DateTime`
-/// is converted). It exists to break the cold-start clock-skew
-/// deadlock: a
-/// device whose real-time clock is badly wrong (factory reset, dead RTC
-/// battery, never-set clock) cannot complete the NTS-KE TLS handshake
-/// because the certificate is judged expired or not-yet-valid against
-/// the skewed clock — yet NTS-KE is the very mechanism that would fix
-/// the clock. Supplying a trusted timestamp here (for example a
-/// build-baked "this binary cannot predate X" floor) pins the temporal
-/// check to that instant while leaving chain-of-trust, hostname, and
-/// signature validation fully intact: an untrusted issuer, a hostname
-/// mismatch, or a bad signature still fails. When omitted (the default)
-/// the system clock is used, exactly as in every prior release.
-/// Pre-epoch instants are rejected with [NtsError.invalidSpec] before
-/// dispatch.
+/// `verificationTime`, when non-null, selects the timestamp policy used
+/// to check the NTS-KE server certificate's validity window
+/// (`notBefore`/`notAfter`) — see [VerificationTime] for both
+/// [VerificationTime.exact] (cold-start clock-skew rescue) and
+/// [VerificationTime.atLeast] (RTC-rollback lower-bound clamping),
+/// OS platform-verifier caveats, and session-cache / singleflight
+/// isolation. When omitted (the default), the live system clock is
+/// used. The lower bound (`>= 1970-01-01T00:00:00Z`) is checked before
+/// rounding (even `-1 µs` is rejected for both modes); the upper bound
+/// (`<= 9999-12-31T23:59:59.000Z`) is checked on the rounded millisecond
+/// value ([VerificationTime.exact] truncates sub-millisecond fractions,
+/// so instants up to `9999-12-31T23:59:59.000999Z` are accepted, whereas
+/// [VerificationTime.atLeast] rounds up so any instant strictly past
+/// `9999-12-31T23:59:59.000Z` is rejected); out-of-range values fail
+/// with [NtsError.invalidSpec] before dispatch.
 ///
 /// `context`, when non-null, meters this call's bridge-gate queue
 /// wait on that [StrictClockContext] instead of the legacy
@@ -162,7 +160,7 @@ Future<NtsTimeSample> ntsQuery({
   Duration timeout = kDefaultTimeout,
   int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
   int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
   StrictClockContext? context,
 }) => _dispatch(
   spec: spec,
@@ -171,12 +169,12 @@ Future<NtsTimeSample> ntsQuery({
   bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicSample(
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
     await ffi.ntsQuery(
       spec: ffiSpec,
       timeoutMs: ffiTimeoutMs,
       dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTimeMs: ffiVerificationMs,
+      verificationTime: ffiVerificationTime,
     ),
   ),
 );
@@ -288,16 +286,19 @@ Future<NtsTimeSample> ntsQuery({
 /// [NtsClient] today); read [NtsSyncedTime.trustBackend] for
 /// per-call attribution.
 ///
-/// `verificationTime` carries the same cold-start clock-skew-rescue
-/// semantics documented on [ntsQuery] and is forwarded to every
-/// underlying call. All arguments are validated up front on the same
-/// terms as [ntsQuery] (out-of-range values surface as
-/// [NtsError.invalidSpec] before any FFI dispatch).
+/// `verificationTime` carries the same [VerificationTime] policy
+/// semantics ([VerificationTime.exact] or [VerificationTime.atLeast])
+/// documented on [ntsQuery] and is forwarded to every underlying call.
+/// All arguments are validated up front on the same terms as [ntsQuery]
+/// (out-of-range values surface as [NtsError.invalidSpec] before any
+/// FFI dispatch).
 ///
 /// State effects match calling the two lower-level functions yourself:
 /// with the default trust policy the handshake replaces any cached
-/// session for `spec` in the process-wide default client's table, and
-/// each burst query spends one of the newly delivered cookies. With a
+/// session for `(spec, verificationTime)` in the process-wide default
+/// client's table (leaving sessions cached under other
+/// [VerificationTime] policies for the same host intact), and each
+/// burst query spends one of the newly delivered cookies. With a
 /// non-default policy the session lives in the call-scoped client's
 /// table instead and is discarded with it; the default client's table
 /// is left untouched.
@@ -312,15 +313,12 @@ Future<NtsSyncedTime> ntsGetTime({
   TrustMode trustMode = TrustMode.platformWithFallback,
   List<int>? customRoots,
   CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
 }) async {
   // Validate ahead of the branch below so an out-of-range spec is
   // reported before the pair-validation the NtsClient factory would
   // raise first. `_getTimeFor` re-runs the same checks on both paths.
-  _validateGetTime(
-    spec: spec,
-    verificationTimeMs: _verificationMs(verificationTime),
-  );
+  _validateGetTime(spec: spec, verificationTime: verificationTime);
   if (trustMode != TrustMode.platformWithFallback ||
       customRoots != null ||
       cryptoPolicy != CryptoPolicy.standard) {
@@ -399,12 +397,9 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
   TrustMode trustMode = TrustMode.platformWithFallback,
   List<int>? customRoots,
   CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
 }) async {
-  _validateGetTime(
-    spec: spec,
-    verificationTimeMs: _verificationMs(verificationTime),
-  );
+  _validateGetTime(spec: spec, verificationTime: verificationTime);
   if (trustMode != TrustMode.platformWithFallback ||
       customRoots != null ||
       cryptoPolicy != CryptoPolicy.standard) {
@@ -433,7 +428,9 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 
 /// Force a fresh NTS-KE handshake against `spec` and return the cookie
 /// count along with the per-phase wall-clock breakdown of the handshake.
-/// Replaces any cached session for that spec.
+/// Replaces any cached session for `(spec, verificationTime)` while
+/// leaving sessions cached under other [VerificationTime] policies for
+/// the same host intact.
 ///
 /// `timeout`, `dnsConcurrencyCap`, and `bridgeConcurrencyCap` carry
 /// the same semantics as on [ntsQuery] and default to
@@ -460,11 +457,9 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// cause the returned `Future` to complete with [NtsError.invalidSpec]
 /// without reaching the Rust boundary.
 ///
-/// `verificationTime` carries the identical clock-skew-rescue
-/// semantics described on [ntsQuery]: when non-null it pins the TLS
-/// certificate validity-window check to the supplied instant
-/// (interpreted in UTC) instead of the system clock, leaving all other
-/// certificate validation intact. Pre-epoch instants are rejected with
+/// `verificationTime` carries the identical [VerificationTime] policy
+/// semantics described on [ntsQuery] ([VerificationTime.exact] or
+/// [VerificationTime.atLeast]). Out-of-range instants are rejected with
 /// [NtsError.invalidSpec] before dispatch.
 ///
 /// `context` carries the same strict bridge-gate metering described
@@ -478,7 +473,7 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   Duration timeout = kDefaultTimeout,
   int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
   int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-  DateTime? verificationTime,
+  VerificationTime? verificationTime,
   StrictClockContext? context,
 }) => _dispatch(
   spec: spec,
@@ -487,12 +482,12 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicWarm(
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
     await ffi.ntsWarmCookies(
       spec: ffiSpec,
       timeoutMs: ffiTimeoutMs,
       dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTimeMs: ffiVerificationMs,
+      verificationTime: ffiVerificationTime,
     ),
   ),
 );

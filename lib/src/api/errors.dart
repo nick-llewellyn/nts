@@ -260,14 +260,17 @@ sealed class NtsError implements Exception {
       NtsErrorNoCookies;
 
   /// Caller selected `TrustMode.platformOnly` and the platform
-  /// trust-anchor backend could not be initialised or constructed (for
-  /// example, native-verifier construction failed, or starting in 12.0.0
-  /// Android JNI bootstrap has not succeeded yet). Surfaced instead of
-  /// silently downgrading to the `webpki-roots` static bundle. The
-  /// payload carries the underlying setup or construction-failure
-  /// diagnostic. New in 3.0.0; consumers using exhaustive
-  /// `switch (err) { ... }` on `NtsError` must add an arm for this
-  /// variant.
+  /// trust-anchor backend could not be initialised, constructed, or
+  /// honour the call's verification-time policy (for example,
+  /// native-verifier construction failed, Android JNI bootstrap has not
+  /// succeeded yet since 12.0.0, or a non-null `VerificationTime` was
+  /// supplied on Android since 13.0.0, where `checkServerTrusted` ties
+  /// intermediate and root checks to the device clock). Surfaced
+  /// instead of silently downgrading to the `webpki-roots` static
+  /// bundle. Also raised when `TrustMode.custom` fails to parse or load
+  /// `customRoots`. The payload carries the underlying diagnostic. New
+  /// in 3.0.0; consumers using exhaustive `switch (err) { ... }` on
+  /// `NtsError` must add an arm for this variant.
   const factory NtsError.trustBackendUnavailable({required String message}) =
       NtsErrorTrustBackendUnavailable;
 
@@ -550,8 +553,10 @@ final class NtsErrorNoCookies extends NtsError {
 }
 
 /// Variant: caller selected `TrustMode.platformOnly` and the
-/// platform trust-anchor backend could not be constructed (or, on
-/// Android, the JNI bootstrap has not succeeded).
+/// platform trust-anchor backend could not be constructed, Android JNI
+/// bootstrap has not succeeded (12.0.0), or a non-null
+/// `VerificationTime` was supplied on Android (13.0.0); or
+/// `TrustMode.custom` failed to load `customRoots`.
 /// New in 3.0.0; see [NtsError.trustBackendUnavailable].
 final class NtsErrorTrustBackendUnavailable extends NtsError {
   /// Underlying setup or construction-failure diagnostic — for example,

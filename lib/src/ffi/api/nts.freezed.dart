@@ -1903,4 +1903,336 @@ as Uint8List,
 
 }
 
+/// @nodoc
+mixin _$VerificationTime {
+
+ PlatformInt64 get field0;
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VerificationTimeCopyWith<VerificationTime> get copyWith => _$VerificationTimeCopyWithImpl<VerificationTime>(this as VerificationTime, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  final _this = this as VerificationTime;
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is VerificationTime&&(identical(other.field0, _this.field0) || other.field0 == _this.field0));
+}
+
+
+@override
+int get hashCode {
+  final _this = this as VerificationTime;
+  return Object.hash(runtimeType,_this.field0);
+}
+
+@override
+String toString() {
+  final _this = this as VerificationTime;
+  return 'VerificationTime(field0: ${_this.field0})';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VerificationTimeCopyWith<$Res>  {
+  factory $VerificationTimeCopyWith(VerificationTime value, $Res Function(VerificationTime) _then) = _$VerificationTimeCopyWithImpl;
+@useResult
+$Res call({
+ PlatformInt64 field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VerificationTimeCopyWithImpl<$Res>
+    implements $VerificationTimeCopyWith<$Res> {
+  _$VerificationTimeCopyWithImpl(this._self, this._then);
+
+  final VerificationTime _self;
+  final $Res Function(VerificationTime) _then;
+
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') @override $Res call({Object? field0 = null,}) {
+  return _then(_self.copyWith(
+field0: null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
+  ));
+}
+
+}
+
+
+/// Adds pattern-matching-related methods to [VerificationTime].
+extension VerificationTimePatterns on VerificationTime {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VerificationTime_Exact value)?  exact,TResult Function( VerificationTime_AtLeast value)?  atLeast,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case VerificationTime_Exact() when exact != null:
+return exact(_that);case VerificationTime_AtLeast() when atLeast != null:
+return atLeast(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VerificationTime_Exact value)  exact,required TResult Function( VerificationTime_AtLeast value)  atLeast,}){
+final _that = this;
+switch (_that) {
+case VerificationTime_Exact():
+return exact(_that);case VerificationTime_AtLeast():
+return atLeast(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VerificationTime_Exact value)?  exact,TResult? Function( VerificationTime_AtLeast value)?  atLeast,}){
+final _that = this;
+switch (_that) {
+case VerificationTime_Exact() when exact != null:
+return exact(_that);case VerificationTime_AtLeast() when atLeast != null:
+return atLeast(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PlatformInt64 field0)?  exact,TResult Function( PlatformInt64 field0)?  atLeast,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case VerificationTime_Exact() when exact != null:
+return exact(_that.field0);case VerificationTime_AtLeast() when atLeast != null:
+return atLeast(_that.field0);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PlatformInt64 field0)  exact,required TResult Function( PlatformInt64 field0)  atLeast,}) {final _that = this;
+switch (_that) {
+case VerificationTime_Exact():
+return exact(_that.field0);case VerificationTime_AtLeast():
+return atLeast(_that.field0);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PlatformInt64 field0)?  exact,TResult? Function( PlatformInt64 field0)?  atLeast,}) {final _that = this;
+switch (_that) {
+case VerificationTime_Exact() when exact != null:
+return exact(_that.field0);case VerificationTime_AtLeast() when atLeast != null:
+return atLeast(_that.field0);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class VerificationTime_Exact extends VerificationTime {
+  const VerificationTime_Exact(this.field0): super._();
+  
+
+@override final  PlatformInt64 field0;
+
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VerificationTime_ExactCopyWith<VerificationTime_Exact> get copyWith => _$VerificationTime_ExactCopyWithImpl<VerificationTime_Exact>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VerificationTime_Exact&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,field0);
+}
+
+@override
+String toString() {
+    return 'VerificationTime.exact(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VerificationTime_ExactCopyWith<$Res> implements $VerificationTimeCopyWith<$Res> {
+  factory $VerificationTime_ExactCopyWith(VerificationTime_Exact value, $Res Function(VerificationTime_Exact) _then) = _$VerificationTime_ExactCopyWithImpl;
+@override @useResult
+$Res call({
+ PlatformInt64 field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VerificationTime_ExactCopyWithImpl<$Res>
+    implements $VerificationTime_ExactCopyWith<$Res> {
+  _$VerificationTime_ExactCopyWithImpl(this._self, this._then);
+
+  final VerificationTime_Exact _self;
+  final $Res Function(VerificationTime_Exact) _then;
+
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VerificationTime_Exact(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VerificationTime_AtLeast extends VerificationTime {
+  const VerificationTime_AtLeast(this.field0): super._();
+  
+
+@override final  PlatformInt64 field0;
+
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VerificationTime_AtLeastCopyWith<VerificationTime_AtLeast> get copyWith => _$VerificationTime_AtLeastCopyWithImpl<VerificationTime_AtLeast>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VerificationTime_AtLeast&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,field0);
+}
+
+@override
+String toString() {
+    return 'VerificationTime.atLeast(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VerificationTime_AtLeastCopyWith<$Res> implements $VerificationTimeCopyWith<$Res> {
+  factory $VerificationTime_AtLeastCopyWith(VerificationTime_AtLeast value, $Res Function(VerificationTime_AtLeast) _then) = _$VerificationTime_AtLeastCopyWithImpl;
+@override @useResult
+$Res call({
+ PlatformInt64 field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VerificationTime_AtLeastCopyWithImpl<$Res>
+    implements $VerificationTime_AtLeastCopyWith<$Res> {
+  _$VerificationTime_AtLeastCopyWithImpl(this._self, this._then);
+
+  final VerificationTime_AtLeast _self;
+  final $Res Function(VerificationTime_AtLeast) _then;
+
+/// Create a copy of VerificationTime
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VerificationTime_AtLeast(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
+  ));
+}
+
+
+}
+
 // dart format on

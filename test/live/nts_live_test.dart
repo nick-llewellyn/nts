@@ -251,6 +251,115 @@ void main() {
         expect(client.cryptoPolicy, CryptoPolicy.strictPostQuantum);
       },
     );
+
+    // (8) Native FFI round-trip of `VerificationTime.exact` and
+    // `VerificationTime.atLeast` (including sub-second floors) across the
+    // real tagged SSE wire frame and `TimeOverrideVerifier`.
+    test('native bridge enforces VerificationTime.exact and .atLeast (with '
+        'sub-second floor) end-to-end', () async {
+      final client = NtsClient(trustMode: TrustMode.bundledOnly);
+      addTearDown(client.dispose);
+
+      // (a) `exact(now)` succeeds over the native bridge.
+      final exactNowSample = await _queryWithRetry(
+        'cloudflare(exact=now)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.exact(DateTime.now().toUtc()),
+        ),
+      );
+      _assertHealthySample(_cloudflare, exactNowSample);
+
+      // (b) `exact(2002-01-01T00:00:00Z)` (1_009_843_200 s) fails TLS
+      // certificate validity as not-yet-valid at that exact UNIX timestamp
+      // (proving tag 0 decodes as Exact rather than AtLeast, since
+      // AtLeast(2002) succeeds against the live clock below). Retry any
+      // transient transport error that is not a certificate diagnostic so
+      // unrelated network weather cannot falsely pass the negative probe.
+      Future<NtsErrorNetwork> expectCertFailure(
+        String label,
+        Future<NtsTimeSample> Function() op,
+      ) async {
+        const attempts = 3;
+        for (var attempt = 1; ; attempt++) {
+          try {
+            await op();
+            fail('$label: expected certificate-validity NtsErrorNetwork');
+          } on NtsErrorNetwork catch (e) {
+            if (e.message.contains('invalid peer certificate')) return e;
+            if (attempt >= attempts) {
+              fail(
+                '$label: expected certificate failure, got transport '
+                'error: $e',
+              );
+            }
+            stderr.writeln(
+              '$label: transient transport error on attempt '
+              '$attempt/$attempts: $e; retrying',
+            );
+            await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
+          } on NtsErrorTimeout catch (e) {
+            if (attempt >= attempts) {
+              fail('$label: timed out waiting for certificate failure: $e');
+            }
+            stderr.writeln(
+              '$label: transient timeout on attempt $attempt/$attempts: '
+              '$e; retrying',
+            );
+            await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
+          }
+        }
+      }
+
+      final notValidYetErr = await expectCertFailure(
+        'cloudflare(exact=2002)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.exact(DateTime.utc(2002, 1, 1)),
+        ),
+      );
+      expect(
+        notValidYetErr.message,
+        allOf(contains('certificate not valid yet'), contains('1009843200')),
+      );
+
+      // (c) `atLeast(2002.500s)` (sub-second floor in the past) succeeds
+      // because `max(now, floor) == now` (proving tag 1 decodes as AtLeast
+      // rather than Exact).
+      final atLeastPastSample = await _queryWithRetry(
+        'cloudflare(atLeast=2002.5s)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.utc(2002, 1, 1, 0, 0, 0, 500),
+          ),
+        ),
+      );
+      _assertHealthySample(_cloudflare, atLeastPastSample);
+
+      // (d) `atLeast(2099-01-01T00:00:00.001Z)` (4_070_908_800.001 s,
+      // ceiling-rounded to 4_070_908_801 s) fails TLS certificate validity
+      // as expired at that rounded UNIX timestamp (proving the future
+      // sub-second floor crosses the tagged wire frame, rounds up, and
+      // clamps `verify_server_cert`).
+      final expiredErr = await expectCertFailure(
+        'cloudflare(atLeast=2099.001s)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.utc(2099, 1, 1, 0, 0, 0, 1),
+          ),
+        ),
+      );
+      expect(
+        expiredErr.message,
+        allOf(contains('certificate expired'), contains('4070908801')),
+      );
+    });
   });
 }
 

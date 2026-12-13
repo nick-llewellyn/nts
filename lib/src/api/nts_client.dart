@@ -178,8 +178,10 @@ class NtsClient {
   /// and out-of-range values cause the returned `Future` to complete
   /// with [NtsError.invalidSpec] on the same terms as the top-level
   /// wrapper.
-  /// `verificationTime` carries the same cold-start clock-skew-rescue
-  /// behaviour documented on [ntsQuery]. The [NtsTimeSample] return
+  /// `verificationTime` carries the same [VerificationTime] policy
+  /// semantics ([VerificationTime.exact] or [VerificationTime.atLeast])
+  /// documented on [ntsQuery], including exact policy-scoped cache and
+  /// singleflight isolation. The [NtsTimeSample] return
   /// shape is identical too — see [ntsQuery]'s dartdoc for the raw
   /// protocol primitives the sample exposes and how to apply the
   /// one-way-delay correction, and for the bridge admission gate,
@@ -197,7 +199,7 @@ class NtsClient {
     Duration timeout = kDefaultTimeout,
     int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
     StrictClockContext? context,
   }) => _dispatch(
     spec: spec,
@@ -206,27 +208,29 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicSample(
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
       await _inner.query(
         spec: ffiSpec,
         timeoutMs: ffiTimeoutMs,
         dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTimeMs: ffiVerificationMs,
+        verificationTime: ffiVerificationTime,
       ),
     ),
   );
 
   /// Per-client equivalent of the top-level [ntsWarmCookies]. Forces
   /// a fresh NTS-KE handshake and ingests the delivered cookie pool
-  /// into this client's table, replacing any previously cached
-  /// session for the spec.
+  /// into this client's table, replacing any previously cached session
+  /// for `(spec, verificationTime)` while leaving sessions cached under
+  /// other [VerificationTime] policies for the same host intact.
   ///
   /// All arguments are validated against the FFI encoding
   /// range before dispatch on the same terms as [ntsQuery] /
   /// [ntsWarmCookies]; out-of-range values cause the returned `Future`
   /// to complete with [NtsError.invalidSpec] without reaching the
-  /// Rust boundary. `verificationTime` carries the same cold-start
-  /// clock-skew-rescue behaviour documented on [ntsQuery], and the
+  /// Rust boundary. `verificationTime` carries the same
+  /// [VerificationTime] policy semantics ([VerificationTime.exact] or
+  /// [VerificationTime.atLeast]) documented on [ntsQuery], and the
   /// bridge admission gate on [ntsQuery] applies to this method
   /// unchanged (isolate-wide, shared with the top-level wrappers and
   /// every other client in the calling isolate).
@@ -240,7 +244,7 @@ class NtsClient {
     Duration timeout = kDefaultTimeout,
     int dnsConcurrencyCap = kDefaultDnsConcurrencyCap,
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
     StrictClockContext? context,
   }) => _dispatch(
     spec: spec,
@@ -249,12 +253,12 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationMs) async => _publicWarm(
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
       await _inner.warmCookies(
         spec: ffiSpec,
         timeoutMs: ffiTimeoutMs,
         dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTimeMs: ffiVerificationMs,
+        verificationTime: ffiVerificationTime,
       ),
     ),
   );
@@ -270,8 +274,10 @@ class NtsClient {
   /// that refuses to dispatch once spent, lowest-delay selection with
   /// `delay / 2` compensation, best-effort success when at least one
   /// sample lands). The differences are state scope and trust policy:
-  /// the handshake replaces the cached session for `spec` in **this
-  /// client's** table, the burst spends this client's cookies
+  /// the handshake replaces the cached session for
+  /// `(spec, verificationTime)` in **this client's** table (leaving
+  /// sessions cached under other [VerificationTime] policies for the
+  /// same host intact), the burst spends this client's cookies
   /// (leaving the process-wide default client untouched), and the
   /// handshake runs under this client's construction-time trust
   /// policy — there is no per-call `trustMode` parameter here,
@@ -281,7 +287,7 @@ class NtsClient {
   /// call).
   Future<NtsSyncedTime> getTime({
     required NtsServerSpec spec,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
   }) =>
       _getTimeFor(spec: spec, verificationTime: verificationTime, client: this);
 
@@ -294,7 +300,7 @@ class NtsClient {
   Future<StrictSyncedTime> getTimeStrict({
     required NtsServerSpec spec,
     required StrictClockContext context,
-    DateTime? verificationTime,
+    VerificationTime? verificationTime,
   }) => _getTimeStrictFor(
     spec: spec,
     context: context,
@@ -302,39 +308,38 @@ class NtsClient {
     client: this,
   );
 
-  /// Drop this client's cached session for `spec`'s `host:port`, if
-  /// any. The next [query] or [warmCookies] for that spec triggers a
-  /// fresh NTS-KE handshake.
+  /// Drop every cached session for `spec`'s `host:port` across all
+  /// [VerificationTime] policies, if any. The next [query] or
+  /// [warmCookies] for that spec triggers a fresh NTS-KE handshake.
   ///
-  /// The return value reports **whether an entry existed**, not
-  /// whether `spec` names a reachable or otherwise valid NTS server:
-  /// `false` means nothing was cached under that key — a host this
-  /// client never queried, one already invalidated, or one whose
-  /// session the table evicted — and is an ordinary outcome, not an
-  /// error. Nothing is validated against the network, so a `true` is
-  /// no evidence the server is good and a `false` is no evidence it
-  /// is bad. The post-condition is identical either way: no session
-  /// is cached for that key. Callers wanting idempotent teardown can
-  /// discard the result.
+  /// The return value reports **whether at least one entry existed**,
+  /// not whether `spec` names a reachable or otherwise valid NTS
+  /// server: `false` means nothing was cached for that host:port — a
+  /// host this client never queried, one already invalidated, or one
+  /// whose sessions the table evicted — and is an ordinary outcome,
+  /// not an error. Nothing is validated against the network, so a
+  /// `true` is no evidence the server is good and a `false` is no
+  /// evidence it is bad. The post-condition is identical either way:
+  /// no session is cached for that host:port under any policy. Callers
+  /// wanting idempotent teardown can discard the result.
   ///
-  /// Synchronous: backed by one mutex acquisition and one
-  /// `HashMap::remove` on the Rust side; no isolate hop. The
-  /// wrapper validates `spec` first — a blank host or a port outside
-  /// the FRB-encodable range `1..65535` throws
-  /// [NtsError.invalidSpec] with a wrapper-authored message before
-  /// any FFI dispatch (matching the surface the four async wrappers
-  /// expose via [ntsQuery] / [ntsWarmCookies]) rather than
+  /// Synchronous: backed by one mutex acquisition and a
+  /// `HashMap::retain` over the bounded (≤64-entry) table on the Rust
+  /// side; no isolate hop. The wrapper validates `spec` first — a
+  /// blank host or a port outside the FRB-encodable range `1..65535`
+  /// throws [NtsError.invalidSpec] with a wrapper-authored message
+  /// before any FFI dispatch (matching the surface the four async
+  /// wrappers expose via [ntsQuery] / [ntsWarmCookies]) rather than
   /// soft-failing as `false`.
   ///
   /// Requires `await NtsBridge.ensureInitialized()` to have completed
-  /// on the
-  /// calling isolate before invocation: the mutex acquisition and
-  /// `HashMap::remove` happen on the Rust side and dispatch through
-  /// the FRB v2 dispatch table even though the call returns
-  /// synchronously, so a missed initialization fails with a
-  /// low-level FRB error rather than a structured [NtsError]. See
-  /// the "Initialization has two layers" section of `README.md` for
-  /// the full bootstrap contract.
+  /// on the calling isolate before invocation: the mutex acquisition
+  /// and `HashMap::retain` happen on the Rust side and dispatch
+  /// through the FRB v2 dispatch table even though the call returns
+  /// synchronously, so a missed initialization fails with a low-level
+  /// FRB error rather than a structured [NtsError]. See the
+  /// "Initialization has two layers" section of `README.md` for the
+  /// full bootstrap contract.
   bool invalidate(NtsServerSpec spec) {
     _validateSpec(spec);
     return _syncGuard(() => _inner.invalidate(spec: _ffiSpec(spec)));
