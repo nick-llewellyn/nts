@@ -456,6 +456,72 @@ void main() {
       expect(names(), ['catalog.yml', 'sub', 'through']);
     }, skip: Platform.isWindows);
 
+    test('replaces a hard link entry in another directory', () async {
+      final sub = Directory('${dir.path}/sub')..createSync();
+      final hard = '${sub.path}/catalog.yml';
+      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      replaceFileAtomically(hard, manifest, protectedPath: catalog.path);
+      expect(catalog.readAsStringSync(), catalogText);
+      expect(File(hard).readAsStringSync(), manifest);
+    }, skip: Platform.isWindows);
+
+    test('decides a differently cased spelling by the filesystem', () {
+      // `CATALOG.YML` is the catalog's own entry where the filesystem
+      // ignores case, and a different file where it does not.
+      final probe = File('${dir.path}/Probe.tmp')..writeAsStringSync('');
+      final folds = File('${dir.path}/PROBE.TMP').existsSync();
+      probe.deleteSync();
+      final alias = '${dir.path}/CATALOG.YML';
+      if (folds) {
+        expect(
+          () => replaceFileAtomically(
+            alias,
+            manifest,
+            protectedPath: catalog.path,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(names(), ['catalog.yml']);
+      } else {
+        replaceFileAtomically(alias, manifest, protectedPath: catalog.path);
+        expect(File(alias).readAsStringSync(), manifest);
+        expect(names(), ['CATALOG.YML', 'catalog.yml']);
+      }
+      expect(catalog.readAsStringSync(), catalogText);
+    });
+
+    test('keeps a symlinked input and the file behind it', () {
+      // The input is itself a symlink. The destination is reached through
+      // a directory link, as after a re-pointed output directory.
+      final sub = Directory('${dir.path}/sub')..createSync();
+      final input = Link('${sub.path}/input.yml')..createSync(catalog.path);
+      final through = Link('${dir.path}/through')..createSync(sub.path);
+      for (final path in [
+        input.path,
+        '${through.path}/input.yml',
+        '${sub.path}/../sub/input.yml',
+        catalog.path,
+      ]) {
+        expect(
+          () =>
+              replaceFileAtomically(path, manifest, protectedPath: input.path),
+          throwsA(isA<FileSystemException>()),
+          reason: path,
+        );
+      }
+      expect(FileSystemEntity.isLinkSync(input.path), isTrue);
+      expect(input.targetSync(), catalog.path);
+      expect(catalog.readAsStringSync(), catalogText);
+      expect(sub.listSync().map((e) => e.path), [input.path]);
+    }, skip: Platform.isWindows);
+
+    test('keeps a backslash in a POSIX file name', () {
+      final out = '${dir.path}/back\\slash.json';
+      replaceFileAtomically(out, manifest);
+      expect(File(out).readAsStringSync(), manifest);
+      expect(names(), ['back\\slash.json', 'catalog.yml']);
+    }, skip: Platform.isWindows);
+
     test('a failed replacement keeps the destination and cleans up', () {
       final asDir = Directory('${dir.path}/taken')..createSync();
       File('${asDir.path}/keep').writeAsStringSync('keep');

@@ -896,9 +896,11 @@ The manifest is staged in a private directory beside the output and
 renamed over it, so the output is never opened for truncation: a link
 that appears at the output path after that check is replaced rather
 than followed, and the catalog keeps its bytes. An output that is a
-symlink is therefore replaced by a regular file. A failed write leaves
-any earlier output untouched, reports the destination on stderr and
-exits nonzero.
+symlink is therefore replaced by a regular file. If the output turns out
+to be the catalog's own entry at write time (including the input symlink
+itself, or a differently cased spelling on a case-insensitive
+filesystem), nothing is written. A failed write leaves any earlier
+output untouched, reports the destination on stderr and exits nonzero.
 
 ## Shared formatting
 

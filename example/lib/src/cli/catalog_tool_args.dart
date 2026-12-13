@@ -173,6 +173,60 @@ Never usageError(String message, {required String usage}) {
   exit(kExitUsage);
 }
 
+/// A directory entry named by its already-resolved parent and its name.
+typedef _Entry = ({String dir, String name});
+
+String _entryPath(_Entry entry) {
+  final sep = Platform.pathSeparator;
+  return entry.dir.endsWith(sep)
+      ? '${entry.dir}${entry.name}'
+      : '${entry.dir}$sep${entry.name}';
+}
+
+/// The last component of [path]; empty when [path] ends in a separator.
+/// A backslash separates components on Windows only.
+String _baseName(String path) {
+  final cut = Platform.isWindows
+      ? path.lastIndexOf(RegExp(r'[/\\]'))
+      : path.lastIndexOf('/');
+  return path.substring(cut + 1);
+}
+
+_Entry _entryOf(File file) =>
+    (dir: file.parent.resolveSymbolicLinksSync(), name: _baseName(file.path));
+
+/// Whether [a] and [b] are one directory entry rather than two entries
+/// that merely share an inode.
+///
+/// Names are not compared as strings: a case- or normalization-
+/// insensitive filesystem resolves `CATALOG.yml` to the entry stored as
+/// `catalog.yml`, so identity comes from the filesystem. Two entries
+/// whose directories and inodes (checked without following links) match
+/// are one entry when at least one of the names is not stored verbatim
+/// in the directory, because then it is a second spelling of the other.
+/// When both names are stored as given they are two hard links, and
+/// replacing one leaves the other, and the inode behind it, untouched.
+bool _isSameEntry(_Entry a, _Entry b) {
+  if (a.dir == b.dir && a.name == b.name) return true;
+  final pathA = _entryPath(a);
+  final pathB = _entryPath(b);
+  for (final path in [pathA, pathB]) {
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      return false;
+    }
+  }
+  if (!FileSystemEntity.identicalSync(a.dir, b.dir) ||
+      !FileSystemEntity.identicalSync(pathA, pathB)) {
+    return false;
+  }
+  final stored = {
+    for (final e in Directory(a.dir).listSync(followLinks: false))
+      _baseName(e.path),
+  };
+  return !(stored.contains(a.name) && stored.contains(b.name));
+}
+
 /// Replace the file at [path] with [contents] without opening [path].
 ///
 /// A plain `File(path).writeAsStringSync` opens the destination with
@@ -187,15 +241,19 @@ Never usageError(String message, {required String usage}) {
 /// destination as it was, and the staging directory is removed on every
 /// exit path.
 ///
-/// The destination's parent directory is resolved once, up front, and the
-/// staging and the rename both use that resolved directory. When
-/// [protectedPath] is given and the resolved destination is that file's
-/// own entry, nothing is written and a [FileSystemException] is thrown;
-/// this covers an output whose directory component was re-pointed at the
-/// protected file's directory after the caller's own check. A directory
-/// component swapped between the resolution and the rename is not
-/// covered: that needs the ability to rename directories, not just add
-/// links.
+/// The one thing a rename can still destroy is the protected file's own
+/// directory entry, which is what a symlinked directory component
+/// re-pointed after the caller's check would aim it at. When
+/// [protectedPath] is given, the destination is therefore compared, just
+/// before the rename, with both of its entries: the one [protectedPath]
+/// names (the input symlink itself, when it is one) and the file it
+/// resolves to. Either match throws a [FileSystemException] and nothing
+/// is replaced. Another hard link to the same file is a different entry
+/// and is replaced like any other destination. The comparison goes by
+/// filesystem identity, so differently cased spellings are caught where
+/// the filesystem ignores case. A directory component swapped between
+/// that comparison and the rename is not covered: that needs the ability
+/// to rename directories, not just add links.
 ///
 /// A destination that is a symlink is replaced by a regular file; the
 /// link's target is not updated. Throws [FileSystemException] when the
@@ -205,25 +263,35 @@ void replaceFileAtomically(
   String contents, {
   String? protectedPath,
 }) {
-  final entry = File(path).absolute;
-  final name = entry.uri.pathSegments.last;
+  final destination = File(path).absolute;
+  final name = _baseName(destination.path);
   if (name.isEmpty || name == '.' || name == '..') {
     throw FileSystemException('not a file path', path);
   }
-  final dir = Directory(entry.parent.resolveSymbolicLinksSync());
-  final sep = Platform.pathSeparator;
-  final target = dir.path.endsWith(sep)
-      ? '${dir.path}$name'
-      : '${dir.path}$sep$name';
-  if (protectedPath != null &&
-      target == File(protectedPath).resolveSymbolicLinksSync()) {
-    throw FileSystemException('refusing to replace the input catalog', path);
+  final target = (
+    dir: destination.parent.resolveSymbolicLinksSync(),
+    name: name,
+  );
+  final protectedEntries = <_Entry>[];
+  if (protectedPath != null) {
+    final input = File(protectedPath).absolute;
+    protectedEntries
+      ..add(_entryOf(input))
+      ..add(_entryOf(File(input.resolveSymbolicLinksSync())));
   }
-  final staging = dir.createTempSync('.nts_staged_');
+  final staging = Directory(target.dir).createTempSync('.nts_staged_');
   try {
-    final staged = File('${staging.path}${sep}staged')
+    final staged = File('${staging.path}${Platform.pathSeparator}staged')
       ..writeAsStringSync(contents, flush: true);
-    staged.renameSync(target);
+    for (final entry in protectedEntries) {
+      if (_isSameEntry(target, entry)) {
+        throw FileSystemException(
+          'refusing to replace the input catalog',
+          path,
+        );
+      }
+    }
+    staged.renameSync(_entryPath(target));
   } finally {
     try {
       staging.deleteSync(recursive: true);
