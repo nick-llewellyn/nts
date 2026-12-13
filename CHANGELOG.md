@@ -27,25 +27,38 @@ tarball.
     expiry across DNS/TCP connect. Sub-second precision rounds up (to whole
     milliseconds at FFI dispatch and whole seconds at `UnixTime`) so the
     effective instant is never earlier than the floor.
-  - Omitting `verificationTime` (`null`) keeps the default live-clock
-    behaviour unchanged.
+  - Omitting `verificationTime` (`null`) preserves the default live-clock
+    behaviour for normal post-1970 clocks within platform bounds; on a
+    pre-1970 clock, a fresh handshake now fails cleanly with
+    `NtsError.network` instead of panicking inside rustls, and on Windows
+    platform modes, clocks past `2185-07-21T23:34:33Z` fail closed.
 
   Both the session cache and in-flight singleflight registry are
-  policy-scoped (`(host:port, verificationTime)`) with exact policy
-  matching: neither an unpinned (`null`), an `exact`, a lower floor, nor
-  a higher floor reuses a session established under a different policy
-  (preventing both weaker-policy reuse and higher-floor `NotValidYet`
-  leakage onto lower-floor callers under a rolled-back clock), and
-  concurrent incompatible leaders never overwrite each other's cached
-  cookies. `warmCookies` / `getTime` replace only the matching policy's
-  entry while `invalidate(spec)` clears every policy entry for that host.
+  policy-scoped (`(host:port, verificationTime)`) with exact matching
+  over the **resolved whole-second policy after rounding** (`exact`
+  truncated to whole seconds; `atLeast` rounded up to whole seconds):
+  neither an unpinned (`null`), an `exact`, a lower whole-second floor,
+  nor a higher whole-second floor reuses a session established under a
+  different resolved policy (preventing both weaker-policy reuse and
+  higher-floor `NotValidYet` leakage onto lower-floor callers under a
+  rolled-back clock), and concurrent incompatible leaders never overwrite
+  each other's cached cookies (distinct sub-second inputs that round to
+  the same whole-second policy share a slot/entry because TLS verification
+  runs on whole-second `UnixTime`). `warmCookies` / `getTime` replace only
+  the matching resolved policy's entry while `invalidate(spec)` clears
+  every policy entry for that host.
   Pre-1970 system clocks are handled without panicking inside rustls's
   time provider. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
   platform) strictly honours the resolved timestamp on leaf and
   intermediate certificates (`rustls-webpki` does not check trust-anchor
-  validity windows, including for `customRoots`); Apple (`SecTrustSetVerifyDate`)
-  and Windows (`FILETIME`, failing closed past `2185-07-21T23:34:33Z` to
-  guard against upstream `u64` overflow) receive it for full-chain
+  validity windows, including for `customRoots`); Apple
+  (`SecTrustSetVerifyDate`, where upstream `rustls-platform-verifier`
+  rejects effective times before `2001-01-01T00:00:00Z` with
+  `FailedToGetCurrentTime` / `NtsError.network` in both platform modes
+  without construction-time fallback — use `bundledOnly` or `custom` for
+  earlier dates) and Windows (`FILETIME`, failing closed past
+  `2185-07-21T23:34:33Z` to guard against upstream `u64` overflow — use
+  `bundledOnly` or `custom` for later dates) receive it for full-chain
   evaluation while OS-level revocation/OCSP caching remains OS-dependent.
   On Android, because `X509TrustManagerExtensions.checkServerTrusted`
   ties intermediate and root validity checks to the device clock,
@@ -79,7 +92,10 @@ tarball.
       must pass the same `VerificationTime` to reuse that session.
   - **Not affected:** callers that omit `verificationTime` (or pass
     `null`) on clients that never mix pinned and unpinned policies for
-    the same host.
+    the same host, with normal post-1970 clocks within Windows's
+    `2185-07-21T23:34:33Z` ceiling (pre-1970 clocks now surface
+    `NtsError.network` instead of a rustls panic, and Windows platform
+    handshakes past `2185-07-21T23:34:33Z` now fail closed).
   - **Migration:** wrap existing `DateTime` overrides in
     `VerificationTime.exact(dt)` (or switch RTC-rollback callers to
     `VerificationTime.atLeast(floor)`). On Android with a non-null

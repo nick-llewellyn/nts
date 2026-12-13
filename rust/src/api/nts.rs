@@ -1922,19 +1922,24 @@ fn verification_time_satisfies(
 
 /// Cache and singleflight key for [`SessionTable`]. Partitioning both
 /// `SessionTable::map` and `SessionTable::inflight` by
-/// `(host:port, verification_time)` guarantees that:
+/// `(host:port, verification_time)` — where `verification_time` is the
+/// **resolved whole-second** `Option<VerificationTimePolicy>` after
+/// rounding (`Exact` truncated to whole seconds; `AtLeast` rounded up to
+/// whole seconds) — guarantees that:
 ///
-/// - Concurrent handshakes with distinct policies (e.g. an unpinned caller
-///   vs an `AtLeast` caller, or two distinct `AtLeast` floors) never
-///   coalesce onto the same singleflight slot — preventing weak-leader
-///   satisfaction, cross-floor `NotValidYet` leakage, and cross-policy
-///   failure propagation.
+/// - Concurrent handshakes with distinct resolved policies (e.g. an
+///   unpinned caller vs an `AtLeast` caller, or two distinct whole-second
+///   `AtLeast` floors) never coalesce onto the same singleflight slot —
+///   preventing weak-leader satisfaction, cross-floor `NotValidYet`
+///   leakage, and cross-policy failure propagation.
 /// - Two concurrent incompatible leaders finishing out of order never
 ///   overwrite each other's freshly harvested cookie pool in
 ///   `SessionTable::map`, so a delayed waiter always finds its own leader's
 ///   session on wake.
-/// - Concurrent callers with the same `(host:port, verification_time)`
-///   still collapse onto one handshake and hit cache in O(1).
+/// - Concurrent callers resolving to the same `(host:port,
+///   verification_time)` — including distinct sub-second inputs that round
+///   to the same whole-second policy, which evaluate identical whole-second
+///   `UnixTime` checks — collapse onto one handshake and hit cache in O(1).
 ///
 /// Note on capacity: a caller that advances its `AtLeast` floor on every
 /// sync against the same host installs a new entry per distinct floor,

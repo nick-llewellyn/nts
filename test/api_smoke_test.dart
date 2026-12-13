@@ -20,6 +20,8 @@
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
 import 'dart:async';
+import 'dart:ffi' as dart_ffi;
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
@@ -27,9 +29,12 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
         BaseApiImpl,
         BaseHandler,
         ExternalLibrary,
+        NativePortType,
+        PlatformGeneralizedUint8ListPtr,
         PlatformInt64,
         PlatformInt64Util,
-        SseDeserializer;
+        SseDeserializer,
+        SseSerializer;
 // Not re-exported by the public FRB entrypoints; the real-bridge
 // coverage test constructs the generated `NtsRustLibApiImpl` directly
 // and needs these (file-level implementation_imports ignore above).
@@ -797,6 +802,100 @@ class _CodecProbe extends NtsRustLibApiImpl {
       failureFrom(sse_decode_trust_backend, b);
   Object? ntsErrorFailure(List<int> b) => failureFrom(sse_decode_nts_error, b);
   Object? stringFailure(List<int> b) => failureFrom(sse_decode_String, b);
+
+  /// Encodes [value] with the generated `sse_encode_opt_box_autoadd_verification_time`
+  /// encoder into a libc-backed `SseSerializer` and returns the exact wire bytes.
+  Uint8List encodeVerificationTime(
+    ffi.VerificationTime? value,
+    _LibcSseBinding binding,
+  ) {
+    final serializer = SseSerializer(binding);
+    sse_encode_opt_box_autoadd_verification_time(value, serializer);
+    final raw = serializer.intoRaw();
+    try {
+      return Uint8List.fromList(raw.ptr.asTypedList(raw.dataLen));
+    } finally {
+      binding.rustVecU8Free(raw.ptr, raw.rustVecLen);
+    }
+  }
+}
+
+typedef _MallocNative = dart_ffi.Pointer<dart_ffi.Uint8> Function(
+  dart_ffi.Size,
+);
+typedef _MallocDart = dart_ffi.Pointer<dart_ffi.Uint8> Function(int);
+typedef _ReallocNative = dart_ffi.Pointer<dart_ffi.Uint8> Function(
+  dart_ffi.Pointer<dart_ffi.Uint8>,
+  dart_ffi.Size,
+);
+typedef _ReallocDart = dart_ffi.Pointer<dart_ffi.Uint8> Function(
+  dart_ffi.Pointer<dart_ffi.Uint8>,
+  int,
+);
+typedef _FreeNative = dart_ffi.Void Function(dart_ffi.Pointer<dart_ffi.Uint8>);
+typedef _FreeDart = void Function(dart_ffi.Pointer<dart_ffi.Uint8>);
+
+class _CapturedSseFrame implements Exception {
+  final int funcId;
+  final Uint8List bytes;
+  const _CapturedSseFrame(this.funcId, this.bytes);
+}
+
+/// A `GeneralizedFrbRustBinding` backed by the host C allocator (`malloc` /
+/// `realloc` / `free`) that lets tests drive the real FRB-generated
+/// `NtsRustLibApiImpl` encoders (`SseSerializer` + `pdeFfiDispatcherPrimary`)
+/// without loading `libnts_rust`, capturing the exact serialized SSE frame.
+class _LibcSseBinding extends GeneralizedFrbRustBinding {
+  _LibcSseBinding._(
+    super.externalLibrary,
+    this._malloc,
+    this._realloc,
+    this._free,
+  );
+
+  factory _LibcSseBinding.forTestProcess() {
+    final libc = Platform.isWindows
+        ? dart_ffi.DynamicLibrary.open('ucrtbase.dll')
+        : dart_ffi.DynamicLibrary.process();
+    return _LibcSseBinding._(
+      ExternalLibrary.process(iKnowHowToUseIt: true),
+      libc.lookupFunction<_MallocNative, _MallocDart>('malloc'),
+      libc.lookupFunction<_ReallocNative, _ReallocDart>('realloc'),
+      libc.lookupFunction<_FreeNative, _FreeDart>('free'),
+    );
+  }
+
+  final _MallocDart _malloc;
+  final _ReallocDart _realloc;
+  final _FreeDart _free;
+
+  @override
+  dart_ffi.Pointer<dart_ffi.Uint8> rustVecU8New(int len) =>
+      _malloc(len == 0 ? 1 : len);
+
+  @override
+  dart_ffi.Pointer<dart_ffi.Uint8> rustVecU8Resize(
+    dart_ffi.Pointer<dart_ffi.Uint8> ptr,
+    int oldLen,
+    int newLen,
+  ) => _realloc(ptr, newLen == 0 ? 1 : newLen);
+
+  @override
+  void rustVecU8Free(dart_ffi.Pointer<dart_ffi.Uint8> ptr, int len) =>
+      _free(ptr);
+
+  @override
+  void pdeFfiDispatcherPrimary({
+    required int funcId,
+    required NativePortType port,
+    required PlatformGeneralizedUint8ListPtr ptr,
+    required int rustVecLen,
+    required int dataLen,
+  }) {
+    final copy = Uint8List.fromList(ptr.asTypedList(dataLen));
+    rustVecU8Free(ptr, rustVecLen);
+    throw _CapturedSseFrame(funcId, copy);
+  }
 }
 
 // A generated implementation — so `NtsBridge.state` reads `native` and
@@ -1138,6 +1237,132 @@ void main() {
             PlatformInt64Util.from(1_700_000_000_001),
           ),
         );
+      },
+    );
+
+    test(
+      'generated FRB SSE encoder serializes null, exact, and sub-second '
+      'atLeast onto the canonical tagged wire frame through ntsQuery',
+      () async {
+        // Canonical wire vectors mirrored in Rust's
+        // `frb_sse_decode_verification_time_matches_canonical_wire_frames`
+        // (`rust/src/api/nts/tests.rs`):
+        // - `None`                 -> [0]
+        // - `Some(Exact(ms))`      -> [1, i32_le(0), i64_le(ms)]
+        // - `Some(AtLeast(ms))`    -> [1, i32_le(1), i64_le(ms)]
+        Uint8List expectedTagged(int tag, int ms) {
+          final bd = ByteData(13)
+            ..setUint8(0, 1)
+            ..setInt32(1, tag, Endian.little)
+            ..setInt64(5, ms, Endian.little);
+          return bd.buffer.asUint8List();
+        }
+
+        // 2026-06-01T00:00:00Z = 1_780_272_000_000 ms.
+        final exactSubMs = DateTime.fromMicrosecondsSinceEpoch(
+          1_780_272_000_999_999,
+          isUtc: true,
+        );
+        final atLeastSubMs = DateTime.fromMicrosecondsSinceEpoch(
+          1_780_272_000_000_001,
+          isUtc: true,
+        );
+        final atLeastSubSec = DateTime.fromMillisecondsSinceEpoch(
+          1_780_272_000_500,
+          isUtc: true,
+        );
+
+        final libcBinding = _LibcSseBinding.forTestProcess();
+        final probe = _CodecProbe.forTestProcess();
+
+        // 1. Direct generated `sse_encode_opt_box_autoadd_verification_time`
+        //    bytes match the canonical vectors Rust's `SseDecode` test decodes.
+        expect(probe.encodeVerificationTime(null, libcBinding), <int>[0]);
+        expect(
+          probe.encodeVerificationTime(
+            ffi.VerificationTime.exact(
+              PlatformInt64Util.from(1_780_272_000_999),
+            ),
+            libcBinding,
+          ),
+          expectedTagged(0, 1_780_272_000_999),
+        );
+        expect(
+          probe.encodeVerificationTime(
+            ffi.VerificationTime.atLeast(
+              PlatformInt64Util.from(1_780_272_000_001),
+            ),
+            libcBinding,
+          ),
+          expectedTagged(1, 1_780_272_000_001),
+        );
+        expect(
+          probe.encodeVerificationTime(
+            ffi.VerificationTime.atLeast(
+              PlatformInt64Util.from(1_780_272_000_500),
+            ),
+            libcBinding,
+          ),
+          expectedTagged(1, 1_780_272_000_500),
+        );
+
+        // 2. Drive the public `ntsQuery` wrapper through the real generated
+        //    `NtsRustLibApiImpl` (not `_RecordingApi`) and capture the actual
+        //    SSE argument frame handed to `pdeFfiDispatcherPrimary`.
+        final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
+        final handler = BaseHandler();
+        final realApi = NtsRustLibApiImpl(
+          handler: handler,
+          wire: NtsRustLibWire.fromExternalLibrary(lib),
+          generalizedFrbRustBinding: libcBinding,
+          portManager: PortManager(libcBinding, handler),
+        );
+
+        Future<Uint8List> captureQueryFrame(VerificationTime? vt) async {
+          try {
+            await ntsQuery(spec: spec, verificationTime: vt);
+            fail('expected _CapturedSseFrame sentinel from _LibcSseBinding');
+          } on _CapturedSseFrame catch (frame) {
+            return frame.bytes;
+          }
+        }
+
+        NtsRustLib.instance.resetState();
+        NtsBridge.debugReset();
+        NtsRustLib.initMock(api: realApi);
+        try {
+          final nullFrame = await captureQueryFrame(null);
+          final exactFrame = await captureQueryFrame(
+            VerificationTime.exact(exactSubMs),
+          );
+          final atLeastSubMsFrame = await captureQueryFrame(
+            VerificationTime.atLeast(atLeastSubMs),
+          );
+          final atLeastSubSecFrame = await captureQueryFrame(
+            VerificationTime.atLeast(atLeastSubSec),
+          );
+
+          // The prefix (spec, timeoutMs, dnsConcurrencyCap) is identical; the
+          // final argument is `Option<VerificationTime>`.
+          final prefixLen = nullFrame.length - 1;
+          expect(nullFrame.sublist(prefixLen), <int>[0]);
+          expect(
+            exactFrame.sublist(prefixLen),
+            expectedTagged(0, 1_780_272_000_999),
+          );
+          expect(
+            atLeastSubMsFrame.sublist(prefixLen),
+            expectedTagged(1, 1_780_272_000_001),
+          );
+          expect(
+            atLeastSubSecFrame.sublist(prefixLen),
+            expectedTagged(1, 1_780_272_000_500),
+          );
+        } finally {
+          NtsRustLib.instance.resetState();
+          NtsBridge.debugReset();
+          NtsRustLib.initMock(api: api);
+        }
       },
     );
 

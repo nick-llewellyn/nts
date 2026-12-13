@@ -251,6 +251,67 @@ void main() {
         expect(client.cryptoPolicy, CryptoPolicy.strictPostQuantum);
       },
     );
+
+    // (8) Native FFI round-trip of `VerificationTime.exact` and
+    // `VerificationTime.atLeast` (including sub-second floors) across the
+    // real tagged SSE wire frame and `TimeOverrideVerifier`.
+    test('native bridge enforces VerificationTime.exact and .atLeast (with '
+        'sub-second floor) end-to-end', () async {
+      final client = NtsClient(trustMode: TrustMode.bundledOnly);
+      addTearDown(client.dispose);
+
+      // (a) `exact(now)` succeeds over the native bridge.
+      final exactNowSample = await _queryWithRetry(
+        'cloudflare(exact=now)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.exact(DateTime.now().toUtc()),
+        ),
+      );
+      _assertHealthySample(_cloudflare, exactNowSample);
+
+      // (b) `exact(2002)` fails TLS certificate validity (proving tag 0
+      // decodes as Exact rather than AtLeast, since AtLeast(2002) succeeds
+      // against the live clock below).
+      await expectLater(
+        client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.exact(DateTime.utc(2002, 1, 1)),
+        ),
+        throwsA(isA<NtsErrorNetwork>()),
+      );
+
+      // (c) `atLeast(2002.500s)` (sub-second floor in the past) succeeds
+      // because `max(now, floor) == now` (proving tag 1 decodes as AtLeast
+      // rather than Exact).
+      final atLeastPastSample = await _queryWithRetry(
+        'cloudflare(atLeast=2002.5s)',
+        () => client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.utc(2002, 1, 1, 0, 0, 0, 500),
+          ),
+        ),
+      );
+      _assertHealthySample(_cloudflare, atLeastPastSample);
+
+      // (d) `atLeast(2099.001s)` (sub-second floor past leaf `notAfter`)
+      // fails TLS certificate validity (proving the future floor payload
+      // crosses the tagged wire frame and clamps `verify_server_cert`).
+      await expectLater(
+        client.query(
+          spec: _cloudflare,
+          timeout: _timeout,
+          verificationTime: VerificationTime.atLeast(
+            DateTime.utc(2099, 1, 1, 0, 0, 0, 1),
+          ),
+        ),
+        throwsA(isA<NtsErrorNetwork>()),
+      );
+    });
   });
 }
 

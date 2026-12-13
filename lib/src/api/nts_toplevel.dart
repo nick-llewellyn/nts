@@ -131,8 +131,13 @@ part of 'nts.dart';
 /// [VerificationTime.atLeast] (RTC-rollback lower-bound clamping),
 /// OS platform-verifier caveats, and session-cache / singleflight
 /// isolation. When omitted (the default), the live system clock is
-/// used. Pre-epoch instants and instants after `9999-12-31T23:59:59Z`
-/// are rejected with [NtsError.invalidSpec] before dispatch.
+/// used. Range validation runs on the rounded millisecond value against
+/// `1970-01-01T00:00:00.000Z` through `9999-12-31T23:59:59.000Z`
+/// ([VerificationTime.exact] truncates sub-millisecond fractions, so
+/// instants up to `9999-12-31T23:59:59.000999Z` are accepted, whereas
+/// [VerificationTime.atLeast] rounds up so any instant strictly past
+/// `9999-12-31T23:59:59.000Z` is rejected); out-of-range values fail
+/// with [NtsError.invalidSpec] before dispatch.
 ///
 /// `context`, when non-null, meters this call's bridge-gate queue
 /// wait on that [StrictClockContext] instead of the legacy

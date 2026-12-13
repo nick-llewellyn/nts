@@ -864,9 +864,15 @@ enum CryptoPolicy {
 ///   without freezing the upper bound across DNS/TCP connect.
 ///
 /// The wrapped [DateTime] is interpreted in UTC (non-UTC values are
-/// converted via `toUtc()`) and must lie between `1970-01-01T00:00:00Z`
-/// and `9999-12-31T23:59:59Z`; out-of-range values fail before FFI
-/// dispatch with [NtsError.invalidSpec].
+/// converted via `toUtc()`). Range validation checks the rounded
+/// millisecond value against `1970-01-01T00:00:00.000Z` through
+/// `9999-12-31T23:59:59.000Z`: because [VerificationTime.exact]
+/// truncates sub-millisecond fractions, instants up to
+/// `9999-12-31T23:59:59.000999Z` truncate into the bound and are
+/// accepted, whereas [VerificationTime.atLeast] rounds sub-millisecond
+/// fractions up so any instant strictly after
+/// `9999-12-31T23:59:59.000Z` (even by 1 µs) is rejected. Out-of-range
+/// values fail before FFI dispatch with [NtsError.invalidSpec].
 ///
 /// **Verifier scope and platform behaviour:**
 /// - `WebPkiServerVerifier` ([TrustMode.bundledOnly], [TrustMode.custom],
@@ -880,7 +886,16 @@ enum CryptoPolicy {
 /// - On Apple (`SecTrustSetVerifyDate`) and Windows (`FILETIME` on
 ///   `CertGetCertificateChain`), the resolved timestamp is forwarded to
 ///   the OS full-chain verifier, while OS-level OCSP/revocation caching
-///   remains OS-dependent. On Windows platform modes, timestamps after
+///   remains OS-dependent. On Apple platform modes
+///   ([TrustMode.platformWithFallback] and [TrustMode.platformOnly]),
+///   upstream `rustls-platform-verifier` rejects effective times before
+///   `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` (surfaced as
+///   [NtsError.network]) before OS chain evaluation, with no
+///   construction-time fallback — so an `exact` instant before 2001 (or
+///   an `atLeast` floor before 2001 on a pre-2001 clock) passes
+///   argument validation but fails in both platform modes; use
+///   [TrustMode.bundledOnly] or [TrustMode.custom] for earlier dates.
+///   On Windows platform modes, timestamps after
 ///   `2185-07-21T23:34:33Z` fail closed before reaching the OS verifier
 ///   to avoid an upstream `u64` `FILETIME` overflow (use
 ///   [TrustMode.bundledOnly] or [TrustMode.custom] for later dates).
@@ -901,21 +916,30 @@ enum CryptoPolicy {
 /// time provider: with a non-null [VerificationTime], pre-epoch readings
 /// clamp to Unix epoch `0` so [VerificationTime.exact] /
 /// [VerificationTime.atLeast] still run; with `null`, pre-epoch readings
-/// fail cleanly with a TLS time error. Chain-of-trust, hostname, and
-/// signature checks are unaffected by either variant.
+/// fail cleanly with a TLS time error (surfaced as [NtsError.network])
+/// instead of panicking. Chain-of-trust, hostname, and signature checks
+/// are unaffected by either variant.
 ///
 /// **Session-cache and singleflight isolation:** cached sessions and
 /// in-flight singleflight handshakes are partitioned by exact
-/// `(host:port, verificationTime)` policy (`established == required`):
-/// neither an unpinned (`null`), an [VerificationTime.exact], a lower
-/// floor, nor a higher floor reuses a session established under a
-/// different policy (a higher floor could accept a certificate whose
-/// `notBefore` is not yet valid at a lower floor under a rolled-back
-/// clock), and concurrent incompatible leaders never overwrite each
-/// other's cached cookies. Advancing an `atLeast` floor over time
-/// allocates a separate cache entry per distinct floor within the
-/// 64-entry LRU / 24-hour TTL table; call `NtsClient.invalidate(spec)`
-/// to eagerly clear all policy entries for a host.
+/// `(host:port, verificationTime)` equality over the **resolved
+/// whole-second policy after rounding** (`exact` truncated to whole
+/// seconds; `atLeast` rounded up to whole seconds): neither an unpinned
+/// (`null`), an [VerificationTime.exact], a lower whole-second floor,
+/// nor a higher whole-second floor reuses a session established under a
+/// different resolved policy (a higher floor could accept a certificate
+/// whose `notBefore` is not yet valid at a lower floor under a
+/// rolled-back clock), and concurrent incompatible leaders never
+/// overwrite each other's cached cookies. Distinct sub-second inputs
+/// that round to the same whole-second policy (for example
+/// `atLeast(100 ms)` and `atLeast(900 ms)`, which both resolve to
+/// `atLeast(1 s)`) share the same cache entry and singleflight slot,
+/// because TLS certificate verification operates on whole-second
+/// `UnixTime` and evaluates identical checks for both. Advancing an
+/// `atLeast` floor to new whole seconds over time allocates a separate
+/// cache entry per distinct resolved floor within the 64-entry LRU /
+/// 24-hour TTL table; call `NtsClient.invalidate(spec)` to eagerly
+/// clear all policy entries for a host.
 sealed class VerificationTime {
   const VerificationTime._();
 

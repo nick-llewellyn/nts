@@ -10120,3 +10120,70 @@ fn checkout_retires_foreign_generation_session_and_rehandshakes() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(ctx.session_generation, 201);
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "constructs a test-only FRB Dart2RustMessageSse from an owned \
+              leaked Vec via the exact `from_wire` path used at FFI entry"
+)]
+fn frb_sse_decode_verification_time_matches_canonical_wire_frames() {
+    use crate::frb_generated::SseDecode;
+    use flutter_rust_bridge::for_generated::{
+        into_leak_vec_ptr, Dart2RustMessageSse, SseDeserializer,
+    };
+
+    fn decode_wire(bytes: Vec<u8>) -> Option<VerificationTime> {
+        let (ptr, len) = into_leak_vec_ptr(bytes);
+        // SAFETY: `(ptr, len)` came from `into_leak_vec_ptr` with exact length `len`.
+        let msg = unsafe { Dart2RustMessageSse::from_wire(ptr, len, len) };
+        let mut deserializer = SseDeserializer::new(msg);
+        let decoded = <Option<VerificationTime> as SseDecode>::sse_decode(&mut deserializer);
+        deserializer.end();
+        decoded
+    }
+
+    fn tagged_frame(tag: i32, ms: i64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(13);
+        out.push(1u8);
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ms.to_le_bytes());
+        out
+    }
+
+    // Canonical wire vectors mirrored in Dart's `test/api_smoke_test.dart`
+    // ("generated FRB SSE encoder serializes null, exact, and sub-second
+    // atLeast onto the canonical tagged wire frame through ntsQuery"):
+    // 2026-06-01T00:00:00Z = 1_780_272_000 s.
+    assert_eq!(decode_wire(vec![0u8]), None);
+    assert_eq!(
+        validate_verification_time(decode_wire(vec![0u8])).expect("None resolves"),
+        None
+    );
+
+    // Tag 0 = Exact: sub-second milliseconds truncate down to whole seconds.
+    let exact_decoded = decode_wire(tagged_frame(0, 1_780_272_000_999));
+    assert_eq!(
+        exact_decoded,
+        Some(VerificationTime::Exact(1_780_272_000_999))
+    );
+    assert_eq!(
+        validate_verification_time(exact_decoded).expect("Exact resolves"),
+        Some(VerificationTimePolicy::Exact(
+            rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1_780_272_000))
+        ))
+    );
+
+    // Tag 1 = AtLeast: sub-second milliseconds (both +1ms and +500ms) round UP
+    // to the next whole second so `effective_now >= floor` always holds.
+    for ms in [1_780_272_000_001i64, 1_780_272_000_500i64] {
+        let at_least_decoded = decode_wire(tagged_frame(1, ms));
+        assert_eq!(at_least_decoded, Some(VerificationTime::AtLeast(ms)));
+        assert_eq!(
+            validate_verification_time(at_least_decoded).expect("AtLeast resolves"),
+            Some(VerificationTimePolicy::AtLeast(
+                rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1_780_272_001))
+            ))
+        );
+    }
+}

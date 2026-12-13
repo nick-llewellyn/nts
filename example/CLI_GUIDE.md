@@ -373,12 +373,16 @@ Each value must be a full ISO-8601 instant that names its zone
 (`2026-06-01T00:00:00Z`, `2026-06-01T02:00:00+02:00`). A value without
 a zone is refused, because it would be read in the machine's local zone,
 and so is a date that does not exist (`2026-02-30…`), rather than being
-rolled over to a different one. An instant outside the range the engine
-accepts (the Unix epoch to `9999-12-31T23:59:59Z`) is refused too; for
-`--min-verification-time`, sub-second precision rounds up to whole
-seconds so the floor is never weakened, which means even a microsecond
-past `9999-12-31T23:59:59Z` is refused. All of these are exit `64`,
-reported once rather than once per host.
+rolled over to a different one. Range validation runs on the rounded
+millisecond value against `1970-01-01T00:00:00.000Z` through
+`9999-12-31T23:59:59.000Z`: `--verification-time` truncates
+sub-millisecond fractions (so instants up to
+`9999-12-31T23:59:59.000999Z` truncate into the bound and are accepted),
+whereas `--min-verification-time` rounds sub-second precision up (to
+whole milliseconds at FFI dispatch and whole seconds at TLS
+verification) so the floor is never weakened, which means any instant
+strictly past `9999-12-31T23:59:59.000Z` (even by 1 µs) is refused. All
+of these are exit `64`, reported once rather than once per host.
 
 `bundled-only` and `custom` modes (`WebPkiServerVerifier`), as well as
 Linux platform mode, strictly honour the resolved timestamp on the leaf
@@ -386,7 +390,14 @@ and all intermediate certificates (`rustls-webpki` does not check
 trust-anchor validity windows, including for `--custom-roots`). On Apple
 and Windows platform modes the resolved timestamp is forwarded to the OS
 full-chain verifier, while OS-level OCSP or revocation caching remains
-OS-dependent. On Android, because
+OS-dependent. On Apple platform modes (`platform-with-fallback` and
+`platform-only`), effective times before `2001-01-01T00:00:00Z` fail in
+`rustls-platform-verifier` (`FailedToGetCurrentTime`, surfaced as a
+network error) without construction-time fallback; on Windows platform
+modes, effective times after `2185-07-21T23:34:33Z` fail closed before
+reaching the OS verifier to avoid an upstream `u64` `FILETIME` overflow
+(use `--trust-mode bundled-only` or `--trust-mode custom` for dates
+outside either OS bound). On Android, because
 `X509TrustManagerExtensions.checkServerTrusted` checks intermediates and
 roots against the device clock, passing `--verification-time` or
 `--min-verification-time` routes `platform-with-fallback` to

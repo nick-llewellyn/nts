@@ -789,12 +789,17 @@ client does not survive the call.
 Each `SessionTable` carries a per-key singleflight registry
 (`inflight: Mutex<HashMap<SessionKey, Arc<HandshakeSlot>>>`) alongside
 the policy-scoped session map (`map: Mutex<HashMap<SessionKey, Session>>`).
-The registry guarantees that concurrent `SessionTable::checkout` and
-`SessionTable::warm_cookies` calls against the same `(host:port,
-verification_time)` key collapse onto exactly one in-flight
-`establish_session` call rather than each running their own duplicate
-KE handshake, while calls with distinct verification-time policies
-remain isolated and never satisfy, fail, or overwrite one another.
+`SessionKey` stores the **resolved whole-second**
+`Option<VerificationTimePolicy>` (after truncation for `Exact` /
+ceiling rounding for `AtLeast`, matching the whole-second `UnixTime`
+granularity TLS verification evaluates). The registry guarantees that
+concurrent `SessionTable::checkout` and `SessionTable::warm_cookies`
+calls against the same `(host:port, verification_time)` key collapse
+onto exactly one in-flight `establish_session` call rather than each
+running their own duplicate KE handshake, while calls with distinct
+resolved verification-time policies remain isolated and never satisfy,
+fail, or overwrite one another (sub-second inputs that round to the same
+whole-second policy share a slot and cache entry).
 
 The role-election loop in `checkout_with_policy_and_android_init` (the
 production loop invoked by `checkout`, with `checkout_with` and
