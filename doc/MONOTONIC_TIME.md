@@ -234,6 +234,14 @@ as a phase-attributed `NtsError.timeout` (`TimeoutPhase.dnsTimeout`,
 `connect`, `tls`, `keRecordIo`, `ntp`, …) rather than as an opaque
 failure.
 
+The deadline also decides when a result is accepted, not only when a
+wait ends. A handshake that completes at or after its caller's deadline
+is a `keRecordIo` timeout for that caller, never a late success; other
+callers sharing the handshake judge it against their own deadlines, so a
+caller with a longer budget still receives it. A UDP reply whose strict
+receipt stamp is at or after the deadline is an `ntp` timeout, and is
+rejected before it is parsed.
+
 ### The layering, end to end
 
 ```

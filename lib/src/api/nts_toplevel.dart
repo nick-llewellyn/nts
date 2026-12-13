@@ -15,9 +15,12 @@ part of 'nts.dart';
 /// `timeout` is a single global wall-clock budget that spans DNS,
 /// NTS-KE (TCP connect, TLS handshake, record I/O) and the AEAD-NTPv4
 /// UDP exchange as one shrinking deadline. It starts before the call is
-/// posted to the worker pool, so time spent queued, at the Dart bridge
-/// gate or waiting for a native worker, is charged to it too. Defaults to
-/// [kDefaultTimeout] when omitted.
+/// posted to the worker pool, so time spent waiting at the Dart bridge
+/// gate or for a native worker counts toward the budget.
+///
+/// A handshake or UDP reply that
+/// completes at or after that deadline is reported as a timeout, never
+/// as a late success. Defaults to [kDefaultTimeout] when omitted.
 ///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
 /// DNS resolver: if the global in-flight counter has already reached
