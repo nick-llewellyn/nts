@@ -306,7 +306,7 @@ _scanComments(
 /// row.
 ///
 /// A code span in paragraph text may continue onto later lines of the same
-/// paragraph, so the comment markers inside it are literal too; those
+/// paragraph (an ATX heading is one line, so its spans never do), so the comment markers inside it are literal too; those
 /// lines are not evidence. The paragraph ends at a blank line, a fence, a
 /// table (a header row above a delimiter row) or any line that can start
 /// another block, so a span is not followed into a table or past a
@@ -326,12 +326,30 @@ _scanComments(
 Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
   final heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]|$)');
-  // A line that can start a block of its own ends a paragraph, so a code
-  // span does not continue past it: a quote, list item, thematic or setext
-  // break, heading, or HTML (a comment included). Matching any such
-  // character is deliberately broader than the Markdown rules; a span that
-  // stops early leaves its comment markers real, which fails closed.
-  final boundary = RegExp(r'^ {0,3}(?:[<>#=*+_-]|\d{1,9}[.)])');
+  // What can interrupt a paragraph, and so ends a code span: a quote, an
+  // ATX heading, a thematic break or setext underline, a list item, or an
+  // HTML block of types 1-6 (a comment included). A line that merely
+  // starts with one of those characters, such as `-not-a-list` or
+  // `*emphasis*`, continues the paragraph. The fence opener and table
+  // starts are checked separately.
+  const blockTags =
+      'address|article|aside|base|basefont|blockquote|body|caption|center|'
+      'col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|'
+      'figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|'
+      'legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|'
+      'param|pre|script|search|section|style|summary|table|tbody|td|'
+      'textarea|tfoot|th|thead|title|tr|track|ul';
+  final boundary = RegExp(
+    r'^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|'
+    r'(?:=+|-+)[ \t]*$|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|'
+    r'<(?:!--|\?|![A-Za-z]|!\[CDATA\[))',
+  );
+  final blockTag = RegExp(
+    '^ {0,3}</?(?:$blockTags)(?:[ \\t>]|/>|\$)',
+    caseSensitive: false,
+  );
+  bool endsParagraph(String line) =>
+      boundary.hasMatch(line) || blockTag.hasMatch(line);
   final delimiter = RegExp(
     r'^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$',
   );
@@ -367,7 +385,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
         inComment,
         from: column,
         tableRow: tableRow,
-        stopAtUnmatched: !tableRow,
+        stopAtUnmatched: !tableRow && !heading.hasMatch(line),
       );
       leading ??= result.leading;
       crossing |= result.crossing;
@@ -387,7 +405,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
         if (candidate.trim().isEmpty ||
             startsTable ||
             opener.hasMatch(candidate) ||
-            boundary.hasMatch(candidate)) {
+            endsParagraph(candidate)) {
           break;
         }
         final match = close.firstMatch(candidate);

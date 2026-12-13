@@ -386,6 +386,11 @@ void main() {
         ['Prose opens ``a', 'holds ` and <!-- here', 'closes`` now.'],
         ['One `a', 'b <!--', 'c` two.', 'More prose'],
         ['Mixed `a', '  see <!-- indented', 'closes` and `<!--` again.'],
+        // Lines that only look like block starts continue the paragraph.
+        ['Notes `a', 'x <!--', '-not-a-list', 'closes` now.'],
+        ['Notes `a', '*emphasis* <!-- c', '_also_ here', 'closes` now.'],
+        ['Notes `a', '<span>x <!-- c', 'closes` now.'],
+        ['Notes `a', '1.5 <!-- c', '-5 more', '+x', 'closes` now.'],
       ]) {
         expect(
           problemsFor(allPlatforms(androidRows: [...prose, '', ...rows])),
@@ -588,6 +593,46 @@ void main() {
           reason: closing,
         );
       }
+    });
+
+    test('a misjudged paragraph cannot flip fence tracking', () {
+      // `-not-a-list` continues the paragraph, so the span closes after it
+      // and the marker inside is code. Reading the marker as a comment
+      // would hide the fence opener below, then treat the closing fence as
+      // an opener and expose the sample table inside it as evidence.
+      final rows = completeRows();
+      final problems = problemsFor(
+        allPlatforms(
+          androidRows: [
+            'Notes `a',
+            'x <!--',
+            '-not-a-list',
+            'closes` now.',
+            '```md',
+            '-->',
+            ...rows,
+            '```',
+          ],
+        ),
+      );
+      expect(problems, [contains('no "## android" section')]);
+    });
+
+    test('a heading is one line, so its code span never continues', () {
+      final rows = completeRows();
+      final problems = problemsFor(
+        allPlatforms(
+          androidRows: [
+            '### Notes `a',
+            'continuation <!-- hidden',
+            'closes` here.',
+            rows.first,
+            '-->',
+            ...rows.skip(1),
+          ],
+        ),
+      );
+      expect(problems, [contains('missing dimension "source-contract"')]);
     });
 
     test('a comment after a multi-line span still hides', () {
