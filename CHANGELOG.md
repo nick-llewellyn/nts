@@ -357,6 +357,14 @@ tarball.
   engine rejects, and checks structure, not X.509.
   ([#467](https://github.com/nick-llewellyn/nts/pull/467))
 
+- **The example catalog rejects duplicate hosts.** The same DNS name
+  can no longer occupy multiple rows under different case, a trailing
+  dot or a Markdown link. `nts_health` and `nts_manifest` exit `64`
+  before probing a duplicate catalog. Manifest entries keep the boolean
+  `vm` and add `vm_known` so readers can distinguish an explicit `false`
+  from missing or non-boolean metadata.
+  ([#488](https://github.com/nick-llewellyn/nts/pull/488))
+
 - **The example mock refuses strict-policy hosts with the engine's wording.**
   Under `--mock --crypto-policy strict-post-quantum`, a host outside the
   known post-quantum set was refused with `mock: peer <host> does not support
