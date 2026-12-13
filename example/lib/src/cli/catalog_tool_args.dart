@@ -30,6 +30,7 @@ import '../state/nts_format.dart'
     show
         describeError,
         kCryptoPolicyFlagValues,
+        kMaxProbeValue,
         kTrustBackendFlagValues,
         kTrustModeFlagValues,
         parseCryptoPolicy,
@@ -375,14 +376,15 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   if (port == null || port > 65535) {
     usageError('--port must be 1..65535', usage: usage);
   }
-  if (timeoutMs == null) {
-    usageError('--timeout must be a positive integer', usage: usage);
+  if (timeoutMs == null || timeoutMs > kMaxProbeValue) {
+    usageError('--timeout must be in 1..$kMaxProbeValue', usage: usage);
   }
   if (samples == null) {
     usageError('--samples must be >= 1', usage: usage);
   }
-  if (concurrency == null) {
-    usageError('--concurrency must be >= 1', usage: usage);
+  // This drives the bridge cap even when the DNS cap is explicit.
+  if (concurrency == null || concurrency > kMaxProbeValue) {
+    usageError('--concurrency must be in 1..$kMaxProbeValue', usage: usage);
   }
   if (offsetMs == null) {
     usageError('--offset-threshold-ms must be >= 0', usage: usage);
@@ -391,8 +393,8 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   int? dnsCap;
   if (dnsCapRaw != null) {
     dnsCap = posInt(dnsCapRaw);
-    if (dnsCap == null) {
-      usageError('--dns-cap must be >= 1', usage: usage);
+    if (dnsCap == null || dnsCap > kMaxProbeValue) {
+      usageError('--dns-cap must be in 1..$kMaxProbeValue', usage: usage);
     }
   }
 

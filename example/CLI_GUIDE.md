@@ -57,6 +57,11 @@ starting points but in no way special.
 | `-l`, `--library <path>`   | Point at a specific copy of the native engine. Almost never needed in normal use — the tool finds the standard build automatically.                                  | auto    |
 | `-h`, `--help`             | Print the same option list to the terminal and exit.                                                                                                                 | —       |
 
+`--timeout` (milliseconds) and `--dns-cap` must each be in 1..4294967295.
+The same limit applies to `--concurrency` in `nts_health` and `nts_manifest`:
+it sets the bridge cap even with an explicit DNS cap. Out-of-range values
+exit 64 before bridge setup, not as per-host failures.
+
 ### Examples
 
 A faster-fail probe (handy in CI checks where you'd rather move on than

@@ -118,6 +118,53 @@ class _CountingApi extends MockNtsApi {
 bool _nonEmpty(String segment) => segment.isNotEmpty;
 
 void main() {
+  for (final tool in ['nts_cli', 'nts_health', 'nts_manifest']) {
+    test('$tool checks timeout and effective caps before probing', () async {
+      const max = 4294967295;
+      final dir = Directory.systemTemp.createTempSync('probe-bounds-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final input = File('${dir.path}/servers.yml')
+        ..writeAsStringSync('servers:\n  - hostname: one.example\n');
+      final output = File('${dir.path}/manifest.json');
+      final catalog = tool != 'nts_cli';
+      Future<ProcessResult> run(List<String> options) => Process.run('dart', [
+        'bin/$tool.dart',
+        '--mock',
+        ...options,
+        if (catalog) '--samples=1',
+        if (tool == 'nts_manifest') '--output=${output.path}',
+        if (!catalog) '--json',
+        catalog ? input.path : 'one.example',
+      ]);
+
+      // The catalog runner starts at most one worker per input row.
+      final valid = await run([
+        '--timeout=$max',
+        '--dns-cap=$max',
+        if (catalog) '--concurrency=$max',
+      ]);
+      expect(valid.exitCode, 0, reason: valid.stderr as String);
+      if (catalog) {
+        expect(valid.stderr, contains('[1/1] one.example: healthy'));
+      } else {
+        expect(valid.stdout, contains('success'));
+      }
+      for (final flag in ['timeout', 'dns-cap', if (catalog) 'concurrency']) {
+        output.writeAsStringSync('untouched');
+        final invalid = await run([
+          '--$flag=${max + 1}',
+          // A DNS override cannot repair an oversized bridge cap.
+          if (flag == 'concurrency') '--dns-cap=1',
+        ]);
+        expect(invalid.exitCode, 64, reason: '$tool --$flag');
+        expect(invalid.stdout, isEmpty);
+        expect(invalid.stderr, startsWith('argument error: --$flag'));
+        expect(invalid.stderr, isNot(contains('one.example')));
+        expect(output.readAsStringSync(), 'untouched');
+      }
+    });
+  }
+
   group('loadAndProbeCatalog — trust-flag routing', () {
     // The bridge refuses a second `initMock`, so one instance serves
     // the whole group; `initBridge(useMock: true)` sees it installed
