@@ -255,6 +255,25 @@ void main() {
     expect(pos.pixels, paused);
   });
 
+  // The append queues its follow for the end of the frame. A page action
+  // that starts before that frame has not yet moved the log or reported a
+  // direction, so the queued follow must see it is running and leave it be.
+  testWidgets('an append queued before a page-up does not cancel it', (
+    tester,
+  ) async {
+    final state = await _state();
+    state.log.info('system', 'initial\n' * 80);
+    final pos = await _pumpLog(tester, state);
+    state.log.info('system', 'second\n' * 30);
+    await _pageLog(tester, AxisDirection.up, settle: false);
+    await tester.pumpAndSettle();
+    expect(pos.extentAfter, greaterThan(32));
+    final paused = pos.pixels;
+    state.log.info('system', 'third\n' * 30);
+    await tester.pumpAndSettle();
+    expect(pos.pixels, paused);
+  });
+
   // Paging down mid-burst is the hard case: it also scrolls toward the
   // bottom, so only the interruption of the follow animation gives it
   // away. An append before the reader's own animation finishes must not

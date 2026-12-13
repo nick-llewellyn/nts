@@ -141,6 +141,11 @@ class _LogViewState extends State<LogView> {
       if (!mounted || !_following || !_scroll.hasClients) return;
       final pos = _scroll.position;
       if (pos.extentAfter == 0) return;
+      // Something other than our own animation is already moving the log,
+      // and began since the append queued this callback: a page action or
+      // track click has not yet moved it or reported a direction when the
+      // frame ends. Let it run rather than cancel it.
+      if (pos.isScrollingNotifier.value && _followTarget == null) return;
       final target = pos.maxScrollExtent;
       final run = ++_followRuns;
       _followTarget = target;
