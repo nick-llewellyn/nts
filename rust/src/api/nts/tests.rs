@@ -2,6 +2,66 @@ use super::*;
 use crate::nts::records::aead as aead_ids;
 
 #[test]
+fn worker_budget_counts_queue_time_and_does_not_reanchor_on_admission() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _shared = test_sync::shared();
+    let mut nanos = [0, 20_000_000, 59_999_000].into_iter();
+    with_raw_override(
+        move || {
+            Ok(RawSample::Linux {
+                sec: 100,
+                nsec: nanos.next().unwrap(),
+            })
+        },
+        || {
+            let budget = NtsWorkerBudget::new(60).unwrap();
+            assert_eq!(budget.pending_micros().unwrap(), Some(40_000));
+            let clock = SequentialReader::bind();
+            let (start, total) = CallBudget::Queued(&budget).admit(&clock).unwrap();
+            assert_eq!(start.checked_add(total).unwrap().micros(), 100_060_000);
+            assert_eq!(budget.pending_micros().unwrap(), None);
+        },
+    );
+}
+
+#[test]
+fn worker_budget_rejects_expired_work_with_or_without_the_dart_timer() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _shared = test_sync::shared();
+    for poll in [false, true] {
+        for elapsed in [60_000_000, 61_000_000] {
+            let mut nanos = [0, elapsed].into_iter();
+            with_raw_override(
+                move || {
+                    Ok(RawSample::Linux {
+                        sec: 100,
+                        nsec: nanos.next().unwrap(),
+                    })
+                },
+                || {
+                    let budget = NtsWorkerBudget::new(60).unwrap();
+                    if poll {
+                        assert_eq!(budget.pending_micros().unwrap(), Some(0));
+                    }
+                    let spec = NtsServerSpec {
+                        host: "127.0.0.1".into(),
+                        port: 4460,
+                    };
+                    let result = budget.warm_cookies_default(spec, 1, None);
+                    assert!(matches!(
+                        result,
+                        Err(NtsError::Timeout {
+                            phase: TimeoutPhase::BridgeSaturation,
+                            trust_backend: None,
+                        })
+                    ));
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn validate_rejects_empty_host() {
     let err = validate(&NtsServerSpec {
         host: String::new(),

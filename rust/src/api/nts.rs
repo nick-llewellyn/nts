@@ -52,7 +52,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -162,6 +162,8 @@ pub enum TimeoutPhase {
     /// Either the destination is unreachable or the wire round-trip
     /// time was too long for the configured budget.
     Ntp,
+    /// The shared bridge worker queue consumed the call's budget before admission.
+    BridgeSaturation,
 }
 
 impl From<KeTimeoutPhase> for TimeoutPhase {
@@ -3049,6 +3051,158 @@ fn validate_verification_time(
     Ok(Some(policy))
 }
 
+/// Single-use admission shared by the Dart timer and the native worker.
+/// The synchronous constructor runs before FRB enqueues the blocking call.
+#[flutter_rust_bridge::frb(opaque)]
+pub struct NtsWorkerBudget {
+    started: BootInstant,
+    timeout: Duration,
+    claimed: AtomicBool,
+}
+
+impl NtsWorkerBudget {
+    /// Anchor on the same sleep-aware coordinate used by the network pipeline.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn new(timeout_ms: u32) -> Result<Self, NtsError> {
+        let clock = SequentialReader::bind();
+        let started = clock
+            .instant()
+            .map_err(NtsError::clock_fault(ClockFaultStage::Admission, &clock))?;
+        Ok(Self {
+            started,
+            timeout: effective_timeout(timeout_ms),
+            claimed: AtomicBool::new(false),
+        })
+    }
+
+    fn remaining(&self, clock: &SequentialReader) -> Result<Duration, NtsError> {
+        let elapsed = clock
+            .elapsed_since(self.started)
+            .map_err(NtsError::clock_fault(ClockFaultStage::Admission, clock))?;
+        Ok(self.timeout.saturating_sub(elapsed))
+    }
+
+    /// None hands responsibility to the worker. Zero retires this queued
+    /// call atomically, so even a later clock regression cannot revive it.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn pending_micros(&self) -> Result<Option<i64>, NtsError> {
+        if self.claimed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let remaining = self.remaining(&SequentialReader::bind());
+        if !matches!(remaining, Ok(d) if !d.is_zero()) && self.claimed.swap(true, Ordering::AcqRel)
+        {
+            return Ok(None);
+        }
+        // Bounded by u32 milliseconds.
+        remaining.map(|d| Some(d.as_micros() as i64))
+    }
+
+    /// Dispatch a query on the process-wide default client.
+    pub fn query_default(
+        &self,
+        spec: NtsServerSpec,
+        dns_concurrency_cap: u32,
+        verification_time: Option<VerificationTime>,
+    ) -> Result<NtsTimeSample, NtsError> {
+        self.query(
+            default_nts_client(),
+            spec,
+            dns_concurrency_cap,
+            verification_time,
+        )
+    }
+
+    /// Dispatch a query on the selected client.
+    pub fn query(
+        &self,
+        client: &NtsClient,
+        spec: NtsServerSpec,
+        dns_concurrency_cap: u32,
+        verification_time: Option<VerificationTime>,
+    ) -> Result<NtsTimeSample, NtsError> {
+        nts_query_inner(
+            &client.table,
+            spec,
+            CallBudget::Queued(self),
+            dns_concurrency_cap,
+            client.handshake_policy(),
+            client.is_default,
+            verification_time,
+        )
+    }
+
+    /// Dispatch a warm-up on the process-wide default client.
+    pub fn warm_cookies_default(
+        &self,
+        spec: NtsServerSpec,
+        dns_concurrency_cap: u32,
+        verification_time: Option<VerificationTime>,
+    ) -> Result<NtsWarmCookiesOutcome, NtsError> {
+        self.warm_cookies(
+            default_nts_client(),
+            spec,
+            dns_concurrency_cap,
+            verification_time,
+        )
+    }
+
+    /// Dispatch a warm-up on the selected client.
+    pub fn warm_cookies(
+        &self,
+        client: &NtsClient,
+        spec: NtsServerSpec,
+        dns_concurrency_cap: u32,
+        verification_time: Option<VerificationTime>,
+    ) -> Result<NtsWarmCookiesOutcome, NtsError> {
+        nts_warm_cookies_inner(
+            &client.table,
+            spec,
+            CallBudget::Queued(self),
+            dns_concurrency_cap,
+            client.handshake_policy(),
+            client.is_default,
+            verification_time,
+        )
+    }
+}
+
+// Direct Rust calls start at entry; the public Dart wrappers already
+// anchored the call before dispatch. Both feed the same absolute deadline.
+enum CallBudget<'a> {
+    Direct(u32),
+    Queued(&'a NtsWorkerBudget),
+}
+
+impl From<u32> for CallBudget<'_> {
+    fn from(ms: u32) -> Self {
+        Self::Direct(ms)
+    }
+}
+
+impl CallBudget<'_> {
+    fn admit(self, clock: &SequentialReader) -> Result<(BootInstant, Duration), NtsError> {
+        match self {
+            Self::Direct(ms) => {
+                let started = clock
+                    .instant()
+                    .map_err(NtsError::clock_fault(ClockFaultStage::Admission, clock))?;
+                Ok((started, effective_timeout(ms)))
+            }
+            Self::Queued(budget) => {
+                if budget.claimed.swap(true, Ordering::AcqRel) || budget.remaining(clock)?.is_zero()
+                {
+                    return Err(NtsError::Timeout {
+                        phase: TimeoutPhase::BridgeSaturation,
+                        trust_backend: None,
+                    });
+                }
+                Ok((budget.started, budget.timeout))
+            }
+        }
+    }
+}
+
 fn effective_timeout(timeout_ms: u32) -> Duration {
     let ms = if timeout_ms == 0 {
         DEFAULT_TIMEOUT_MS
@@ -5140,10 +5294,10 @@ fn log_oversized_cookie_drops(response: &crate::nts::ntp::ServerResponse, key: &
 /// checkout (including cache hits) contributes to the process-global
 /// state surfaced by [`nts_trust_status`] — only singleton-path calls
 /// contribute.
-fn nts_query_inner(
+fn nts_query_inner<'a>(
     table: &SessionTable,
     spec: NtsServerSpec,
-    timeout_ms: u32,
+    budget: impl Into<CallBudget<'a>>,
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
@@ -5152,7 +5306,7 @@ fn nts_query_inner(
     nts_query_inner_using(
         table,
         spec,
-        timeout_ms,
+        budget,
         dns_concurrency_cap,
         policy,
         is_default_client,
@@ -5191,10 +5345,10 @@ fn nts_query_inner(
               documented relative to each other, and splitting the body \
               would hide which reads sit on either side of which syscall"
 )]
-fn nts_query_inner_using<F>(
+fn nts_query_inner_using<'a, F>(
     table: &SessionTable,
     spec: NtsServerSpec,
-    timeout_ms: u32,
+    budget: impl Into<CallBudget<'a>>,
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
@@ -5206,7 +5360,6 @@ where
 {
     validate(&spec)?;
     let verification_time = validate_verification_time(verification_time)?;
-    let timeout = effective_timeout(timeout_ms);
     let cap = effective_dns_concurrency_cap(dns_concurrency_cap);
     let key = session_key(&spec);
 
@@ -5233,7 +5386,7 @@ where
     // readings and let the documented single deadline overshoot.
     let clock = SequentialReader::bind();
     let admission_fault = NtsError::clock_fault(ClockFaultStage::Admission, &clock);
-    let started = clock.instant().map_err(&admission_fault)?;
+    let (started, timeout) = budget.into().admit(&clock)?;
     let deadline = started.checked_add(timeout).map_err(&admission_fault)?;
     let (ctx, ke_timings) =
         table.checkout(&clock, &spec, deadline, cap, policy, verification_time)?;
@@ -5598,10 +5751,10 @@ pub fn nts_warm_cookies(
 /// successful warm-cookies call (including waiters) contributes to the
 /// process-global state surfaced by [`nts_trust_status`]. See
 /// [`nts_query_inner`] for the symmetric plumbing on the query path.
-fn nts_warm_cookies_inner(
+fn nts_warm_cookies_inner<'a>(
     table: &SessionTable,
     spec: NtsServerSpec,
-    timeout_ms: u32,
+    budget: impl Into<CallBudget<'a>>,
     dns_concurrency_cap: u32,
     policy: HandshakePolicy,
     is_default_client: bool,
@@ -5609,7 +5762,6 @@ fn nts_warm_cookies_inner(
 ) -> Result<NtsWarmCookiesOutcome, NtsError> {
     validate(&spec)?;
     let verification_time = validate_verification_time(verification_time)?;
-    let timeout = effective_timeout(timeout_ms);
     let cap = effective_dns_concurrency_cap(dns_concurrency_cap);
     // Route through `SessionTable::warm_cookies` so concurrent forced
     // refreshes against the same `(host:port, verification_time)`
@@ -5624,17 +5776,15 @@ fn nts_warm_cookies_inner(
     // perform KE work themselves. See `SessionTable::warm_cookies_with`
     // for the full state-machine documentation. The strict reader is
     // bound per call, as on the query path, so the singleflight budget
-    // and the install stamp share one generation. The entry reading is
-    // the warm-up's admission anchor — a fault on it is `Admission`,
-    // table work from here on is `Session` — and the absolute deadline
-    // derived from it is carried unchanged through the leader's check,
+    // and the install stamp share one generation. The entry read checks
+    // the pre-dispatch anchor (or establishes it on direct calls). A
+    // fault here is `Admission`, table work is `Session`. The original
+    // deadline is carried unchanged through the leader's check,
     // the handshake and the waiter's park.
     let clock = SequentialReader::bind();
     let admission_fault = NtsError::clock_fault(ClockFaultStage::Admission, &clock);
-    let deadline = clock
-        .instant()
-        .and_then(|now| now.checked_add(timeout))
-        .map_err(&admission_fault)?;
+    let (started, timeout) = budget.into().admit(&clock)?;
+    let deadline = started.checked_add(timeout).map_err(&admission_fault)?;
     let WarmCookiesResult {
         fresh_cookies: count,
         ke_timings,

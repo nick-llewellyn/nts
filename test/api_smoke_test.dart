@@ -771,6 +771,21 @@ class _CodecProbe extends NtsRustLibApiImpl {
     );
   }
 
+  // Only the opaque handle requires native storage. Replace that field
+  // with an inert word; the real generated query encoder writes the rest.
+  @override
+  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) =>
+      _FrameBudget(this);
+
+  @override
+  void
+  // The override must match the generated codec's spelling.
+  // ignore: non_constant_identifier_names
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    ffi.NtsWorkerBudget self,
+    SseSerializer serializer,
+  ) => sse_encode_usize(BigInt.zero, serializer);
+
   // Runs [decode] over [bytes] and returns whatever it threw. Returns
   // `null` if the decode unexpectedly succeeded, which the caller
   // asserts against — a buffer that stops being malformed would
@@ -818,6 +833,29 @@ class _CodecProbe extends NtsRustLibApiImpl {
       binding.rustVecU8Free(raw.ptr, raw.rustVecLen);
     }
   }
+}
+
+class _FrameBudget implements ffi.NtsWorkerBudget {
+  _FrameBudget(this.api);
+  final _CodecProbe api;
+
+  @override
+  Future<ffi.NtsTimeSample> queryDefault({
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => api.crateApiNtsNtsWorkerBudgetQueryDefault(
+    that: this,
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  void dispose() {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 typedef _MallocNative = dart_ffi.Pointer<dart_ffi.Uint8> Function(
@@ -1340,11 +1378,11 @@ void main() {
         );
 
         // 2. Drive the public `ntsQuery` wrapper through the real generated
-        //    `NtsRustLibApiImpl` (not `_RecordingApi`) and capture the actual
-        //    SSE argument frame handed to `pdeFfiDispatcherPrimary`.
+        //    query encoder (only the native budget handle is stubbed) and
+        //    capture the frame handed to `pdeFfiDispatcherPrimary`.
         final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
         final handler = BaseHandler();
-        final realApi = NtsRustLibApiImpl(
+        final realApi = _CodecProbe(
           handler: handler,
           wire: NtsRustLibWire.fromExternalLibrary(lib),
           generalizedFrbRustBinding: libcBinding,
@@ -1375,7 +1413,7 @@ void main() {
             VerificationTime.atLeast(atLeastSubSec),
           );
 
-          // The prefix (spec, timeoutMs, dnsConcurrencyCap) is identical; the
+          // The prefix (budget, spec, dnsConcurrencyCap) is identical; the
           // final argument is `Option<VerificationTime>`.
           final prefixLen = nullFrame.length - 1;
           expect(nullFrame.sublist(prefixLen), <int>[0]);
@@ -1792,6 +1830,12 @@ void main() {
           (
             const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
             const NtsError.timeout(phase: TimeoutPhase.ntp),
+          ),
+          (
+            const ffi.NtsError.timeout(
+              phase: ffi.TimeoutPhase.bridgeSaturation,
+            ),
+            const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation),
           ),
           (
             const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsSaturation),

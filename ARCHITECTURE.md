@@ -406,16 +406,17 @@ one FIFO refinement: the queue is walked in arrival order on every
 release and a waiter is only overtaken by a later arrival whose
 larger cap admits it while the waiter's own cap does not.
 
-Queue wait is charged against the call's `timeout` — only the
-remainder crosses the FFI boundary, so the caller's total wall-clock
-budget holds regardless of queueing (uncontended calls forward the
-budget verbatim, bit-for-bit identical to the pre-gate behaviour). A
-budget that expires while queued surfaces as `NtsError.timeout` with
-the Dart-authored `TimeoutPhase.bridgeSaturation` — the one
-`TimeoutPhase` value that fires before any FFI dispatch and therefore
-always carries a `null` `trustBackend`.
+Only the remainder after the Dart queue crosses the FFI boundary.
+Before posting the blocking call to the shared worker pool, Dart
+synchronously creates an `NtsWorkerBudget` on the strict boot clock.
+The worker checks the original endpoint before session checkout. A
+Dart timer can retire a still-queued call on that same clock; an atomic
+claim lets only the timer or the worker win. The caller can therefore
+receive `TimeoutPhase.bridgeSaturation` before the worker dequeues the
+request. The bridge slot is held until that request actually returns.
+Expiry in either queue starts no network work and carries no backend.
 
-Both the metering and the cancellation read the sleep-aware
+For the Dart queue, both metering and cancellation read the sleep-aware
 `MonotonicClock`. Deadlines are absolute boot-clock readings, swept by
 one queue-wide timer capped at 250 ms per arming rather than a
 full-length `Timer` per waiter: `Timer` runs on the event loop's

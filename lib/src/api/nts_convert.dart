@@ -97,6 +97,7 @@ NtsDnsPoolStats _publicStats(ffi.NtsDnsPoolStats s) => NtsDnsPoolStats(
 );
 
 TimeoutPhase _publicTimeoutPhase(ffi.TimeoutPhase phase) => switch (phase) {
+  ffi.TimeoutPhase.bridgeSaturation => TimeoutPhase.bridgeSaturation,
   ffi.TimeoutPhase.dnsSaturation => TimeoutPhase.dnsSaturation,
   ffi.TimeoutPhase.dnsSpawnFailed => TimeoutPhase.dnsSpawnFailed,
   ffi.TimeoutPhase.dnsTimeout => TimeoutPhase.dnsTimeout,

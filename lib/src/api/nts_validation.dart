@@ -194,6 +194,7 @@ Future<T> _dispatch<T>({
     ffi.NtsServerSpec ffiSpec,
     int ffiTimeoutMs,
     ffi.VerificationTime? ffiVerificationTime,
+    ffi.NtsWorkerBudget? budget,
   )
   call,
 }) async {
@@ -204,16 +205,65 @@ Future<T> _dispatch<T>({
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
   );
-  return _withBridgeSlot(
+  // The caller may finish before FRB dequeues expired work. Only the
+  // actual dispatch future releases the gate slot, even on late error.
+  final caller = Completer<T>();
+  final operation = _withBridgeSlot<T>(
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     timeout: timeout,
     context: context,
     body: (remainingTimeout) async {
+      ffi.NtsWorkerBudget? budget;
+      Timer? timer;
       try {
+        final ms = _ffiTimeoutMs(remainingTimeout);
+        // Hand-written mock APIs have no shared native worker queue.
+        if (NtsBridge.state == NtsBridgeState.native) {
+          final ticket = ffi.NtsWorkerBudget(timeoutMs: ms);
+          budget = ticket;
+          final enqueueTrace = StackTrace.current;
+          void checkQueue() {
+            try {
+              final remaining = ticket.pendingMicros()?.toInt();
+              if (remaining == null) return; // The worker owns the deadline.
+              if (remaining == 0) {
+                caller.completeError(
+                  const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation),
+                  enqueueTrace,
+                );
+                return;
+              }
+              timer = Timer(
+                Duration(
+                  microseconds: math.min(
+                    remaining,
+                    _kBridgeSweepSliceCap.inMicroseconds,
+                  ),
+                ),
+                checkQueue,
+              );
+            } on ffi.NtsError catch (error, stack) {
+              caller.completeError(_publicError(error), stack);
+            } catch (error, stack) {
+              caller.completeError(
+                _isAbiDecodeFailure(error) ? _abiMismatchError(error) : error,
+                stack,
+              );
+            }
+          }
+
+          timer = Timer(
+            remainingTimeout < _kBridgeSweepSliceCap
+                ? remainingTimeout
+                : _kBridgeSweepSliceCap,
+            checkQueue,
+          );
+        }
         return await call(
           _ffiSpec(spec),
-          _ffiTimeoutMs(remainingTimeout),
+          ms,
           _ffiVerificationTime(resolvedVerificationTime),
+          budget,
         );
       } on ffi.NtsError catch (err, stack) {
         // Preserve the original FFI-side stack trace through the
@@ -227,9 +277,23 @@ Future<T> _dispatch<T>({
         // detected the layout disagreement.
         if (!_isAbiDecodeFailure(e)) rethrow;
         Error.throwWithStackTrace(_abiMismatchError(e), stack);
+      } finally {
+        timer?.cancel();
+        budget?.dispose();
       }
     },
   );
+  unawaited(
+    operation.then<void>(
+      (value) {
+        if (!caller.isCompleted) caller.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!caller.isCompleted) caller.completeError(error, stack);
+      },
+    ),
+  );
+  return caller.future;
 }
 
 // Reject a spec that cannot name a server before it reaches the FFI

@@ -54,12 +54,12 @@ part of 'nts.dart';
 /// own calls independently, while the FRB worker pool they land on
 /// is shared process-wide, so a multi-isolate app's combined
 /// occupancy is bounded by the sum of each isolate's cap, not by one
-/// cap. Queue wait is charged against `timeout`: the budget
-/// forwarded to the Rust pipeline shrinks by the time spent queued,
-/// so the caller's total wall-clock budget stays honest, and a call
-/// whose whole budget elapses while queued fails with
-/// [NtsError.timeout] ([TimeoutPhase.bridgeSaturation]) without ever
-/// dispatching. Admission compares the live in-flight count against
+/// cap. Both the Dart gate and the shared native worker queue charge
+/// waiting time against `timeout`. Expiry in either queue fails with
+/// [NtsError.timeout] ([TimeoutPhase.bridgeSaturation]) without starting
+/// network work. A request already posted to the worker pool still holds
+/// its gate slot until a worker drains it, even after the caller returns.
+/// Admission compares the live in-flight count against
 /// each call's own cap — the same asymmetric mixed-cap semantics
 /// documented for `dnsConcurrencyCap` above — with one FIFO
 /// refinement: a queued call is only overtaken by a later call whose
@@ -177,14 +177,21 @@ Future<NtsTimeSample> ntsQuery({
   bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
-    await ffi.ntsQuery(
-      spec: ffiSpec,
-      timeoutMs: ffiTimeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: ffiVerificationTime,
-    ),
-  ),
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicSample(
+        budget != null
+            ? await budget.queryDefault(
+                spec: ffiSpec,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              )
+            : await ffi.ntsQuery(
+                spec: ffiSpec,
+                timeoutMs: ffiTimeoutMs,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              ),
+      ),
 );
 
 /// One-call "give me the correct time" convenience built on
@@ -506,14 +513,21 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
-    await ffi.ntsWarmCookies(
-      spec: ffiSpec,
-      timeoutMs: ffiTimeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: ffiVerificationTime,
-    ),
-  ),
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicWarm(
+        budget != null
+            ? await budget.warmCookiesDefault(
+                spec: ffiSpec,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              )
+            : await ffi.ntsWarmCookies(
+                spec: ffiSpec,
+                timeoutMs: ffiTimeoutMs,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              ),
+      ),
 );
 
 /// Snapshot the bounded DNS resolver pool counters. Synchronous (no

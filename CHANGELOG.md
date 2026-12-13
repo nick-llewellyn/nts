@@ -236,6 +236,12 @@ tarball.
   waiters a clock fault at `admission`.
   ([#482](https://github.com/nick-llewellyn/nts/pull/482))
 
+- **Native worker queue time now counts toward `timeout`.** Queries and
+  warm-ups on either client surface can now fail with `bridgeSaturation`
+  while waiting for a shared worker, even below the isolate's bridge cap.
+  No network work starts for expired requests. Reduce concurrent fan-out
+  rather than raising the cap to handle shared pool saturation.
+
 ### Added
 
 - **`nts_cli --clock-mode legacy|strict|compare` and `--verification-time`.**
