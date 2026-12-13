@@ -3954,9 +3954,14 @@ impl SessionTable {
     /// handshake without holding any lock, and publishes the result;
     /// concurrent callers park on the slot bounded by their own
     /// per-call `deadline`, then re-enter the cookie-take phase against
-    /// the freshly installed session. Concurrent callers against
-    /// *different* `host:port` keys or *different* `verification_time`
-    /// policies remain fully parallel and isolated.
+    /// the freshly installed session. A newly elected leader first
+    /// rechecks the cache for its own resolved key, because another
+    /// leader may have installed a session between the caller's cache
+    /// miss and its election; if a usable session is there the leader
+    /// serves it (reporting cache-hit timings) and publishes a
+    /// cache-only outcome instead of handshaking. Concurrent callers
+    /// against *different* `host:port` keys or *different*
+    /// `verification_time` policies remain fully parallel and isolated.
     fn checkout(
         &self,
         clock: &SequentialReader,
@@ -4529,6 +4534,13 @@ impl SessionTable {
     /// leader's install and the warm waiter's wake cannot reduce the
     /// "delivered with the KE response" count surfaced as
     /// [`NtsWarmCookiesOutcome::fresh_cookies`].
+    ///
+    /// The exception is a `nts_query` leader that only served a session
+    /// another leader had installed (`SlotSuccess::CacheHit`): no
+    /// handshake ran, so a warm waiter parked on that slot has nothing
+    /// to return and retries through the slot's `post_init_successor`.
+    /// The first such waiter leads one forced refresh and its siblings
+    /// share it, even one that completed before they resumed.
     ///
     /// The fourth tuple element is the KE response's warning codes as
     /// raw `u16`, surfaced as [`NtsWarmCookiesOutcome::ke_warnings`].
