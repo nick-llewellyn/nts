@@ -5181,51 +5181,50 @@ where
     // Pre-DNS budget exhaustion is tagged as `DnsTimeout` because
     // that is the next phase the call would have entered — see the
     // `remaining_or_timeout` rustdoc.
-    let dns_budget = deadline.remaining_or_timeout(TimeoutPhase::DnsTimeout)?;
+    deadline.remaining_or_timeout(TimeoutPhase::DnsTimeout)?;
     let dns_started = Instant::now();
-    let candidates: Vec<SocketAddr> =
-        match resolve_with_global(host, port, dns_budget, dns_concurrency_cap, lookup) {
-            Ok(v) => v,
-            Err(e) => {
-                // Distinguish saturation (pool already full, no worker
-                // dispatched) from spawn refusal (slot granted, but the
-                // OS would not create the worker) from a slow resolver
-                // (worker dispatched but `recv_timeout` fired) so
-                // callers can pick the right remediation. Other I/O
-                // kinds are real lookup failures and surface as
-                // `Network` with the diagnostic preserved.
-                //
-                // The spawn-refusal arm keys off the message prefix
-                // rather than the kind: a refused spawn is `EAGAIN`
-                // (→ `WouldBlock`, indistinguishable from saturation)
-                // or `ENOMEM` (→ `OutOfMemory`, which would otherwise
-                // fall through to `Network` and reach callers labelled
-                // as a lookup failure). The resolver normalises the
-                // kind so both arrive here as `WouldBlock`.
-                return Err(match e.kind() {
-                    std::io::ErrorKind::WouldBlock
-                        if e.to_string().starts_with(SPAWN_FAILED_PREFIX) =>
-                    {
-                        NtsError::Timeout {
-                            phase: TimeoutPhase::DnsSpawnFailed,
-                            trust_backend: None,
-                        }
-                    }
-                    std::io::ErrorKind::WouldBlock => NtsError::Timeout {
-                        phase: TimeoutPhase::DnsSaturation,
-                        trust_backend: None,
-                    },
-                    std::io::ErrorKind::TimedOut => NtsError::Timeout {
-                        phase: TimeoutPhase::DnsTimeout,
-                        trust_backend: None,
-                    },
-                    _ => NtsError::Network {
-                        message: format!("DNS lookup failed for {host}:{port}: {e}"),
-                        trust_backend: None,
-                    },
-                });
+    let dns_error = |e: std::io::Error| {
+        // Distinguish saturation (pool already full, no worker
+        // dispatched) from spawn refusal (slot granted, but the
+        // OS would not create the worker) from a slow resolver
+        // (worker dispatched but `recv_timeout` fired) so
+        // callers can pick the right remediation. Other I/O
+        // kinds are real lookup failures and surface as
+        // `Network` with the diagnostic preserved.
+        //
+        // The spawn-refusal arm keys off the message prefix
+        // rather than the kind: a refused spawn is `EAGAIN`
+        // (→ `WouldBlock`, indistinguishable from saturation)
+        // or `ENOMEM` (→ `OutOfMemory`, which would otherwise
+        // fall through to `Network` and reach callers labelled
+        // as a lookup failure). The resolver normalises the
+        // kind so both arrive here as `WouldBlock`.
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock if e.to_string().starts_with(SPAWN_FAILED_PREFIX) => {
+                NtsError::Timeout {
+                    phase: TimeoutPhase::DnsSpawnFailed,
+                    trust_backend: None,
+                }
             }
-        };
+            std::io::ErrorKind::WouldBlock => NtsError::Timeout {
+                phase: TimeoutPhase::DnsSaturation,
+                trust_backend: None,
+            },
+            std::io::ErrorKind::TimedOut => NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                trust_backend: None,
+            },
+            _ => NtsError::Network {
+                message: format!("DNS lookup failed for {host}:{port}: {e}"),
+                trust_backend: None,
+            },
+        }
+    };
+    let pending =
+        resolve_with_global(host, port, dns_concurrency_cap, lookup).map_err(dns_error)?;
+    let candidates = pending
+        .wait(deadline.remaining_or_timeout(TimeoutPhase::DnsTimeout)?)
+        .map_err(dns_error)?;
     let dns_micros = dns_started.elapsed().as_micros() as i64;
     if candidates.is_empty() {
         return Err(NtsError::Network {

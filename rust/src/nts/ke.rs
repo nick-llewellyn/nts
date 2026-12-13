@@ -150,15 +150,10 @@ impl<'a> Deadline<'a> {
     /// Returns `io::ErrorKind::TimedOut` when the deadline has already
     /// elapsed and `io::ErrorKind::Other` on a clock fault; callers
     /// that want typed errors should use
-    /// [`Deadline::apply_to_with_phase`] instead. Re-applied between
-    /// phases (post-connect, before each write/flush, and once per
-    /// iteration of the chunked read loop) so a slow trickle from the
-    /// server cannot extend the total wall-clock cost past
-    /// `req.deadline`.
+    /// [`Deadline::apply_to_with_phase`] instead. [`DeadlineTransport`]
+    /// reapplies this before every underlying read, write and flush.
     fn apply_to(&self, tcp: &TcpStream) -> std::io::Result<()> {
-        let remaining = self
-            .remaining()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let remaining = self.remaining().map_err(std::io::Error::other)?;
         if remaining.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -243,6 +238,11 @@ fn connect_error_to_ke(e: std::io::Error) -> KeError {
 /// phase-tag we want. Other shapes are real I/O failures and stay
 /// as [`KeError::Io`].
 fn phase_io_to_ke(e: std::io::Error, phase: KeTimeoutPhase) -> KeError {
+    // Preserve strict clock faults across rustls's io::Result boundary.
+    let e = match e.downcast::<KeError>() {
+        Ok(ke) => return ke,
+        Err(e) => e,
+    };
     match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
             KeError::PhaseTimeout(phase)
@@ -2548,7 +2548,7 @@ where
     )
     .map_err(attribute)?;
     let ConnectedTcp {
-        stream: mut tcp,
+        stream: tcp,
         dns_micros,
         connect_micros,
     } = connected;
@@ -2564,6 +2564,10 @@ where
             .map_err(attribute)?;
     }
 
+    let mut tcp = DeadlineTransport {
+        tcp,
+        deadline: deadline.as_ref(),
+    };
     let request = build_request(&offered_aeads);
     // Time the TLS handshake + initial request write. In TLS 1.3,
     // rustls drives the ClientHello/ServerHello/Finished round-trip
@@ -2574,17 +2578,9 @@ where
     let tls_started = Instant::now();
     let response = {
         let mut stream = Stream::new(&mut conn, &mut tcp);
-        if let Some(d) = deadline.as_ref() {
-            d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
-                .map_err(attribute)?;
-        }
         stream
             .write_all(&request)
             .map_err(|e| attribute(tls_stream_io_to_ke(stream.conn, e, req.crypto_policy)))?;
-        if let Some(d) = deadline.as_ref() {
-            d.apply_to_with_phase(stream.sock, KeTimeoutPhase::Tls)
-                .map_err(attribute)?;
-        }
         stream
             .flush()
             .map_err(|e| attribute(tls_stream_io_to_ke(stream.conn, e, req.crypto_policy)))?;
@@ -2610,7 +2606,7 @@ where
             r.enter(KeTimeoutPhase::KeRecordIo);
         }
         let record_started = Instant::now();
-        let response = read_to_end_capped(&mut stream, deadline.as_ref()).map_err(attribute)?;
+        let response = read_to_end_capped(&mut stream).map_err(attribute)?;
         let ke_record_io_micros = record_started.elapsed().as_micros() as i64;
         (response, tls_handshake_micros, ke_record_io_micros)
     };
@@ -2815,13 +2811,16 @@ where
             connect_micros: 0,
         });
     };
-    let initial = deadline.check_or_timeout(KeTimeoutPhase::DnsTimeout)?;
+    deadline.check_or_timeout(KeTimeoutPhase::DnsTimeout)?;
     // Bound the resolver by the live remaining budget rather than the
     // caller's original duration. A stalled getaddrinfo would otherwise
     // consume the entire budget before the first connect attempt could
     // even start.
     let dns_started = Instant::now();
-    let addrs = resolve_with_global(host, port, initial, dns_concurrency_cap, lookup)
+    let pending =
+        resolve_with_global(host, port, dns_concurrency_cap, lookup).map_err(dns_error_to_ke)?;
+    let addrs = pending
+        .wait(deadline.check_or_timeout(KeTimeoutPhase::DnsTimeout)?)
         .map_err(dns_error_to_ke)?;
     let dns_micros = dns_started.elapsed().as_micros() as i64;
     // DNS resolved; entering the per-address connect loop. A waiter
@@ -2910,6 +2909,41 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+/// One rustls stream call can perform several partial reads and writes.
+/// Refresh below rustls, including during handshake and close_notify.
+struct DeadlineTransport<'a> {
+    tcp: TcpStream,
+    deadline: Option<&'a Deadline<'a>>,
+}
+
+impl DeadlineTransport<'_> {
+    fn arm(&self) -> std::io::Result<()> {
+        if let Some(d) = self.deadline {
+            d.apply_to(&self.tcp)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for DeadlineTransport<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for DeadlineTransport<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.arm()?;
+        self.tcp.flush()
+    }
+}
+
 /// Read until the peer closes the TLS stream or the cap is reached.
 ///
 /// Servers terminate the NTS-KE message with a record-level End-of-Message
@@ -2919,14 +2953,8 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// failure to the record-read phase rather than to a generic
 /// `Network` error.
 ///
-/// When `deadline` is `Some`, the loop refreshes the underlying
-/// `TcpStream`'s read/write timeouts before every `stream.read` call so
-/// the budget shrinks per-iteration. Without this refresh,
-/// `set_read_timeout` would re-arm a fresh `remaining` window for every
-/// chunk and a slow trickle from the server could extend the total
-/// wall-clock cost past the caller's `req.deadline`. A deadline already
-/// expired before the next read is surfaced as
-/// `KeError::PhaseTimeout(KeRecordIo)`.
+/// [`DeadlineTransport`] checks the deadline before each socket operation,
+/// even when a single `stream.read` spans several TLS fragments.
 ///
 /// The accumulator is capped at [`NTS_KE_READ_BUDGET`] (16 KiB), an
 /// order of magnitude below the codec's
@@ -2939,15 +2967,11 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 /// [`next_chunk_within_budget`] for unit-test access without a TLS
 /// stream.
 fn read_to_end_capped(
-    stream: &mut Stream<'_, ClientConnection, TcpStream>,
-    deadline: Option<&Deadline<'_>>,
+    stream: &mut Stream<'_, ClientConnection, DeadlineTransport<'_>>,
 ) -> Result<Vec<u8>, KeError> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     loop {
-        if let Some(d) = deadline {
-            d.apply_to_with_phase(stream.sock, KeTimeoutPhase::KeRecordIo)?;
-        }
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(buf),
             Ok(n) => {

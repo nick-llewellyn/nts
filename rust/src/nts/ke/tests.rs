@@ -1987,30 +1987,120 @@ mod deadline {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// `apply_to` must shrink the socket's read/write timeouts to the
-    /// remaining budget (not re-arm the original duration). Pinning
-    /// both bounds — strictly positive and bounded above by the
-    /// configured budget — guarantees that subsequent socket syscalls
-    /// will trip well before the original `req.timeout` could have
-    /// allowed them to.
-    #[test]
-    fn deadline_apply_to_sets_socket_timeouts_within_remaining_budget() {
-        let clock = SequentialReader::bind();
-        let budget = Duration::from_millis(500);
-        let d = Deadline::new(&clock, budget).expect("strict clock");
+    fn with_socket_budget(
+        test: impl FnOnce(&Deadline<'_>, TcpStream, TcpStream, &std::cell::Cell<i64>),
+    ) {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        d.apply_to(&tcp).expect("non-zero remaining");
-        let read_t = tcp.read_timeout().unwrap().expect("read timeout set");
-        let write_t = tcp.write_timeout().unwrap().expect("write timeout set");
-        assert!(
-            read_t > Duration::ZERO && read_t <= budget,
-            "read timeout {read_t:?} must be in (0, {budget:?}]",
+        let (peer, _) = listener.accept().unwrap();
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let read = elapsed.clone();
+        with_raw_override(
+            move || {
+                Ok(RawSample::Linux {
+                    sec: 100,
+                    nsec: read.get() * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                elapsed.set(200);
+                test(&d, tcp, peer, &elapsed);
+            },
         );
-        assert!(
-            write_t > Duration::ZERO && write_t <= budget,
-            "write timeout {write_t:?} must be in (0, {budget:?}]",
+    }
+
+    fn assert_socket_budget(tcp: &TcpStream, expected_ms: u64) {
+        for t in [tcp.read_timeout(), tcp.write_timeout()] {
+            let t = t.unwrap().expect("timeout set");
+            // Allow a coarse OS timer tick, not the original 500 ms.
+            assert!(
+                t.abs_diff(Duration::from_millis(expected_ms)) <= Duration::from_millis(16),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_apply_to_sets_socket_timeouts_within_remaining_budget() {
+        with_socket_budget(|d, tcp, _, _| {
+            d.apply_to(&tcp).unwrap();
+            assert_socket_budget(&tcp, 300);
+        });
+    }
+
+    #[test]
+    fn fragmented_transport_rearms_inside_one_read_exact() {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        // Supply a new byte only at each transport read. read_exact must
+        // therefore perform at least two reads to complete a pair.
+        let mut script = [0, 200, 350, 500].into_iter();
+        with_raw_override(
+            move || {
+                let ms = script.next().unwrap();
+                if ms != 0 {
+                    peer.write_all(b"x").unwrap();
+                }
+                Ok(RawSample::Linux {
+                    sec: 100,
+                    nsec: ms * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                let mut transport = DeadlineTransport {
+                    tcp,
+                    deadline: Some(&d),
+                };
+                let mut pair = [0; 2];
+                transport.read_exact(&mut pair).unwrap();
+                assert_eq!(&pair, b"xx");
+                assert_socket_budget(&transport.tcp, 150);
+                let err = transport.read_exact(&mut [0]).unwrap_err();
+                assert!(matches!(
+                    phase_io_to_ke(err, KeTimeoutPhase::KeRecordIo),
+                    KeError::PhaseTimeout(KeTimeoutPhase::KeRecordIo)
+                ));
+                // The expired read never touched the socket.
+                transport.tcp.read_exact(&mut [0]).unwrap();
+            },
         );
+    }
+
+    #[test]
+    fn transport_refreshes_writes_and_stops_at_expiry() {
+        with_socket_budget(|d, tcp, mut peer, elapsed| {
+            let mut transport = DeadlineTransport {
+                tcp,
+                deadline: Some(d),
+            };
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            transport.write_all(b"a").unwrap();
+            assert_socket_budget(&transport.tcp, 300);
+            elapsed.set(400);
+            transport.write_all(b"b").unwrap();
+            assert_socket_budget(&transport.tcp, 100);
+            elapsed.set(500);
+            let err = transport.write_all(b"c").unwrap_err();
+            assert!(matches!(
+                phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+            ));
+            transport.tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            assert_eq!(received, b"ab");
+        });
     }
 
     /// Phase-aware variant of `apply_to`. Translates an expired
@@ -2051,23 +2141,10 @@ mod deadline {
     /// but exercising the phase-aware entry point.
     #[test]
     fn deadline_apply_to_with_phase_sets_socket_timeouts_within_remaining() {
-        let clock = SequentialReader::bind();
-        let budget = Duration::from_millis(500);
-        let d = Deadline::new(&clock, budget).expect("strict clock");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
-            .expect("non-zero remaining");
-        let read_t = tcp.read_timeout().unwrap().expect("read timeout set");
-        let write_t = tcp.write_timeout().unwrap().expect("write timeout set");
-        assert!(
-            read_t > Duration::ZERO && read_t <= budget,
-            "read timeout {read_t:?} must be in (0, {budget:?}]",
-        );
-        assert!(
-            write_t > Duration::ZERO && write_t <= budget,
-            "write timeout {write_t:?} must be in (0, {budget:?}]",
-        );
+        with_socket_budget(|d, tcp, _, _| {
+            d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls).unwrap();
+            assert_socket_budget(&tcp, 300);
+        });
     }
 
     /// `check_or_timeout` is the funnel `connect_with_deadline_using`
