@@ -175,12 +175,16 @@ const _openTag =
     r'''(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*/?>''';
 const _closeTag = r'</[A-Za-z][A-Za-z0-9-]*[ \t]*>';
 
+/// The `](destination "title")` end of an inline link or image, where a
+/// quoted title is text.
+const _linkTail = r'''\]\((?:[^()\n"']|"[^"\n]*"|'[^'\n]*')*\)''';
+
 /// What starts a Markdown inline construct that can hide a comment marker:
 /// a backslash escape, a backtick run, the comment opener itself, or an
-/// HTML tag, whose quoted attribute values are text, not markup
-/// (`<span title="<!--">` holds no comment).
+/// HTML tag or a link's destination and title, whose quoted values are
+/// text, not markup (`<span title="<!--">` holds no comment).
 final _inlineToken = RegExp(
-  '${r'\\[!-/:-@\[-`{-~]|(`+)|<!--'}|$_openTag|$_closeTag',
+  '${r'\\[!-/:-@\[-`{-~]|(`+)|<!--'}|$_openTag|$_closeTag|$_linkTail',
 );
 
 /// Columns of leading space and tab, with a tab advancing to the next
@@ -199,6 +203,10 @@ int _indentColumns(String line) {
   }
   return columns;
 }
+
+/// An HTML open tag that runs off the end of the line without closing:
+/// its attributes continue on the next line.
+final _unclosedTag = RegExp(r'<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[^<>]*)?$');
 
 /// A backtick run that no run of the same length closes on its line.
 typedef _Run = ({int start, int end});
@@ -284,7 +292,14 @@ Set<int> _tableLines(List<String> lines) {
 /// the comment state the next line starts in, whether the line began in or
 /// with a comment, whether a comment in a [tableRow] does not close inside
 /// its own cell, and the run it stopped at.
-({String visible, bool inComment, bool leading, bool crossing, _Run? unmatched})
+({
+  String visible,
+  bool inComment,
+  bool leading,
+  bool crossing,
+  bool openTag,
+  _Run? unmatched,
+})
 _scanComments(
   String line,
   bool inComment, {
@@ -297,6 +312,8 @@ _scanComments(
   var leading = inComment;
   // Whether a comment in a table row does not close inside its own cell.
   var crossing = false;
+  // Whether the line ends inside an HTML tag that has not closed yet.
+  var openTag = false;
   var offset = from;
   while (offset < line.length) {
     if (inComment) {
@@ -309,6 +326,7 @@ _scanComments(
     final token = _inlineToken.allMatches(line, offset).firstOrNull;
     if (token == null) {
       visible.write(line.substring(offset));
+      openTag = _unclosedTag.hasMatch(line.substring(offset));
       break;
     }
     if (token[0] == '<!--') {
@@ -322,9 +340,14 @@ _scanComments(
       offset = token.end;
       continue;
     }
-    // An escape, a code span or a literal backtick run stays in the text.
+    // An escape, a code span, a tag, a link tail or a literal backtick run
+    // stays in the text. In a table row a tag or link tail that reaches
+    // past its cell is not one: cells are split first.
     var end = token.end;
     final run = token[1];
+    if (tableRow && run == null && _cellEnd(line, token.start) < token.end) {
+      end = token.start + 1;
+    }
     if (run != null) {
       final limit = tableRow ? _cellEnd(line, token.end) : line.length;
       final closer = RegExp('(?<!`)`{${run.length}}(?!`)')
@@ -339,6 +362,7 @@ _scanComments(
           inComment: inComment,
           leading: leading,
           crossing: crossing,
+          openTag: false,
           unmatched: (start: token.start, end: token.end),
         );
       }
@@ -351,6 +375,7 @@ _scanComments(
     inComment: inComment,
     leading: leading,
     crossing: crossing,
+    openTag: openTag,
     unmatched: null,
   );
 }
@@ -396,9 +421,18 @@ _scanComments(
 ///
 /// Markdown splits a table row into cells before it reads comments, so a
 /// comment cannot reach across a cell's pipe. A row where one does is
-/// dropped and its index added to [crossings], since stripping the
-/// comment first would splice two cells into one.
-Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
+/// dropped and reported in [notes], since stripping the comment first
+/// would splice two cells into one. An HTML tag whose attributes continue
+/// onto the next line is reported the same way: a comment marker among
+/// them could not be told from a comment, so the checker declines to
+/// read it instead of guessing.
+List<String> _visiblePass(
+  List<String> lines,
+  Set<int> table,
+  Map<int, String> notes,
+  Set<int> hidden,
+) {
+  final visibleLines = <String>[];
   final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
   final heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]|$)');
   // What can interrupt a paragraph, and so ends a code span: a quote, an
@@ -417,7 +451,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       'textarea|tfoot|th|thead|title|tr|track|ul';
   final boundary = RegExp(
     r'^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|'
-    r'(?:=+|-+)[ \t]*$|(?:[-+*]|0*1[.)])[ \t]+\S|'
+    r'(?:=+|-+)[ \t]*$|(?:[-+*]|0{0,8}1[.)])[ \t]+\S|'
     r'<(?:!--|\?|![A-Za-z]|!\[CDATA\[))',
   );
   final blockTag = RegExp(
@@ -459,7 +493,6 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
     return (end: null, blank: false);
   }
 
-  final table = _tableLines(lines);
   final thematic = RegExp(r'^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$');
   final setext = RegExp(r'^ {0,3}(?:=+|-+)[ \t]*$');
   RegExp? closer;
@@ -479,7 +512,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   /// The text of [row] outside comments, from column [from], and whether
   /// the line began in or with a comment. A span that closes on a later
   /// line ends this row's text there.
-  ({String text, bool leading, bool crossing}) scan(
+  ({String text, bool leading, bool crossing, bool openTag}) scan(
     int row,
     int from, {
     required bool tableRow,
@@ -489,6 +522,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
     var column = from;
     bool? leading;
     var crossing = false;
+    var openTag = false;
     while (true) {
       final result = _scanComments(
         line,
@@ -499,11 +533,17 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       );
       leading ??= result.leading;
       crossing |= result.crossing;
+      openTag |= result.openTag;
       text.write(result.visible);
       inComment = result.inComment;
       final run = result.unmatched;
       if (run == null) {
-        return (text: text.toString(), leading: leading, crossing: crossing);
+        return (
+          text: text.toString(),
+          leading: leading,
+          crossing: crossing,
+          openTag: openTag,
+        );
       }
       final close = RegExp('(?<!`)`{${run.end - run.start}}(?!`)');
       for (var next = row + 1; next < lines.length; next++) {
@@ -519,7 +559,12 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
           spanned = true;
           spanThrough = next - 1;
           resumeAt[next] = match.end;
-          return (text: text.toString(), leading: leading, crossing: crossing);
+          return (
+            text: text.toString(),
+            leading: leading,
+            crossing: crossing,
+            openTag: false,
+          );
         }
       }
       text.write(line.substring(run.start, run.end));
@@ -530,12 +575,14 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
     if (i <= spanThrough) {
-      yield '';
+      hidden.add(i);
+      visibleLines.add('');
       continue;
     }
     if (closer != null) {
       if (closer.hasMatch(line)) closer = null;
-      yield '';
+      hidden.add(i);
+      visibleLines.add('');
       continue;
     }
     if (htmlEnd != null || htmlBlank) {
@@ -544,7 +591,8 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
         htmlBlank = false;
         codeAllowed = true;
       }
-      yield '';
+      hidden.add(i);
+      visibleLines.add('');
       continue;
     }
     spanned = false;
@@ -552,7 +600,8 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
     if (from == 0 && !inComment && line.trim().isNotEmpty) {
       if (_indentColumns(line) >= 4) {
         if (!codeAllowed) scan(i, 0, tableRow: false);
-        yield '';
+        hidden.add(i);
+        visibleLines.add('');
         continue;
       }
     }
@@ -561,7 +610,8 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       final marker = fence[1] ?? fence[2]!;
       closer = RegExp('^ {0,3}${marker[0]}{${marker.length},}[ \\t]*\$');
       codeAllowed = true;
-      yield '';
+      hidden.add(i);
+      visibleLines.add('');
       continue;
     }
     if (from == 0 && !inComment) {
@@ -572,7 +622,8 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
           htmlBlank = block.blank;
         }
         codeAllowed = htmlEnd == null && !htmlBlank;
-        yield '';
+        hidden.add(i);
+        visibleLines.add('');
         continue;
       }
     }
@@ -592,29 +643,72 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
     // What follows a comment that starts or ends the line is part of the
     // comment's own HTML block, what follows a closing backtick is
     // paragraph text, and a row must start with its pipe.
-    if (scanned.crossing) crossings.add(i);
+    if (scanned.crossing) {
+      notes[i] =
+          'an HTML comment reaches past its table cell; Markdown splits a '
+          'row into cells before it reads comments, so the row cannot be '
+          'read as evidence';
+    }
+    if (scanned.openTag && !table.contains(i)) {
+      for (var next = i + 1; next < lines.length; next++) {
+        final candidate = lines[next];
+        if (candidate.trim().isEmpty || endsParagraph(candidate)) break;
+        if (candidate.contains('>')) {
+          notes[i] =
+              'an HTML tag continues onto the next line; the checker does '
+              'not read tags that span lines, so a comment marker among '
+              'its attributes cannot be told from a comment';
+          break;
+        }
+      }
+    }
+    if (scanned.leading || from > 0) hidden.add(i);
     if (scanned.leading ||
         scanned.crossing ||
+        notes.containsKey(i) ||
         from > 0 ||
         (visible.startsWith('|') && !table.contains(i))) {
       visible = '';
     }
-    yield visible;
+    visibleLines.add(visible);
   }
+  return visibleLines;
+}
+
+/// The visible text of each line of [lines] (see [_visiblePass]), with a
+/// diagnostic for each line it cannot read in [notes].
+///
+/// Which lines form a table decides how the rest is read, and which lines
+/// are hidden by a comment, fence or block decides which lines can form a
+/// table: a header row inside a comment, say, heads nothing. So tables are
+/// first found in the raw lines, then again with the hidden lines removed,
+/// and the pass repeats until the two agree.
+List<String> _visibleLines(List<String> lines, Map<int, String> notes) {
+  var table = _tableLines(lines);
+  var visible = <String>[];
+  for (var pass = 0; pass < 6; pass++) {
+    notes.clear();
+    final hidden = <int>{};
+    visible = _visiblePass(lines, table, notes, hidden);
+    final shown = [
+      for (final (i, line) in lines.indexed) hidden.contains(i) ? '' : line,
+    ];
+    final next = _tableLines(shown);
+    if (next.length == table.length && next.containsAll(table)) break;
+    table = next;
+  }
+  return visible;
 }
 
 /// Collect every data row of every `## <platform>` table.
 List<EvidenceRow> parseEvidenceRows(List<String> lines, List<String> problems) {
   final rows = <EvidenceRow>[];
   var platform = '';
-  final crossings = <int>[];
-  for (final (i, line) in _visibleLines(lines, crossings).indexed) {
-    if (platform.isNotEmpty && crossings.isNotEmpty && crossings.last == i) {
-      problems.add(
-        '$_matrixPath:${i + 1}: an HTML comment in the $platform table '
-        'reaches past its cell; Markdown splits a row into cells before it '
-        'reads comments, so the row cannot be read as evidence',
-      );
+  final notes = <int, String>{};
+  for (final (i, line) in _visibleLines(lines, notes).indexed) {
+    final note = notes[i];
+    if (platform.isNotEmpty && note != null) {
+      problems.add('$_matrixPath:${i + 1}: in the $platform section, $note');
     }
     if (line.startsWith('## ')) {
       platform = line.substring(3).trim();

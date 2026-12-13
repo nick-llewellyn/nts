@@ -498,10 +498,13 @@ void main() {
       expect(
         problemsFor(
           allPlatforms(
-            androidRows: [
+            androidLines: [
+              '',
+              header,
+              delimiter,
+              ...rows.skip(1),
               '<!--',
               '| -->| source-contract | pass | host | observed | |',
-              ...rows.skip(1),
             ],
           ),
         ),
@@ -565,7 +568,7 @@ void main() {
             allPlatforms(androidRows: [...row.split('\n'), ...rows.skip(1)]),
           ),
           [
-            contains('reaches past its cell'),
+            contains('reaches past its table cell'),
             contains('missing dimension "source-contract"'),
           ],
           reason: row,
@@ -681,7 +684,15 @@ void main() {
       // it and the marker inside is code. Read as a comment it would hide
       // the fence opener below and expose the sample rows inside.
       final rows = completeRows();
-      for (final line in ['2. item', '10. item', '0. item', '+', '*', '1.']) {
+      for (final line in [
+        '2. item',
+        '10. item',
+        '0. item',
+        '+',
+        '*',
+        '1.',
+        '0000000001. item', // ten digits is not a list marker
+      ]) {
         final problems = problemsFor(
           allPlatforms(
             androidRows: [
@@ -701,7 +712,13 @@ void main() {
       // An item that does interrupt ends the paragraph, so the backtick
       // before it is literal and the marker after it is a real comment
       // that hides the matrix up to the closing marker.
-      for (final line in ['1. item', '01. item', '1) item', '- item']) {
+      for (final line in [
+        '1. item',
+        '01. item',
+        '000000001. item',
+        '1) item',
+        '- item',
+      ]) {
         final lines = ['Notes `a', line, 'x <!--', 'closes` now.', ...rows];
         expect(problemsFor(allPlatforms(androidRows: [...lines, '-->'])), [
           contains('no "## android" section'),
@@ -926,6 +943,85 @@ void main() {
         ),
         [contains('missing dimension "source-contract"')],
       );
+    });
+
+    test('a comment marker in a link title is text', () {
+      final rows = completeRows();
+      for (final text in [
+        '[marker](https://example.test "<!--")',
+        "[marker](https://example.test 'a <!-- b') and more",
+        '![alt](image.png "<!--" ) trailing',
+      ]) {
+        final lines = ['', text, '```md', '-->', ...rows, '```'];
+        expect(problemsFor(allPlatforms(androidLines: lines)), [
+          contains('no "## android" section'),
+        ], reason: text);
+      }
+    });
+
+    test('an HTML tag that spans lines is refused, not guessed at', () {
+      final rows = completeRows();
+      // The marker sits among the attributes of a tag that began on the
+      // line above, which the checker does not track, so it says so.
+      final problems = problemsFor(
+        allPlatforms(
+          androidLines: [
+            '',
+            'Text <span title="start',
+            'attribute <!--">end</span>',
+            '```md',
+            '-->',
+            ...rows,
+            '```',
+          ],
+        ),
+      );
+      expect(problems, contains(contains('HTML tag continues onto the next')));
+      // A stray `<` that no later line closes is ordinary text.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              'if a <b and',
+              'c is false',
+              '',
+              header,
+              delimiter,
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a tag that reaches past its table cell is not a tag', () {
+      // Cells are split first, so `<span title="` and `">` are separate
+      // cells, the evidence cell holds only the comment, and it is empty.
+      final rows = completeRows()
+        ..[0] =
+            '| source-contract | pass | <span title=" | <!-- only --> | "> |';
+      expect(problemsFor(allPlatforms(androidRows: rows)), [
+        contains('is "pass" but records no evidence'),
+      ]);
+    });
+
+    test('a header hidden by a comment does not make a table', () {
+      final rows = completeRows();
+      final problems = problemsFor(
+        allPlatforms(
+          androidLines: [
+            '',
+            '<!--',
+            header,
+            delimiter,
+            '| -->| source-contract | pass | host | observed | |',
+            ...rows.skip(1),
+          ],
+        ),
+      );
+      expect(problems, [contains('no "## android" section')]);
     });
 
     test('a comment after a multi-line span still hides', () {
