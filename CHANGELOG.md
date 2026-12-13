@@ -414,6 +414,18 @@ tarball.
   field. Help, usage errors and fatal setup diagnostics remain text.
   ([#501](https://github.com/nick-llewellyn/nts/pull/501))
 
+- **The example app's Log keeps following bursts and lets you stop it.** The
+  Log view keeps following entries that arrive in separate frames while it is
+  still animating, stops following as soon as you scroll away by dragging,
+  the mouse wheel or the scrollbar (thumb or track), and resumes when you
+  reach the bottom or clear the log. Sharing the log now reports a failed
+  share call as a Log warning and treats a dismissed sheet, or a platform
+  that reports no result, as normal. When the app is given a different state,
+  its controller is replaced and the Log rebinds to the new log.
+  `example/GUI_GUIDE.md` and `example/README.md` describe it. The package and
+  the Rust crate are unchanged.
+  ([#500](https://github.com/nick-llewellyn/nts/pull/500))
+
 - **The example mock refuses strict-policy hosts with the engine's wording.**
   Under `--mock --crypto-policy strict-post-quantum`, a valid host outside the
   known post-quantum set was refused with `mock: peer <host> does not support

@@ -179,7 +179,10 @@ controller in `main.dart` — cancels the signal subscriptions and
 releases the final one. An action whose client is disposed before its
 bridge call is admitted surfaces as a `WARN` log line naming the
 supersession; calls already executing natively complete normally and
-are discarded by the controller's staleness check.
+are discarded by the controller's staleness check. If the app widget is
+handed a different `AppState`, its `State` disposes the old controller,
+builds one for the new state and keys the home page by it, so the Log
+view rebinds to the new log instead of following the old one.
 
 ### Visual identity
 
