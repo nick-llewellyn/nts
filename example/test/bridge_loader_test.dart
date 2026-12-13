@@ -17,6 +17,7 @@
 // which means naming the internal entrypoint.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -153,6 +154,137 @@ void main() {
       final absent = '${root.path}/target/release/absent.dylib';
       expect(dylibStalenessWarning(absent), isNull);
     });
+  });
+
+  group('nts_cli event streams', () {
+    List<Map<String, dynamic>> decode(String stream) => const LineSplitter()
+        .convert(stream)
+        .map(jsonDecode)
+        .cast<Map<String, dynamic>>()
+        .toList();
+
+    for (final (key, other, time) in [
+      (
+        'verification_time',
+        'min_verification_time',
+        '2002-01-01T00:00:00.000Z',
+      ),
+      (
+        'min_verification_time',
+        'verification_time',
+        '2099-01-01T00:00:00.000Z',
+      ),
+    ]) {
+      test(
+        'simulated $key marks both streams, including failures and stats',
+        () async {
+          final result = await Process.run('dart', [
+            'bin/nts_cli.dart',
+            '--mock',
+            '--warm',
+            '--json',
+            '--exit-on-error',
+            '--crypto-policy=strict-post-quantum',
+            '--trust-mode=bundled-only',
+            '--${key.replaceAll('_', '-')}=$time',
+            'time.xargs.org',
+            'time.cloudflare.com',
+          ]);
+          expect(result.exitCode, 1);
+          final info = decode(result.stdout as String);
+          final errors = decode(result.stderr as String);
+          expect(info.map((e) => e['event']), [
+            'start',
+            'start',
+            'success',
+            'dns_pool_stats',
+          ]);
+          expect(
+            info.where((e) => e['event'] == 'success').single['host'],
+            'time.xargs.org',
+          );
+          expect(errors.single['event'], 'error');
+          expect(errors.single['host'], 'time.cloudflare.com');
+          expect(errors.single['error_type'], 'Network');
+          expect(errors.single['message'], contains('HandshakeFailure'));
+          for (final event in [...info, ...errors]) {
+            expect(event['simulated'], isTrue);
+            expect(event[key], time);
+            expect(event, isNot(contains(other)));
+          }
+        },
+      );
+    }
+
+    test(
+      'legacy clock successes are simulated and have no KE warning list',
+      () async {
+        final result = await Process.run('dart', [
+          'bin/nts_cli.dart',
+          '--mock',
+          '--json',
+          '--clock-mode=legacy',
+          '--trust-mode=bundled-only',
+          'clock.example',
+        ]);
+        expect(result.exitCode, 0);
+        final info = decode(result.stdout as String);
+        expect(info, everyElement(containsPair('clock_mode', 'legacy')));
+        expect(info, everyElement(containsPair('simulated', true)));
+        final success = info.where((e) => e['event'] == 'success').single;
+        expect(success['source'], 'nts_get_time');
+        expect(success, isNot(contains('ke_warnings')));
+      },
+    );
+
+    // Exercise the real bootstrap without touching a server. Flutter tests
+    // build the host native asset; only age a disposable copy, never it.
+    final library = File(
+      'build/native_assets/${Platform.operatingSystem}/libnts_rust.${Platform.isMacOS ? 'dylib' : 'so'}',
+    );
+    test(
+      'stale but loadable native bridge keeps both streams parseable',
+      () async {
+        final root = Directory.systemTemp.createTempSync('nts-stale-');
+        addTearDown(() => root.deleteSync(recursive: true));
+        final path = _fixture(
+          root,
+          dylib: DateTime(2024),
+          source: DateTime(2025),
+        );
+        library.copySync(path).setLastModifiedSync(DateTime(2024));
+        Future<ProcessResult> run({required bool json}) => Process.run('dart', [
+          'bin/nts_cli.dart',
+          '--library=$path',
+          if (json) '--json',
+          '--warm',
+          'a..b',
+        ]);
+        final result = await run(json: true);
+        expect(result.exitCode, 0, reason: result.stderr as String);
+        final events = [
+          ...decode(result.stderr as String),
+          ...decode(result.stdout as String),
+        ];
+        expect(events.map((e) => e['event']), [
+          'bridge_warning',
+          'error',
+          'start',
+          'dns_pool_stats',
+        ]);
+        expect(events.first['level'], 'WARN');
+        expect(
+          events.first['message'],
+          contains('older than the Rust sources'),
+        );
+        expect(events[1]['error_type'], 'InvalidSpec');
+        expect(events, everyElement(isNot(contains('simulated'))));
+        final text = await run(json: false);
+        expect(text.exitCode, 0);
+        expect(text.stderr, startsWith('warning: $path is older'));
+      },
+      skip: !library.existsSync(),
+    );
   });
 
   group('bridgeDisposition', () {

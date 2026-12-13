@@ -104,9 +104,13 @@ BridgeDisposition bridgeDisposition(
 /// `NtsClient` that consumes a `--custom-roots` buffer, so each clears
 /// any registered buffer via [wipeRegisteredCustomRoots] first — `exit`
 /// terminates the VM without unwinding, leaving no later opportunity.
+///
+/// [onWarning] lets a structured output sink encode nonfatal diagnostics.
+/// Catalog tools keep the default plain stderr warning.
 Future<void> initBridge({
   required bool useMock,
   required String? libraryPath,
+  void Function(String message)? onWarning,
 }) async {
   switch (bridgeDisposition(NtsBridge.state, useMock: useMock)) {
     case BridgeDisposition.reuse:
@@ -172,7 +176,7 @@ Future<void> initBridge({
   }
   final staleness = dylibStalenessWarning(resolved);
   if (staleness != null) {
-    stderr.writeln(staleness);
+    (onWarning ?? stderr.writeln)(staleness);
   }
   try {
     await NtsBridge.ensureInitialized(
