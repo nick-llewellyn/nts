@@ -126,6 +126,35 @@ void main() {
       expect(after, hasLength(1));
     });
 
+    test(
+      '501 multiline entries evict only the oldest, not earlier snapshots',
+      () {
+        final buf = NtsLogBuffer();
+        final rows = List.generate(
+          501,
+          (i) => _entry(message: 'row $i\n  detail $i'),
+        );
+        for (final row in rows.take(500)) {
+          buf.append(row);
+        }
+        final full = buf.entries.value;
+        buf.append(rows.last);
+        final after = buf.entries.value;
+        expect(after, isNot(same(full)));
+        expect(full, orderedEquals(rows.take(500)));
+        expect(after, orderedEquals(rows.skip(1)));
+        expect(
+          buf.exportAsText(),
+          rows.skip(1).map((e) => e.formatForExport()).join('\n'),
+        );
+        expect(buf.exportAsText().split('\n'), hasLength(1000));
+        buf.clear();
+        expect(buf.exportAsText(), isEmpty);
+        expect(full.first, same(rows.first));
+        expect(after.last, same(rows.last));
+      },
+    );
+
     test('exportAsText concatenates entries in chronological order', () {
       final buf = NtsLogBuffer();
       buf.info('system', 'boot');

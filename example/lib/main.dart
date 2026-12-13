@@ -385,11 +385,18 @@ class _Shell extends StatelessWidget {
       content: Text(loadError!),
       actions: const [SizedBox.shrink()],
     );
-    final body = Column(
-      children: [
-        banner,
-        Expanded(child: child),
-      ],
+    // A bridge diagnostic can include a loader trace and a second
+    // catalog error. Keep the tabs usable without truncating either.
+    final body = LayoutBuilder(
+      builder: (context, constraints) => Column(
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: constraints.maxHeight / 3),
+            child: SingleChildScrollView(primary: false, child: banner),
+          ),
+          Expanded(child: child),
+        ],
+      ),
     );
     if (!mockFallback) return body;
     return Banner(
@@ -425,7 +432,7 @@ class BridgeUnavailableApp extends StatelessWidget {
       home: Scaffold(
         appBar: AppBar(title: const Text('NTS')),
         body: Center(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,

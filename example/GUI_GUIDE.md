@@ -303,4 +303,7 @@ results as authoritative:
   to the title also reflects the active mode (`real bridge`, `mock`, or
   `mock (load failed)`).
 
-In normal operation, neither banner is visible.
+In normal operation, neither banner is visible. If a diagnostic is too
+long to fit, scroll the banner independently of the tabs. If the bridge
+was only partially initialized, the app cannot safely switch to the mock;
+the **Bridge unavailable** screen shows the full, scrollable error instead.
