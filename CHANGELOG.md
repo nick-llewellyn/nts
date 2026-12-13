@@ -55,9 +55,14 @@ tarball.
   rolled-back clock), and concurrent incompatible leaders never overwrite
   each other's cached cookies (distinct sub-second inputs that round to
   the same whole-second policy share a slot/entry because TLS verification
-  runs on whole-second `UnixTime`). `warmCookies` / `getTime` replace only
-  the matching resolved policy's entry while `invalidate(spec)` clears
-  every policy entry for that host.
+  runs on whole-second `UnixTime`). `warmCookies` / `getTime` directly
+  replace only the matching policy's entry. All policies share a 64-entry
+  least-recently-used limit, 24-hour idle expiry and retirement on a clock
+  generation change. `invalidate(spec)` now also detaches active handshakes
+  for that host and port, even if no entry was cached. `clear()` does the
+  same for every endpoint. Those handshakes may finish for existing callers
+  but cannot refill the cache or satisfy later calls.
+  ([#502](https://github.com/nick-llewellyn/nts/pull/502))
   Pre-1970 system clocks are handled without panicking inside rustls's
   time provider. `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux
   platform) strictly honours the resolved timestamp on leaf and
