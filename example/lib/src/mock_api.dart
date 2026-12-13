@@ -173,7 +173,9 @@ class MockNtsApi implements NtsRustLibApi {
 
   static bool _isServerName(String host) {
     if (host.contains(':')) {
-      return !host.contains('%') &&
+      // The platform IP parser may stop at NUL. Validate the whole host.
+      return !host.contains('\x00') &&
+          !host.contains('%') &&
           !host.contains('[') &&
           InternetAddress.tryParse(host) != null;
     }
