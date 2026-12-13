@@ -423,16 +423,18 @@ monotonic sources:
   schedule instead of stalling.
 - **Monotonic deadlines in the Rust core.** The NTS-KE handshake
   (DNS, TCP connect, TLS, record exchange) and the UDP exchange run
-  under single shrinking deadlines anchored on the same sleep-aware
-  boot clock, so timeouts fire neither prematurely nor late
-  regardless of NTP slews, clock steps, device suspend, or manual
-  adjustments mid-call. The wait for a native worker is metered on that
-  clock too.
-- **Trustworthy RTT.** `roundTripMicros` is measured monotonically
-  around the UDP round-trip, which matters because it is both the
-  selection ceiling for the peer delay and the fallback delay driving
-  `ntsGetTime`'s burst selection and `delay / 2` compensation whenever
-  the peer delay falls outside that ceiling.
+  under one shrinking deadline anchored on the sleep-aware boot clock.
+  Waiting for a native worker and device sleep both count against the
+  budget. NTP slews, clock steps and manual clock adjustments do not
+  move the deadline.
+- **Trustworthy RTT.** `roundTripMicros` measures the UDP round trip on
+  an awake-only clock. On Windows, this uses unbiased interrupt time
+  starting in 13.0. A late reply times out. For an on-time reply, if the
+  sleep-aware interval exceeds the round trip by more than 50 ms, the
+  client rejects the sample as `SuspendedInFlight`; retry the query.
+  The RTT sets the ceiling for peer delay. When the peer delay falls
+  outside that bound, `ntsGetTime` uses the RTT instead for burst
+  selection and `delay / 2` compensation.
   A contaminated RTT would corrupt the synchronized time itself.
 
 For the platform syscall mappings, epoch semantics, the

@@ -873,10 +873,12 @@ pub enum NtsClockFault {
     /// under.
     GenerationChanged { expected: i64, observed: i64 },
     /// The sleep-aware clock advanced materially more than the
-    /// suspend-frozen monotonic clock across the AEAD-NTPv4 `send` /
-    /// `recv` bracket: the process was suspended while the request was
-    /// in flight. `round_trip_micros` is measured on the monotonic
-    /// clock and would under-state the real round trip — making the
+    /// awake-only clock that measures the round trip across the
+    /// AEAD-NTPv4 `send` / `recv` bracket: the process was suspended
+    /// while the request was in flight. `round_trip_micros` is measured
+    /// on that awake-only clock (`Instant`, except unbiased interrupt
+    /// time on Windows, where `Instant` counts sleep) and would
+    /// under-state the real round trip — making the
     /// sample look *better* to delay-based selection than it is — so
     /// the sample is rejected. `boottime_micros` is the sleep-aware
     /// span, `monotonic_micros` the span the round trip would have
@@ -5613,7 +5615,7 @@ where
         .map_err(attribute_post_handshake)?;
 
     // Suspend-in-flight bracket. `round_trip_micros` is measured on
-    // the suspend-frozen monotonic clock, so a process suspended
+    // the awake-only clock (`AwakeInstant`), so a process suspended
     // between `send` and `recv` would report a round trip shorter
     // than the one that actually happened and the sample would look
     // *better* to delay-based selection than it is. A strict

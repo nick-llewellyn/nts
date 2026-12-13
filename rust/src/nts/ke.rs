@@ -88,10 +88,11 @@ const TLS_PROTOCOL_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::
 /// would overshoot by that much.
 ///
 /// Anchored on the strict sleep-aware clock rather than
-/// `std::time::Instant`: the latter is suspend-frozen on every platform
-/// this package targets, so a handshake interrupted by device sleep
-/// would resume with most of its original budget intact even though the
-/// caller's wall-clock limit had already passed. The deadline borrows
+/// `std::time::Instant`: the latter can stop counting during device
+/// sleep (it does on Linux, Android and Apple platforms), so a handshake
+/// interrupted by device sleep would resume with most of its original
+/// budget intact even though the caller's wall-clock limit had already
+/// passed. The deadline borrows
 /// the [`SequentialReader`] of the operation that requested the
 /// handshake rather than binding its own, so every remaining check is
 /// a strict read in that operation's sequence: a clock fault during

@@ -325,8 +325,8 @@ suspends mid-handshake would resume with most of its budget intact
 even though the caller's wall clock had long since passed it. The
 same reasoning covers the two other long-lived timestamps on this
 path: the `HandshakeSlot` condvar waiter's deadline (which re-reads
-the boot clock on each wake, because `Condvar::wait_timeout` is itself
-suspend-frozen) and the `SeenUidCache` TTL stamps (so replay-cache
+the boot clock on each wake, because `Condvar::wait_timeout` is not
+guaranteed to count sleep) and the `SeenUidCache` TTL stamps (so replay-cache
 entries keep ageing while the device is asleep instead of pinning
 memory for suspend-time plus the TTL). Per-phase durations reported in
 `NtsDiagnostics` stay on `Instant`. The client-side RTT bracket uses
