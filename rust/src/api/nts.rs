@@ -4356,34 +4356,39 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                let mut session = session;
-                                // Test retirement under the map lock: an install
-                                // that already passed this check must precede
-                                // invalidation's removal under that same lock.
-                                let s = if guard.slot.retired.load(Ordering::Acquire) {
-                                    // Finish this caller privately. Do not prune
-                                    // or mutate a newer generation's jar.
-                                    &mut session
+                                // Check under the cache lock. If invalidation
+                                // races after this check, its sweep must follow
+                                // our insert. Otherwise finish against a private
+                                // one-call table, never pruning or replacing a
+                                // newer session. Only detached calls allocate it.
+                                let mut detached;
+                                let g = if guard.slot.retired.load(Ordering::Acquire) {
+                                    drop(g);
+                                    detached = HashMap::new();
+                                    &mut detached
                                 } else {
-                                    // Bound the table before the insert.
-                                    // Ask for a free slot only when the
-                                    // insert will actually grow the map:
-                                    // re-handshaking a key already cached
-                                    // replaces in place, and demanding
-                                    // headroom there would evict an
-                                    // unrelated LRU entry for nothing.
-                                    let headroom = usize::from(!g.contains_key(&cache_key));
-                                    if let Err(fault) = prune_sessions(&mut g, now, headroom) {
-                                        let err = install_fault(fault);
-                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
-                                            err.clone(),
-                                        )));
-                                        return Err(err);
-                                    }
-                                    session.atime = now;
-                                    g.insert(cache_key.clone(), session);
-                                    g.get_mut(&cache_key).expect("just inserted under this key")
+                                    &mut *g
                                 };
+                                // Bound the table before the insert.
+                                // Ask for a free slot only when the
+                                // insert will actually grow the map:
+                                // re-handshaking a key already cached
+                                // replaces in place, and demanding
+                                // headroom there would evict an
+                                // unrelated LRU entry for nothing.
+                                let headroom = usize::from(!g.contains_key(&cache_key));
+                                if let Err(fault) = prune_sessions(g, now, headroom) {
+                                    let err = install_fault(fault);
+                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                        err.clone(),
+                                    )));
+                                    return Err(err);
+                                }
+                                let mut session = session;
+                                session.atime = now;
+                                g.insert(cache_key.clone(), session);
+                                let s =
+                                    g.get_mut(&cache_key).expect("just inserted under this key");
                                 // A late leader cannot use a cookie. Leave it
                                 // available to waiters with longer budgets.
                                 let ctx = if now.micros() < deadline.micros() {
@@ -4777,19 +4782,28 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                if !guard.slot.retired.load(Ordering::Acquire) {
-                                    let headroom = usize::from(!g.contains_key(&cache_key));
-                                    if let Err(fault) = prune_sessions(&mut g, now, headroom) {
-                                        let err = install_fault(fault);
-                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
-                                            err.clone(),
-                                        )));
-                                        return Err(err);
-                                    }
-                                    let mut session = session;
-                                    session.atime = now;
-                                    g.insert(cache_key.clone(), session);
+                                // As on checkout, only an active slot can
+                                // publish to the shared cache. A detached
+                                // warm-up can still report its own result.
+                                let mut detached;
+                                let g = if guard.slot.retired.load(Ordering::Acquire) {
+                                    drop(g);
+                                    detached = HashMap::new();
+                                    &mut detached
+                                } else {
+                                    &mut *g
+                                };
+                                let headroom = usize::from(!g.contains_key(&cache_key));
+                                if let Err(fault) = prune_sessions(g, now, headroom) {
+                                    let err = install_fault(fault);
+                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                        err.clone(),
+                                    )));
+                                    return Err(err);
                                 }
+                                let mut session = session;
+                                session.atime = now;
+                                g.insert(cache_key.clone(), session);
                                 now
                             };
                             // Publish the leader's harvested count
