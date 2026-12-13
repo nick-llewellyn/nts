@@ -173,6 +173,13 @@ tarball.
   queued behind such a query share one refresh.
   ([#495](https://github.com/nick-llewellyn/nts/pull/495))
 
+- **NTP timestamps now cross the February 2036 rollover.** Sample UTC,
+  offset and peer delay interpret all four timestamps in a fixed window
+  from 1970-01-01 through 2106-02-07 06:28:16 UTC (exclusive), without
+  using the device clock to choose the server's era. Small seconds fields
+  now represent dates from 2036 onward rather than pre-1970 dates.
+  Dates outside the window cannot be distinguished on the wire.
+
 - **The error messages for an unusable custom-roots buffer are reworded.** A
   truncated PEM no longer prints its missing label as a byte vector
   (`[67, 69, 82, …]`) and now names the missing `-----END CERTIFICATE-----`

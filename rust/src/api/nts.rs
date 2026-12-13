@@ -6159,15 +6159,10 @@ fn pre_epoch_fallback_ntp64(clock: &SequentialReader) -> Result<u64, ClockFault>
 /// clamped up to 1, so a reading of zero still yields a non-zero
 /// origin-echo token.
 ///
-/// Leaving the seconds field small — so a reader interpreting it as
-/// an NTP timestamp lands in the 1900s — rather than shifting it into
-/// the Unix-epoch range is deliberate. It is not a time; it exists
-/// only as an origin-echo and uniqueness token, and an obviously
-/// implausible year keeps it from being mistaken for a real reading in
-/// a packet capture or a log. The offset computed in
-/// [`on_wire_statistics`] from such a T1/T4 pair is meaningless either
-/// way, exactly as it was when this returned zero; the emitted sample
-/// time comes from the server's T3.
+/// This is an origin-echo token, not a date. Small seconds fields look
+/// like the 1900s in raw era zero and like 2036 onward in the supported
+/// window. Neither interpretation gives a meaningful offset from these
+/// T1/T4 substitutes; the emitted sample time comes from the server's T3.
 fn pre_epoch_token_ntp64(micros: i64) -> u64 {
     let micros = micros.max(0) as u64;
     let secs = micros / 1_000_000;
@@ -6216,19 +6211,22 @@ fn ntp_short_signed_to_micros(short: u32) -> i64 {
 /// where T1 is the client transmit timestamp, T4 the client receive
 /// (destination) timestamp, and T2/T3 come from the reply `header`.
 ///
-/// All four timestamps are reduced to Unix microseconds first; the
-/// intermediate differences are small (network delays plus clock
-/// offset), so `saturating_*` only fires on pathological inputs
-/// (e.g. the all-zero NTP epoch).
+/// Each timestamp has exactly one representative in the 2^32 seconds
+/// starting at the Unix epoch. Unfold all four before subtracting: even
+/// a short exchange can straddle the February 2036 wire rollover on
+/// just one clock. Neither local wall time nor the certificate policy
+/// is a trusted era reference. Dates outside the window alias into it.
 fn on_wire_statistics(
     transmit_timestamp: u64,
     destination_timestamp: u64,
     header: &crate::nts::ntp::NtpHeader,
 ) -> (i64, i64, i64) {
-    let t1_micros = ntp64_to_unix_micros(transmit_timestamp);
-    let t2_micros = ntp64_to_unix_micros(header.receive_timestamp);
-    let t3_micros = ntp64_to_unix_micros(header.transmit_timestamp);
-    let t4_micros = ntp64_to_unix_micros(destination_timestamp);
+    const ERA_MICROS: i64 = (1_i64 << 32) * 1_000_000;
+    let unfold = |stamp| ntp64_to_unix_micros(stamp).rem_euclid(ERA_MICROS);
+    let t1_micros = unfold(transmit_timestamp);
+    let t2_micros = unfold(header.receive_timestamp);
+    let t3_micros = unfold(header.transmit_timestamp);
+    let t4_micros = unfold(destination_timestamp);
     // θ = ((T2−T1)+(T3−T4))/2
     let offset_micros = t2_micros
         .saturating_sub(t1_micros)
@@ -6241,10 +6239,9 @@ fn on_wire_statistics(
     (t3_micros, offset_micros, peer_delay_micros)
 }
 
-/// Convert a 64-bit NTPv4 timestamp to microseconds since the Unix epoch.
-///
-/// Returns `i64::MIN`/`i64::MAX` saturation if the value lies outside the
-/// representable Unix-micros range (e.g. the all-zero epoch).
+/// Raw era-zero conversion, flooring the binary fraction to microseconds.
+/// Small seconds fields produce negative Unix times here; era selection
+/// for an actual exchange belongs to [`on_wire_statistics`].
 fn ntp64_to_unix_micros(ntp: u64) -> i64 {
     let secs_ntp = (ntp >> 32) & 0xFFFF_FFFF;
     let frac = ntp & 0xFFFF_FFFF;
