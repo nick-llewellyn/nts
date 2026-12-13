@@ -1200,6 +1200,16 @@ const anchoredSyncedTime = NtsSyncedTime._anchored;
 /// device deep sleep as well as being immune to system clock steps,
 /// slew, and user adjustment after the sync.
 ///
+/// **Anchoring differs by construction path (13.0).** An instance from
+/// `ntsGetTime` / `NtsClient.getTime` has anchored on the very reading
+/// that compensated the winning sample since 13.0, so a process pause
+/// between that reading and the return cannot shorten later
+/// projections. In 12.x and earlier the anchor was captured at
+/// construction, after the compensation reading, and any pause in
+/// between was lost from every projection. An instance built directly
+/// with the public constructor, as fixtures do, still anchors at
+/// construction in every release.
+///
 /// The projection does **not** correct for local oscillator drift:
 /// a typical crystal drifts on the order of tens of parts per
 /// million, so the projected time accumulates roughly a millisecond
@@ -1297,6 +1307,9 @@ class NtsSyncedTime {
   /// consistent monotonic timeline with consumer code that reads the
   /// same instance. Intended for the wrapper layer and for test
   /// fixtures; production code receives instances from `ntsGetTime`.
+  /// Unlike those instances, which have anchored on their compensation
+  /// reading since 13.0, a directly constructed one anchors here, at
+  /// construction, and always has.
   ///
   /// The anchor uses the package's sleep-aware monotonic clock.
   /// Constructing before `NtsBridge.ensureInitialized()` (or
