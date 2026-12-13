@@ -507,6 +507,89 @@ void main() {
       }
     });
 
+    test('a comment cannot reach across a table cell', () {
+      // Markdown splits the row at the pipe inside the comment first, so
+      // stripping the comment would splice two cells into `pass`.
+      final rows = completeRows();
+      for (final row in [
+        '| source-contract | pa<!-- hidden | -->ss | host | observed | |',
+        '| source-contract | n/a | host | <!-- a | b --> |',
+        // Never closes in its cell; the marker line below ends the comment.
+        '| source-contract | pass | host | seen <!-- x | y |\n-->',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(androidRows: [...row.split('\n'), ...rows.skip(1)]),
+          ),
+          [
+            contains('reaches past its cell'),
+            contains('missing dimension "source-contract"'),
+          ],
+          reason: row,
+        );
+      }
+    });
+
+    test('a row-shaped line inside a multi-line span is code', () {
+      final rows = completeRows();
+      // No header and delimiter row, so nothing starts a table here.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Opens `a span',
+              rows.first,
+              'and closes` here.',
+              '',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        [contains('missing dimension "source-contract"')],
+      );
+      // A table that starts after the paragraph ends the span, so the
+      // backtick stays literal and every row is read.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Notes `a',
+              '| dimension | status | method | evidence | next-action |',
+              '|---|---|---|---|---|',
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('text after a closing code span is not a platform heading', () {
+      final rows = completeRows();
+      for (final closing in [
+        'b` ## macos',
+        'b`  ## macos',
+        'b`<!-- c --> ## macos',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [
+                ...rows.take(7),
+                '',
+                'Prose `a',
+                closing,
+                '',
+                ...rows.skip(7),
+              ],
+            ),
+          ),
+          isEmpty,
+          reason: closing,
+        );
+      }
+    });
+
     test('a comment after a multi-line span still hides', () {
       final rows = completeRows();
       final problems = problemsFor(
@@ -527,7 +610,6 @@ void main() {
       for (final (row, diagnostic) in [
         ('pass | <!-- method --> | seen |', 'no method'),
         ('pass | host | <!-- x --> <!-- y --> |', 'no evidence'),
-        ('n/a | host | <!-- a | b --> |', 'no evidence'),
         ('pending | host | | <!-- later -->', 'no next action'),
       ]) {
         final rows = completeRows()..[0] = '| source-contract | $row |';
