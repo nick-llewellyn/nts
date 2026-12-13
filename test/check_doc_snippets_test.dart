@@ -131,10 +131,6 @@ fn main() {}
     });
   });
 
-  // NTS-23: the failure path can opt back into echoing wrapped snippet
-  // bodies, but only after a best-effort redaction of obvious secret-shaped
-  // tokens. These pin that redaction down without exercising the full
-  // (process-spawning) failure path.
   group('prepareSnippet', () {
     const declarations = [
       'final class FinalExample {}',
@@ -144,6 +140,33 @@ fn main() {}
       'base mixin ExampleMixin {}',
     ];
     const fragment = "final message = 'sealed class';\nprint(message);";
+
+    // Statement fragments whose strings or comments contain text that looks
+    // like a declaration or `main`. Each is valid as a `main` body, so each
+    // must keep the generated harness.
+    const literalFragments = {
+      'multiline string':
+          "final message = '''\nsealed class Example {}\n''';\nprint(message);",
+      'double-quoted multiline string':
+          'final message = """\nabstract base class Example {}\n""";\n'
+          'print(message);',
+      'raw multiline string': "final message = r'''\nmixin Example {}\n\\\$x\n''';\nprint(message);",
+      'multiline string holding main':
+          "final text = '''\nvoid main() {}\n''';\nprint(text);",
+      'interpolated multiline string':
+          "final inner = 'x';\n"
+          "final text = '''\n\${inner + '''y'''}\nenum E { a }\n''';\n"
+          'print(text);',
+      'string after a url':
+          "final url = 'https://example.com';\n"
+          "final text = '''\nextension on int {}\n''';\n"
+          'print(url + text);',
+      'block comment':
+          "/*\nclass Old {}\n/* nested */\nenum Gone { a }\n*/\nprint('x');",
+      'line comment with a quote':
+          "// don't '''\nprint('x');\n"
+          "final text = '''\ntypedef T = int;\n''';",
+    };
 
     test('leaves modified declarations at top level', () {
       for (final declaration in declarations) {
@@ -158,10 +181,32 @@ fn main() {}
       expect(prepareSnippet(fragment), contains('$fragment\n}'));
     });
 
-    test('generated declarations and fragment pass dart analyze', () async {
+    test('ignores declarations inside strings and comments', () {
+      for (final MapEntry(:key, :value) in literalFragments.entries) {
+        final source = prepareSnippet(value);
+        expect(source, contains('main() async {'), reason: key);
+        expect(source, contains('$value\n}'), reason: key);
+      }
+    });
+
+    test('still finds a declaration that follows a string or comment', () {
+      for (final snippet in [
+        "final text = '''\nclass Fake {}\n''';\n\nclass Real {}",
+        '/* class Fake {} */\nenum Real { a }',
+        "final url = 'https://example.com';\nmixin Real {}",
+        '// enum Fake { a }\nsealed class Real {}',
+        "final text = '''\nvoid main() {}\n''';\nvoid main() {}",
+      ]) {
+        final source = prepareSnippet(snippet);
+        expect(source, isNot(contains('main() async')), reason: snippet);
+      }
+    });
+
+    test('generated declarations and fragments pass dart analyze', () async {
       final dir = await Directory.current.createTemp('snippet_test_');
       addTearDown(() => dir.delete(recursive: true));
-      for (final (index, snippet) in [...declarations, fragment].indexed) {
+      final snippets = [...declarations, fragment, ...literalFragments.values];
+      for (final (index, snippet) in snippets.indexed) {
         await File('${dir.path}/sample_$index.dart')
             .writeAsString(prepareSnippet(snippet));
       }
@@ -170,6 +215,10 @@ fn main() {}
     });
   });
 
+  // NTS-23: the failure path can opt back into echoing wrapped snippet
+  // bodies, but only after a best-effort redaction of obvious secret-shaped
+  // tokens. These pin that redaction down without exercising the full
+  // (process-spawning) failure path.
   group('redactSnippetSecrets', () {
     test('redacts secret-keyed assignments while preserving structure', () {
       const body = 'final apiKey = "sk-LIVE-abcdef123456";';
