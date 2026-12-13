@@ -3634,6 +3634,51 @@ void main() {
       expect(synced.utcUnixMicros, lessThan(1_000_000 + 1000 + 5_000_000));
     });
 
+    for (final wire in [true, false]) {
+      test(
+        'a pause after compensation advances the ${wire ? 'wire' : 'fallback'} '
+        'projection exactly once',
+        () async {
+          // Freeze real time so only the scripted intervals below count.
+          api._bootSw.stop();
+          addTearDown(api._bootSw.start);
+          api.nextWarm = _ffiWarm(2);
+          api.queryScript = [
+            () {
+              final stamp = api.crateApiNtsNtsBoottimeMicros();
+              api.suspendOffsetMicros += 50; // Native receipt to Dart arrival.
+              return _ffiSample(
+                utcUnixMicros: 1_000_000,
+                roundTripMicros: 2000,
+                recvBoottimeMicros: wire ? stamp : 0,
+              );
+            },
+            () {
+              api.suspendOffsetMicros += 100;
+              // This slower sample does not replace the winner. The next read
+              // compensates it; suspend before any subsequent anchor or read.
+              var reads = 0;
+              api.onBoottimeRead = () {
+                if (++reads == 2) api.suspendOffsetMicros += 60_000_000;
+              };
+              return _ffiSample(
+                utcUnixMicros: 2_000_000,
+                roundTripMicros: 4000,
+              );
+            },
+          ];
+          final synced = await ntsGetTime(spec: spec);
+          final compensated = 1_001_000 + (wire ? 150 : 100);
+          expect(synced.utcUnixMicros, compensated);
+          expect(
+            synced.utcNow.microsecondsSinceEpoch,
+            compensated + 60_000_000,
+          );
+          expect(synced.elapsedSinceSync, const Duration(seconds: 60));
+        },
+      );
+    }
+
     test('the anchor-lag advance prefers the wire-level receipt stamp, '
         'recovering scheduling latency after the native recv', () async {
       api.nextWarm = _ffiWarm(1);
@@ -6950,6 +6995,34 @@ void main() {
         expect(api.queryDispatches, 0);
       });
 
+      for (final attributed in [true, false]) {
+        test(
+          'failed warm-up followed by invalidation retains '
+          '${attributed ? 'the resolved backend' : 'a null backend'}',
+          () async {
+            final ctx = StrictClockContext.resolveForTesting();
+            api.nextThrow = ffi.NtsError.network(
+              message: 'eof',
+              trustBackend: attributed ? ffi.TrustBackend.webpkiRoots : null,
+            );
+            api.asyncGate = () async {
+              api.crateApiNtsNtsClockInvalidate();
+            };
+            await expectLater(
+              ntsGetTimeStrict(spec: spec, context: ctx),
+              throwsA(
+                clockFault(
+                  ClockFaultStage.awaitResult,
+                  isA<StrictClockInvalidated>(),
+                  trustBackend: attributed ? TrustBackend.webpkiRoots : isNull,
+                ),
+              ),
+            );
+            expect(api.queryDispatches, 0);
+          },
+        );
+      }
+
       test('a native generation change while the final query is failing '
           'surfaces as the clock fault, not the query error', () async {
         final ctx = StrictClockContext.resolveForTesting();
@@ -7304,6 +7377,59 @@ void main() {
         expect(api.queryDispatches, 1);
         expect(ctx.isValid, isFalse);
       });
+
+      for (final delta in [-1, 0, 10, 11]) {
+        test('strict receipt at $delta µs relative to dispatch with first '
+            'return at 10 µs', () async {
+          final dispatch = api.crateApiNtsNtsBoottimeMicros();
+          final returned = dispatch + 10;
+          final stamp = dispatch + delta;
+          api.onStrictRead = () => api.strictMicrosOverride = dispatch;
+          final ctx = StrictClockContext.resolveForTesting();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [
+            () {
+              // A second read would accept even the +11 receipt.
+              var now = returned;
+              api.onStrictRead = () => api.strictMicrosOverride = now++;
+              return strictSample(stampMicros: stamp);
+            },
+          ];
+          final invalidates = api.clockInvalidateCalls;
+          final call = ntsGetTimeStrict(spec: spec, context: ctx);
+          if (delta == 0 || delta == 10) {
+            expect((await call).referenceMicros, stamp);
+            expect(ctx.isValid, isTrue);
+            expect(api.clockInvalidateCalls, invalidates);
+            return;
+          }
+          await expectLater(
+            call,
+            throwsA(
+              clockFault(
+                ClockFaultStage.attribution,
+                isA<StrictClockRegression>()
+                    .having(
+                      (e) => e.previous,
+                      'previous',
+                      delta < 0 ? dispatch : stamp,
+                    )
+                    .having(
+                      (e) => e.observed,
+                      'observed',
+                      delta < 0 ? stamp : returned,
+                    ),
+                trustBackend: TrustBackend.platform,
+              ),
+            ),
+          );
+          expect(
+            ctx.invalidationReason,
+            StrictClockInvalidationReason.regression,
+          );
+          expect(api.clockInvalidateCalls, invalidates + 1);
+        });
+      }
 
       test('a stamp that predates the dispatch of the query returning it '
           'is a Regression, even when it is above the admission '

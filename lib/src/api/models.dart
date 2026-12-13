@@ -1181,6 +1181,10 @@ class NtsTrustStatus {
       'androidHybridFallbackCount: $androidHybridFallbackCount)';
 }
 
+/// Internal constructor for the acquisition layer. The anchor must be the
+/// exact reading used to compensate the winning sample, not a later read.
+const anchoredSyncedTime = NtsSyncedTime._anchored;
+
 /// Synchronized clock produced by `ntsGetTime` / `NtsClient.getTime`.
 ///
 /// Wraps the burst's lowest-delay sample — already compensated for the
@@ -1188,7 +1192,7 @@ class NtsTrustStatus {
 /// RFC 5905 peer delay δ when it falls inside the selection window
 /// `(0, roundTripMicros]`, else the locally measured
 /// round trip) — and anchors it to a process-local **sleep-aware
-/// monotonic clock** reading captured at construction
+/// monotonic clock** reading used for the final compensation
 /// (`CLOCK_BOOTTIME` on Android/Linux, `mach_continuous_time` on
 /// iOS/macOS, interrupt time on Windows — see [MonotonicClock]).
 /// [utcNow] projects the authenticated instant forward using that
@@ -1225,9 +1229,8 @@ class NtsTrustStatus {
 /// an instance across launches.
 class NtsSyncedTime {
   /// One-way-delay-compensated server UTC as microseconds since the
-  /// Unix epoch, valid at the instant this object was constructed
-  /// (the monotonic anchor). Use [utcNow] for the projected current
-  /// time rather than reading this directly.
+  /// Unix epoch, valid at the monotonic anchor. Use [utcNow] for the
+  /// projected current time rather than reading this directly.
   final int utcUnixMicros;
 
   /// Round-trip time of the winning (lowest-delay) burst sample, in
@@ -1317,6 +1320,17 @@ class NtsSyncedTime {
     int? errorBoundMicros,
   }) : errorBoundMicros = errorBoundMicros ?? roundTripMicros ~/ 2,
        _anchorMicros = MonotonicClock.instance.nowMicros();
+
+  NtsSyncedTime._anchored({
+    required this._anchorMicros,
+    required this.utcUnixMicros,
+    required this.roundTripMicros,
+    required this.samplesUsed,
+    required this.trustBackend,
+    required this.offsetMicros,
+    required this.jitterMicros,
+    required this.errorBoundMicros,
+  });
 
   /// Current authenticated UTC time, projected from the anchor via
   /// the sleep-aware monotonic clock. Unaffected by system clock

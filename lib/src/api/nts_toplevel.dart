@@ -374,10 +374,11 @@ Future<NtsSyncedTime> ntsGetTime({
 ///   sample with no stamp fails the call with
 ///   `StrictClockMissingReceipt`, one stamped under another generation
 ///   or backend with `StrictClockForeignReceipt`, both at
-///   [ClockFaultStage.attribution]; a stamp that does not order against
-///   the context's own readings is a `StrictClockRegression`. These
-///   fail the whole call, not just the sample: a later successful
-///   read could not certify the sample after the fact;
+///   [ClockFaultStage.attribution]; a matching stamp before dispatch or
+///   after the first reading on return is a `StrictClockRegression`.
+///   Equality at either endpoint is accepted. All three faults fail the
+///   whole call, not just the sample: a later successful read could not
+///   certify the sample after the fact;
 /// - anchors the result on a final reading of `context`
 ///   ([ClockFaultStage.projection]) and returns a [StrictSyncedTime]
 ///   whose `utcNow()` / `elapsedSinceSync()` re-read that context and

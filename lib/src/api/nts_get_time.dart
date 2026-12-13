@@ -252,13 +252,10 @@ Future<NtsSyncedTime> _getTime({
   // the network delay (peer delay δ when plausible, else the measured
   // round trip — see `_effectiveDelayMicros`) estimates the server
   // clock at the moment the reply arrived. That estimate is only
-  // valid at the winning recv instant, while `NtsSyncedTime` captures
-  // its monotonic anchor at construction — which happens after the
-  // whole burst has run. Bridge the gap by advancing the compensated
-  // UTC across the time elapsed since the winning reply arrived
-  // (`anchorLagMicros`), so the value handed to the constructor is
-  // valid "now" even when the lowest-delay sample was not the last
-  // query in the burst.
+  // valid at the winning recv instant. Advance it to the end of the
+  // burst and use that same reading as the projection anchor. Taking
+  // another reading in the constructor would lose any intervening
+  // pause from every subsequent projection.
   //
   // Preferred lag source: the sample's wire-level receipt stamp
   // (`recvBoottimeMicros`), taken inside the native worker immediately
@@ -282,7 +279,8 @@ Future<NtsSyncedTime> _getTime({
       ? wireLagMicros
       : postAwaitLagMicros;
   final stats = _burstStatistics(best, offsets);
-  return NtsSyncedTime(
+  return anchoredSyncedTime(
+    anchorMicros: nowMicros,
     utcUnixMicros:
         best.utcUnixMicros + stats.delayMicros ~/ 2 + anchorLagMicros,
     roundTripMicros: best.roundTripMicros,
@@ -358,7 +356,10 @@ Future<StrictSyncedTime> _getTimeStrict({
   try {
     outcome = await warm(warmBudget);
   } on NtsError catch (err) {
-    if (!failsCall(err)) read(ClockFaultStage.awaitResult);
+    if (!failsCall(err)) {
+      backend = _errorTrustBackend(err);
+      read(ClockFaultStage.awaitResult);
+    }
     rethrow;
   }
   // The handshake ran and resolved a backend whether or not the read
@@ -416,20 +417,14 @@ Future<StrictSyncedTime> _getTimeStrict({
     // it, so a bridge reset or native generation change that landed
     // while the query was parked would otherwise be reported as the
     // sample's fault rather than the clock's.
-    read(ClockFaultStage.awaitResult);
+    // Keep this first reading as the upper bound: a later read could
+    // catch up with an out-of-order receipt and hide the regression.
+    final returned = read(ClockFaultStage.awaitResult);
     final receipt = _attributeReceipt(
       context,
       sample,
       notBefore: dispatched,
-      trustBackend: backend,
-    );
-    // Cross-reader ordering check: `elapsedSince` fails on a stamp
-    // above the context's fresh reading (and, reading the context
-    // again, on anything the read above would have failed on).
-    _strictElapsed(
-      context,
-      receipt,
-      ClockFaultStage.attribution,
+      notAfter: returned,
       trustBackend: backend,
     );
     samplesUsed++;
@@ -526,7 +521,7 @@ NtsError _clockFaultError(
   trustBackend: trustBackend,
 );
 
-/// The backend a failed query resolved before it failed, or `null`
+/// The backend a warm-up or query resolved before it failed, or `null`
 /// for the variants that carry none or whose handshake never got that
 /// far.
 TrustBackend? _errorTrustBackend(NtsError err) => switch (err) {
@@ -561,16 +556,12 @@ StrictReading _strictRead(
 Duration _strictElapsed(
   StrictClockContext context,
   StrictReading earlier,
-  ClockFaultStage stage, {
-  TrustBackend? trustBackend,
-}) {
+  ClockFaultStage stage,
+) {
   try {
     return context.elapsedSince(earlier);
   } on StrictClockError catch (fault, stack) {
-    Error.throwWithStackTrace(
-      _clockFaultError(context, stage, fault, trustBackend: trustBackend),
-      stack,
-    );
+    Error.throwWithStackTrace(_clockFaultError(context, stage, fault), stack);
   }
 }
 
@@ -578,10 +569,16 @@ StrictReading _attributeReceipt(
   StrictClockContext context,
   NtsTimeSample sample, {
   required StrictReading notBefore,
+  required StrictReading notAfter,
   TrustBackend? trustBackend,
 }) {
   try {
-    return attributeStrictReceipt(context, sample, notBefore: notBefore);
+    return attributeStrictReceipt(
+      context,
+      sample,
+      notBefore: notBefore,
+      notAfter: notAfter,
+    );
   } on StrictClockError catch (fault, stack) {
     Error.throwWithStackTrace(
       _clockFaultError(
