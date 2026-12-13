@@ -247,14 +247,19 @@ fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
         with_raw_override(
             move || {
                 reads += 1;
+                // The worker thread reads the real boot clock, which on a
+                // fresh runner can be well under a minute. Anchor at zero so
+                // its reading is never below the scripted ones, which would
+                // be a regression and advance the generation off the
+                // exclusive holder.
                 match reads {
-                    1 => Ok(RawSample::Linux { sec: 100, nsec: 0 }),
+                    1 => Ok(RawSample::Linux { sec: 0, nsec: 0 }),
                     2 => {
                         // Past the claim check, inside the read.
                         reading_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         Ok(RawSample::Linux {
-                            sec: 100,
+                            sec: 0,
                             nsec: 20_000_000,
                         })
                     }
