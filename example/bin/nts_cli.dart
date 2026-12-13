@@ -354,7 +354,7 @@ Future<void> main(List<String> argv) async {
   }
 
   final simulated = args['mock'] as bool;
-  final ctx = _Ctx(
+  final ctx = CliOutput(
     json: args['json'] as bool,
     runFields: {
       if (simulated) 'simulated': true,
@@ -573,7 +573,7 @@ Future<void> _runClockHost(
 Future<void> _runQuery(
   NtsServerSpec spec,
   Duration timeout,
-  _Ctx ctx, {
+  CliOutput ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
   required VerificationTime? verificationTime,
@@ -634,7 +634,7 @@ Future<void> _runQuery(
 Future<void> _runWarm(
   NtsServerSpec spec,
   Duration timeout,
-  _Ctx ctx, {
+  CliOutput ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
   required VerificationTime? verificationTime,
@@ -696,8 +696,12 @@ Future<void> _runWarm(
 /// helpers don't have to thread it through every emit, and tracks
 /// whether any host produced a warn / error result so `--exit-on-error`
 /// can resolve to the right exit code after `Future.wait` completes.
-class _Ctx implements ClockRunReporter {
-  _Ctx({required this.json, this.runFields = const {}});
+///
+/// Public only so `test/bridge_loader_test.dart` can pin that the
+/// failure accounting ignores [bridgeWarning]; nothing else imports this
+/// entrypoint.
+class CliOutput implements ClockRunReporter {
+  CliOutput({required this.json, this.runFields = const {}});
 
   final bool json;
 

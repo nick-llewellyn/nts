@@ -25,6 +25,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart' show NtsBridgeState;
 // ignore: depend_on_referenced_packages
 import 'package:nts/src/ffi/frb_generated.dart' show NtsRustLib;
+
 import 'package:nts_example/src/cli/bridge_loader.dart'
     show
         BridgeDisposition,
@@ -32,6 +33,8 @@ import 'package:nts_example/src/cli/bridge_loader.dart'
         dylibStalenessWarning,
         initBridge;
 import 'package:nts_example/src/mock_api.dart' show MockNtsApi;
+
+import '../bin/nts_cli.dart' show CliOutput;
 
 /// Build a throwaway crate layout — `<root>/src/lib.rs`,
 /// `<root>/Cargo.toml`, `<root>/target/release/libnts_rust.dylib` —
@@ -56,6 +59,25 @@ String _fixture(
     ..writeAsBytesSync(const [0])
     ..setLastModifiedSync(dylib);
   return path;
+}
+
+/// Records what a [CliOutput] writes. Only `writeln` is used by the sink.
+class _CapturedStdout implements Stdout {
+  final lines = <String>[];
+
+  @override
+  void writeln([Object? object = '']) => lines.add('$object');
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Run [body] with `stdout` and `stderr` replaced by capturing sinks.
+({List<String> out, List<String> err}) _capture(void Function() body) {
+  final out = _CapturedStdout();
+  final err = _CapturedStdout();
+  IOOverrides.runZoned(body, stdout: () => out, stderr: () => err);
+  return (out: out.lines, err: err.lines);
 }
 
 void main() {
@@ -239,6 +261,9 @@ void main() {
 
     // Exercise the real bootstrap without touching a server. Flutter tests
     // build the host native asset; only age a disposable copy, never it.
+    // The host here fails by construction, so this pins stream parsing
+    // only; the warning's effect on the exit status is pinned by
+    // 'nts_cli bridge warning accounting' below.
     final library = File(
       'build/native_assets/${Platform.operatingSystem}/libnts_rust.${Platform.isMacOS ? 'dylib' : 'so'}',
     );
@@ -285,6 +310,57 @@ void main() {
       },
       skip: !library.existsSync(),
     );
+  });
+
+  // `--exit-on-error` exits 1 only when `CliOutput.anyFailed` is set, so
+  // this is the whole question of whether a stale library can fail a run.
+  // It cannot be asked of a process: a native bridge cannot complete a
+  // host offline, so every end-to-end stale run already has a failing
+  // host, and exit status 1 there says nothing about the warning.
+  group('nts_cli bridge warning accounting', () {
+    const warning =
+        'warning: /x/libnts_rust.dylib is older than the Rust '
+        'sources';
+
+    for (final json in [true, false]) {
+      test(
+        'a stale-library warning alone is no host failure (json: $json)',
+        () {
+          final output = CliOutput(json: json);
+          final streams = _capture(() => output.bridgeWarning(warning));
+
+          expect(output.anyFailed, isFalse);
+          expect(streams.out, isEmpty);
+          if (json) {
+            final record =
+                jsonDecode(streams.err.single) as Map<String, dynamic>;
+            expect(record['event'], 'bridge_warning');
+            expect(record['level'], 'WARN');
+            expect(record['source'], 'nts_bridge');
+            expect(record['message'], warning);
+          } else {
+            expect(streams.err, [warning]);
+          }
+        },
+      );
+    }
+
+    test('warnings do not mask or undo a real host failure', () {
+      final output = CliOutput(json: true);
+      _capture(() {
+        output.bridgeWarning(warning);
+        output.note(
+          level: 'WARN',
+          source: 'nts_get_time',
+          host: 'h.example',
+          event: 'incomplete',
+          text: 'incomplete',
+          jsonPayload: const {},
+        );
+        output.bridgeWarning(warning);
+      });
+      expect(output.anyFailed, isTrue);
+    });
   });
 
   group('bridgeDisposition', () {
