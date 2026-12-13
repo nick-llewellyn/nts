@@ -348,6 +348,7 @@ tarball.
   now displays as 17.83 ms instead of 17.82 ms. Clock comparisons keep
   the exact difference between projections, even for a narrow bracket.
   Round-trip times and JSON values are unchanged.
+  ([#499](https://github.com/nick-llewellyn/nts/pull/499))
 
 - **An unusable `--custom-roots` file is one usage error.** A roots file that
   was present but unusable (random bytes, a text file, a truncated PEM) was
