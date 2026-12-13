@@ -78,12 +78,15 @@ object PlatformInit {
         if (initialized) return
         synchronized(this) {
             if (initialized) return
-            try {
+            // Loading the library does not resolve the JNI method. Its
+            // symbol may still be missing when we first invoke nativeInit.
+            val ok = try {
                 System.loadLibrary("nts_rust")
+                nativeInit(context.applicationContext)
             } catch (t: UnsatisfiedLinkError) {
                 Log.e(
                     TAG,
-                    "Could not load libnts_rust.so; " +
+                    "Could not load libnts_rust.so or link nativeInit; " +
                         "rustls-platform-verifier will not be initialized. " +
                         "Handshake behaviour then depends on TrustMode: " +
                         "platformWithFallback falls back to webpki-roots, " +
@@ -92,7 +95,6 @@ object PlatformInit {
                 )
                 return
             }
-            val ok = nativeInit(context.applicationContext)
             if (!ok) {
                 Log.w(
                     TAG,
