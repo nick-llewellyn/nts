@@ -181,6 +181,11 @@ tarball.
   - **Migration:** match on the variant, or on those two leading phrases,
     rather than on the full message.
 
+- **DNS startup and partial TLS transfers now consume the same timeout.**
+  Queries and warm-ups can time out sooner when starting a resolver worker
+  is slow or a TLS message arrives in fragments. Neither step restarts the
+  remaining budget. ([#489](https://github.com/nick-llewellyn/nts/pull/489))
+
 - **Clear errors when a server does not support `CryptoPolicy.strictPostQuantum`.**
   A server that cannot do ML-KEM key exchange or a 256-bit TLS 1.3 cipher
   suite either closes the connection after the ClientHello or sends a
