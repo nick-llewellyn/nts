@@ -312,8 +312,8 @@ Future<NtsSyncedTime> _getTime({
 //   as a burst failure, because a later successful read could not
 //   certify the sample after the fact.
 // - The anchor lag is the strict receipt aged on `context`; a stamp
-//   that does not order against the context's own readings is a
-//   regression and fails the call.
+//   before the dispatch reading or after the first reading on return
+//   is a regression and fails the call.
 // - A fault's `trustBackend` is the backend most recently resolved by
 //   this call: the warm-up's, then each query's as it completes,
 //   whether with a sample or with a backend-bearing error. Another

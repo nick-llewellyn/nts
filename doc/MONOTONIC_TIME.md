@@ -124,9 +124,14 @@ Dart statics); do not compare raw readings across isolates.
 ### `NtsSyncedTime.utcNow` — the projection
 
 `ntsGetTime` returns an `NtsSyncedTime` anchored at
-`MonotonicClock.instance.nowMicros()`. Every subsequent `utcNow`
-read projects the authenticated server time forward by the monotonic
-time elapsed since the anchor. The projection is therefore unaffected
+`MonotonicClock.instance.nowMicros()`. Since 13.0 the anchor is the
+same reading that compensated the winning sample for the time elapsed
+since its receipt, so a pause between that reading and the return
+is not lost from later projections; in 12.x and earlier the constructor
+took a second reading afterwards. A directly constructed
+`NtsSyncedTime` still anchors in its constructor. Every subsequent
+`utcNow` read projects the authenticated server time forward by the
+monotonic time elapsed since the anchor. The projection is therefore unaffected
 by anything that happens to the system clock after the sync, and it
 stays correct across suspend/resume — the anchor delta includes the
 time the device spent asleep.
