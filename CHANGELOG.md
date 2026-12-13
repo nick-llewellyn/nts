@@ -286,6 +286,21 @@ tarball.
   the Rust crate are unchanged.
   ([#469](https://github.com/nick-llewellyn/nts/pull/469))
 
+- **`nts_manifest` exports the port it probed and no longer overwrites its
+  own input.** Every exported server carried port `4460` whatever `--port`
+  was probed; each entry now records the port used. An `-o` that names the
+  input catalog, by the same path, a symlink or a hard link, is refused with
+  exit `64` instead of replacing the catalog, checked before the probe run
+  and again before the write. The manifest is staged in a private directory
+  beside the output and renamed over it, so the output is never opened for
+  truncation: a link that appears at the output path after the check is
+  replaced rather than written through, and a failed write leaves any
+  earlier file untouched and exits `1` with a one-line diagnostic instead of
+  a stack trace. Behaviour change: an `-o` that is a symlink is now replaced
+  by a regular file, where it used to be written through to its target. The
+  package and the Rust crate are unchanged.
+  ([#480](https://github.com/nick-llewellyn/nts/pull/480))
+
 ## 12.0.0
 
 ### Breaking
