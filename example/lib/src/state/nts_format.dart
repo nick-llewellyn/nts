@@ -130,6 +130,30 @@ String formatRtt(int micros) {
   return '${(micros / 1000000).toStringAsFixed(2)}s';
 }
 
+/// One hundredth of the displayed unit, in microseconds. Promote to
+/// seconds when rounding up would otherwise produce 1000.00ms.
+int _boundStep(int micros) =>
+    micros < 1000 ? 1 : (micros <= 999_990 ? 10 : 10_000);
+
+/// Never round an upper limit down. Keep the calculation integral even
+/// when the number is too large for a double to retain every microsecond.
+String _formatBound(int micros) {
+  final step = _boundStep(micros);
+  if (step == 1) return '$micros\u00b5s';
+  final hundredths = (micros - 1) ~/ step + 1;
+  final fraction = (hundredths % 100).toString().padLeft(2, '0');
+  return '${hundredths ~/ 100}.$fraction${step == 10 ? 'ms' : 's'}';
+}
+
+// Rounding the centre of an interval can shift one end outside it.
+String _formatExactDelta(int micros) {
+  final magnitude = micros.abs();
+  final value = magnitude % _boundStep(magnitude) == 0
+      ? _formatBound(magnitude)
+      : '$magnitude\u00b5s';
+  return '${micros < 0 ? '-' : '+'}$value';
+}
+
 /// Trust-anchor backend label used in success log lines and the
 /// trust-status panel. Mirrors the [TrustBackend] enum names but
 /// substitutes a short human form so a reader scanning the log can
@@ -971,7 +995,7 @@ String formatWarmSuccess(NtsWarmCookiesOutcome outcome) =>
 /// jitter) and the trust-backend attribution.
 String formatGetTimeSuccess(NtsSyncedTime time) {
   final rtt = formatRtt(time.roundTripMicros).padLeft(8);
-  final bound = formatRtt(time.errorBoundMicros);
+  final bound = _formatBound(time.errorBoundMicros);
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
       'utc=${time.utcNow.toIso8601String()}\n'
       '    \u2514\u2500 error\u2264\u00b1$bound (root distance)  '
@@ -1005,7 +1029,7 @@ String formatGetTimeStrictSuccess(
   required DateTime utcNow,
 }) {
   final rtt = formatRtt(time.roundTripMicros).padLeft(8);
-  final bound = formatRtt(time.errorBoundMicros);
+  final bound = _formatBound(time.errorBoundMicros);
   final lag = formatRtt(time.anchorMicros - time.referenceMicros);
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
       'utc=${utcNow.toIso8601String()}\n'
@@ -1041,8 +1065,8 @@ String formatClockComparison({
     legacyAfter: legacyAfter,
     strictUtc: strictUtc,
   );
-  return '\u0394(strict\u2212legacy)=${formatSignedMicros(c.deltaMicros)} '
-      '\u00b1${formatRtt(c.uncertaintyMicros)} at one instant\n'
+  return '\u0394(strict\u2212legacy)=${_formatExactDelta(c.deltaMicros)} '
+      '\u00b1${_formatBound(c.uncertaintyMicros)} at one instant\n'
       '    \u2514\u2500 legacy  utc=${c.legacyUtc.toIso8601String()}  '
       'rtt=${formatRtt(legacy.roundTripMicros)}  '
       '\u03b8=${formatSignedMicros(legacy.offsetMicros)}  '

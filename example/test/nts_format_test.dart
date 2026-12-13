@@ -1389,11 +1389,67 @@ void main() {
       // the prefix rather than the exact instant.
       expect(lines[0], contains('utc='));
       expect(lines[1], startsWith('    └─ '));
-      // Worst-case bound is errorBoundMicros (RFC 5905 root
-      // distance) through formatRtt.
+      // An exact hundredth needs no outward adjustment.
       expect(lines[1], contains('error≤±21.00ms (root distance)'));
       expect(lines[1], contains('trust=platform'));
     });
+
+    test(
+      'legacy and strict bounds round outward without changing RTT or JSON',
+      () {
+        final context = StrictClockContext.resolveForTesting();
+        final reading = context.now();
+        final utc = DateTime.utc(2026);
+        for (final (micros, display) in [
+          (999, '999µs'),
+          (1000, '1.00ms'),
+          (1001, '1.01ms'),
+          (17_825, '17.83ms'),
+          (999_990, '999.99ms'),
+          (999_999, '1.00s'),
+          (1_000_000, '1.00s'),
+          (1_000_001, '1.01s'),
+        ]) {
+          final legacy = NtsSyncedTime(
+            utcUnixMicros: utc.microsecondsSinceEpoch,
+            roundTripMicros: 1001,
+            samplesUsed: 1,
+            errorBoundMicros: micros,
+            trustBackend: TrustBackend.platform,
+          );
+          final strict = StrictSyncedTime(
+            context: context,
+            anchor: reading,
+            reference: reading,
+            utcUnixMicros: utc.microsecondsSinceEpoch,
+            roundTripMicros: 1001,
+            samplesUsed: 1,
+            errorBoundMicros: micros,
+            trustBackend: TrustBackend.platform,
+          );
+          for (final text in [
+            formatGetTimeSuccess(legacy),
+            formatGetTimeStrictSuccess(
+              strict,
+              provenance: context.provenance,
+              utcNow: utc,
+            ),
+          ]) {
+            expect(text, contains('error≤±$display '), reason: '$micros µs');
+            expect(text, contains('rtt=  1.00ms'));
+          }
+          expect(jsonGetTimeSuccess(legacy)['error_bound_micros'], micros);
+          expect(
+            jsonGetTimeStrictSuccess(
+              strict,
+              provenance: context.provenance,
+              utcNow: utc,
+            )['error_bound_micros'],
+            micros,
+          );
+        }
+      },
+    );
 
     test('falls back to RTT/2 when built from a pre-7.1 fixture', () {
       final synced = NtsSyncedTime(
@@ -1404,7 +1460,7 @@ void main() {
       );
       final out = formatGetTimeSuccess(synced);
       // Constructor default: errorBoundMicros = roundTripMicros ~/ 2.
-      expect(out, contains('error≤±17.82ms (root distance)'));
+      expect(out, contains('error≤±17.83ms (root distance)'));
     });
   });
 
@@ -1466,6 +1522,21 @@ void main() {
         provenance: context.provenance,
       ).split('\n');
     }
+
+    test('keeps the exact centre even when the bracket is narrower than display rounding', () {
+      expect(
+        compare(bracketMicros: 2).first,
+        'Δ(strict−legacy)=+1219µs ±1µs at one instant',
+      );
+      expect(
+        compare(bracketMicros: 2001).first,
+        'Δ(strict−legacy)=+220µs ±1.01ms at one instant',
+      );
+      expect(
+        compare(bracketMicros: 35_650).first,
+        'Δ(strict−legacy)=-16605µs ±17.83ms at one instant',
+      );
+    });
 
     test('takes the legacy projection at the midpoint of its bracket', () {
       final lines = compare(bracketMicros: 40);
