@@ -788,14 +788,21 @@ Each host is reduced to one verdict across all its probes:
 | `nonStandard`    | ❌    | Replied, but non-baseline AEAD, unusable stratum, or median clock offset over threshold. |
 | `notReplying`    | ❌    | No successful sample; only timeouts / no-reply (no protocol-level error).                |
 | `nonConforming`  | ❌    | No successful sample, with at least one error-severity (`isErrorSeverity`) failure — authentication, KE-protocol, NTP-protocol, internal, ABI-mismatch, trust-backend-unavailable, or clock-fault — or a `--require-trust-backend` mismatch on any call the host was probed with — any call that reported a differing resolved backend, whether it went on to succeed or to fail, including one that failed before reaching TLS. A failure that reports no backend — because it fired before resolution, or because its shape carries no attribution field at all — keeps its own error type. |
-| `dnsExhausted`   | ✅    | Every probe fast-failed on the *local* DNS resolver cap — a probe-side artifact, so the server was never contacted and is **not** condemned. |
+| `dnsExhausted`   | ✅    | All recorded failures were local DNS refusals: a full pool (`dnsSaturation`) or the OS refusing to start a worker (`dnsSpawnFailed`). Neither is a server fault. A successful warm-up may already have contacted the server. |
+
+A `ke:` prefix identifies a warm-up or a known key-establishment fault,
+including connect, TLS and KE record failures during a later query.
+Unprefixed query failures include UDP errors and ambiguous cases such as
+DNS or generic network errors. The `error_type` column retains the most
+frequent failure. If a different severe error caused `nonConforming`,
+`reasons` and the text report also show it as `decisive:`.
 
 The default thresholds are ±1 s clock offset, the four supported RFC 8915 /
 RFC 8452 AEADs (15 = AES-SIV-CMAC-256 baseline, 17 = AES-SIV-CMAC-512,
 30 = AES-128-GCM-SIV, 31 = AES-256-GCM-SIV), and a usable stratum window of
 `1..15`. Aggregation across `--samples` probes uses
-the **median** RTT and offset and the **mode** stratum / AEAD, so a
-single outlier sample does not flip a verdict. **Suggested removals** is
+the **median** RTT and offset and the **mode** stratum / AEAD. Tied
+modes use the value seen first. **Suggested removals** is
 every drop candidate (`❌` above) — i.e. all verdicts except `healthy`
 and `dnsExhausted`.
 
@@ -830,8 +837,9 @@ re-handshaked, since that field sums both lookups a query can make and
 only the NTPv4-host one fell inside the pre-send interval. No lookup
 falls there now, so both the term and the gate are gone.
 
-The second screen is corroboration across the burst: a surviving θ is
-kept only if some other surviving sample agrees with it to within half
+The second screen is corroboration across the burst. A lone survivor of
+the first screen is used without a peer, even in a multi-sample burst.
+With two or more survivors, a θ is kept only if another agrees within half
 the sum of the two samples' round trips. Asymmetry is the honest source
 of disagreement, and it can displace a sample's θ by at most half that
 sample's own round trip, so that sum is what a pair of honest readings
@@ -880,7 +888,7 @@ Not replying (1):
 Non-conforming (0):
   (none)
 
-DNS-exhausted (local cap; not a server fault) (0):
+DNS-exhausted (local resolver; not a server fault) (0):
   (none)
 
 Summary: 2 healthy, 1 non-standard, 1 not replying, 0 non-conforming, 0 dns-exhausted (4 total)

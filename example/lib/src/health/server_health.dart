@@ -15,12 +15,9 @@ import '../state/nts_format.dart' show aeadLabel;
 /// [dnsExhausted] is deliberately *not* a drop candidate: it means every
 /// probe fast-failed inside the probe-side DNS resolver — either
 /// `dnsSaturation` (the process-wide pool was full) or `dnsSpawnFailed`
-/// (the OS refused a worker thread) — and the server was never
-/// contacted. Both are measurement artifacts of our own resource limits,
-/// not evidence the server is unhealthy, so condemning it would wrongly
-/// weed a server we never actually reached. The two are grouped here
-/// because the verdict only turns on "no packet was sent"; they differ in
-/// remediation, which is a probe-side concern reported separately.
+/// (the OS refused a worker thread). These are local measurement failures,
+/// not evidence the server is unhealthy. A successful warm-up may already
+/// have contacted the server before the failed samples.
 enum HealthVerdict {
   healthy,
   nonStandard,
@@ -95,8 +92,9 @@ class ProbeOk extends ProbeResult {
 /// handshake-stage fault — TLS, KE records, zero cookies, or a
 /// `--require-trust-backend` violation — wherever it arises, which
 /// includes a query that re-handshaked because the warmed pool was
-/// spent or its session evicted; [ntp] marks a failure in the UDP
-/// exchange of a post-warm query. Separating the two keeps a broken
+/// spent or its session evicted. [ntp] is the unprefixed query bucket:
+/// UDP failures and ambiguous failures such as DNS or generic I/O that
+/// do not identify a leg. Separating the two keeps a broken
 /// handshake from reading as a flaky NTP server (and vice-versa) in the
 /// dominant-error column. See [ProbeFailure.stage] for why a [ke]
 /// failure is not necessarily the warm's, and need not be a failed
@@ -171,9 +169,7 @@ class ServerHealth {
 
   /// True for anything that should be suggested for removal. Both
   /// [HealthVerdict.healthy] and [HealthVerdict.dnsExhausted] are
-  /// excluded: the latter is a probe-side measurement artifact (the
-  /// server was never contacted), so it carries no signal that the
-  /// server should be weeded.
+  /// excluded: local resolver refusals are not a server fault.
   bool get isDropCandidate =>
       verdict != HealthVerdict.healthy && verdict != HealthVerdict.dnsExhausted;
 }
@@ -194,11 +190,10 @@ ServerHealth summarizeServer({
     // identity, so `Timeout(dnsSaturation)` is distinguishable from a
     // bare `Network` no-reply in the dominant-error column.
     final dominant = _mode(fails.map(_failureTag));
-    // Every probe fast-failed inside the local DNS resolver and the
-    // server was never reached — a probe-side artifact, not a server
-    // fault. `dnsSpawnFailed` counts alongside `dnsSaturation`: the
+    // Local refusals tell us nothing about the server, even if the
+    // warm succeeded. `dnsSpawnFailed` counts alongside `dnsSaturation`: the
     // causes differ (thread/memory ceiling vs. pool cap) and so does
-    // the remediation, but both fast-fail before any packet is sent, so
+    // the remediation, but both fast-fail before the lookup starts, so
     // neither carries evidence about the server. Stronger than
     // "resolver refusal was the mode": a single non-refusal outcome
     // means we got *some* signal, so we fall back to the ordinary
@@ -216,22 +211,28 @@ ServerHealth summarizeServer({
         hostname: hostname,
         verdict: HealthVerdict.dnsExhausted,
         reasons: const [
-          'local DNS resolver refused every lookup (pool exhausted or '
-              'worker thread unavailable); probe fast-failed before the '
-              'server was contacted (not a server fault)',
+          'local DNS resolver refused every lookup in the failed probes '
+              '(pool exhausted or worker thread unavailable; not a server fault)',
         ],
         probes: probes,
         successes: successes,
         dominantErrorType: dominant,
       );
     }
-    final anyError = fails.any((f) => f.errorSeverity);
+    // One severe failure is enough, even when a timeout is more frequent.
+    final decisive = fails
+        .where((f) => f.errorSeverity)
+        .map(_failureTag)
+        .firstOrNull;
     return ServerHealth(
       hostname: hostname,
-      verdict: anyError
+      verdict: decisive != null
           ? HealthVerdict.nonConforming
           : HealthVerdict.notReplying,
-      reasons: [?dominant],
+      reasons: [
+        ?dominant,
+        if (decisive != null && decisive != dominant) 'decisive: $decisive',
+      ],
       probes: probes,
       successes: successes,
       dominantErrorType: dominant,
@@ -313,13 +314,15 @@ String _failureTag(ProbeFailure f) {
 /// First-seen wins ties (insertion order through the iterable).
 T? _mode<T>(Iterable<T> xs) {
   final counts = <T, int>{};
-  T? best;
-  var bestN = -1;
   for (final x in xs) {
-    final c = counts[x] = (counts[x] ?? 0) + 1;
-    if (c > bestN) {
-      bestN = c;
-      best = x;
+    counts[x] = (counts[x] ?? 0) + 1;
+  }
+  T? best;
+  var bestN = 0;
+  for (final entry in counts.entries) {
+    if (entry.value > bestN) {
+      bestN = entry.value;
+      best = entry.key;
     }
   }
   return best;

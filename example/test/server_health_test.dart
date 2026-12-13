@@ -198,6 +198,18 @@ void main() {
       offsetMicros: offset,
     );
 
+    test('stratum mode uses first appearance only to break final ties', () {
+      for (final (values, expected, verdict) in [
+        ([1, 16, 16, 1], 1, HealthVerdict.healthy),
+        ([16, 1, 1, 16], 16, HealthVerdict.nonStandard),
+        ([1, 16, 16], 16, HealthVerdict.nonStandard),
+      ]) {
+        final h = _summarize([for (final s in values) ok(stratum: s)]);
+        expect(h.stratum, expected);
+        expect(h.verdict, verdict);
+      }
+    });
+
     test('baseline reply -> healthy, not a drop', () {
       for (final aeadId in [15, 17, 30, 31]) {
         final h = _summarize([ok(aeadId: aeadId)]);
@@ -741,7 +753,49 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
       expect(api.queryCalls, 0);
     });
 
-    test('an unattributed failure stays an ordinary failure', () async {
+    for (final (error, tag) in const [
+      (ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls), 'ke:Timeout(tls)'),
+      (
+        ffi.NtsError.timeout(phase: ffi.TimeoutPhase.keRecordIo),
+        'ke:Timeout(keRecordIo)',
+      ),
+      (ffi.NtsError.keProtocol(message: 'bad record'), 'ke:KeProtocol'),
+      (ffi.NtsError.noCookies(), 'ke:NoCookies'),
+      (ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp), 'Timeout(ntp)'),
+      (ffi.NtsError.ntpProtocol(message: 'bad packet'), 'NtpProtocol'),
+      (
+        ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsTimeout),
+        'Timeout(dnsTimeout)',
+      ),
+      (ffi.NtsError.network(message: 'I/O failed'), 'Network'),
+    ]) {
+      test('successful warm then repeated query failure: $tag', () async {
+        api.queryErrors = List.filled(3, error);
+        final h = await probe();
+        expect(api.queryCalls, 3);
+        expect(h.dominantErrorType, tag);
+      });
+    }
+
+    test(
+      'local worker failure after warm makes no claim of no contact',
+      () async {
+        api.queryErrors = [
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsSpawnFailed),
+        ];
+        final h = await probe(samples: 1);
+        expect(api.queryCalls, 1);
+        expect(h.verdict, HealthVerdict.dnsExhausted);
+        expect(h.isDropCandidate, isFalse);
+        expect(h.reasons.single, contains('worker'));
+        expect(
+          h.reasons.single,
+          isNot(contains('before the server was contacted')),
+        );
+      },
+    );
+
+    test('an unattributed connect failure stays KE, not a mismatch', () async {
       // `trustBackend: null` means the failure fired before any
       // backend was resolved, so it carries no evidence either way and
       // must not be reported as a policy violation.
@@ -753,7 +807,7 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
       ];
       final h = await probe();
       expect(h.verdict, HealthVerdict.notReplying);
-      expect(h.dominantErrorType, 'Timeout(connect)');
+      expect(h.dominantErrorType, 'ke:Timeout(connect)');
       // No short-circuit: every sample dispatched.
       expect(api.queryCalls, 3);
     });

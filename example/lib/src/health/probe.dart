@@ -17,8 +17,13 @@ import 'package:nts/nts.dart'
     show
         NtsClient,
         NtsError,
+        NtsErrorKeProtocol,
+        NtsErrorNoCookies,
+        NtsErrorTimeout,
+        NtsErrorTrustBackendUnavailable,
         NtsServerSpec,
         NtsTimeSample,
+        TimeoutPhase,
         TrustBackend,
         ntsQuery,
         ntsWarmCookies;
@@ -224,7 +229,7 @@ Future<ServerHealth> probeHost(
   // cached session usually means these reuse the AEAD keys and spend a
   // stored cookie apiece, but an exhausted pool or an evicted session
   // makes a query re-handshake, so each sample carries its own trust
-  // attribution; failures here are NTP-stage.
+  // attribution. Tag only failures that identify KE unambiguously.
   //
   // Successes are held as raw samples until the burst finishes, because
   // whether a sample's θ is trustworthy depends on the samples around
@@ -272,6 +277,19 @@ Future<ServerHealth> probeHost(
           errorType: errorTypeName(err),
           errorSeverity: isErrorSeverity(err),
           phase: timeoutPhaseName(err),
+          stage: switch (err) {
+            NtsErrorKeProtocol() ||
+            NtsErrorNoCookies() ||
+            NtsErrorTrustBackendUnavailable() ||
+            NtsErrorTimeout(
+              phase: TimeoutPhase.connect ||
+                  TimeoutPhase.tls ||
+                  TimeoutPhase.keRecordIo,
+            ) => ProbeStage.ke,
+            // DNS and generic I/O can fail on either leg. Do not infer
+            // a handshake from the backend or parse diagnostic text.
+            _ => ProbeStage.ntp,
+          },
         ),
       );
     } catch (_) {

@@ -162,15 +162,17 @@ String renderTextReport(
     b,
     'Non-conforming',
     nonConf,
-    (h) => h.dominantErrorType ?? 'protocol error',
+    (h) => h.reasons.isEmpty
+        ? h.dominantErrorType ?? 'protocol error'
+        : h.reasons.join('; '),
   );
   // Probe-side artifact, not a server fault: kept out of the drop-list
   // and reported separately so it never reads as a server no-reply.
   _writeIssueSection(
     b,
-    'DNS-exhausted (local cap; not a server fault)',
+    'DNS-exhausted (local resolver; not a server fault)',
     dnsExhausted,
-    (h) => h.reasons.isEmpty ? 'dns saturation' : h.reasons.join('; '),
+    (h) => h.reasons.isEmpty ? 'local lookup refused' : h.reasons.join('; '),
   );
 
   b.writeln(
