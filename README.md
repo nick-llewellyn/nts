@@ -1153,15 +1153,18 @@ to prevent.
 
 Matching `flutter_rust_bridge` pins across `nts` versions does **not**
 make prebuilt `libnts_rust` binaries interchangeable: any release that
-changes the FFI wire layout (for example `nts` 13.0's tagged
-`VerificationTime` layout) rotates the bridge content hash, so
-non-Flutter callers supplying a prebuilt library via
-`ExternalLibrary.open` must always rebuild `libnts_rust` from the
-matching `nts` release's Rust sources (loading a binary from an older
-release fails the FRB content-hash check during
-`NtsBridge.ensureInitialized()` with a `StateError` — catching
-`NtsError.abiMismatch` will not handle that startup failure, as
-`abiMismatch` only wraps post-init codec decode errors).
+changes the FFI wire layout is incompatible with older binaries, and FRB
+does not automatically rotate its content hash for every parameter-layout
+change (for example, `nts` 13.0's tagged `VerificationTime` layout
+explicitly rotates the bridge content hash via a versioned marker symbol
+so mismatched binaries are rejected at startup). Non-Flutter callers
+supplying a prebuilt library via `ExternalLibrary.open` must always
+rebuild `libnts_rust` from the matching `nts` release's Rust sources
+(when the content hash differs, loading a mismatched binary fails the
+FRB content-hash check during `NtsBridge.ensureInitialized()` with a
+`StateError` — catching `NtsError.abiMismatch` will not handle that
+startup failure, as `abiMismatch` only wraps post-init codec decode
+errors).
 
 ## Technical reference
 

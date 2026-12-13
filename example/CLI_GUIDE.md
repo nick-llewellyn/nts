@@ -373,16 +373,18 @@ Each value must be a full ISO-8601 instant that names its zone
 (`2026-06-01T00:00:00Z`, `2026-06-01T02:00:00+02:00`). A value without
 a zone is refused, because it would be read in the machine's local zone,
 and so is a date that does not exist (`2026-02-30…`), rather than being
-rolled over to a different one. Range validation runs on the rounded
-millisecond value against `1970-01-01T00:00:00.000Z` through
-`9999-12-31T23:59:59.000Z`: `--verification-time` truncates
-sub-millisecond fractions (so instants up to
-`9999-12-31T23:59:59.000999Z` truncate into the bound and are accepted),
-whereas `--min-verification-time` rounds sub-second precision up (to
-whole milliseconds at FFI dispatch and whole seconds at TLS
-verification) so the floor is never weakened, which means any instant
-strictly past `9999-12-31T23:59:59.000Z` (even by 1 µs) is refused. All
-of these are exit `64`, reported once rather than once per host.
+rolled over to a different one. The lower bound
+(`>= 1970-01-01T00:00:00Z`) is checked before rounding, so any pre-epoch
+instant (even `-1 µs` under `--min-verification-time`) is refused. The
+upper bound (`<= 9999-12-31T23:59:59.000Z`) is checked on the rounded
+millisecond value: `--verification-time` truncates sub-millisecond
+fractions (so instants up to `9999-12-31T23:59:59.000999Z` truncate into
+the bound and are accepted), whereas `--min-verification-time` rounds
+sub-second precision up (to whole milliseconds at FFI dispatch and whole
+seconds at TLS verification) so the floor is never weakened, which means
+any instant strictly past `9999-12-31T23:59:59.000Z` (even by 1 µs) is
+refused. All of these are exit `64`, reported once rather than once per
+host.
 
 `bundled-only` and `custom` modes (`WebPkiServerVerifier`), as well as
 Linux platform mode, strictly honour the resolved timestamp on the leaf

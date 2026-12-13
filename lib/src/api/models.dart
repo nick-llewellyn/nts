@@ -864,13 +864,14 @@ enum CryptoPolicy {
 ///   without freezing the upper bound across DNS/TCP connect.
 ///
 /// The wrapped [DateTime] is interpreted in UTC (non-UTC values are
-/// converted via `toUtc()`). Range validation checks the rounded
-/// millisecond value against `1970-01-01T00:00:00.000Z` through
-/// `9999-12-31T23:59:59.000Z`: because [VerificationTime.exact]
-/// truncates sub-millisecond fractions, instants up to
-/// `9999-12-31T23:59:59.000999Z` truncate into the bound and are
-/// accepted, whereas [VerificationTime.atLeast] rounds sub-millisecond
-/// fractions up so any instant strictly after
+/// converted via `toUtc()`). The lower bound (`>= 1970-01-01T00:00:00Z`)
+/// is checked **before** rounding, so any pre-epoch instant (even `-1 µs`
+/// under [VerificationTime.atLeast]) is rejected. The upper bound
+/// (`<= 9999-12-31T23:59:59.000Z`) is checked on the rounded millisecond
+/// value: because [VerificationTime.exact] truncates sub-millisecond
+/// fractions, instants up to `9999-12-31T23:59:59.000999Z` truncate into
+/// the bound and are accepted, whereas [VerificationTime.atLeast] rounds
+/// sub-millisecond fractions up so any instant strictly after
 /// `9999-12-31T23:59:59.000Z` (even by 1 µs) is rejected. Out-of-range
 /// values fail before FFI dispatch with [NtsError.invalidSpec].
 ///
