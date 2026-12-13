@@ -384,8 +384,8 @@ void main() {
       for (final prose in [
         ['Prose opens `a', 'then holds <!-- a marker', 'and closes` here.'],
         ['Prose opens ``a', 'holds ` and <!-- here', 'closes`` now.'],
-        ['One `a', 'b', '<!--', 'c` two.', 'More prose'],
-        ['Mixed `a', '  <!-- indented', 'closes` and `<!--` again.'],
+        ['One `a', 'b <!--', 'c` two.', 'More prose'],
+        ['Mixed `a', '  see <!-- indented', 'closes` and `<!--` again.'],
       ]) {
         expect(
           problemsFor(allPlatforms(androidRows: [...prose, '', ...rows])),
@@ -413,6 +413,98 @@ void main() {
         ),
       );
       expect(problems, [contains('missing dimension "source-contract"')]);
+    });
+
+    test('a span does not continue past a block boundary', () {
+      // Each boundary ends the paragraph, so the backtick before it is
+      // literal and the comment after it is real: it hides the matrix that
+      // follows until the closing marker. A lookahead that crossed the
+      // boundary would read the marker as code and accept the matrix.
+      final rows = completeRows();
+      for (final boundary in [
+        '<!--',
+        '   <!-- indented block comment',
+        '---',
+        '***',
+        '___',
+        '===',
+        '> quote',
+        '- item',
+        '1. item',
+        '# heading',
+        '<div>',
+      ]) {
+        final comment = boundary.contains('<!--') ? <String>[] : ['x <!-- c'];
+        final lines = [
+          'Notes `a',
+          boundary,
+          ...comment,
+          'closes` now.',
+          ...rows,
+          '-->',
+        ];
+        expect(problemsFor(allPlatforms(androidRows: lines)), [
+          contains('no "## android" section'),
+        ], reason: boundary);
+      }
+    });
+
+    test('text after a comment is not a row or a platform heading', () {
+      final rows = completeRows();
+      // The comment opens earlier and ends inside the row's own line.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              '<!--',
+              '| -->| source-contract | pass | host | observed | |',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        [contains('missing dimension "source-contract"')],
+      );
+      for (final line in [
+        '<!-- note -->| source-contract | pass | host | observed | |',
+        '  <!-- note --> | source-contract | pass | host | observed | |',
+      ]) {
+        expect(
+          problemsFor(allPlatforms(androidRows: [line, ...rows.skip(1)])),
+          [contains('missing dimension "source-contract"')],
+          reason: line,
+        );
+      }
+      // A comment inside the row, after the pipe, still leaves a row.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              '| source-contract | pass | host | observed | <!-- n --> |',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+      for (final heading in [
+        '<!-- note -->## android',
+        '<!-- note --> ## android',
+        '<!--\n-->## android',
+      ]) {
+        final lines = [
+          ...heading.split('\n'),
+          ..._table('android', rows).skip(1),
+          ...[
+            'ios',
+            'macos',
+            'linux',
+            'windows',
+          ].expand((p) => _table(p, completeRows())),
+        ];
+        expect(problemsFor(lines), [
+          contains('no "## android" section'),
+        ], reason: heading);
+      }
     });
 
     test('a comment after a multi-line span still hides', () {
