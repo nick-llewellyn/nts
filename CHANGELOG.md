@@ -227,6 +227,7 @@ tarball.
   at `admission`. Previously a waiter could hang and a queue sweep could
   replace the result of an already dispatched call. Await outstanding
   calls before disposing if they should finish normally.
+  ([#482](https://github.com/nick-llewellyn/nts/pull/482))
 
 ### Added
 
