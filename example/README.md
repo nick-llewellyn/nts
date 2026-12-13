@@ -523,7 +523,7 @@ meaning.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | Bridge initialised; every host completed (success or failure)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a `--require-trust-backend` mismatch |
-| `64` | Argument error (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags together, missing hosts, unreadable or unusable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
+| `64` | Argument error (bad `--port`, `--timeout`, `--dns-cap`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags together, missing hosts, unreadable or unusable `--custom-roots`, an invalid `--trust-mode` / `--custom-roots` pairing, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap` — checked before the bridge loads, so it wins over `70`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | Bridge load failure (no dylib found, `NtsRustLib.init` threw)               |
 
@@ -679,9 +679,12 @@ Usage: nts_health [options] <path-to-server-list.yml>
 ```
 
 Exactly one positional argument is required: the path to the server-list
-YAML. `--port` must be `1..65535`; `--timeout`, `--samples`, and
-`--concurrency` must be `>= 1`; `--offset-threshold-ms` must be `>= 0`;
-`--dns-cap`, when given, must be `>= 1`.
+YAML. `--port` must be `1..65535`, `--samples` must be at least 1 and
+`--offset-threshold-ms` must be non-negative. Both catalog tools require
+`--timeout` (milliseconds), `--concurrency` and any explicit `--dns-cap`
+to be in `1..4294967295`. The bridge cap is at least 4 and grows with
+`--concurrency` even if `--dns-cap` is set separately. Invalid options
+exit `64` before bridge setup.
 Per-host progress (`[done/total] host: verdict`) streams to stderr so a
 long run shows liveness without polluting the report on stdout.
 

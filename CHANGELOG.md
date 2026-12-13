@@ -261,6 +261,13 @@ tarball.
 
 ### Fixed
 
+- **The example CLIs reject oversized timeouts and concurrency caps.**
+  `nts_cli`, `nts_health` and `nts_manifest` check `--timeout` in milliseconds
+  and `--dns-cap` against `1..4294967295`. Both catalog tools also check
+  `--concurrency` even when `--dns-cap` is set. Invalid values exit `64`
+  before bridge setup instead of producing per-host failures.
+  ([#486](https://github.com/nick-llewellyn/nts/pull/486))
+
 - **An unusable `--custom-roots` file is one usage error.** A roots file that
   was present but unusable (random bytes, a text file, a truncated PEM) was
   only noticed when the first handshake built its trust store, so every host

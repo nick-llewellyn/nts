@@ -42,7 +42,7 @@ starting points but in no way special.
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
 | `-p`, `--port <n>`         | TCP port the key-establishment handshake speaks on. Most public NTS servers use the IANA-assigned 4460; only override when an operator publishes a different port.   | 4460    |
 | `-t`, `--timeout <ms>`     | Per-request timeout, in milliseconds. Single global wall-clock budget shared across DNS, NTS-KE, and the AEAD-NTPv4 UDP exchange as one shrinking deadline — worst-case wall time tracks the value, not a multiple.                                                              | 5000    |
-| `--dns-cap <n>`            | Ceiling on the engine's process-wide pool of in-flight DNS lookups. Left alone, the tool sizes it to the number of hosts so a multi-host run never queues on name resolution; setting it below the host count makes the excess lookups fail fast instead of waiting.             | auto    |
+| `--dns-cap <n>`            | Maximum in-flight DNS lookups. Defaults to the larger of 4 and the host count. When the pool is full, excess lookups fail immediately instead of waiting.             | auto    |
 | `--trust-mode <mode>`      | Which root certificates the TLS handshake is allowed to trust: `platform-with-fallback`, `platform-only`, `bundled-only`, or `custom`. See [Trust modes](#trust-modes).                                                                                                          | platform-with-fallback |
 | `--custom-roots <path>`    | A PEM certificate bundle or a single DER-encoded certificate to trust. Required by `--trust-mode=custom`, and rejected with every other mode.                        | —       |
 | `--crypto-policy <policy>` | Cryptographic policy for every handshake: `standard` (hybrid PQ preferred with classical fallback) or `strict-post-quantum` (ML-KEM key exchange, 256-bit TLS 1.3 cipher suites, and 256-bit NTS AEADs `[17, 31]` only). See [Crypto policy](#crypto-policy).                        | standard |
@@ -58,9 +58,11 @@ starting points but in no way special.
 | `-h`, `--help`             | Print the same option list to the terminal and exit.                                                                                                                 | —       |
 
 `--timeout` (milliseconds) and `--dns-cap` must each be in 1..4294967295.
-The same limit applies to `--concurrency` in `nts_health` and `nts_manifest`:
-it sets the bridge cap even with an explicit DNS cap. Out-of-range values
-exit 64 before bridge setup, not as per-host failures.
+The same range applies to `--concurrency` in `nts_health` and `nts_manifest`.
+The bridge cap is the larger of 4 and the host count (`nts_cli` raw runs)
+or 4 and `--concurrency` (catalog tools). An explicit `--dns-cap` changes
+only the DNS limit. Out-of-range values exit `64` before bridge setup,
+not as per-host failures.
 
 ### Examples
 
@@ -652,7 +654,7 @@ mode.
 | ---- | ------------------------------------------------------------------------ |
 | `0`  | The engine started and every host completed (success or fail)            |
 | `1`  | `--exit-on-error` was passed and at least one host produced warn / error, including a trust-backend mismatch |
-| `64` | Argument problem (bad `--port`, `--timeout`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags given together, no hosts given, an unreadable or unusable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
+| `64` | Argument problem (bad `--port`, `--timeout`, `--dns-cap`, `--crypto-policy`, `--clock-mode`, `--verification-time` or `--min-verification-time`, both verification-time flags given together, no hosts given, an unreadable or unusable `--custom-roots` file, a `--trust-mode` / `--custom-roots` pairing that cannot be honoured, or `--clock-mode` combined with `--warm`, `--timeout` or `--dns-cap`) |
 | `69` | `--clock-mode strict` or `compare` was requested and no strict clock could be resolved (always the case under `--mock`); no host was contacted |
 | `70` | The engine itself failed to start                                        |
 
