@@ -22,7 +22,10 @@
 // `_ClientTab` holds only the two `GlobalKey`s that carry its
 // subtrees across layout switches.
 
+import 'dart:math' show max;
+
 import 'package:material_ui/material_ui.dart';
+import 'package:nts/nts.dart' show TrustMode;
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import 'state/app_state.dart';
@@ -105,8 +108,9 @@ class HomePage extends StatelessWidget {
 ///   where the strict clock panel also shows) —
 ///   `Expanded(ServerListView)` plus the intrinsic-height panels in a
 ///   `Column`. This is the normal phone-portrait and tablet path.
-/// * **Compact** (below that floor) — a `SingleChildScrollView` with a
-///   fixed-height `ServerListView` on top and the panels below.
+/// * **Compact** (below that floor, with enlarged text, or while editing
+///   custom roots) — a `SingleChildScrollView` with an independently
+///   scrollable server list on top and the panels below.
 ///   Covers tablet multi-window slices, foldables in the folded
 ///   half-state, and the brief frame during a pending phone-to-portrait
 ///   rotation before the orientation lock from `_lockOrientationOnPhones`
@@ -144,12 +148,10 @@ class _ClientTabState extends State<_ClientTab> {
   /// to ~160dp to the stacked panels.
   static const double _strictClockPanelAllowanceDp = 160.0;
 
-  /// Extra body height the roomy layout needs on narrow phone widths
-  /// (< 420dp), where `ActionPanel`'s `Wrap` and `ServerListView`'s
-  /// filter bar stack onto additional rows.
+  /// The actions still wrap on phones even when the filters just fit.
   static const double _narrowWidthAllowanceDp = 160.0;
 
-  /// Fixed height the server list claims in compact mode. Tuned so
+  /// Minimum height the server list claims in compact mode. Tuned so
   /// the filter bar (~120dp) plus a few list rows (~50dp each)
   /// stays useful without crowding out the action / status /
   /// latest-result panels stacked below.
@@ -166,11 +168,12 @@ class _ClientTabState extends State<_ClientTab> {
         state.clockMode.value == ClockMode.legacy
             ? _tightHeightFloorDp
             : _tightHeightFloorDp + _strictClockPanelAllowanceDp,
+        editingRoots: state.trustMode.value == TrustMode.custom,
       ),
     );
   }
 
-  Widget _layout(double floor) {
+  Widget _layout(double floor, {required bool editingRoots}) {
     final state = widget.state;
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -199,8 +202,14 @@ class _ClientTabState extends State<_ClientTab> {
         );
         final effectiveFloor =
             floor +
-            (constraints.maxWidth < 420 ? _narrowWidthAllowanceDp : 0.0);
-        if (constraints.maxHeight < effectiveFloor) {
+            (constraints.maxWidth < 600 ? _narrowWidthAllowanceDp : 0.0);
+        // Root errors and scaled labels can wrap onto an arbitrary number
+        // of lines. Don't budget a fixed allowance for those panels.
+        final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        if (editingRoots ||
+            constraints.maxWidth < ServerListView.stackedFilterWidth ||
+            scale > 1 ||
+            constraints.maxHeight < effectiveFloor) {
           // `primary: false` is load-bearing here: ServerListView's
           // inner ListView.builder default-attaches to the ambient
           // PrimaryScrollController, and a SingleChildScrollView in
@@ -215,7 +224,13 @@ class _ClientTabState extends State<_ClientTab> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(height: _compactServerListHeightDp, child: serverList),
+                SizedBox(
+                  height: max(
+                    _compactServerListHeightDp * max(1.0, scale),
+                    constraints.maxHeight / 2,
+                  ),
+                  child: serverList,
+                ),
                 bottomPanels,
               ],
             ),

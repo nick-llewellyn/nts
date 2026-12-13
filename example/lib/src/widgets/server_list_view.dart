@@ -27,6 +27,13 @@ import '../theme/nts_colors.dart';
 class ServerListView extends StatelessWidget {
   const ServerListView({super.key, required this.state});
 
+  static const _filterPadding = EdgeInsets.fromLTRB(16, 8, 16, 0);
+  static const _inlineFilterWidth = 420.0;
+
+  /// Outer width below which the padded filter needs an extra row.
+  static double get stackedFilterWidth =>
+      _inlineFilterWidth + _filterPadding.horizontal;
+
   final AppState state;
 
   @override
@@ -74,7 +81,7 @@ class _FilterBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      padding: ServerListView._filterPadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -153,7 +160,7 @@ class _FilterBar extends StatelessWidget {
               // On narrow phone widths (< 420dp), stack the filter chips
               // in a wrapping row below a full-width Region field so the
               // dropdown label and arrow never overflow.
-              if (constraints.maxWidth < 420) {
+              if (constraints.maxWidth < ServerListView._inlineFilterWidth) {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
