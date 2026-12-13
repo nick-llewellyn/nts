@@ -207,9 +207,29 @@ int _indentColumns(String line) {
   return columns;
 }
 
-/// An HTML open tag that runs off the end of the text without closing:
-/// its attributes continue on the next line.
-final _unclosedTag = RegExp(r'<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[^<>]*)?$');
+/// Whether [text] ends inside an HTML open tag that has not closed: its
+/// attributes continue on the next line. Quoted attribute values may hold
+/// `<` and `>`, so quotes are followed; an unquoted `<` ends a candidate,
+/// which is then text. An apostrophe in prose after a `<tag` reads as an
+/// open quote, which errs toward reporting.
+bool _hasUnclosedTag(String text) {
+  for (final start in RegExp(r'<[A-Za-z]').allMatches(text)) {
+    int? quote;
+    var ended = false;
+    for (var i = start.start + 1; i < text.length && !ended; i++) {
+      final unit = text.codeUnitAt(i);
+      if (quote != null) {
+        if (unit == quote) quote = null;
+      } else if (unit == 0x22 || unit == 0x27) {
+        quote = unit;
+      } else if (unit == 0x3E || unit == 0x3C) {
+        ended = true;
+      }
+    }
+    if (!ended) return true;
+  }
+  return false;
+}
 
 /// Whether the last `](` in [text] opens a link destination that is still
 /// open at the end of it, counting parentheses outside quoted titles. The
@@ -378,7 +398,7 @@ _scanComments(
     if (token[0] == '<!--') {
       visible.write(line.substring(offset, token.start));
       final before = visible.toString();
-      if (_unclosedTag.hasMatch(before)) openTag = true;
+      if (_hasUnclosedTag(before)) openTag = true;
       if (_hasUnclosedLink(before)) ambiguous = true;
       if (_isBlank(visible.toString())) leading = true;
       if (tableRow) {
@@ -435,7 +455,7 @@ _scanComments(
     block: block,
     leading: leading,
     crossing: crossing,
-    openTag: openTag || _unclosedTag.hasMatch(visible.toString()),
+    openTag: openTag || _hasUnclosedTag(visible.toString()),
     ambiguous: ambiguous,
     unmatched: null,
   );
@@ -637,6 +657,41 @@ List<String> _visiblePass(
     }
   }
 
+  /// Report in [notes] what [scanned] found on line [i] that the checker
+  /// cannot read: a comment reaching past its table cell, a tag whose
+  /// attributes continue onto a later line, or a comment marker after a
+  /// link destination it could not parse.
+  void audit(
+    int i,
+    ({String text, bool leading, bool crossing, bool openTag, bool ambiguous})
+    scanned,
+  ) {
+    if (scanned.crossing) {
+      notes[i] =
+          'an HTML comment reaches past its table cell; Markdown splits a '
+          'row into cells before it reads comments, so the row cannot be '
+          'read as evidence';
+    }
+    if (scanned.openTag && !table.contains(i)) {
+      for (var next = i + 1; next < lines.length; next++) {
+        final candidate = lines[next];
+        if (_isBlank(candidate) || endsParagraph(candidate)) break;
+        if (candidate.contains('>')) {
+          notes[i] =
+              'an HTML tag continues onto the next line; the checker does '
+              'not read tags that span lines, so a comment marker among '
+              'its attributes cannot be told from a comment';
+          break;
+        }
+      }
+    }
+    if (scanned.ambiguous) {
+      notes[i] =
+          'a comment marker follows a link destination the checker cannot '
+          'read, so it cannot be told from a comment';
+    }
+  }
+
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
     // An inline comment that its paragraph does not close is text: it ends
@@ -671,7 +726,9 @@ List<String> _visiblePass(
     final from = resumeAt[i] ?? 0;
     if (from == 0 && !inComment && !_isBlank(line)) {
       if (_indentColumns(line) >= 4) {
-        if (!codeAllowed) scan(i, 0, tableRow: false);
+        if (!codeAllowed) {
+          audit(i, scan(i, 0, tableRow: false));
+        }
         hidden.add(i);
         visibleLines.add('');
         continue;
@@ -715,30 +772,7 @@ List<String> _visiblePass(
     // What follows a comment that starts or ends the line is part of the
     // comment's own HTML block, what follows a closing backtick is
     // paragraph text, and a row must start with its pipe.
-    if (scanned.crossing) {
-      notes[i] =
-          'an HTML comment reaches past its table cell; Markdown splits a '
-          'row into cells before it reads comments, so the row cannot be '
-          'read as evidence';
-    }
-    if (scanned.openTag && !table.contains(i)) {
-      for (var next = i + 1; next < lines.length; next++) {
-        final candidate = lines[next];
-        if (_isBlank(candidate) || endsParagraph(candidate)) break;
-        if (candidate.contains('>')) {
-          notes[i] =
-              'an HTML tag continues onto the next line; the checker does '
-              'not read tags that span lines, so a comment marker among '
-              'its attributes cannot be told from a comment';
-          break;
-        }
-      }
-    }
-    if (scanned.ambiguous) {
-      notes[i] =
-          'a comment marker follows a link destination the checker cannot '
-          'read, so it cannot be told from a comment';
-    }
+    audit(i, scanned);
     if (scanned.leading || from > 0) hidden.add(i);
     if (scanned.leading ||
         scanned.crossing ||

@@ -1079,6 +1079,15 @@ void main() {
       final rows = completeRows();
       for (final lines in [
         ['Text <span title="<!--', 'attribute">end</span>'],
+        // Quotes may hold angle brackets, and the first line may be an
+        // indented continuation of a paragraph.
+        ['Text <span title="a <b> c', 'attribute <!--">end</span>'],
+        [
+          'A paragraph',
+          '    Text <span title="start',
+          'attribute <!--">end</span>',
+        ],
+        ["Text <span title='it <i>x", 'attribute <!--\'>end</span>'],
         [r'Text <span title="a \* b', 'attribute <!--">end</span>'],
         ['Text <span title="a `b` c', 'attribute <!--">end</span>'],
       ]) {
