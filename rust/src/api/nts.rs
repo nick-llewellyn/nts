@@ -2205,6 +2205,9 @@ struct HandshakeSlot {
     /// rather than a blanket `KeRecordIo`. See [`PhaseReporter`] for the
     /// `Relaxed`, monotonic, advisory semantics.
     phase: PhaseReporter,
+    /// Set before detaching this slot from the registry. Only existing
+    /// participants retain it; no per-endpoint tombstone survives them.
+    retired: AtomicBool,
     /// Shared successor slot linked on demand under `SessionTable::inflight`
     /// when a waiter wakes from a retirable pre-bootstrap outcome and starts
     /// (or adopts) a follow-up handshake — either for post-bootstrap Android
@@ -2272,6 +2275,7 @@ impl HandshakeSlot {
             result: Mutex::new(None),
             cv: Condvar::new(),
             phase: PhaseReporter::new(),
+            retired: AtomicBool::new(false),
             post_init_successor: Mutex::new(None),
             retry_successor,
         }
@@ -2460,7 +2464,12 @@ impl<'a> LeaderGuard<'a> {
     fn publish(&mut self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.table.inflight);
         self.slot.complete(result);
-        g.remove(&self.key);
+        // Invalidation may already have detached us and elected a replacement.
+        if g.get(&self.key)
+            .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+        {
+            g.remove(&self.key);
+        }
         self.completed = true;
     }
 }
@@ -2480,12 +2489,9 @@ impl Drop for LeaderGuard<'_> {
             // become a waiter on a slot whose result is already
             // published-but-not-yet-cleared and busy-spin until the
             // remove lands.
-            let mut g = lock_recover(&self.table.inflight);
-            self.slot
-                .complete(Err(HandshakeSlotErr::non_retriable(NtsError::Internal(
-                    "singleflight leader aborted before publishing a result".into(),
-                ))));
-            g.remove(&self.key);
+            self.complete(Err(HandshakeSlotErr::non_retriable(NtsError::Internal(
+                "singleflight leader aborted before publishing a result".into(),
+            ))));
         }
     }
 }
@@ -2992,9 +2998,9 @@ impl NtsClient {
     /// port) trivially has no cached session and returns `false`.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
-    /// invalidation does not pay an isolate-hop round-trip; the
-    /// underlying operation is one mutex acquisition and a
-    /// `HashMap::retain` over the bounded (≤64-entry) table.
+    /// invalidation does not pay an isolate-hop round-trip. Active
+    /// handshakes for this endpoint may finish for existing callers,
+    /// but cannot refill the cache or satisfy later callers.
     #[flutter_rust_bridge::frb(sync)]
     pub fn invalidate(&self, spec: NtsServerSpec) -> bool {
         self.table.invalidate(&spec)
@@ -3011,8 +3017,8 @@ impl NtsClient {
     /// of cached keys and cookies.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` for the same
-    /// reason as `invalidate`: one mutex acquisition and one
-    /// `HashMap::clear`.
+    /// reason as `invalidate`. Retires active handshakes across all
+    /// endpoints without cancelling calls already using them.
     #[flutter_rust_bridge::frb(sync)]
     pub fn clear(&self) {
         self.table.clear()
@@ -4350,26 +4356,34 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                // Bound the table before the insert.
-                                // Ask for a free slot only when the
-                                // insert will actually grow the map:
-                                // re-handshaking a key already cached
-                                // replaces in place, and demanding
-                                // headroom there would evict an
-                                // unrelated LRU entry for nothing.
-                                let headroom = usize::from(!g.contains_key(&cache_key));
-                                if let Err(fault) = prune_sessions(&mut g, now, headroom) {
-                                    let err = install_fault(fault);
-                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
-                                        err.clone(),
-                                    )));
-                                    return Err(err);
-                                }
                                 let mut session = session;
-                                session.atime = now;
-                                g.insert(cache_key.clone(), session);
-                                let s =
-                                    g.get_mut(&cache_key).expect("just inserted under this key");
+                                // Test retirement under the map lock: an install
+                                // that already passed this check must precede
+                                // invalidation's removal under that same lock.
+                                let s = if guard.slot.retired.load(Ordering::Acquire) {
+                                    // Finish this caller privately. Do not prune
+                                    // or mutate a newer generation's jar.
+                                    &mut session
+                                } else {
+                                    // Bound the table before the insert.
+                                    // Ask for a free slot only when the
+                                    // insert will actually grow the map:
+                                    // re-handshaking a key already cached
+                                    // replaces in place, and demanding
+                                    // headroom there would evict an
+                                    // unrelated LRU entry for nothing.
+                                    let headroom = usize::from(!g.contains_key(&cache_key));
+                                    if let Err(fault) = prune_sessions(&mut g, now, headroom) {
+                                        let err = install_fault(fault);
+                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                            err.clone(),
+                                        )));
+                                        return Err(err);
+                                    }
+                                    session.atime = now;
+                                    g.insert(cache_key.clone(), session);
+                                    g.get_mut(&cache_key).expect("just inserted under this key")
+                                };
                                 // A late leader cannot use a cookie. Leave it
                                 // available to waiters with longer budgets.
                                 let ctx = if now.micros() < deadline.micros() {
@@ -4763,17 +4777,19 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
-                                let headroom = usize::from(!g.contains_key(&cache_key));
-                                if let Err(fault) = prune_sessions(&mut g, now, headroom) {
-                                    let err = install_fault(fault);
-                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
-                                        err.clone(),
-                                    )));
-                                    return Err(err);
+                                if !guard.slot.retired.load(Ordering::Acquire) {
+                                    let headroom = usize::from(!g.contains_key(&cache_key));
+                                    if let Err(fault) = prune_sessions(&mut g, now, headroom) {
+                                        let err = install_fault(fault);
+                                        guard.complete(Err(HandshakeSlotErr::non_retriable(
+                                            err.clone(),
+                                        )));
+                                        return Err(err);
+                                    }
+                                    let mut session = session;
+                                    session.atime = now;
+                                    g.insert(cache_key.clone(), session);
                                 }
-                                let mut session = session;
-                                session.atime = now;
-                                g.insert(cache_key.clone(), session);
                                 now
                             };
                             // Publish the leader's harvested count
@@ -5022,6 +5038,15 @@ impl SessionTable {
     /// was actually removed.
     fn invalidate(&self, spec: &NtsServerSpec) -> bool {
         let host_port = session_key(spec);
+        // Detach first, then sweep the cache. Never nest the registry
+        // and cache locks or wait for a network operation.
+        lock_recover(&self.inflight).retain(|key, slot| {
+            if key.host_port != host_port {
+                return true;
+            }
+            slot.retired.store(true, Ordering::Release);
+            false
+        });
         let mut g = lock_recover(&self.map);
         let before = g.len();
         g.retain(|k, _| k.host_port != host_port);
@@ -5030,6 +5055,9 @@ impl SessionTable {
 
     /// Drop every cached session.
     fn clear(&self) {
+        for (_, slot) in lock_recover(&self.inflight).drain() {
+            slot.retired.store(true, Ordering::Release);
+        }
         lock_recover(&self.map).clear();
     }
 }

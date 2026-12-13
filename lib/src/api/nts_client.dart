@@ -233,9 +233,10 @@ class NtsClient {
 
   /// Per-client equivalent of the top-level [ntsWarmCookies]. Forces
   /// a fresh NTS-KE handshake and ingests the delivered cookie pool
-  /// into this client's table, replacing any previously cached session
-  /// for `(spec, verificationTime)` while leaving sessions cached under
-  /// other [VerificationTime] policies for the same host intact.
+  /// into this client's table. Only the matching `(spec, verificationTime)`
+  /// session is directly replaced. All policies share a 64-entry limit
+  /// with least-recently-used eviction, 24-hour idle expiry and retirement
+  /// when the clock generation changes.
   ///
   /// All arguments are validated against the FFI encoding
   /// range before dispatch on the same terms as [ntsQuery] /
@@ -300,12 +301,12 @@ class NtsClient {
   /// that refuses to dispatch once spent, lowest-delay selection with
   /// `delay / 2` compensation, best-effort success when at least one
   /// sample lands). The differences are state scope and trust policy:
-  /// the handshake replaces the cached session for
-  /// `(spec, verificationTime)` in **this client's** table (leaving
-  /// sessions cached under other [VerificationTime] policies for the
-  /// same host intact), the burst spends this client's cookies
-  /// (leaving the process-wide default client untouched), and the
-  /// handshake runs under this client's construction-time trust
+  /// the handshake directly replaces only the matching
+  /// `(spec, verificationTime)` session in **this client's** table.
+  /// All policies share its 64-entry least-recently-used eviction limit,
+  /// 24-hour idle expiry and clock-generation retirement. The burst spends
+  /// this client's cookies, leaving the process-wide default client
+  /// untouched. The handshake runs under this client's construction-time trust
   /// policy — there is no per-call `trustMode` parameter here,
   /// because the policy is already a property of the client
   /// ([ntsGetTime]'s `trustMode` / `customRoots` parameters are the
@@ -350,9 +351,12 @@ class NtsClient {
   /// no session is cached for that host:port under any policy. Callers
   /// wanting idempotent teardown can discard the result.
   ///
-  /// Synchronous: backed by one mutex acquisition and a
-  /// `HashMap::retain` over the bounded (≤64-entry) table on the Rust
-  /// side; no isolate hop. The wrapper validates `spec` first — a
+  /// Even when this returns `false`, handshakes already in progress for
+  /// this endpoint are detached. They may finish for existing callers but
+  /// cannot refill the table or satisfy later calls. Other endpoints are
+  /// unaffected.
+  ///
+  /// Synchronous; no isolate hop. The wrapper validates `spec` first — a
   /// blank host or a port outside the FRB-encodable range `1..65535`
   /// throws [NtsError.invalidSpec] with a wrapper-authored message
   /// before any FFI dispatch (matching the surface the four async
@@ -360,8 +364,8 @@ class NtsClient {
   /// soft-failing as `false`.
   ///
   /// Requires `await NtsBridge.ensureInitialized()` to have completed
-  /// on the calling isolate before invocation: the mutex acquisition
-  /// and `HashMap::retain` happen on the Rust side and dispatch
+  /// on the calling isolate before invocation: the cache and handshake
+  /// registry updates happen on the Rust side and dispatch
   /// through the FRB v2 dispatch table even though the call returns
   /// synchronously, so a missed initialization fails with a low-level
   /// FRB error rather than a structured [NtsError]. See the
@@ -383,13 +387,14 @@ class NtsClient {
   /// thing standing between a long-lived process and unbounded
   /// retention of cached keys and cookies.
   ///
-  /// Synchronous: backed by one mutex acquisition and one
-  /// `HashMap::clear` on the Rust side; no isolate hop.
+  /// Like [invalidate], this detaches active handshakes without cancelling
+  /// existing calls, but applies to every endpoint and policy. Later callers
+  /// cannot reuse those handshakes. Synchronous; no isolate hop.
   ///
   /// Requires `await NtsBridge.ensureInitialized()` to have completed
   /// on the
-  /// calling isolate before invocation: the mutex acquisition and
-  /// `HashMap::clear` happen on the Rust side and dispatch through
+  /// calling isolate before invocation: the cache and handshake
+  /// registry updates happen on the Rust side and dispatch through
   /// the FRB v2 dispatch table even though the call returns
   /// synchronously, so a missed initialization fails with a
   /// low-level FRB error rather than a structured [NtsError]. See

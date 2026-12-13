@@ -2776,8 +2776,8 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
   /// of cached keys and cookies.
   ///
   /// Marked `#[flutter_rust_bridge::frb(sync)]` for the same
-  /// reason as `invalidate`: one mutex acquisition and one
-  /// `HashMap::clear`.
+  /// reason as `invalidate`. Retires active handshakes across all
+  /// endpoints without cancelling calls already using them.
   void clear() => NtsRustLib.instance.api.crateApiNtsNtsClientClear(that: this);
 
   /// Cryptographic policy this client was constructed with.
@@ -2795,9 +2795,9 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
   /// port) trivially has no cached session and returns `false`.
   ///
   /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
-  /// invalidation does not pay an isolate-hop round-trip; the
-  /// underlying operation is one mutex acquisition and a
-  /// `HashMap::retain` over the bounded (≤64-entry) table.
+  /// invalidation does not pay an isolate-hop round-trip. Active
+  /// handshakes for this endpoint may finish for existing callers,
+  /// but cannot refill the cache or satisfy later callers.
   bool invalidate({required NtsServerSpec spec}) => NtsRustLib.instance.api
       .crateApiNtsNtsClientInvalidate(that: this, spec: spec);
 

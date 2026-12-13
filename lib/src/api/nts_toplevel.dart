@@ -320,11 +320,11 @@ Future<NtsTimeSample> ntsQuery({
 /// FFI dispatch).
 ///
 /// State effects match calling the two lower-level functions yourself:
-/// with the default trust policy the handshake replaces any cached
-/// session for `(spec, verificationTime)` in the process-wide default
-/// client's table (leaving sessions cached under other
-/// [VerificationTime] policies for the same host intact), and each
-/// burst query spends one of the newly delivered cookies. With a
+/// with the default trust policy the handshake directly replaces only
+/// the matching `(spec, verificationTime)` session in the process-wide
+/// default client's table. All policies share the 64-entry limit with
+/// least-recently-used eviction, 24-hour idle expiry and retirement on
+/// clock-generation changes. Each burst query spends one cookie. With a
 /// non-default policy the session lives in the call-scoped client's
 /// table instead and is discarded with it; the default client's table
 /// is left untouched.
@@ -459,9 +459,9 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 
 /// Force a fresh NTS-KE handshake against `spec` and return the cookie
 /// count along with the per-phase wall-clock breakdown of the handshake.
-/// Replaces any cached session for `(spec, verificationTime)` while
-/// leaving sessions cached under other [VerificationTime] policies for
-/// the same host intact.
+/// Directly replaces only the matching `(spec, verificationTime)` session.
+/// All policies share the table's 64-entry limit with least-recently-used
+/// eviction, 24-hour idle expiry and retirement on clock-generation changes.
 ///
 /// `timeout`, `dnsConcurrencyCap`, and `bridgeConcurrencyCap` carry
 /// the same semantics as on [ntsQuery] and default to

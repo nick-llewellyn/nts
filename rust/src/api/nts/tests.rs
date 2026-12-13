@@ -11165,6 +11165,179 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     assert!(table.map.lock().expect("table lock").is_empty());
 }
 
+#[test]
+fn invalidation_detaches_old_leaders_before_and_after_publication() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    for clear in [false, true] {
+        for immediate in [false, true] {
+            check_invalidation_order(clear, immediate);
+        }
+    }
+}
+
+fn check_invalidation_order(clear: bool, immediate: bool) {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "retire.test".into(),
+        port: 4460,
+    };
+    let other = NtsServerSpec {
+        host: spec.host.clone(),
+        port: 4461,
+    };
+    let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(123),
+    )));
+    let key = SessionKey::new(session_key(&spec), floor);
+    table.install(&spec, make_policy_session(&spec.host, 38, 2, None));
+    table.install(&other, make_policy_session(&other.host, 39, 2, floor));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(BoundedRelease::new());
+    let release = BoundedRelease::new();
+    let old = spawn_blocking_policy_leader(&table, &spec, floor, 40, &calls, &started, &release);
+    started
+        .handle()
+        .wait_release(Duration::from_secs(3))
+        .unwrap();
+    if clear {
+        table.clear();
+    } else {
+        assert!(table.invalidate(&spec));
+        assert!(!table.invalidate(&spec));
+    }
+    assert_eq!(
+        lock_recover(&table.map).contains_key(&SessionKey::new(session_key(&other), floor)),
+        !clear
+    );
+    assert!(!lock_recover(&table.map).contains_key(&SessionKey::unpinned(&session_key(&spec))));
+
+    let finish_old = || {
+        release.release();
+        assert_eq!(old.join().unwrap().unwrap().0.session_generation, 40);
+    };
+    let next_started = Arc::new(BoundedRelease::new());
+    let next_release = BoundedRelease::new();
+    let start_next = || {
+        spawn_blocking_policy_leader(
+            &table,
+            &spec,
+            floor,
+            41,
+            &calls,
+            &next_started,
+            &next_release,
+        )
+    };
+    let next = if immediate {
+        let next = start_next();
+        next_started
+            .handle()
+            .wait_release(Duration::from_secs(3))
+            .expect("new caller must not join old slot");
+        finish_old();
+        assert!(
+            lock_recover(&table.inflight).contains_key(&key),
+            "old completion removed new leader"
+        );
+        next
+    } else {
+        finish_old();
+        assert!(
+            !lock_recover(&table.map).contains_key(&key),
+            "old leader repopulated cache"
+        );
+        start_next()
+    };
+    next_release.release();
+    assert_eq!(next.join().unwrap().unwrap().0.session_generation, 41);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lock_recover(&table.map)[&key].generation, 41);
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+#[test]
+fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "warm-retire.test".into(),
+        port: 4460,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let release = BoundedRelease::new();
+    let gate = release.handle();
+    let t = table.clone();
+    let s = spec.clone();
+    let warm = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        t.warm_cookies_with(&clock, &s, test_deadline_5s(&clock), 4, &|sp, _, _, _| {
+            tx.send(()).unwrap();
+            gate.wait_release(Duration::from_secs(5)).unwrap();
+            Ok((
+                make_policy_session(&sp.host, 40, 2, None),
+                KePhaseTimings::default(),
+            ))
+        })
+        .unwrap()
+        .fresh_cookies
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // No cached entry, but this must still retire the active handshake.
+    assert!(!table.invalidate(&spec));
+    table.install(&spec, make_policy_session(&spec.host, 41, 3, None));
+    release.release();
+    assert_eq!(warm.join().unwrap(), 2);
+    assert_eq!(
+        lock_recover(&table.map)[&SessionKey::unpinned(&session_key(&spec))].generation,
+        41
+    );
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+#[test]
+fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    with_scripted_sec_clock(&now, |clock| {
+        let table = SessionTable::new();
+        let spec = NtsServerSpec {
+            host: "policy-cap.test".into(),
+            port: 4460,
+        };
+        let key = SessionKey::unpinned(&session_key(&spec));
+        let mut original = make_policy_session(&spec.host, 1, 2, None);
+        original.atime = clock.instant().unwrap();
+        lock_recover(&table.map).insert(key.clone(), original);
+        for i in 1..=64 {
+            now.fetch_add(1, Ordering::SeqCst);
+            let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+                Duration::from_secs(i),
+            )));
+            table
+                .warm_cookies_with_policy_and_android_init(
+                    clock,
+                    &spec,
+                    test_deadline_5s(clock),
+                    4,
+                    floor,
+                    &|sp, _, _, _| {
+                        Ok((
+                            make_policy_session(&sp.host, i + 1, 2, floor),
+                            KePhaseTimings::default(),
+                        ))
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            let map = lock_recover(&table.map);
+            assert_eq!(map.contains_key(&key), i < 64);
+            assert!(map.contains_key(&SessionKey::new(session_key(&spec), floor)));
+        }
+        assert_eq!(lock_recover(&table.map).len(), 64);
+    });
+}
+
 /// Phase A retirement on `checkout` drops a cached entry stamped under a
 /// retired clock generation (`ClockFault::GenerationChanged`) instead of
 /// serving it, and falls through to a fresh handshake.
