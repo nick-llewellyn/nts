@@ -790,13 +790,18 @@ Each host is reduced to one verdict across all its probes:
 | `nonConforming`  | ❌    | No successful sample, with at least one error-severity (`isErrorSeverity`) failure — authentication, KE-protocol, NTP-protocol, internal, ABI-mismatch, trust-backend-unavailable, or clock-fault — or a `--require-trust-backend` mismatch on any call the host was probed with — any call that reported a differing resolved backend, whether it went on to succeed or to fail, including one that failed before reaching TLS. A failure that reports no backend — because it fired before resolution, or because its shape carries no attribution field at all — keeps its own error type. |
 | `dnsExhausted`   | ✅    | No sample succeeded, and every failure was a local DNS refusal: a full pool (`dnsSaturation`) or the OS refusing to start a worker (`dnsSpawnFailed`). Neither is a server fault. A successful warm-up may already have contacted the server. A burst with any successful sample is judged on its successes instead, with the refusals shown as an `intermittent` note. |
 
-A `ke:` prefix identifies a warm-up or a known key-establishment fault,
-including connect, TLS, KE record and handshake-stage clock failures
-during a later query.
-Unprefixed query failures include UDP errors and ambiguous cases such as
-DNS or generic network errors. The `error_type` column retains the most
-frequent failure. If a different severe error caused `nonConforming`,
-`reasons` and the text report also show it as `decisive:`.
+A `ke:` prefix marks a warm-up failure or a known key-establishment
+failure, including connect, TLS, KE record and handshake-stage clock
+failures during a later query. A `--require-trust-backend` mismatch stops
+that host's run and is reported on its own as `ke:TrustBackendMismatch`,
+even after a successful sample. Unprefixed query failures include UDP
+errors and ambiguous cases such as DNS or generic network errors.
+
+With no successful samples, `error_type` in JSON and CSV shows the most
+frequent failure, not necessarily the one that determined the verdict.
+For example, two NTP timeouts and one KE protocol error give `nonConforming`
+with `error_type` set to `Timeout(ntp)`. Look for `decisive: ke:KeProtocol`
+in `reasons` or the text report to see why.
 
 The default thresholds are ±1 s clock offset, the four supported RFC 8915 /
 RFC 8452 AEADs (15 = AES-SIV-CMAC-256 baseline, 17 = AES-SIV-CMAC-512,
@@ -884,7 +889,7 @@ Non-standard (1):
   nts.skewed.test  clock offset +3.41s
 
 Not replying (1):
-  nts.dead.test    Timeout
+  nts.dead.test    Timeout(ntp)
 
 Non-conforming (0):
   (none)

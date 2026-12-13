@@ -406,6 +406,13 @@ tarball.
   and `example/GUI_GUIDE.md` describes the gestures.
   ([#490](https://github.com/nick-llewellyn/nts/pull/490))
 
+- **`nts_health` explains why a host is `nonConforming`.** When the
+  most frequent failure differs from the severe one that determined the
+  verdict, the report shows both. Known handshake failures during a query
+  now carry the `ke:` prefix even after a successful warm-up. Ties for
+  the most frequent value go to the first one seen.
+  ([#491](https://github.com/nick-llewellyn/nts/pull/491))
+
 ## 12.0.0
 
 ### Breaking
