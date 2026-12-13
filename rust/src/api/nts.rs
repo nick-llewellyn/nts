@@ -2412,12 +2412,15 @@ impl HandshakeSlot {
     }
 }
 
-/// RAII cleanup for the leader path. Removes the `inflight` slot when
-/// the leader finishes (success or failure) and, if the leader's
-/// `establish_session` panics or the leader returns early without
-/// calling `complete`, signals waiters with an `Internal` error so
-/// they unpark and surface a meaningful failure rather than blocking
-/// against the slot until their per-call deadline elapses.
+/// RAII cleanup for the leader path. Removes its own `inflight` slot
+/// when the leader finishes (success or failure), but only while that
+/// slot is still the one registered for the key: `invalidate` and
+/// `clear` detach a slot, and a replacement leader may have registered
+/// since. If the leader's `establish_session` panics or the leader
+/// returns early without calling `complete`, the guard signals waiters
+/// with an `Internal` error so they unpark and surface a meaningful
+/// failure rather than blocking against the slot until their per-call
+/// deadline elapses.
 struct LeaderGuard<'a> {
     table: &'a SessionTable,
     key: SessionKey,
@@ -2436,9 +2439,10 @@ impl<'a> LeaderGuard<'a> {
     }
 
     /// Atomically (with respect to phase-B role election) publish
-    /// `result` to the slot and remove the inflight registration.
-    /// After this call the `Drop` impl is a no-op, so the leader can
-    /// safely return without re-completing.
+    /// `result` to the slot and remove the inflight registration, if it
+    /// is still this slot's (a detached slot leaves a replacement's
+    /// registration alone). After this call the `Drop` impl is a no-op,
+    /// so the leader can safely return without re-completing.
     ///
     /// The publish-then-remove sequence runs under one critical
     /// section on `inflight` so no new caller arriving in phase B can
@@ -5048,8 +5052,10 @@ impl SessionTable {
     }
 
     /// Drop every cached session for `spec`'s `host:port` (across all
-    /// verification-time policies). Returns whether at least one entry
-    /// was actually removed.
+    /// verification-time policies) and detach any in-flight handshake
+    /// for it, so that handshake can neither refill the cache nor be
+    /// joined by a later caller. Returns whether at least one *cached*
+    /// entry was actually removed.
     fn invalidate(&self, spec: &NtsServerSpec) -> bool {
         let host_port = session_key(spec);
         // Detach first, then sweep the cache. Never nest the registry
@@ -5067,7 +5073,8 @@ impl SessionTable {
         g.len() < before
     }
 
-    /// Drop every cached session.
+    /// Drop every cached session and detach every in-flight handshake,
+    /// as [`Self::invalidate`] does for one endpoint.
     fn clear(&self) {
         for (_, slot) in lock_recover(&self.inflight).drain() {
             slot.retired.store(true, Ordering::Release);
