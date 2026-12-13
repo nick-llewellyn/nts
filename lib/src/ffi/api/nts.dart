@@ -13,7 +13,7 @@ part 'nts.freezed.dart';
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CallBudget`, `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionKey`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
-/// Snapshot the bounded DNS resolver pool counters. Reads four atomics
+/// Snapshot the bounded DNS resolver pool counters. Reads five atomics
 /// with `Relaxed` ordering; the snapshot is intended for
 /// human / dashboard consumption, not for synchronisation. See
 /// [NtsDnsPoolStats] for the diagnostic signatures and
@@ -647,7 +647,7 @@ sealed class NtsClockFault with _$NtsClockFault {
 /// that want windowed measurements snapshot at `t0` and `t1` and
 /// subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError::Timeout` in the hot-path
 /// error contract:
 ///
@@ -662,6 +662,11 @@ sealed class NtsClockFault with _$NtsClockFault {
 ///   cap, `recovered` is flat, `refused` is climbing. The system
 ///   resolver is not making progress; raising the cap would only push
 ///   more threads into the same wedge.
+/// - **Thread or memory ceiling** — `spawn_failed` is climbing while
+///   `refused` stays flat: admission succeeded but the OS refused the
+///   worker thread. The cap was not the binding constraint, so raising
+///   it would make matters worse; shed concurrent load elsewhere
+///   instead.
 class NtsDnsPoolStats {
   /// Live count of resolver workers currently pinned in the system
   /// resolver. The next admission decision will compare its `cap`

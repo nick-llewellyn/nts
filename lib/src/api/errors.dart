@@ -41,8 +41,9 @@ import 'strict_clock.dart' show StrictClockError;
 /// inspecting free-form diagnostic strings. The Rust-side KE-pipeline
 /// taxonomy maps onto this enum. [bridgeSaturation] covers both
 /// bridge queues, before network work starts. The [ntp] variant covers the UDP
-/// send/recv phase, and the two `dns*` variants distinguish saturation
-/// (cap full) from timeout (resolver slow). See `ARCHITECTURE.md`'s
+/// send/recv phase, and the three `dns*` variants distinguish saturation
+/// (cap full), a refused worker-thread spawn, and timeout (resolver
+/// slow). See `ARCHITECTURE.md`'s
 /// "Phase attribution and timings" section for the full diagnostic
 /// shape.
 enum TimeoutPhase {
@@ -221,9 +222,9 @@ sealed class NtsError implements Exception {
   ///
   /// `trustBackend` is typed as nullable to keep the Rust `KeFailure`
   /// attribution contract honest at the FFI boundary, but in
-  /// practice every Rust-authored phase fires after
-  /// `build_tls_config` returned `Ok` and therefore carries the
-  /// resolved backend. Rust `perform_handshake` calls
+  /// practice every phase raised inside the Rust handshake pipeline
+  /// fires after `build_tls_config` returned `Ok` and therefore carries
+  /// the resolved backend. Rust `perform_handshake` calls
   /// `build_tls_config` before any DNS, connect, or TLS I/O begins,
   /// then attaches the resolved backend (via the per-call
   /// `attribute` closure) to every subsequent failure site —
@@ -237,7 +238,8 @@ sealed class NtsError implements Exception {
   /// `HybridVerifier`'s fallback counter incremented during the TLS
   /// write/flush window. The one exception is
   /// [TimeoutPhase.bridgeSaturation], which fires before network
-  /// work starts and therefore always carries a `null` backend.
+  /// work starts, whether in the Dart gate or in the native worker
+  /// queue, and therefore always carries a `null` backend.
   const factory NtsError.timeout({
     required TimeoutPhase phase,
     TrustBackend? trustBackend,
@@ -484,14 +486,15 @@ final class NtsErrorTimeout extends NtsError {
   /// Per-handshake trust-anchor backend resolved before the timeout
   /// fired. Typed as nullable to keep the Rust `KeFailure`
   /// attribution contract honest at the FFI boundary, but in
-  /// practice every Rust-authored `TimeoutPhase` value
-  /// (`dnsSaturation`, `dnsSpawnFailed`, `dnsTimeout`, `connect`,
-  /// `tls`, `keRecordIo`,
-  /// post-handshake `ntp`) fires after `build_tls_config` returned
-  /// `Ok` and therefore carries the resolved backend — see the
-  /// constructor-level [NtsError.timeout] dartdoc above for the
-  /// per-phase attribution map. The `bridgeSaturation` phase fires
-  /// before network work starts and always carries `null`.
+  /// practice every `TimeoutPhase` value raised inside the Rust
+  /// handshake pipeline (`dnsSaturation`, `dnsSpawnFailed`,
+  /// `dnsTimeout`, `connect`, `tls`, `keRecordIo`, post-handshake
+  /// `ntp`) fires after `build_tls_config` returned `Ok` and therefore
+  /// carries the resolved backend — see the constructor-level
+  /// [NtsError.timeout] dartdoc above for the per-phase attribution
+  /// map. The `bridgeSaturation` phase fires before network work starts,
+  /// in the Dart gate or in the native worker queue, and always carries
+  /// `null`.
   final TrustBackend? trustBackend;
 
   /// Construct a `Timeout` variant.

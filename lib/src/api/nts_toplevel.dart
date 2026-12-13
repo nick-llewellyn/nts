@@ -534,12 +534,12 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 );
 
 /// Snapshot the bounded DNS resolver pool counters. Synchronous (no
-/// future / isolate hop): backed by four atomic-relaxed loads, cheap
+/// future / isolate hop): backed by five atomic-relaxed loads, cheap
 /// enough to call from a UI poll loop.
 ///
 /// Requires `await NtsBridge.ensureInitialized()` to have completed on
 /// the calling
-/// isolate before invocation: the four atomic reads happen on the Rust
+/// isolate before invocation: the five atomic reads happen on the Rust
 /// side and dispatch through the FRB v2 dispatch table even though the
 /// call returns synchronously, so a missed initialization fails with a
 /// low-level FRB error rather than a structured [NtsError]. See the
@@ -562,11 +562,11 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 /// loaded value is one the counter actually held at some real
 /// moment), not a cross-counter invariant within a single snapshot.
 ///
-/// Cumulative counters (`recovered`, `refused`) and the
+/// Cumulative counters (`recovered`, `refused`, `spawnFailed`) and the
 /// `highWaterMark` are *not* reset by this call. For windowed
 /// measurements, snapshot at `t0` and `t1` and subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError.timeout` in the hot-path
 /// error contract:
 ///
@@ -582,6 +582,11 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 ///   progress; raising the cap would only push more threads into the
 ///   same wedge. This is the saturation signature operators should
 ///   alert on.
+/// - **Thread or memory ceiling** — `spawnFailed` is climbing while
+///   `refused` stays flat: admission succeeded but the operating system
+///   refused the worker thread. The cap was not the binding
+///   constraint, so raising it would make matters worse; shed
+///   concurrent load elsewhere instead.
 NtsDnsPoolStats ntsDnsPoolStats() =>
     _syncGuard(() => _publicStats(ffi.ntsDnsPoolStats()));
 

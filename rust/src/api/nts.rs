@@ -525,7 +525,7 @@ pub struct NtsWarmCookiesOutcome {
 /// that want windowed measurements snapshot at `t0` and `t1` and
 /// subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError::Timeout` in the hot-path
 /// error contract:
 ///
@@ -540,6 +540,11 @@ pub struct NtsWarmCookiesOutcome {
 ///   cap, `recovered` is flat, `refused` is climbing. The system
 ///   resolver is not making progress; raising the cap would only push
 ///   more threads into the same wedge.
+/// - **Thread or memory ceiling** — `spawn_failed` is climbing while
+///   `refused` stays flat: admission succeeded but the OS refused the
+///   worker thread. The cap was not the binding constraint, so raising
+///   it would make matters worse; shed concurrent load elsewhere
+///   instead.
 #[derive(Debug, Clone)]
 pub struct NtsDnsPoolStats {
     /// Live count of resolver workers currently pinned in the system
@@ -587,7 +592,7 @@ pub struct NtsDnsPoolStats {
     pub spawn_failed: i64,
 }
 
-/// Snapshot the bounded DNS resolver pool counters. Reads four atomics
+/// Snapshot the bounded DNS resolver pool counters. Reads five atomics
 /// with `Relaxed` ordering; the snapshot is intended for
 /// human / dashboard consumption, not for synchronisation. See
 /// [`NtsDnsPoolStats`] for the diagnostic signatures and

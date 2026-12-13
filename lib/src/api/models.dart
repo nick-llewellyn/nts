@@ -1394,7 +1394,7 @@ class NtsSyncedTime {
 /// counters; callers that want windowed measurements snapshot at `t0`
 /// and `t1` and subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError.timeout` in the hot-path
 /// error contract:
 ///
@@ -1409,6 +1409,11 @@ class NtsSyncedTime {
 ///   [recovered] is flat, [refused] is climbing. The system resolver
 ///   is not making progress; raising the cap would only push more
 ///   threads into the same wedge.
+/// - **Thread or memory ceiling** -- [spawnFailed] is climbing while
+///   [refused] stays flat: admission succeeded but the operating system
+///   refused the worker thread. The cap was not the binding constraint,
+///   so raising it would make matters worse; shed concurrent load
+///   elsewhere instead.
 class NtsDnsPoolStats {
   /// Live count of resolver workers currently pinned in the system
   /// resolver. The next admission decision will compare its `cap`
