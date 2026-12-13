@@ -2173,7 +2173,7 @@ fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// leader is mid-handshake, so concurrent `checkout` calls against the
 /// same key park on the slot rather than each running their own
 /// duplicate KE handshake. The leader publishes a
-/// `Result<HandshakeSlotOk, NtsError>` when it finishes; waiters
+/// `Result<SlotSuccess, HandshakeSlotErr>` when it finishes; waiters
 /// receive a `Clone` of that result. Errors propagate to every waiter
 /// so a leader's KE failure does not silently retry — followers see
 /// the same error semantics they would have observed had they run the
@@ -2195,7 +2195,7 @@ struct HandshakeSlot {
     /// `None` while the leader is mid-handshake; `Some(...)` once the
     /// leader publishes a result. Waiters block on `cv` until this is
     /// non-empty or their per-call deadline elapses.
-    result: Mutex<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>>,
+    result: Mutex<Option<Result<SlotSuccess, HandshakeSlotErr>>>,
     cv: Condvar,
     /// Advisory live-phase the leader is currently inside, shared with
     /// the leader's handshake via a [`PhaseReporter`] clone. A waiter
@@ -2227,6 +2227,14 @@ struct HandshakeSlot {
     /// retry origin if the retry leader hits `no_attempt_deadline`, without
     /// broadening retry eligibility to unrelated non-retry slots.
     retry_successor: bool,
+}
+
+#[derive(Clone, Debug)]
+enum SlotSuccess {
+    Fresh(HandshakeSlotOk),
+    // The newly elected query leader found a usable session. Queries
+    // may draw from it; forced warm-ups still need a real handshake.
+    CacheHit,
 }
 
 impl HandshakeSlot {
@@ -2271,7 +2279,7 @@ impl HandshakeSlot {
         &self,
         clock: &SequentialReader,
         deadline: BootInstant,
-    ) -> Result<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>, ClockFault> {
+    ) -> Result<Option<Result<SlotSuccess, HandshakeSlotErr>>, ClockFault> {
         let mut g = lock_recover(&self.result);
         loop {
             // Sleep-aware remaining: a waiter parked across device
@@ -2300,7 +2308,7 @@ impl HandshakeSlot {
     /// a second `complete` is silently ignored so the LeaderGuard's Drop
     /// path can fire after a normal explicit completion without
     /// clobbering the published value.
-    fn complete(&self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
+    fn complete(&self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.result);
         if g.is_none() {
             *g = Some(result);
@@ -2322,7 +2330,8 @@ impl HandshakeSlot {
             let g = lock_recover(&self.result);
             match g.as_ref() {
                 None => return true,
-                Some(Ok(ok)) => !ok.retire_on_android_platform_init,
+                Some(Ok(SlotSuccess::Fresh(ok))) => !ok.retire_on_android_platform_init,
+                Some(Ok(SlotSuccess::CacheHit)) => false,
                 Some(Err(err)) => !err.no_attempt_deadline && !err.pre_android_init,
             }
         };
@@ -2388,6 +2397,10 @@ impl<'a> LeaderGuard<'a> {
     /// ordering and there is no deadlock risk against the waiter
     /// path (which releases `inflight` before parking on the slot).
     fn complete(&mut self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
+        self.publish(result.map(SlotSuccess::Fresh));
+    }
+
+    fn publish(&mut self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.table.inflight);
         self.slot.complete(result);
         g.remove(&self.key);
@@ -4016,7 +4029,7 @@ impl SessionTable {
             // and drop the `map` lock before any singleflight work so a slow
             // leader cannot serialize unrelated cache hits behind itself.
             let android_init_ready = is_android_init_ready();
-            {
+            let take_cached = |android_init_ready: bool| {
                 let mut g = lock_recover(&self.map);
                 // One strict reading under the lock serves both the
                 // TTL check and the access-time refresh below, so a
@@ -4070,7 +4083,7 @@ impl SessionTable {
                                 // ages out under the idle TTL.
                                 s.atime = now;
                                 let ctx = build_query_context(s, cookie);
-                                return Ok((ctx, KePhaseTimings::default()));
+                                return Ok(Some(ctx));
                             }
                             // Cache hit but the jar is unexpectedly empty —
                             // the cached session had completed a handshake,
@@ -4083,7 +4096,18 @@ impl SessionTable {
                         }
                     }
                 }
+                Ok(None)
+            };
+            if let Some(ctx) = take_cached(android_init_ready)? {
+                return Ok((ctx, KePhaseTimings::default()));
             }
+
+            #[cfg(test)]
+            tests::BEFORE_QUERY_ELECTION.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run();
+                }
+            });
 
             // Phase B: leader-or-waiter election. Holding only the
             // `inflight` lock; never the `map` lock at the same time.
@@ -4100,6 +4124,25 @@ impl SessionTable {
                 Role::Leader(slot) => {
                     drop(retry_origin);
                     let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
+                    // A leader can install and retire between our miss and
+                    // election. Probe only this resolved key, and release
+                    // the map before sampling readiness or publishing.
+                    let candidate = lock_recover(&self.map)
+                        .get(&cache_key)
+                        .is_some_and(|s| s.cookies_remaining() > 0);
+                    if candidate {
+                        match take_cached(android_init_ready || is_android_init_ready()) {
+                            Ok(Some(ctx)) => {
+                                guard.publish(Ok(SlotSuccess::CacheHit));
+                                return Ok((ctx, KePhaseTimings::default()));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
+                                return Err(err);
+                            }
+                        }
+                    }
                     // Check the caller's wall-clock budget before this
                     // handshake attempt. Re-leader cases — a thread that
                     // wakes as a waiter, finds the cookie pool drained,
@@ -4316,7 +4359,8 @@ impl SessionTable {
                         // links the next handshake onto `slot`'s shared
                         // `post_init_successor` even if JNI initialization
                         // completes after Phase A.
-                        Some(Ok(payload)) => {
+                        Some(Ok(SlotSuccess::CacheHit)) => {}
+                        Some(Ok(SlotSuccess::Fresh(payload))) => {
                             if payload.retire_on_android_platform_init {
                                 retry_from_slot = Some(slot);
                             }
@@ -4519,8 +4563,9 @@ impl SessionTable {
             // receive the leader's harvested cookie count and
             // trust-backend via the singleflight slot's `Ok` payload
             // (`HandshakeSlotOk`), so they never re-acquire the session
-            // map. The loop executes more than once only when a
-            // post-bootstrap Android waiter wakes from a retirable
+            // map. A warm waiter retries when the elected query only
+            // reused the cache, or when a post-bootstrap Android waiter
+            // wakes from a retirable
             // pre-bootstrap outcome and links onto the slot's shared
             // `post_init_successor` (or replaces a `no_attempt_deadline`
             // successor, including when a caller joined a retry successor
@@ -4670,7 +4715,8 @@ impl SessionTable {
                 }
                 Role::Waiter(slot) => {
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                        Some(Ok(payload)) => {
+                        Some(Ok(SlotSuccess::CacheHit)) => {}
+                        Some(Ok(SlotSuccess::Fresh(payload))) => {
                             if payload.retire_on_android_platform_init && is_android_init_ready() {
                                 observed_android_init_ready = true;
                                 retry_from_slot = Some(slot);

@@ -10495,6 +10495,169 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
     assert_eq!(low_res.fresh_cookies, 4);
 }
 
+thread_local! {
+    pub(super) static BEFORE_QUERY_ELECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn checkout_rechecks_a_missed_session_after_election() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "election.test".into(),
+        port: 4460,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let policy = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(1_800_000_000),
+    )));
+    let other = table.clone();
+    let s = spec.clone();
+    let count = calls.clone();
+    BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
+        // Complete and retire another leader entirely within the gap.
+        let clock = SequentialReader::bind();
+        let (ctx, _) = other
+            .checkout_with_policy_and_android_init(
+                &clock,
+                &s,
+                test_deadline_5s(&clock),
+                4,
+                policy,
+                &|_, _, _, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        make_policy_session(&s.host, 40, 4, policy),
+                        KePhaseTimings::default(),
+                    ))
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(ctx.session_generation, 40);
+        assert!(lock_recover(&other.inflight).is_empty());
+    })));
+    let clock = SequentialReader::bind();
+    let (ctx, _) = table
+        .checkout_with_policy_and_android_init(
+            &clock,
+            &spec,
+            test_deadline_5s(&clock),
+            4,
+            policy,
+            &|_, _, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    make_policy_session(&spec.host, 41, 4, policy),
+                    KePhaseTimings::default(),
+                ))
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(ctx.session_generation, 40);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+#[test]
+fn checkout_recheck_skips_expired_entries() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "expired-gap.test".into(),
+        port: 4460,
+    };
+    let t = table.clone();
+    let s = spec.clone();
+    BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
+        let mut session = make_test_session_with_cookies(&s.host, 123, 40, 4);
+        let ttl = i64::try_from(SESSION_TABLE_IDLE_TTL.as_micros()).unwrap();
+        session.atime = BootInstant::from_micros(boottime_micros().saturating_sub(ttl));
+        t.install(&s, session);
+    })));
+    let clock = SequentialReader::bind();
+    let (ctx, _) = table
+        .checkout_with(&clock, &spec, test_deadline_5s(&clock), 4, &|s, _, _, _| {
+            Ok((
+                make_test_session_with_cookies(&s.host, 123, 41, 4),
+                KePhaseTimings::default(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(ctx.session_generation, 41);
+}
+
+#[test]
+fn warm_waiter_on_a_cache_only_leader_still_forces_a_handshake() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "warm-gap.test".into(),
+        port: 4460,
+    };
+    let resume = BoundedRelease::new();
+    let gate = resume.handle();
+    let (rechecking, ready) = std::sync::mpsc::channel();
+    let t = table.clone();
+    let s = spec.clone();
+    let query = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let other = t.clone();
+        let sp = s.clone();
+        BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
+            other.install(&sp, make_test_session_with_cookies(&sp.host, 123, 40, 4));
+        })));
+        let clock = SequentialReader::bind();
+        let first = std::cell::Cell::new(true);
+        t.checkout_with_android_init(
+            &clock,
+            &s,
+            test_deadline_5s(&clock),
+            4,
+            &|_, _, _, _| panic!("cache hit"),
+            &|| {
+                if !first.replace(false) {
+                    rechecking.send(()).unwrap();
+                    gate.wait_release(Duration::from_secs(5)).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap()
+        .0
+        .session_generation
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let t = table.clone();
+    let s = spec.clone();
+    let warm = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        t.warm_cookies_with(&clock, &s, test_deadline_5s(&clock), 4, &|sp, _, _, _| {
+            Ok((
+                make_test_session_with_cookies(&sp.host, 123, 41, 7),
+                KePhaseTimings::default(),
+            ))
+        })
+        .unwrap()
+        .fresh_cookies
+    });
+    await_singleflight_state(
+        &table,
+        &session_key(&spec),
+        Duration::from_secs(3),
+        |slot| slot.is_some_and(|s| Arc::strong_count(s) == 3),
+    );
+    resume.release();
+    assert_eq!(query.join().unwrap(), 40);
+    assert_eq!(warm.join().unwrap(), 7);
+    assert_eq!(
+        lock_recover(&table.map)[&default_sf_key(&session_key(&spec))].generation,
+        41
+    );
+}
+
 fn spawn_blocking_policy_leader(
     table: &Arc<SessionTable>,
     spec: &NtsServerSpec,
@@ -10586,6 +10749,9 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
     // Waiter A parks on Leader A's slot and must NOT run a handshake.
     let tw = Arc::clone(&table);
     let sw = spec.clone();
+    let resume = BoundedRelease::new();
+    let parked = resume.handle();
+    let (awake, woke) = std::sync::mpsc::channel();
     let waiter_a = thread::spawn(move || {
         let _shared = crate::nts::boottime::test_sync::shared();
         let clock = SequentialReader::bind();
@@ -10596,6 +10762,7 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
          -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
             panic!("waiter A must reuse leader A's session, not start a second handshake");
         };
+        let first_lookup = std::cell::Cell::new(true);
         tw.checkout_with_policy_and_android_init(
             &clock,
             &sw,
@@ -10603,7 +10770,14 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
             4,
             floor2,
             &hs,
-            &|| false,
+            &|| {
+                // Phase A probes readiness before acquiring the map lock.
+                if !first_lookup.replace(false) {
+                    awake.send(()).unwrap();
+                    parked.wait_release(Duration::from_secs(5)).unwrap();
+                }
+                false
+            },
         )
     });
     await_singleflight_state_for_policy(&table, &sf_key_a, Duration::from_secs(5), |slot| {
@@ -10612,8 +10786,11 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
 
     a_release.release();
     let (ctx_a, _) = leader_a.join().expect("leader A").expect("leader A ok");
+    woke.recv_timeout(Duration::from_secs(5))
+        .expect("waiter A woke");
     b_release.release();
     let (ctx_b, _) = leader_b.join().expect("leader B").expect("leader B ok");
+    resume.release();
     let (ctx_w, _) = waiter_a.join().expect("waiter A").expect("waiter A ok");
     assert_eq!(
         (ctx_a.session_generation, ctx_b.session_generation),
@@ -10630,13 +10807,6 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
 
     // A later delayed `AtLeast(floor2)` caller STILL hits Leader A's cached session.
     let clock = SequentialReader::bind();
-    let panic_hs = |_: &NtsServerSpec,
-                    _: BootInstant,
-                    _: usize,
-                    _: Option<&PhaseReporter>|
-     -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
-        panic!("delayed caller must hit Leader A's still-cached session");
-    };
     let (ctx_delayed, _) = table
         .checkout_with_policy_and_android_init(
             &clock,
@@ -10644,7 +10814,7 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
             test_deadline_5s(&clock),
             4,
             floor2,
-            &panic_hs,
+            &|_, _, _, _| panic!("delayed caller must hit Leader A's still-cached session"),
             &|| false,
         )
         .expect("delayed AtLeast caller hits gen 40");
