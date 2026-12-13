@@ -45,10 +45,10 @@ observed during the session to negotiate post-quantum key exchange and
 ### Searching
 
 Type any substring into the **Search** field at the top of the panel:
-hostname, operator name, country, or any free-form note attached to the
-server. Matching is case-insensitive and updates as you type. Switching
-to **Log** and back keeps the search text and filter. Clear the field
-to remove the search filter.
+hostname, location (a country or zone), operator name, or any free-form
+note attached to the server. Matching is case-insensitive and updates as
+you type. Switching to **Log** and back keeps the search text and filter.
+Clear the field to remove the search filter.
 
 ### Filtering by region
 
@@ -106,7 +106,9 @@ to use the previous selection again. Filtering never picks a substitute.
 
 ## Actions
 
-Three buttons sit between the server list and the log:
+Three buttons sit between the server list and the log. Each runs against
+the selected server and only while that server is visible in the list
+(see [Selecting a server](#selecting-a-server)):
 
 - **NTS Query** — performs a full RFC 8915 exchange against the selected
   server: a Network Time Security key-establishment handshake followed by

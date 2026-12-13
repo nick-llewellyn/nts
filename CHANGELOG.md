@@ -268,6 +268,18 @@ tarball.
 
 ### Added
 
+- **The example app's server search matches locations and its actions never
+  retarget.** Search now also matches a server's location, and the search
+  text and filter survive a switch to the Log tab and back. NTS Query, Warm
+  Cookies and Get Time run only against the selected server while it is
+  visible in the list: a filter that hides it disables all three until you
+  select a visible row or clear the filter, instead of silently acting on a
+  different server. `example/GUI_GUIDE.md` now also says that the first
+  catalog entry is selected at launch and that pinned servers sort above the
+  rest, each group alphabetical by hostname, not in pin order. The package
+  and the Rust crate are unchanged.
+  ([#487](https://github.com/nick-llewellyn/nts/pull/487))
+
 - **`nts_cli --clock-mode legacy|strict|compare` and `--verification-time`.**
   The example CLI could only take a raw sample (`ntsQuery`) or warm cookies,
   so the clock API the app exposes was unreachable from a terminal.
