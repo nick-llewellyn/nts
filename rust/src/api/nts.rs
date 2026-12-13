@@ -60,7 +60,10 @@ use rustls::pki_types::{ServerName, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadError, AeadKey};
-use crate::nts::boottime::{generation, BootInstant, ClockFault, SequentialReader, SharedHistory};
+use crate::nts::boottime::{
+    generation, suspended_in_flight, AwakeInstant, BootInstant, ClockFault, SequentialReader,
+    SharedHistory,
+};
 use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
@@ -4987,7 +4990,7 @@ fn take_udp_connect_stamp() -> Option<u64> {
 /// the caller's last reading and this one.
 ///
 /// Anchored on the sleep-aware [`BootInstant`] for the same reason as
-/// the KE-side `Deadline`: `std::time::Instant` freezes across device
+/// the KE-side `Deadline`: `std::time::Instant` can freeze across device
 /// suspend, so a UDP leg interrupted by sleep would resume with a
 /// budget the caller's wall clock no longer has. Every reading goes
 /// through the operation's [`SequentialReader`], so a clock fault
@@ -5624,7 +5627,7 @@ where
         .instant()
         .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
         .map_err(attribute_post_handshake)?;
-    let send_at = Instant::now();
+    let send_at = AwakeInstant::now();
     socket
         .send(&packet)
         .map_err(NtsError::from)
@@ -5685,7 +5688,11 @@ where
     // difference cannot be negative or foreign; `saturating_sub` only
     // guards the arithmetic.
     let sleep_aware_span_micros = recv_boottime_micros.saturating_sub(sent_at.micros());
-    if sleep_aware_span_micros.saturating_sub(rtt_micros) > SUSPEND_IN_FLIGHT_TOLERANCE_MICROS {
+    if suspended_in_flight(
+        sleep_aware_span_micros,
+        rtt_micros,
+        SUSPEND_IN_FLIGHT_TOLERANCE_MICROS,
+    ) {
         return Err(attribute_post_handshake(NtsError::ClockFault {
             stage: ClockFaultStage::Receipt,
             fault: NtsClockFault::SuspendedInFlight {
@@ -5903,7 +5910,7 @@ fn nts_warm_cookies_inner<'a>(
 /// This is used as the request's transmit timestamp (T1) and, on the
 /// return leg, as the destination timestamp (T4). The server echoes T1
 /// back as `origin_timestamp`; the round-trip is measured locally with
-/// `Instant`, so a clock that is wildly wrong here does not affect
+/// `AwakeInstant`, so a clock that is wildly wrong here does not affect
 /// accuracy.
 ///
 /// A clock reading before the Unix epoch (a device whose RTC reset to

@@ -828,6 +828,29 @@ fn on_wire_statistics_computes_rfc5905_offset_and_peer_delay() {
     assert_eq!(peer_delay, 9_000);
 }
 
+#[test]
+fn windows_awake_round_trip_distinguishes_sleep_from_network_delay() {
+    use crate::nts::boottime::windows_awake_elapsed;
+
+    // Script unbiased 100 ns ticks with an unrelated epoch and a fractional
+    // microsecond. Subtract first, then floor the interval, not each stamp.
+    let start = 1_000_009;
+    let suspended = |boot_us, ticks| {
+        let awake = windows_awake_elapsed(start, start + ticks);
+        suspended_in_flight(
+            boot_us,
+            i64::try_from(awake.as_micros()).unwrap(),
+            SUSPEND_IN_FLIGHT_TOLERANCE_MICROS,
+        )
+    };
+    assert!(!suspended(12_001, 120_009_u64));
+    assert!(!suspended(62_000, 120_009));
+    assert!(suspended(62_001, 120_009));
+    // A slow but awake exchange is not a suspend.
+    assert!(!suspended(1_012_000, 10_120_000));
+    assert!(suspended(1_012_000, 120_009));
+}
+
 /// Deterministic regression guard for the capture-point alignment
 /// (nts-362p / NTS-153). Before 9.2, T1 was stamped ahead of the UDP
 /// bind while `round_trip_micros` was anchored at the `send` that

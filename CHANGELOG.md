@@ -125,6 +125,12 @@ tarball.
   A late UDP reply now returns an NTP timeout instead of a time sample.
   ([#483](https://github.com/nick-llewellyn/nts/pull/483))
 
+- **Windows queries can now reject samples spanning sleep.** The UDP
+  round trip uses unbiased interrupt time, which excludes sleep. For
+  replies received before the deadline, a sleep-aware span more than
+  50 ms longer than the round trip raises `SuspendedInFlight`; retry
+  the query. Sleep still counts against the timeout.
+
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
   name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as
