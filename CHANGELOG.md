@@ -179,6 +179,7 @@ tarball.
   using the device clock to choose the server's era. Small seconds fields
   now represent dates from 2036 onward rather than pre-1970 dates.
   Dates outside the window cannot be distinguished on the wire.
+  ([#508](https://github.com/nick-llewellyn/nts/pull/508))
 
 - **The error messages for an unusable custom-roots buffer are reworded.** A
   truncated PEM no longer prints its missing label as a byte vector
