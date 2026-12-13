@@ -15,10 +15,18 @@ import 'dart:math' show min;
 
 import 'package:nts/nts.dart'
     show
+        ClockFaultStage,
         NtsClient,
         NtsError,
+        NtsErrorAbiMismatch,
+        NtsErrorAuthentication,
+        NtsErrorClockFault,
+        NtsErrorInternal,
+        NtsErrorInvalidSpec,
         NtsErrorKeProtocol,
+        NtsErrorNetwork,
         NtsErrorNoCookies,
+        NtsErrorNtpProtocol,
         NtsErrorTimeout,
         NtsErrorTrustBackendUnavailable,
         NtsServerSpec,
@@ -285,10 +293,38 @@ Future<ServerHealth> probeHost(
               phase: TimeoutPhase.connect ||
                   TimeoutPhase.tls ||
                   TimeoutPhase.keRecordIo,
+            ) ||
+            NtsErrorClockFault(
+              stage: ClockFaultStage.handshake,
             ) => ProbeStage.ke,
-            // DNS and generic I/O can fail on either leg. Do not infer
-            // a handshake from the backend or parse diagnostic text.
-            _ => ProbeStage.ntp,
+            // Everything else keeps its unprefixed tag: UDP failures, and
+            // DNS and generic I/O that can fail on either leg. Do not
+            // infer a handshake from the backend or parse diagnostic
+            // text. Each variant, timeout phase and clock-fault stage is
+            // named, with no wildcard, so adding one fails the build
+            // here until someone decides which leg it belongs to.
+            NtsErrorInvalidSpec() ||
+            NtsErrorNetwork() ||
+            NtsErrorNtpProtocol() ||
+            NtsErrorAuthentication() ||
+            NtsErrorInternal() ||
+            NtsErrorAbiMismatch() ||
+            NtsErrorTimeout(
+              phase: TimeoutPhase.bridgeSaturation ||
+                  TimeoutPhase.dnsSaturation ||
+                  TimeoutPhase.dnsSpawnFailed ||
+                  TimeoutPhase.dnsTimeout ||
+                  TimeoutPhase.ntp,
+            ) ||
+            NtsErrorClockFault(
+              stage: ClockFaultStage.admission ||
+                  ClockFaultStage.session ||
+                  ClockFaultStage.udp ||
+                  ClockFaultStage.receipt ||
+                  ClockFaultStage.awaitResult ||
+                  ClockFaultStage.attribution ||
+                  ClockFaultStage.projection,
+            ) => ProbeStage.ntp,
           },
         ),
       );

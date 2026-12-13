@@ -28,8 +28,10 @@ import 'package:nts/nts.dart' as nts show NtsClient, TrustBackend;
 import 'package:nts/src/ffi/api/nts.dart'
     as ffi
     show
+        ClockFaultStage,
         NtsClient,
         NtsClockBackend,
+        NtsClockFault,
         NtsError,
         NtsServerSpec,
         NtsTimeSample,
@@ -73,7 +75,13 @@ void main() {
       expect(h.verdict, HealthVerdict.dnsExhausted);
       expect(h.isDropCandidate, isFalse);
       expect(h.dominantErrorType, 'Timeout(dnsSaturation)');
-      expect(h.reasons.single, contains('DNS resolver refused every lookup'));
+      expect(
+        h.reasons.single,
+        contains('each failed probe encountered a local DNS lookup refusal'),
+      );
+      // A failed query can reach the KE host before its NTP-host lookup is
+      // refused, so the reason claims nothing about every lookup.
+      expect(h.reasons.single, isNot(contains('every lookup')));
       expect(h.successes, 0);
     });
 
@@ -777,6 +785,30 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
       });
     }
 
+    // Rust raises a handshake-stage clock fault for the KE leg alone; the
+    // other stages belong to the session, UDP, receipt or Dart-side work
+    // of a query and keep the unprefixed tag.
+    for (final stage in ffi.ClockFaultStage.values) {
+      final tag = stage == ffi.ClockFaultStage.handshake
+          ? 'ke:ClockFault'
+          : 'ClockFault';
+      test('successful warm then repeated query clock fault at $stage: '
+          '$tag', () async {
+        api.queryErrors = List.filled(
+          3,
+          ffi.NtsError.clockFault(
+            stage: stage,
+            fault: const ffi.NtsClockFault.unsupported(),
+            generation: PlatformInt64Util.from(0),
+          ),
+        );
+        final h = await probe();
+        expect(api.queryCalls, 3);
+        expect(h.dominantErrorType, tag);
+        expect(h.verdict, HealthVerdict.nonConforming);
+      });
+    }
+
     test(
       'local worker failure after warm makes no claim of no contact',
       () async {
@@ -788,6 +820,7 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
         expect(h.verdict, HealthVerdict.dnsExhausted);
         expect(h.isDropCandidate, isFalse);
         expect(h.reasons.single, contains('worker'));
+        expect(h.reasons.single, contains('each failed probe'));
         expect(
           h.reasons.single,
           isNot(contains('before the server was contacted')),

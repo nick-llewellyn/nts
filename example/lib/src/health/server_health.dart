@@ -89,7 +89,8 @@ class ProbeOk extends ProbeResult {
 /// probed the way a client uses one: a single NTS-KE handshake
 /// (`ntsWarmCookies`) to harvest a cookie pool, then a burst of NTPv4
 /// queries (`ntsQuery`) spent against it. [ke] marks any
-/// handshake-stage fault — TLS, KE records, zero cookies, or a
+/// handshake-stage fault — TLS, KE records, zero cookies, a
+/// handshake-stage clock fault, or a
 /// `--require-trust-backend` violation — wherever it arises, which
 /// includes a query that re-handshaked because the warmed pool was
 /// spent or its session evicted. [ntp] is the unprefixed query bucket:
@@ -211,7 +212,7 @@ ServerHealth summarizeServer({
         hostname: hostname,
         verdict: HealthVerdict.dnsExhausted,
         reasons: const [
-          'local DNS resolver refused every lookup in the failed probes '
+          'each failed probe encountered a local DNS lookup refusal '
               '(pool exhausted or worker thread unavailable; not a server fault)',
         ],
         probes: probes,

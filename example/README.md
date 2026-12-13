@@ -791,7 +791,8 @@ Each host is reduced to one verdict across all its probes:
 | `dnsExhausted`   | ✅    | All recorded failures were local DNS refusals: a full pool (`dnsSaturation`) or the OS refusing to start a worker (`dnsSpawnFailed`). Neither is a server fault. A successful warm-up may already have contacted the server. |
 
 A `ke:` prefix identifies a warm-up or a known key-establishment fault,
-including connect, TLS and KE record failures during a later query.
+including connect, TLS, KE record and handshake-stage clock failures
+during a later query.
 Unprefixed query failures include UDP errors and ambiguous cases such as
 DNS or generic network errors. The `error_type` column retains the most
 frequent failure. If a different severe error caused `nonConforming`,
