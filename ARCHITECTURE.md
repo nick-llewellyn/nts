@@ -421,8 +421,11 @@ worker admission, joins one sequence kept under a lock, whichever
 thread reads. A reading below an earlier one fails the call with
 `NtsError.clockFault` at `admission` even when it stays above the
 anchor, so a regressed clock cannot lengthen the remainder or start
-queued work. The failure retires the call, so the worker cannot revive
-it later.
+queued work. A job whose clock generation was retired while it sat in the
+queue is refused before any read, so a source fault cannot retire the new
+generation on its behalf, and the fault names the generation the call
+started under. Either failure retires the call, so the worker cannot
+revive it later.
 
 For the Dart queue, both metering and cancellation read the sleep-aware
 `MonotonicClock`. Deadlines are absolute boot-clock readings, swept by

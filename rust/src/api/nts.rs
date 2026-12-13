@@ -60,7 +60,7 @@ use rustls::pki_types::{ServerName, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadError, AeadKey};
-use crate::nts::boottime::{BootInstant, ClockFault, SequentialReader, SharedHistory};
+use crate::nts::boottime::{generation, BootInstant, ClockFault, SequentialReader, SharedHistory};
 use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
@@ -3083,12 +3083,35 @@ impl NtsWorkerBudget {
     /// Budget left at a fresh reading taken through `clock` and recorded in
     /// the call-wide history, so a reading below an earlier poll's or
     /// below the anchor is a clock fault, never a longer remainder.
+    ///
+    /// Every fault here is attributed to the generation the call started
+    /// under, not to `clock`'s: a poll or worker that binds after a bridge
+    /// reset holds a newer one.
     fn remaining(&self, clock: &SequentialReader) -> Result<Duration, NtsError> {
+        let anchored = self.started.generation();
+        let fault = |fault: ClockFault| NtsError::ClockFault {
+            stage: ClockFaultStage::Admission,
+            fault: fault.into(),
+            generation: anchored,
+            trust_backend: None,
+        };
+        // A job queued across an invalidation is refused before anything is
+        // read. `clock` is bound to the live generation, so reading would
+        // touch the source for a call that can no longer use the result, and
+        // a source fault on that read would retire the new generation and
+        // every context resolved under it.
+        let live = generation();
+        if live != anchored {
+            return Err(fault(ClockFault::GenerationChanged {
+                expected: anchored,
+                observed: live,
+            }));
+        }
         let elapsed = self
             .history
             .read(clock)
             .and_then(|now| now.checked_duration_since(self.started))
-            .map_err(NtsError::clock_fault(ClockFaultStage::Admission, clock))?;
+            .map_err(fault)?;
         Ok(self.timeout.saturating_sub(elapsed))
     }
 

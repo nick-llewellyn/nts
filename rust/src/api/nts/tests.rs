@@ -145,6 +145,63 @@ fn worker_admission_rejects_a_backwards_step_after_a_poll_above_the_anchor() {
 }
 
 #[test]
+fn worker_budget_refuses_a_stale_generation_without_reading_the_source() {
+    use crate::nts::boottime::{
+        generation, invalidate_generation, test_sync, with_raw_override, RawSample,
+    };
+    use std::{cell::Cell, rc::Rc};
+    let _exclusive = test_sync::exclusive();
+    let reads = Rc::new(Cell::new(0u32));
+    let counted = Rc::clone(&reads);
+    with_raw_override(
+        move || {
+            counted.set(counted.get() + 1);
+            // Only the two constructions below may read the source. Any
+            // later read is a source fault, and a fault retires whichever
+            // generation is live.
+            if counted.get() <= 2 {
+                Ok(RawSample::Linux { sec: 100, nsec: 0 })
+            } else {
+                Err(ClockFault::SyscallFailed { errno: 5 })
+            }
+        },
+        || {
+            let polled = NtsWorkerBudget::new(60).unwrap();
+            let admitted = NtsWorkerBudget::new(60).unwrap();
+            let anchored = polled.started.generation();
+            // A bridge reset while both jobs sit in the native queue.
+            let live = invalidate_generation();
+            assert_ne!(live, anchored);
+            let stale = |err: &NtsError| {
+                matches!(
+                    err,
+                    NtsError::ClockFault {
+                        stage: ClockFaultStage::Admission,
+                        fault: NtsClockFault::GenerationChanged { expected, observed },
+                        generation,
+                        ..
+                    } if *expected == anchored && *observed == live && *generation == anchored
+                )
+            };
+            // The timer's poll binds a reader to the live generation.
+            let err = polled.pending_micros().unwrap_err();
+            assert!(stale(&err), "{err:?}");
+            // So does the worker that finally dequeues the job.
+            let worker = SequentialReader::bind();
+            assert_eq!(worker.generation(), live);
+            let err = CallBudget::Queued(&admitted).admit(&worker).unwrap_err();
+            assert!(stale(&err), "{err:?}");
+            // Neither touched the source, so neither could retire the new
+            // generation, and both calls stay retired.
+            assert_eq!(reads.get(), 2);
+            assert_eq!(generation(), live);
+            assert_eq!(polled.pending_micros().unwrap(), None);
+            assert_eq!(admitted.pending_micros().unwrap(), None);
+        },
+    );
+}
+
+#[test]
 fn worker_budget_rejects_a_reading_below_the_anchor() {
     use crate::nts::boottime::{test_sync, with_raw_override};
     let _exclusive = test_sync::exclusive();
