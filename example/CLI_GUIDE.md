@@ -279,7 +279,11 @@ then fail the NTS protocol check. So the strict message cannot tell "no
 ML-KEM" from "no TLS 1.3": rerun with `--crypto-policy standard` to
 compare.
 
-Under `--mock`, the simulator mirrors the fail-closed split: known PQ
+With or without `--mock`, supply a DNS name or bare IP address (`::1`,
+not `[::1]`). An invalid TLS name such as `a..b` yields `InvalidSpec`
+before backend selection or simulated negotiation, even in strict mode.
+
+For valid names under `--mock`, the simulator mirrors the fail-closed split: known PQ
 catalog hosts succeed with `X25519MLKEM768` and
 `AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
 under `strict-post-quantum`, using the same message the real engine

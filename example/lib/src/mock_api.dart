@@ -13,6 +13,7 @@
 // example only ever sees the public types.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
+import 'dart:io' show InternetAddress;
 import 'dart:math';
 import 'dart:typed_data' show Uint16List;
 
@@ -154,6 +155,48 @@ class MockNtsApi implements NtsRustLibApi {
     }
   }
 
+  // Match rustls-pki-types ServerName before any simulated backend choice
+  // or negotiation. A TLS name is not a URI: no brackets or IPv6 zone.
+  static final _badDnsCharacter = RegExp('[^A-Za-z0-9_.-]');
+  static final _numericEnd = RegExp(r'^(?:[0-9]+|0[xX][0-9a-fA-F]*)$');
+
+  static void _validateHost(String host) {
+    if (host.isEmpty) {
+      throw const NtsError.invalidSpec('host must be non-empty');
+    }
+    if (host.length <= 253 && _isServerName(host)) return;
+    throw const NtsError.invalidSpec(
+      'host is not a valid TLS server name: use a DNS name '
+      '(letters, digits, hyphens and dots; punycode for non-ASCII names) or an IP address',
+    );
+  }
+
+  static bool _isServerName(String host) {
+    if (host.contains(':')) {
+      return !host.contains('%') &&
+          !host.contains('[') &&
+          InternetAddress.tryParse(host) != null;
+    }
+    // The DNS parser accepts underscores and a single root dot, but
+    // rejects numeric and hexadecimal final labels (ambiguous with IPs).
+    if (_badDnsCharacter.hasMatch(host)) return false;
+    final name = host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+    final labels = name.split('.');
+    if (_numericEnd.hasMatch(labels.last)) {
+      return labels.length == 4 &&
+          !host.endsWith('.') &&
+          labels.every((s) => s.length == 1 || !s.startsWith('0')) &&
+          InternetAddress.tryParse(host) != null;
+    }
+    return labels.every(
+      (label) =>
+          label.isNotEmpty &&
+          label.length <= 63 &&
+          !label.startsWith('-') &&
+          !label.endsWith('-'),
+    );
+  }
+
   @override
   Future<void> crateApiSimpleInitApp() async {}
 
@@ -164,6 +207,7 @@ class MockNtsApi implements NtsRustLibApi {
     required int dnsConcurrencyCap,
     VerificationTime? verificationTime,
   }) async {
+    _validateHost(spec.host);
     // Simulate a realistic TLS+UDP RTT so the UI feels live.
     final rttMs = 25 + _random.nextInt(40);
     await Future<void>.delayed(Duration(milliseconds: rttMs));
@@ -197,6 +241,7 @@ class MockNtsApi implements NtsRustLibApi {
     required int dnsConcurrencyCap,
     VerificationTime? verificationTime,
   }) async {
+    _validateHost(spec.host);
     await Future<void>.delayed(const Duration(milliseconds: 80));
     _recordSingletonBackend(TrustBackend.platform);
     return _mockWarm(
@@ -260,6 +305,7 @@ class MockNtsApi implements NtsRustLibApi {
     required int dnsConcurrencyCap,
     VerificationTime? verificationTime,
   }) async {
+    _validateHost(spec.host);
     final rttMs = 25 + _random.nextInt(40);
     await Future<void>.delayed(Duration(milliseconds: rttMs));
     final backend = _resolveBackendForClient(that);
@@ -283,6 +329,7 @@ class MockNtsApi implements NtsRustLibApi {
     required int dnsConcurrencyCap,
     VerificationTime? verificationTime,
   }) async {
+    _validateHost(spec.host);
     await Future<void>.delayed(const Duration(milliseconds: 80));
     final backend = _resolveBackendForClient(that);
     final postQuantum = _resolveCryptoForClient(
