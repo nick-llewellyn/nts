@@ -242,7 +242,10 @@ tarball.
   No network work starts for expired requests. Reduce concurrent fan-out
   rather than raising the cap to handle shared pool saturation. A clock
   reading below an earlier one taken for the same call, even above its
-  start, fails it as `NtsError.clockFault` at `admission`.
+  start, fails it as `NtsError.clockFault` at `admission`. The caller can
+  return before a worker drains an expired request, which keeps its
+  bridge-gate slot until then. Rebuild the native library together with
+  the regenerated bindings.
   ([#496](https://github.com/nick-llewellyn/nts/pull/496))
 
 ### Added

@@ -266,6 +266,9 @@ the earlier `ring` provider:
 The caller's `timeout` (a millisecond `timeout_ms` once across the
 FFI boundary) is treated as a single wall-clock budget anchored at
 the start of each `nts_query` invocation, not as a per-phase timer.
+Through the Dart wrappers the anchor is taken earlier, before the
+call is posted to the shared worker pool, so time spent queued counts
+against the same budget (see "Bridge admission gate (Dart side)").
 Two
 private newtypes carry the resulting deadline through the blocking
 I/O paths:
@@ -601,7 +604,10 @@ inspecting free-form diagnostic strings.
 `TimeoutPhase` is the failure-side surface. It tags the
 single-payload `NtsError::Timeout(TimeoutPhase)` with one of
 `DnsSaturation`, `DnsSpawnFailed`, `DnsTimeout`, `Connect`, `Tls`,
-`KeRecordIo`, or `Ntp`. The three `Dns*` variants intentionally split
+`KeRecordIo`, `Ntp`, or `BridgeSaturation`. `BridgeSaturation` is not a
+step of the pipeline: the budget ran out in the Dart admission gate or
+while waiting in the shared native worker queue, so no network work
+started (see "Bridge admission gate"). The three `Dns*` variants intentionally split
 the bounded resolver pool's three refusal modes, each with a different
 remediation — `DnsSaturation` is the `io::ErrorKind::WouldBlock` path
 published by `try_acquire_slot` (cap reached, no worker dispatched) and

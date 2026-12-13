@@ -14,7 +14,9 @@ part of 'nts.dart';
 ///
 /// `timeout` is a single global wall-clock budget that spans DNS,
 /// NTS-KE (TCP connect, TLS handshake, record I/O) and the AEAD-NTPv4
-/// UDP exchange as one shrinking deadline. Defaults to
+/// UDP exchange as one shrinking deadline. It starts before the call is
+/// posted to the worker pool, so time spent queued, at the Dart bridge
+/// gate or waiting for a native worker, is charged to it too. Defaults to
 /// [kDefaultTimeout] when omitted.
 ///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
@@ -467,9 +469,10 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// documented on [ntsQuery] apply here on identical terms: each
 /// dispatched call pins one `flutter_rust_bridge` worker thread for up
 /// to `timeout`, and the same isolate-wide gate bounds concurrent
-/// dispatch (queue wait charged against `timeout`, saturation
-/// surfaced as [TimeoutPhase.bridgeSaturation]) when warming many
-/// distinct hosts concurrently.
+/// dispatch (queue wait, in the gate or for a native worker, charged
+/// against `timeout`, saturation surfaced as
+/// [TimeoutPhase.bridgeSaturation]) when warming many distinct hosts
+/// concurrently.
 ///
 /// The returned [NtsWarmCookiesOutcome.phaseTimings] only covers the
 /// KE pipeline (DNS, connect, TLS, KE record I/O); there is no UDP

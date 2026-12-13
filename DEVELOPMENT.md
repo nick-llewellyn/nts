@@ -253,6 +253,15 @@ flutter test --run-skipped test/live/
 directory without it still skips, because the tag-skip config applies
 regardless of the path selector.
 
+One test needs no public server. `shared worker queue expires calls
+without late loopback I/O` stalls every shared native worker on
+loopback listeners that accept and stay silent, then checks that
+expired calls on all four wrappers, and one from a second isolate,
+fail as `TimeoutPhase.bridgeSaturation` without ever connecting to a
+second listener, and that a fresh call is dispatched once the queue
+drains. Run it alone, against the matching native build, with
+`--plain-name "shared worker queue"`.
+
 ### Strict clock evidence harness (`tool/clock_evidence/`)
 
 The strict clock (`lib/src/api/strict_clock.dart`,

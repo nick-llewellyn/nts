@@ -423,9 +423,11 @@ monotonic sources:
   schedule instead of stalling.
 - **Monotonic deadlines in the Rust core.** The NTS-KE handshake
   (DNS, TCP connect, TLS, record exchange) and the UDP exchange run
-  under single shrinking `Instant`-anchored deadlines, so timeouts
-  fire neither prematurely nor late regardless of NTP slews, clock
-  steps, or manual adjustments mid-call.
+  under single shrinking deadlines anchored on the same sleep-aware
+  boot clock, so timeouts fire neither prematurely nor late
+  regardless of NTP slews, clock steps, device suspend, or manual
+  adjustments mid-call. The wait for a native worker is metered on that
+  clock too.
 - **Trustworthy RTT.** `roundTripMicros` is measured monotonically
   around the UDP round-trip, which matters because it is both the
   selection ceiling for the peer delay and the fallback delay driving
@@ -1059,6 +1061,9 @@ constant's dartdoc.
   start of the call: DNS, TCP connect, TLS handshake, KE record
   I/O, and the UDP exchange all draw from one shrinking deadline,
   so no phase can stretch the total cost past the caller's budget.
+  The anchor is taken before the call is posted to the worker pool, so
+  time spent queued, in the Dart gate or for a shared native worker,
+  counts against the same budget.
   Exhaustion at any phase surfaces as `NtsError.timeout` carrying
   the `TimeoutPhase` that ran out; use a `switch` expression on
   `NtsError` for exhaustive failure handling. The FFI boundary is
