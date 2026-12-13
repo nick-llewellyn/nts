@@ -290,9 +290,13 @@ delimiter row, and rows of exactly five cells. Text is plain text and
 code spans (a run of backticks closed by an equal run on the same line).
 Outside a code span, `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~` and `|`
 are rejected, which leaves no HTML (comments included), links, images,
-emphasis or escapes. Indentation, list markers, quotes, fences, tabs and
-non-ASCII spaces are rejected as well, and a pipe splits a cell wherever
-it appears, so a cell cannot contain one. The header of
+emphasis or escapes. Indentation, list markers, quotes and fences are
+rejected as well, and a pipe splits a cell wherever it appears, so a cell
+cannot contain one. A line holds printable ASCII and the symbols
+`µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only; any other character (tabs,
+invisible characters and non-ASCII spaces included) is rejected, in a
+code span too, so a cell cannot look filled in while showing nothing. A
+table must have its delimiter row. The header of
 `check_evidence_matrix.dart` is the full specification.
 
 ```bash

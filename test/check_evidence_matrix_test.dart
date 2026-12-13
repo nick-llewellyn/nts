@@ -456,6 +456,16 @@ void main() {
       'em space': 'a\u2003b',
       'bell character': 'a\u0007b',
       'byte order mark': '\ufeffa',
+      'soft hyphen': 'a\u00adb',
+      'arabic letter mark': 'a\u061cb',
+      'word joiner': 'a\u2060b',
+      'hangul filler': 'a\u3164b',
+      'braille blank': 'a\u2800b',
+      'combining grapheme joiner': 'a\u034fb',
+      'variation selector': 'a\ufe0fb',
+      'tag character': 'a\u{e0041}b',
+      'accented letter': 'caf\u00e9',
+      'cjk text': '\u65e5\u672c',
     };
 
     for (final MapEntry(:key, :value) in samples.entries) {
@@ -535,6 +545,134 @@ void main() {
           reason: '"$indent"',
         );
       }
+    });
+  });
+
+  group('invisible and look-alike characters', () {
+    // The accepted set is closed: printable ASCII and a short list of
+    // symbols that draw a glyph. Unicode has no category that separates
+    // visible from invisible, so these are caught by what they are not.
+    const invisible = [
+      '\u00ad', // soft hyphen
+      '\u061c', // arabic letter mark
+      '\u200b', // zero-width space
+      '\u200e', // left-to-right mark
+      '\u2060', // word joiner
+      '\u2800', // braille blank
+      '\u3164', // hangul filler
+      '\ufeff', // byte order mark
+      '\u00a0', // no-break space
+      '\u2003', // em space
+      '\u034f', // combining grapheme joiner
+      '\ufe0f', // variation selector
+      '\u{e0020}', // tag space
+      '\t',
+    ];
+
+    test('a required cell holding only one is rejected, code span or not', () {
+      for (final character in invisible) {
+        final code = character.runes.first.toRadixString(16);
+        for (final cell in [character, '`$character`', ' $character ']) {
+          for (final (row, name) in [
+            ('| source-contract | pass | host | $cell | |', 'evidence'),
+            ('| source-contract | pass | $cell | seen | |', 'method'),
+            ('| source-contract | pending | host | | $cell |', 'next action'),
+          ]) {
+            final problems = _problemsFor(
+              _allPlatforms(androidRows: [row, ..._completeRows().skip(1)]),
+            );
+            expect(
+              problems,
+              contains(contains('evidence_matrix.md:5: unsupported character')),
+              reason: 'U+$code as $name',
+            );
+            expect(
+              problems,
+              contains(contains('missing dimension "source-contract"')),
+              reason: 'the rejected row must not settle its dimension',
+            );
+          }
+        }
+      }
+    });
+
+    test('the accepted symbols read as content', () {
+      for (final symbol
+          in '\u00b5\u00b0\u00b1\u00d7\u00b7\u2013\u2014\u2212'
+                  '\u2026\u2018\u2019\u201c\u201d\u2190\u2192\u2248\u2264\u2265'
+              .split('')) {
+        final rows = _completeRows()
+          ..[0] = '| source-contract | pass | host | $symbol | |';
+        expect(_problemsFor(_allPlatforms(androidRows: rows)), isEmpty);
+        final span = _completeRows()
+          ..[0] = '| source-contract | pass | host | `$symbol` | |';
+        expect(_problemsFor(_allPlatforms(androidRows: span)), isEmpty);
+      }
+    });
+
+    test('the diagnostic lists what is accepted', () {
+      final problems = _parseProblems(['# Caf\u00e9']);
+      expect(problems.single, contains('U+00E9'));
+      expect(problems.single, contains('printable ASCII and'));
+      expect(problems.single, contains('\u2192'));
+    });
+  });
+
+  group('tables that never get a delimiter row', () {
+    // A header-only table is outside the format, whichever way it ends.
+    const header = '| Status | Meaning |';
+
+    test('are reported on the header line when a blank line ends them', () {
+      final problems = _problemsFor([
+        '# Title',
+        '',
+        header,
+        '',
+        ..._allPlatforms(),
+      ]);
+      expect(problems, [
+        contains('evidence_matrix.md:3: a table header must be followed by'),
+      ]);
+    });
+
+    test('are reported when a heading, a rejected line or text ends them', () {
+      for (final (ending, expected) in [
+        ('## android', 'evidence_matrix.md:1: a table header must be'),
+        ('<!-- c', 'evidence_matrix.md:1: a table header must be'),
+        ('Prose.', 'evidence_matrix.md:1: a table header must be'),
+        ('# Title', 'evidence_matrix.md:1: a table header must be'),
+      ]) {
+        final problems = _parseProblems([header, ending]);
+        expect(problems, contains(contains(expected)), reason: ending);
+      }
+    });
+
+    test('are reported at the end of the file', () {
+      expect(_parseProblems(['# Title', '', header]), [
+        contains('evidence_matrix.md:3: a table header must be followed by'),
+      ]);
+      expect(_parseProblems(['## android', '', _header]), [
+        contains('evidence_matrix.md:3: a table header must be followed by'),
+      ]);
+    });
+
+    test('a platform table without its delimiter is reported, not dropped', () {
+      final others = _allPlatforms().skipWhile((line) => line != '## ios');
+      final problems = _problemsFor(['## android', '', _header, '', ...others]);
+      expect(problems, [
+        contains('evidence_matrix.md:3: a table header must be followed by'),
+        contains('no "## android" section'),
+      ]);
+    });
+
+    test('a table with a delimiter and no rows is complete', () {
+      expect(_parseProblems(['# Title', '', header, '|---|---|']), isEmpty);
+    });
+
+    test('a table whose delimiter was rejected is reported once', () {
+      final problems = _parseProblems(['# Title', '', header, '|--|--|']);
+      expect(problems, hasLength(1));
+      expect(problems.single, contains(':4: the line under the table'));
     });
   });
 

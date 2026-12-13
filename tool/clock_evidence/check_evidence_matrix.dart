@@ -58,8 +58,11 @@
 // image, emphasis or escape syntax. A pipe splits a table cell wherever
 // it appears, as in GFM, so it cannot sit inside a code span. A line may
 // not be indented or start with `-`, `+`, `=`, a list number or three
-// backticks, and no line may hold a tab, another control character or a
-// space other than U+0020.
+// backticks. A line holds printable ASCII and the symbols
+// `µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only: every other character, a
+// tab and the invisible or look-alike space characters included, is
+// rejected wherever it appears, in a code span too, so a cell cannot look
+// filled in while showing nothing.
 //
 // This replaces a general Markdown scanner. Each round of review found
 // another Markdown construct (a nested list, a link title, an HTML block)
@@ -211,14 +214,28 @@ List<EvidenceRow> gatingRows(List<EvidenceRow> rows) => [
 /// The header every platform table must have, cell for cell.
 const _columns = ['dimension', 'status', 'method', 'evidence', 'next-action'];
 
-/// Characters no line may hold: control characters (a tab included), the
-/// no-break space and every other Unicode space, and invisible formatting
-/// characters. They look like blanks or nothing, so a cell holding only
-/// them would read as filled in.
-final _forbiddenCharacter = RegExp(
-  r'[\u0000-\u001F\u007F-\u00A0\u1680\u180E\u2000-\u200F\u2028-\u202F'
-  r'\u205F-\u206F\u3000\uFEFF]',
-);
+/// The only characters a line may hold besides printable ASCII
+/// (U+0020 to U+007E): symbols the matrix uses or that cite a measurement,
+/// each of which draws a visible glyph. Everything else is rejected, in
+/// a code span too. Unicode has no category that separates visible from
+/// invisible (format characters such as U+00AD and U+061C, fillers such
+/// as U+3164, spaces and the Braille blank all slip through any denylist),
+/// so a cell that holds only invisible text cannot be told from a filled
+/// one unless the accepted set is closed. To accept another symbol, add it
+/// here.
+const _allowedSymbols =
+    '\u00B5\u00B0\u00B1\u00D7\u00B7\u2013\u2014\u2212'
+    '\u2026\u2018\u2019\u201C\u201D\u2190\u2192\u2248\u2264\u2265';
+
+/// The first character of [line] outside the accepted set, or null.
+String? _forbiddenCharacter(String line) {
+  for (final rune in line.runes) {
+    final character = String.fromCharCode(rune);
+    final ascii = rune >= 0x20 && rune <= 0x7E;
+    if (!ascii && !_allowedSymbols.contains(character)) return character;
+  }
+  return null;
+}
 
 /// Outside a code span these are markup, or can start it.
 const _unsupportedInline = {
@@ -294,9 +311,13 @@ enum _Kind { blank, heading, prose, table }
 
 /// A table being read.
 class _Table {
-  _Table(this.columns, {required this.readable});
+  _Table(this.columns, this.headerIndex, {required this.readable});
 
   final int columns;
+
+  /// The index of the header line, for a diagnostic about the table as a
+  /// whole.
+  final int headerIndex;
 
   /// False once a diagnostic has been given for the table's header or
   /// delimiter row: its rows are then skipped, so one mistake in the
@@ -326,21 +347,39 @@ class _MatrixReader {
   /// the table it was in, anything else ends it.
   void _rejected(String line) {
     if (line.trimLeft().startsWith('|') && table != null) return;
-    table = null;
+    _endTable();
     previous = _Kind.prose;
   }
 
+  /// A table ends at a blank line, a heading, a line that is not a table
+  /// row, or the end of the file. One that never got its delimiter row is
+  /// not a table, so say so rather than drop it.
+  void _endTable() {
+    final ended = table;
+    table = null;
+    if (ended != null && ended.readable && !ended.sawDelimiter) {
+      reject(
+        ended.headerIndex,
+        'a table header must be followed by a delimiter row such as '
+        '"${List.filled(ended.columns, '---').join('|')}" between pipes',
+      );
+    }
+  }
+
+  /// Called once after the last line.
+  void finish() => _endTable();
+
   void read(int index, String line) {
-    final forbidden = _forbiddenCharacter.firstMatch(line);
+    final forbidden = _forbiddenCharacter(line);
     if (forbidden != null) {
       reject(
         index,
-        'unsupported character ${_codePoint(forbidden[0]!)}; tabs, other '
-        'control characters and spaces other than U+0020 are not allowed',
+        'unsupported character ${_codePoint(forbidden)}; a line may hold '
+        'printable ASCII and ${_allowedSymbols.split('').join(' ')} only',
       );
       _rejected(line);
     } else if (line.trim().isEmpty) {
-      table = null;
+      _endTable();
       previous = _Kind.blank;
     } else if (line.startsWith(' ')) {
       reject(index, 'indented lines are not supported');
@@ -355,7 +394,7 @@ class _MatrixReader {
   }
 
   void _heading(int index, String line) {
-    table = null;
+    _endTable();
     final section = RegExp(r'^## +(\S.*?) *$').firstMatch(line);
     if (section != null) {
       final name = section[1]!;
@@ -404,7 +443,7 @@ class _MatrixReader {
     } else {
       why = _inlineProblem(line);
     }
-    table = null;
+    _endTable();
     previous = _Kind.prose;
     if (why != null) reject(index, why);
   }
@@ -444,7 +483,7 @@ class _MatrixReader {
       }
     }
     if (platform != null) tableInSection = true;
-    table = _Table(header.length, readable: why == null);
+    table = _Table(header.length, index, readable: why == null);
     if (why != null) reject(index, why);
   }
 
@@ -521,6 +560,7 @@ List<EvidenceRow> parseEvidenceRows(List<String> lines, List<String> problems) {
   for (final (index, line) in lines.indexed) {
     reader.read(index, line);
   }
+  reader.finish();
   return reader.rows;
 }
 
