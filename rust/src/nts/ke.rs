@@ -817,8 +817,9 @@ impl Default for PhaseReporter {
 /// [`KeError::PhaseTimeout`] for failure attribution).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KePhaseTimings {
-    /// Time spent inside [`crate::nts::dns::resolve_with_global`] for
-    /// the KE host. `0` for callers that pass `req.deadline = None`
+    /// Time spent resolving the KE host: starting the resolver worker
+    /// ([`crate::nts::dns::resolve_with_global`]) and waiting for its
+    /// result. `0` for callers that pass `req.deadline = None`
     /// because the unbounded path bypasses the resolver helper.
     pub dns_micros: i64,
     /// Time spent in the per-address `TcpStream::connect_timeout`

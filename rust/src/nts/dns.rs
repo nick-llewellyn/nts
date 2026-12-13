@@ -8,7 +8,11 @@
 //! `api::nts::bind_connected_udp_using`) need to honour a wall-clock budget
 //! that includes name resolution; this module bounds that step by
 //! offloading the call to a one-shot thread and waiting for it on a
-//! channel with `recv_timeout`.
+//! channel with `recv_timeout`. Starting the worker and waiting for it
+//! are separate steps ([`resolve_with_global`] returns a
+//! [`PendingLookup`] whose `wait` takes the budget), so a caller can
+//! re-read its absolute deadline after the worker has started and
+//! charge a slow start to the same budget.
 //!
 //! When the deadline fires the spawned thread is detached: there is no
 //! portable way to cancel an in-flight `getaddrinfo`, so we let the
@@ -343,6 +347,10 @@ where
     )
 }
 
+/// A lookup whose worker has started. [`Self::wait`] takes the budget
+/// remaining at that point; dropping it without waiting abandons the
+/// result but leaves the worker holding its pool slot until the system
+/// resolver returns.
 pub(crate) struct PendingLookup<'a> {
     host: &'a str,
     port: u16,

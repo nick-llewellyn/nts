@@ -1568,7 +1568,8 @@ enum TimeoutPhase {
   /// `NtsDnsPoolStats.spawnFailed`).
   dnsSpawnFailed,
 
-  /// System resolver took longer than the remaining budget.
+  /// System resolver took longer than the remaining budget, which
+  /// includes the time spent starting the resolver worker.
   /// Lengthening `timeout_ms` *or* swapping in a faster recursive
   /// resolver are the appropriate remediations; raising the
   /// concurrency cap would only allow more threads to wedge in the
@@ -1582,7 +1583,10 @@ enum TimeoutPhase {
 
   /// TLS handshake / initial NTS-KE request write tripped the
   /// deadline. In TLS 1.3 the first write is what completes the
-  /// ClientHello/ServerHello/Finished round-trip.
+  /// ClientHello/ServerHello/Finished round-trip. Every underlying
+  /// socket read and write is bounded by what remains of the call
+  /// deadline, so a handshake delivered in small fragments cannot
+  /// extend it.
   tls,
 
   /// Read of the NTS-KE response records exceeded the remaining
