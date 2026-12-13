@@ -618,6 +618,77 @@ void main() {
     });
   });
 
+  group('sections that end without a table', () {
+    test('a heading appended after a complete matrix is reported', () {
+      final lines = [..._allPlatforms(), '', '## android'];
+      final problems = _problemsFor(lines);
+      expect(problems, [
+        contains('evidence_matrix.md:${lines.length}: the "## android" '),
+      ]);
+    });
+
+    test('a heading with nothing, blanks or another heading after it', () {
+      for (final after in [
+        <String>[],
+        [''],
+        ['', '## ios'],
+        ['## ios'],
+      ]) {
+        final problems = _parseProblems(['## android', ...after]);
+        expect(problems, hasLength(after.contains('## ios') ? 2 : 1));
+        expect(
+          problems.first,
+          contains('evidence_matrix.md:1: the "## android" section has no'),
+          reason: '$after',
+        );
+      }
+    });
+
+    test('a section holding only prose is reported twice, on both', () {
+      final problems = _parseProblems(['## android', '', 'Notes.', '']);
+      expect(problems, [
+        contains('evidence_matrix.md:3: a platform section holds only'),
+        contains('evidence_matrix.md:1: the "## android" section has no'),
+      ]);
+    });
+
+    test('sections with their table, and unknown ones, are not reported', () {
+      expect(_parseProblems(_allPlatforms()), isEmpty);
+      // An unknown heading is reported once, not also for its table.
+      expect(_parseProblems(['## solaris']), [
+        contains('unknown platform section "## solaris"'),
+      ]);
+    });
+
+    test('the missing table also fails the command', () async {
+      final dir = Directory.systemTemp.createTempSync('evidence-matrix-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      Directory('${dir.path}/tool/clock_evidence').createSync(recursive: true);
+      File('${dir.path}/tool/clock_evidence/evidence_matrix.md')
+          .writeAsStringSync(
+            '${[..._allPlatforms(), '', '## android'].join('\n')}\n',
+          );
+      final script = File('tool/clock_evidence/check_evidence_matrix.dart')
+          .absolute
+          .path;
+      for (final args in [
+        <String>[],
+        ['--require-complete'],
+      ]) {
+        final result = await Process.run('dart', [
+          'run',
+          script,
+          ...args,
+        ], workingDirectory: dir.path);
+        expect(result.exitCode, 1, reason: '$args');
+        expect(
+          result.stderr,
+          contains('the "## android" section has no table'),
+        );
+      }
+    });
+  });
+
   group('tables that never get a delimiter row', () {
     // A header-only table is outside the format, whichever way it ends.
     const header = '| Status | Meaning |';

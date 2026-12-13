@@ -49,7 +49,8 @@
 //     `| dimension | status | method | evidence | next-action |`, then the
 //     delimiter row, then rows of exactly five cells. Nothing else may
 //     appear there, so nothing in a section can come between its heading
-//     and its table.
+//     and its table, and a section that ends without its table (at the
+//     next heading or the end of the file) is reported at its heading.
 //
 // Text is plain text and code spans. A code span is a run of backticks
 // closed by a run of the same length on the same line; what is inside is
@@ -336,6 +337,7 @@ class _MatrixReader {
   /// The platform section being read, or null before the first heading.
   String? platform;
   var platformKnown = true;
+  var sectionIndex = 0;
   var tableInSection = false;
   _Table? table;
   var previous = _Kind.blank;
@@ -366,8 +368,23 @@ class _MatrixReader {
     }
   }
 
+  /// A platform section holds exactly one table; report the heading of one
+  /// that ends without it. An unknown section has been reported already.
+  void _endSection() {
+    if (platform != null && platformKnown && !tableInSection) {
+      reject(
+        sectionIndex,
+        'the "## $platform" section has no table; a platform section holds '
+        'exactly one',
+      );
+    }
+  }
+
   /// Called once after the last line.
-  void finish() => _endTable();
+  void finish() {
+    _endTable();
+    _endSection();
+  }
 
   void read(int index, String line) {
     final forbidden = _forbiddenCharacter(line);
@@ -397,8 +414,10 @@ class _MatrixReader {
     _endTable();
     final section = RegExp(r'^## +(\S.*?) *$').firstMatch(line);
     if (section != null) {
+      _endSection();
       final name = section[1]!;
       platform = name;
+      sectionIndex = index;
       platformKnown = _platforms.contains(name);
       tableInSection = false;
       previous = _Kind.heading;
