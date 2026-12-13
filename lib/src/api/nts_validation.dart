@@ -179,6 +179,53 @@ T _syncGuard<T>(T Function() body) {
   }
 }
 
+// One timer per native dispatch, only until the worker takes ownership.
+// A timer wake is a hint: only the sleep-aware native clock decides expiry.
+class _WorkerQueueWait {
+  _WorkerQueueWait(this.budget, Duration timeout, this._fail) {
+    _arm(timeout);
+  }
+
+  final ffi.NtsWorkerBudget budget;
+  final void Function(Object, StackTrace) _fail;
+  final _enqueueTrace = StackTrace.current;
+  late Timer _timer;
+
+  void _arm(Duration remaining) {
+    _timer = Timer(
+      remaining < _kBridgeSweepSliceCap ? remaining : _kBridgeSweepSliceCap,
+      _check,
+    );
+  }
+
+  void _check() {
+    try {
+      final remaining = budget.pendingMicros()?.toInt();
+      if (remaining == null) return; // The worker owns the deadline.
+      if (remaining > 0) {
+        _arm(Duration(microseconds: remaining));
+        return;
+      }
+      _fail(
+        const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation),
+        _enqueueTrace,
+      );
+    } on ffi.NtsError catch (error, stack) {
+      _fail(_publicError(error), stack);
+    } catch (error, stack) {
+      _fail(
+        _isAbiDecodeFailure(error) ? _abiMismatchError(error) : error,
+        stack,
+      );
+    }
+  }
+
+  void dispose() {
+    _timer.cancel();
+    budget.dispose();
+  }
+}
+
 // Shared validate -> gate -> convert -> catch scaffolding for the four
 // query/warmCookies entry points (top-level and per-client). Each entry
 // point supplies only its own FFI invocation via `call`, receiving the
@@ -207,63 +254,28 @@ Future<T> _dispatch<T>({
   );
   // The caller may finish before FRB dequeues expired work. Only the
   // actual dispatch future releases the gate slot, even on late error.
-  final caller = Completer<T>();
+  final expiry = Completer<T>();
   final operation = _withBridgeSlot<T>(
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     timeout: timeout,
     context: context,
     body: (remainingTimeout) async {
-      ffi.NtsWorkerBudget? budget;
-      Timer? timer;
+      _WorkerQueueWait? wait;
       try {
         final ms = _ffiTimeoutMs(remainingTimeout);
         // Hand-written mock APIs have no shared native worker queue.
         if (NtsBridge.state == NtsBridgeState.native) {
-          final ticket = ffi.NtsWorkerBudget(timeoutMs: ms);
-          budget = ticket;
-          final enqueueTrace = StackTrace.current;
-          void checkQueue() {
-            try {
-              final remaining = ticket.pendingMicros()?.toInt();
-              if (remaining == null) return; // The worker owns the deadline.
-              if (remaining == 0) {
-                caller.completeError(
-                  const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation),
-                  enqueueTrace,
-                );
-                return;
-              }
-              timer = Timer(
-                Duration(
-                  microseconds: math.min(
-                    remaining,
-                    _kBridgeSweepSliceCap.inMicroseconds,
-                  ),
-                ),
-                checkQueue,
-              );
-            } on ffi.NtsError catch (error, stack) {
-              caller.completeError(_publicError(error), stack);
-            } catch (error, stack) {
-              caller.completeError(
-                _isAbiDecodeFailure(error) ? _abiMismatchError(error) : error,
-                stack,
-              );
-            }
-          }
-
-          timer = Timer(
-            remainingTimeout < _kBridgeSweepSliceCap
-                ? remainingTimeout
-                : _kBridgeSweepSliceCap,
-            checkQueue,
+          wait = _WorkerQueueWait(
+            ffi.NtsWorkerBudget(timeoutMs: ms),
+            remainingTimeout,
+            expiry.completeError,
           );
         }
         return await call(
           _ffiSpec(spec),
           ms,
           _ffiVerificationTime(resolvedVerificationTime),
-          budget,
+          wait?.budget,
         );
       } on ffi.NtsError catch (err, stack) {
         // Preserve the original FFI-side stack trace through the
@@ -278,22 +290,11 @@ Future<T> _dispatch<T>({
         if (!_isAbiDecodeFailure(e)) rethrow;
         Error.throwWithStackTrace(_abiMismatchError(e), stack);
       } finally {
-        timer?.cancel();
-        budget?.dispose();
+        wait?.dispose();
       }
     },
   );
-  unawaited(
-    operation.then<void>(
-      (value) {
-        if (!caller.isCompleted) caller.complete(value);
-      },
-      onError: (Object error, StackTrace stack) {
-        if (!caller.isCompleted) caller.completeError(error, stack);
-      },
-    ),
-  );
-  return caller.future;
+  return Future.any([operation, expiry.future]);
 }
 
 // Reject a spec that cannot name a server before it reaches the FFI

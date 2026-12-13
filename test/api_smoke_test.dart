@@ -773,9 +773,14 @@ class _CodecProbe extends NtsRustLibApiImpl {
 
   // Only the opaque handle requires native storage. Replace that field
   // with an inert word; the real generated query encoder writes the rest.
+  ffi.NtsWorkerBudget? workerBudget;
+
   @override
   ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) =>
-      _FrameBudget(this);
+      workerBudget ?? _FrameBudget(this);
+
+  @override
+  ffi.NtsClient crateApiNtsNtsClientNew() => _FakeFfiNtsClient();
 
   @override
   void
@@ -833,6 +838,62 @@ class _CodecProbe extends NtsRustLibApiImpl {
       binding.rustVecU8Free(raw.ptr, raw.rustVecLen);
     }
   }
+}
+
+// The deadline timer runs under the widget test's virtual clock. The
+// native queue and actual dispatch completion advance independently.
+class _ParkedBudget implements ffi.NtsWorkerBudget {
+  _ParkedBudget(this.reads);
+  final List<Object?> reads;
+  final release = Completer<void>();
+  int disposals = 0;
+
+  @override
+  PlatformInt64? pendingMicros() {
+    final next = reads.removeAt(0);
+    if (next == null) return null;
+    if (next is int) return PlatformInt64Util.from(next);
+    throw next;
+  }
+
+  @override
+  Future<ffi.NtsTimeSample> query({
+    required ffi.NtsClient client,
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) async {
+    await release.future;
+    return _ffiSample(utcUnixMicros: 1234);
+  }
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> warmCookies({
+    required ffi.NtsClient client,
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => warmCookiesDefault(
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> warmCookiesDefault({
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) async {
+    await release.future;
+    return _ffiWarm(3);
+  }
+
+  @override
+  void dispose() => disposals++;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _FrameBudget implements ffi.NtsWorkerBudget {
@@ -6603,6 +6664,99 @@ void main() {
             time.referenceMicros,
           ),
         );
+      }
+    });
+  });
+
+  group('native worker queue', () {
+    const spec = NtsServerSpec(host: 'time.example', port: 4460);
+    late _CodecProbe probe;
+
+    setUp(() {
+      probe = _CodecProbe.forTestProcess();
+      NtsRustLib.instance.resetState();
+      NtsRustLib.initMock(api: probe);
+    });
+
+    tearDown(() {
+      NtsRustLib.instance.resetState();
+      NtsRustLib.initMock(api: api);
+    });
+
+    testWidgets(
+      're-arms for the remaining interval and drains a late error once',
+      (tester) async {
+        final budget = _ParkedBudget([5000, 0]);
+        probe.workerBudget = budget;
+        final expired = expectLater(
+          ntsWarmCookies(spec: spec),
+          throwsA(const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation)),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(budget.reads, [0]);
+        await tester.pump(const Duration(milliseconds: 5));
+        await expired;
+        expect(budget.disposals, 0);
+        budget.release.completeError(
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.bridgeSaturation),
+        );
+        await tester.pump();
+        expect(budget.disposals, 1);
+      },
+    );
+
+    testWidgets(
+      'admitted client calls keep their own result and stop polling',
+      (tester) async {
+        final client = NtsClient();
+        addTearDown(client.dispose);
+        for (final warm in [true, false]) {
+          final budget = _ParkedBudget([null]);
+          probe.workerBudget = budget;
+          final result = warm
+              ? client.warmCookies(spec: spec).then((o) => o.freshCookies)
+              : client.query(spec: spec).then((s) => s.utcUnixMicros);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(budget.reads, isEmpty);
+          await tester.pump(const Duration(seconds: 1));
+          budget.release.complete();
+          await tester.pump();
+          expect(await result, warm ? 3 : 1234);
+          expect(budget.disposals, 1);
+        }
+      },
+    );
+
+    testWidgets('polling failures retain the public error mapping', (
+      tester,
+    ) async {
+      for (final (failure, matcher) in <(Object, Matcher)>[
+        (
+          const ffi.NtsError.clockFault(
+            stage: ffi.ClockFaultStage.admission,
+            fault: ffi.NtsClockFault.unsupported(),
+            generation: 1,
+          ),
+          isA<NtsErrorClockFault>().having(
+            (e) => e.stage,
+            'stage',
+            ClockFaultStage.admission,
+          ),
+        ),
+        (RangeError('bad frame'), isA<NtsErrorAbiMismatch>()),
+        (StateError('bridge gone'), isStateError),
+      ]) {
+        final budget = _ParkedBudget([failure]);
+        probe.workerBudget = budget;
+        final failed = expectLater(
+          ntsWarmCookies(spec: spec),
+          throwsA(matcher),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        await failed;
+        budget.release.complete();
+        await tester.pump();
+        expect(budget.disposals, 1);
       }
     });
   });
