@@ -190,15 +190,41 @@ int _indentColumns(String line) {
   return columns;
 }
 
-/// Scan one line for HTML comments, entering with [inComment] set when an
-/// earlier line left a comment open. A comment marker is literal inside a
-/// code span (a backtick run closed by a run of the same length on the
-/// line) and after a backslash escape; a backtick run with no closer is
-/// literal text. Returns the text outside comments and the comment state
-/// the next line starts in.
-({String visible, bool inComment}) _scanComments(String line, bool inComment) {
+/// A backtick run that no run of the same length closes on its line.
+typedef _Run = ({int start, int end});
+
+/// Index of the first `|` at or after [from] that does not follow a
+/// backslash, or the end of [line]: where the table cell containing
+/// [from] ends. Markdown splits a row into cells before it reads the
+/// inline content of any of them, so nothing spans that pipe.
+int _cellEnd(String line, int from) {
+  for (var i = from; i < line.length; i++) {
+    if (line.codeUnitAt(i) == 0x7C &&
+        (i == 0 || line.codeUnitAt(i - 1) != 0x5C)) {
+      return i;
+    }
+  }
+  return line.length;
+}
+
+/// Scan [line] from column [from] for HTML comments, entering with
+/// [inComment] set when an earlier line left a comment open. A comment
+/// marker is literal inside a code span (a backtick run closed by a run
+/// of the same length) and after a backslash escape. In a [tableRow] a
+/// span must close within its own cell. A backtick run that nothing
+/// closes on the line is literal text, unless [stopAtUnmatched] asks the
+/// caller to decide, in which case the scan stops there and reports it.
+/// Returns the text outside comments (up to that run, when it stopped),
+/// the comment state the next line starts in, and the run it stopped at.
+({String visible, bool inComment, _Run? unmatched}) _scanComments(
+  String line,
+  bool inComment, {
+  int from = 0,
+  bool tableRow = false,
+  bool stopAtUnmatched = false,
+}) {
   final visible = StringBuffer();
-  var offset = 0;
+  var offset = from;
   while (offset < line.length) {
     if (inComment) {
       final end = line.indexOf('-->', offset);
@@ -219,29 +245,50 @@ int _indentColumns(String line) {
       continue;
     }
     // An escape, a code span or a literal backtick run stays in the text.
+    var end = token.end;
     final run = token[1];
-    final closer = run == null
-        ? null
-        : RegExp('(?<!`)`{${run.length}}(?!`)')
-              .allMatches(line, token.end)
-              .firstOrNull;
-    final end = closer?.end ?? token.end;
+    if (run != null) {
+      final limit = tableRow ? _cellEnd(line, token.end) : line.length;
+      final closer = RegExp('(?<!`)`{${run.length}}(?!`)')
+          .allMatches(line.substring(0, limit), token.end)
+          .firstOrNull;
+      if (closer != null) {
+        end = closer.end;
+      } else if (stopAtUnmatched && !tableRow) {
+        visible.write(line.substring(offset, token.start));
+        return (
+          visible: visible.toString(),
+          inComment: inComment,
+          unmatched: (start: token.start, end: token.end),
+        );
+      }
+    }
     visible.write(line.substring(offset, end));
     offset = end;
   }
-  return (visible: visible.toString(), inComment: inComment);
+  return (visible: visible.toString(), inComment: inComment, unmatched: null);
 }
 
 /// Keep one line per input line for diagnostics. A comment inside a fence
 /// is literal, as is a fence inside a comment. Strip inline comments before
 /// splitting cells so neither their text nor their pipes count as evidence.
 ///
+/// A row counts only when its line starts with `|` in the first column.
+/// Anything else that trims to a row is a code block, a list item, a quote
+/// or text after a comment, none of which is a table of its own: this
+/// fails closed on containers the scanner does not model, such as a fence
+/// opened inside a list item.
+///
 /// A line indented four columns or more is never evidence: after a blank
 /// line, a heading, a closed fence or another code line it is an indented
 /// code block, whose comment markers are literal; anywhere else it is
 /// paragraph text, whose comment markers are real but which is not a table
-/// row. Either way it is excluded before comment scanning or trimming can
-/// make it look like a row.
+/// row.
+///
+/// A code span in paragraph text may continue onto later lines of the same
+/// paragraph, so the comment markers inside it are literal too; those
+/// lines are not evidence. The paragraph ends at a blank line, a heading,
+/// a fence or a table row, so a span is not followed into a table.
 Iterable<String> _visibleLines(List<String> lines) sync* {
   final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
   final heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]|$)');
@@ -250,18 +297,73 @@ Iterable<String> _visibleLines(List<String> lines) sync* {
   // Whether an indented line would start a code block rather than
   // continue a paragraph.
   var codeAllowed = true;
-  for (final line in lines) {
+  // Lines up to here are the inside of a code span that began earlier;
+  // the line after them resumes scanning at the column recorded for it.
+  var spanThrough = -1;
+  final resumeAt = <int, int>{};
+  var spanned = false;
+
+  /// The text of [row] outside comments, from column [from]. A span that
+  /// closes on a later line ends this row's text there.
+  String scan(int row, int from, {required bool tableRow}) {
+    final line = lines[row];
+    final text = StringBuffer();
+    var column = from;
+    while (true) {
+      final result = _scanComments(
+        line,
+        inComment,
+        from: column,
+        tableRow: tableRow,
+        stopAtUnmatched: !tableRow,
+      );
+      text.write(result.visible);
+      inComment = result.inComment;
+      final run = result.unmatched;
+      if (run == null) return text.toString();
+      final close = RegExp('(?<!`)`{${run.end - run.start}}(?!`)');
+      for (var next = row + 1; next < lines.length; next++) {
+        final candidate = lines[next];
+        if (candidate.trim().isEmpty ||
+            candidate.startsWith('|') ||
+            opener.hasMatch(candidate) ||
+            heading.hasMatch(candidate)) {
+          break;
+        }
+        final match = close.firstMatch(candidate);
+        if (match != null) {
+          spanned = true;
+          spanThrough = next - 1;
+          resumeAt[next] = match.end;
+          return text.toString();
+        }
+      }
+      text.write(line.substring(run.start, run.end));
+      column = run.end;
+    }
+  }
+
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    if (i <= spanThrough) {
+      yield '';
+      continue;
+    }
     if (closer != null) {
       if (closer.hasMatch(line)) closer = null;
       yield '';
       continue;
     }
-    if (!inComment && line.trim().isNotEmpty && _indentColumns(line) >= 4) {
-      if (!codeAllowed) inComment = _scanComments(line, inComment).inComment;
-      yield '';
-      continue;
+    spanned = false;
+    final from = resumeAt[i] ?? 0;
+    if (from == 0 && !inComment && line.trim().isNotEmpty) {
+      if (_indentColumns(line) >= 4) {
+        if (!codeAllowed) scan(i, 0, tableRow: false);
+        yield '';
+        continue;
+      }
     }
-    final fence = inComment ? null : opener.firstMatch(line);
+    final fence = from > 0 || inComment ? null : opener.firstMatch(line);
     if (fence != null) {
       final marker = fence[1] ?? fence[2]!;
       closer = RegExp('^ {0,3}${marker[0]}{${marker.length},}[ \\t]*\$');
@@ -269,10 +371,10 @@ Iterable<String> _visibleLines(List<String> lines) sync* {
       yield '';
       continue;
     }
-    final scan = _scanComments(line, inComment);
-    inComment = scan.inComment;
-    final visible = scan.visible.trim();
-    codeAllowed = visible.isEmpty || heading.hasMatch(visible);
+    var visible = scan(i, from, tableRow: line.startsWith('|')).trim();
+    codeAllowed =
+        !spanned && from == 0 && (visible.isEmpty || heading.hasMatch(visible));
+    if (visible.startsWith('|') && !line.startsWith('|')) visible = '';
     yield visible;
   }
 }

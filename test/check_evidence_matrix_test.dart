@@ -337,6 +337,100 @@ void main() {
       expect(rows.single.evidence, r'saw `<!--` and \<!--');
     });
 
+    test('a code span does not cross a table cell', () {
+      // Markdown splits the row into cells first, so the backticks of the
+      // method and next-action cells never pair up around the comment.
+      final rows = completeRows()
+        ..[0] = '| source-contract | pass | ` | <!-- hidden --> | ` |';
+      expect(problemsFor(allPlatforms(androidRows: rows)), [
+        contains('is "pass" but records no evidence'),
+      ]);
+      // A span that closes inside its own cell still hides nothing.
+      final inCell = completeRows()
+        ..[0] = '| source-contract | pass | `<!--` host | seen | `-->` |';
+      expect(problemsFor(allPlatforms(androidRows: inCell)), isEmpty);
+    });
+
+    test('rows count only from the first column', () {
+      final rows = completeRows();
+      final table = _table('android', rows).skip(1).toList();
+      for (final (name, wrap) in <(String, String Function(String))>[
+        ('one space', (l) => l.isEmpty ? l : ' $l'),
+        ('three spaces', (l) => l.isEmpty ? l : '   $l'),
+        ('list item', (l) => l.isEmpty ? l : '  $l'),
+        ('quote', (l) => l.isEmpty ? l : '> $l'),
+        ('after a comment', (l) => l.isEmpty ? l : '<!-- x -->$l'),
+      ]) {
+        final lines = [
+          ...[
+            'ios',
+            'macos',
+            'linux',
+            'windows',
+          ].expand((p) => _table(p, completeRows())),
+          '## android',
+          if (name == 'list item') '- ~~~md',
+          for (final line in table) wrap(line),
+          if (name == 'list item') '  ~~~',
+        ];
+        expect(problemsFor(lines), [
+          contains('no "## android" section'),
+        ], reason: name);
+      }
+    });
+
+    test('a code span in paragraph text can span lines', () {
+      final rows = completeRows();
+      for (final prose in [
+        ['Prose opens `a', 'then holds <!-- a marker', 'and closes` here.'],
+        ['Prose opens ``a', 'holds ` and <!-- here', 'closes`` now.'],
+        ['One `a', 'b', '<!--', 'c` two.', 'More prose'],
+        ['Mixed `a', '  <!-- indented', 'closes` and `<!--` again.'],
+      ]) {
+        expect(
+          problemsFor(allPlatforms(androidRows: [...prose, '', ...rows])),
+          isEmpty,
+          reason: '$prose',
+        );
+      }
+    });
+
+    test('a span that never closes in its paragraph is literal text', () {
+      final rows = completeRows();
+      // The only closing backtick is past a blank line, so the marker on
+      // the second line is a real comment and hides the first row.
+      final problems = problemsFor(
+        allPlatforms(
+          androidRows: [
+            'Prose opens `a',
+            'then <!-- a real comment',
+            '',
+            rows.first,
+            '-->',
+            'closes` later.',
+            ...rows.skip(1),
+          ],
+        ),
+      );
+      expect(problems, [contains('missing dimension "source-contract"')]);
+    });
+
+    test('a comment after a multi-line span still hides', () {
+      final rows = completeRows();
+      final problems = problemsFor(
+        allPlatforms(
+          androidRows: [
+            'Prose `a',
+            'b` <!-- real',
+            rows.first,
+            '-->',
+            ...rows.skip(1),
+          ],
+        ),
+      );
+      expect(problems, [contains('missing dimension "source-contract"')]);
+    });
+
     test('comments do not supply methods, evidence or next actions', () {
       for (final (row, diagnostic) in [
         ('pass | <!-- method --> | seen |', 'no method'),
