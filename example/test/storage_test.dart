@@ -73,6 +73,16 @@ void main() {
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
+      if (readFailure) {
+        // The session-only fallback must leave unreadable preferences as
+        // found, not overwrite them with its own pins. A toggle that did
+        // persist would have stored a list by now.
+        final prefs = await SharedPreferences.getInstance();
+        expect(
+          prefs.get('nts_example.favorites'),
+          failure == 'malformed' ? 12 : isNull,
+        );
+      }
     });
   }
 
@@ -100,6 +110,10 @@ void main() {
         );
         final load = find.byKey(const Key('custom_roots_load_file_button'));
         final input = find.byKey(const Key('custom_roots_text_field'));
+        // Apply is tested with the text already in the field, so its own
+        // cancellation of the read is what is under test, not the edit
+        // that `enterText` would otherwise make after the read started.
+        if (choice == 'paste') await tester.enterText(input, 'new PEM');
         await tester.tap(load);
         await tester.pump();
         expect(reads, hasLength(1));
@@ -111,13 +125,11 @@ void main() {
               bytes: Uint8List.fromList([2]),
             ));
           case 'paste':
+            await tester.tap(
+              find.byKey(const Key('custom_roots_apply_button')),
+            );
           case 'edit':
             await tester.enterText(input, 'new PEM');
-            if (choice == 'paste') {
-              await tester.tap(
-                find.byKey(const Key('custom_roots_apply_button')),
-              );
-            }
           case 'clear':
             await tester.tap(
               find.byKey(const Key('custom_roots_clear_button')),
