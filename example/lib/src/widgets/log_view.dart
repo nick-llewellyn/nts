@@ -72,7 +72,21 @@ class _LogViewState extends State<LogView> {
     _bindLog();
   }
 
+  // Nothing the reader set in motion on the previous log carries over to
+  // this one: the end of a page animation or fling would otherwise read as
+  // them stopping short of the bottom of the new log. Stop whatever is
+  // still running, and orphan our own follow animation's completion, so the
+  // new log follows from wherever the view is now.
+  void _discardScrollIntent() {
+    _followRuns++;
+    _followTarget = null;
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if (pos.isScrollingNotifier.value) pos.jumpTo(pos.pixels);
+  }
+
   void _bindLog() {
+    _discardScrollIntent();
     _following = true;
     _unsubscribe = widget.state.log.entries.subscribe((entries) {
       if (entries.isEmpty) _following = true;

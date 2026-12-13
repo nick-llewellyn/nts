@@ -274,6 +274,70 @@ void main() {
     expect(pos.pixels, paused);
   });
 
+  // The reader's paging belongs to the log they were reading. When the app
+  // swaps in another log, that animation is not their intent for the new
+  // one, which follows from the bottom like any fresh log, whether the
+  // animation was still running when the next entry arrived or not.
+  for (final (name, appendBeforeSettle) in [
+    ('settles first', false),
+    ('an append arrives while it runs', true),
+  ]) {
+    testWidgets('a page-up still running when the log is replaced does not '
+        'stop the new log following: $name', (tester) async {
+      final old = await _state();
+      old.log.info('system', 'initial\n' * 80);
+      final replacement = await _state();
+      replacement.log.info('system', 'other\n' * 80);
+      await _pumpLog(tester, old);
+      await _pageLog(tester, AxisDirection.up, settle: false);
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pumpWidget(_page(replacement));
+      final pos = tester
+          .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+          .controller!
+          .position;
+      if (appendBeforeSettle) {
+        replacement.log.info('system', 'appended\n' * 30);
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, 0);
+      replacement.log.info('system', 'later\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, 0);
+    });
+  }
+
+  // A drag still held when the log is replaced is cancelled with the rest of
+  // the old log's motion. Letting go afterwards must not throw, and the new
+  // log follows.
+  testWidgets('a drag held across a log replacement ends cleanly and the new '
+      'log follows', (tester) async {
+    final old = await _state();
+    old.log.info('system', 'initial\n' * 80);
+    final replacement = await _state();
+    replacement.log.info('system', 'other\n' * 80);
+    await _pumpLog(tester, old);
+    final drag = await tester.startGesture(
+      tester.getCenter(find.byType(SingleChildScrollView)),
+    );
+    await drag.moveBy(const Offset(0, 120));
+    await tester.pump();
+    await tester.pumpWidget(_page(replacement));
+    await drag.moveBy(const Offset(0, 120));
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+    final pos = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!
+        .position;
+    replacement.log.info('system', 'later\n' * 30);
+    await tester.pumpAndSettle();
+    expect(pos.extentAfter, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   // Paging down mid-burst is the hard case: it also scrolls toward the
   // bottom, so only the interruption of the follow animation gives it
   // away. An append before the reader's own animation finishes must not
