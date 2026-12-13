@@ -1,5 +1,5 @@
-// Unit tests for the Android NDK floor check in `hook/build.dart`, and
-// for the hook's early return when no code assets are requested.
+// Unit tests for the Android NDK floor check in `hook/build.dart` and
+// the hook's code-asset configuration.
 //
 // The hook refuses to build `libnts_rust.so` against an NDK below r28,
 // because the 16 KB page alignment Android 15+ requires comes entirely
@@ -9,9 +9,9 @@
 // deciding on the `Pkg.Revision` found there. A third group drives the
 // two together against a real NDK directory layout on disk, so the
 // wiring between them -- and the fail-open behaviour when the file
-// cannot be read -- is covered rather than inferred. A last group runs
-// the hook's `main` for an invocation that requests no code assets,
-// where reading the code config throws.
+// cannot be read -- is covered rather than inferred. The last group runs
+// both the no-assets path (where reading the code config throws) and the
+// enabled path, intercepting only the final handoff to Cargo.
 //
 // `@TestOn('vm')` matches the hook itself, which uses `dart:io`.
 @TestOn('vm')
@@ -33,7 +33,14 @@ import 'package:code_assets/code_assets.dart'
         MacOSCodeConfig,
         OS;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hooks/hooks.dart' show BuildInputBuilder, testBuildHook;
+import 'package:hooks/hooks.dart'
+    show
+        BuildInputBuilder,
+        PackageUserDefines,
+        PackageUserDefinesSource,
+        testBuildHook;
+import 'package:native_toolchain_rust/native_toolchain_rust.dart'
+    show BuildMode, RustBuilder;
 
 import '../hook/build.dart';
 import '../hook/build.dart' as hook show main;
@@ -369,6 +376,68 @@ void main() {
   });
 
   group('build hook', () {
+    for (final (raw, mode, os) in [
+      (null, BuildMode.release, OS.iOS),
+      (false, BuildMode.release, OS.macOS),
+      ('false', BuildMode.release, OS.linux),
+      ('yes', BuildMode.release, OS.iOS),
+      (true, BuildMode.debug, OS.macOS),
+      ('true', BuildMode.debug, OS.linux),
+      ('TrUe', BuildMode.debug, OS.iOS),
+    ]) {
+      test('$os verbose_logs=$raw (${raw.runtimeType})', () async {
+        final builders = <RustBuilder>[];
+        await testBuildHook(
+          mainMethod: (args) => runBuildHook(
+            args,
+            environment: const {},
+            runBuilder: (builder, input, _) async {
+              expect(input.packageName, 'nts');
+              builders.add(builder);
+            },
+          ),
+          userDefines: raw == null
+              ? null
+              : PackageUserDefines(
+                  workspacePubspec: PackageUserDefinesSource(
+                    basePath: Directory.current.uri,
+                    defines: {'verbose_logs': raw},
+                  ),
+                ),
+          extensions: [
+            CodeAssetExtension(
+              targetOS: os,
+              targetArchitecture: Architecture.arm64,
+              linkModePreference: LinkModePreference.dynamic,
+              iOS: os == OS.iOS
+                  ? IOSCodeConfig(
+                      targetSdk: IOSSdk.iPhoneOS,
+                      deploymentVersion: AppleVersion(16, minor: 4),
+                    )
+                  : null,
+              macOS: os == OS.macOS
+                  ? MacOSCodeConfig(deploymentVersion: AppleVersion(14))
+                  : null,
+            ),
+          ],
+          check: (input, _) {
+            expect(input.config.buildCodeAssets, isTrue);
+            final builder = builders.single;
+            expect(builder.assetName, 'src/ffi/frb_generated.io.dart');
+            expect(builder.buildMode, mode);
+            expect(builder.enableDefaultFeatures, mode == BuildMode.release);
+            // The hook relies on this experimental RustBuilder field to
+            // pass deployment versions through to Cargo.
+            // ignore: experimental_member_use
+            expect(builder.extraCargoEnvironmentVariables, {
+              if (os == OS.iOS) 'IPHONEOS_DEPLOYMENT_TARGET': '16.4',
+              if (os == OS.macOS) 'MACOSX_DEPLOYMENT_TARGET': '14.0',
+            });
+          },
+        );
+      });
+    }
+
     test(
       'returns without building when code assets are not requested',
       () async {
