@@ -76,8 +76,8 @@ exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD):
   warm-ups do not carry `aeadId` and therefore cannot promote a host).
 - A weaker `Standard` negotiation or missing telemetry does not revoke
   a seeded or previously proven **`PQ`** badge (hovering or
-  long-pressing a badge distinguishes live-verified hosts from
-  catalog-seeded ones). Because a retained badge reflects known
+  long-pressing a badge says whether it is verified live, simulated, or
+  catalog-seeded). Because a retained badge reflects known
   capability rather than guaranteeing the latest call's parameters,
   check `last-handshake-crypto:` in the **Trust status** panel (or the
   live log) to verify what the most recent handshake actually
@@ -173,11 +173,12 @@ Below the action strip, the **Trust status** panel shows both
 1.3 cipher suite, and NTS AEAD — highlighted in green when a
 post-quantum key-exchange group was negotiated).
 
-Failures show the originating backend when known, not necessarily a
-completed certificate verification. A result from a replaced client is
-marked superseded in the log and export, and does not update the active
-client's status. `dnsSaturation` and `dnsSpawnFailed` indicate immediate
-local refusal, not a remote server that missed a deadline.
+Failures show the originating backend when known, as `[backend=…]`
+after the host in the log, not necessarily a completed certificate
+verification. A result from a replaced client is marked superseded in
+the log and export, and does not update the active client's status.
+`dnsSaturation` and `dnsSpawnFailed` indicate immediate local refusal,
+not a remote server that missed a deadline.
 
 ### Clock mode
 
@@ -205,7 +206,7 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
   precision when shown, so it never understates the bracket). If a
   trust-mode, crypto-policy, or custom-roots
   change replaces the client mid-run, the comparison is abandoned rather
-  than mixing results from two clients.
+  than mixing results from two clients, and the log names the change.
 
 In the strict and compare modes a **Strict clock** panel appears below
 the trust status. It shows the held context (provenance, source,
@@ -232,7 +233,9 @@ works.
 
 Every action emits one or more log entries, prefixed with a UTC
 timestamp, a severity (`INFO`, `WARN`, `ERROR`), the operation name, and
-the host in square brackets. A successful query produces a two-line
+the host in square brackets. A `WARN` or `ERROR` entry whose handshake
+had resolved a trust backend adds `[backend=…]` after the host; a success
+carries it as `trust=` in the message instead. A successful query produces a two-line
 entry — a headline with the round-trip time and the server's reported
 UTC, and an indented continuation with the cryptographic detail
 (authenticated-encryption algorithm, remaining cookie count, and — when
