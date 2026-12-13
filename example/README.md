@@ -435,8 +435,11 @@ listener):
 fvm dart run bin/nts_cli.dart --port 4461 nts.example.test
 ```
 
-Skip dylib loading entirely — useful for CI smoke tests where the
-Rust toolchain isn't available:
+Use `--mock` to skip loading the dylib and contacting hosts. The Native
+Assets build hook still needs `rustup`. Simulated queries and warm-ups
+check TLS host syntax before choosing a backend: use a DNS name or bare
+IP address (`::1`, not `[::1]`). A malformed host such as `a..b` yields
+`InvalidSpec`, not a simulated negotiation failure.
 
 ```bash
 fvm dart run bin/nts_cli.dart --mock nts.netnod.se time.cloudflare.com
@@ -742,7 +745,8 @@ CSV for a spreadsheet or `awk` pipeline:
 fvm dart run bin/nts_health.dart --format csv assets/nts-sources.yml > health.csv
 ```
 
-No Rust toolchain available — drive the in-memory mock:
+Exercise the health report without contacting servers (the build hook
+still needs `rustup`):
 
 ```bash
 fvm dart run bin/nts_health.dart --mock assets/nts-sources.yml

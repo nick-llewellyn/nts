@@ -36,6 +36,12 @@ host you want to probe is supplied on the command line. Any RFC 8915
 NTS-KE endpoint will work; Cloudflare, Netnod, and PTB are convenient
 starting points but in no way special.
 
+Supply a DNS name or bare IP address (`::1`, not `[::1]`). With or
+without `--mock`, an invalid TLS name such as `a..b` produces a per-host
+`InvalidSpec` for a query or warm-up, before backend selection. This is
+not a command-line usage error. Pass `--exit-on-error` if a per-host
+failure should fail the run.
+
 ## Options
 
 | Flag                       | Purpose                                                                                                                                                              | Default |
@@ -279,12 +285,8 @@ then fail the NTS protocol check. So the strict message cannot tell "no
 ML-KEM" from "no TLS 1.3": rerun with `--crypto-policy standard` to
 compare.
 
-With or without `--mock`, supply a DNS name or bare IP address (`::1`,
-not `[::1]`). An invalid TLS name such as `a..b` yields `InvalidSpec`
-before backend selection or simulated negotiation, even in strict mode.
-
-For valid names under `--mock`, the simulator mirrors the fail-closed split: known PQ
-catalog hosts succeed with `X25519MLKEM768` and
+Under `--mock`, host validation comes before the simulated policy check.
+For valid names, known PQ catalog hosts succeed with `X25519MLKEM768` and
 `AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
 under `strict-post-quantum`, using the same message the real engine
 gives for a server that rejects the handshake with an alert (so the
