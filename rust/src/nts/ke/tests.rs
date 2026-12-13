@@ -2103,6 +2103,97 @@ mod deadline {
         });
     }
 
+    /// Run `test` against a `DeadlineTransport` whose strict clock steps back
+    /// right after the deadline is anchored, so the first transport operation
+    /// fails with a typed `KeError::ClockFault` wrapped in an `io::Error`.
+    /// `test` returns the translated error. The helper then asserts that the
+    /// translation kept the typed fault and the reader's bound generation
+    /// (which the fault has since retired), and that no byte reached the peer.
+    fn assert_transport_fault_translation(
+        test: impl FnOnce(&mut DeadlineTransport<'_>) -> KeError,
+    ) {
+        use crate::nts::boottime::{generation, test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let reads = std::cell::Cell::new(0);
+        with_raw_override(
+            move || {
+                reads.set(reads.get() + 1);
+                // The first reading anchors the deadline; later ones regress.
+                let sec = if reads.get() == 1 { 100 } else { 90 };
+                Ok(RawSample::Linux { sec, nsec: 0 })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let bound = clock.generation();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                let mut transport = DeadlineTransport {
+                    tcp,
+                    deadline: Some(&d),
+                };
+                match test(&mut transport) {
+                    KeError::ClockFault {
+                        fault: ClockFault::Regression { previous, observed },
+                        generation: carried,
+                    } => {
+                        assert_eq!((previous, observed), (100_000_000, 90_000_000));
+                        assert_eq!(carried, bound);
+                        assert_ne!(generation(), bound, "the fault retired the generation");
+                    }
+                    other => panic!("clock fault lost its type across the transport: {other:?}"),
+                }
+                transport.tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            },
+        );
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty(), "the fault must precede any socket I/O");
+    }
+
+    fn handshaking_connection() -> ClientConnection {
+        let build = build_tls_config(KeTrustMode::BundledOnly, None).unwrap();
+        let name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
+        ClientConnection::new(build.config, name).unwrap()
+    }
+
+    /// The `downcast` in `phase_io_to_ke` is what keeps a strict clock fault
+    /// typed across rustls's `io::Result` boundary. Without it the fault
+    /// would reach callers as a generic `KeError::Io` (a network failure).
+    /// Pins it for every `DeadlineTransport` operation, for the TLS and the
+    /// record-I/O phase translators, and through a real rustls stream.
+    #[test]
+    fn transport_clock_fault_stays_typed_with_its_generation() {
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.read(&mut [0u8]).unwrap_err(), KeTimeoutPhase::KeRecordIo)
+        });
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.write(b"x").unwrap_err(), KeTimeoutPhase::Tls)
+        });
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.flush().unwrap_err(), KeTimeoutPhase::Tls)
+        });
+        for policy in [KeCryptoPolicy::Standard, KeCryptoPolicy::StrictPostQuantum] {
+            assert_transport_fault_translation(|t| {
+                let mut conn = handshaking_connection();
+                let mut stream = Stream::new(&mut conn, t);
+                let e = stream.write_all(b"request").unwrap_err();
+                tls_stream_io_to_ke(stream.conn, e, policy)
+            });
+            assert_transport_fault_translation(|t| {
+                let mut conn = handshaking_connection();
+                let mut stream = Stream::new(&mut conn, t);
+                let e = stream.flush().unwrap_err();
+                tls_stream_io_to_ke(stream.conn, e, policy)
+            });
+        }
+        assert_transport_fault_translation(|t| {
+            let mut conn = handshaking_connection();
+            read_to_end_capped(&mut Stream::new(&mut conn, t)).unwrap_err()
+        });
+    }
+
     /// Phase-aware variant of `apply_to`. Translates an expired
     /// budget directly to `KeError::PhaseTimeout(phase)` so the
     /// phase tag survives without round-tripping through
