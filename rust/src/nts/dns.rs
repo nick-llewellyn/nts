@@ -38,12 +38,14 @@
 //! against this single process-wide counter, every admitted worker
 //! counts toward every caller's threshold. Each call's admission is
 //! decided by comparing the live pool size against that call's own
-//! cap, with no awareness of which caller's workers already occupy
-//! the pool. A small-cap caller can therefore be refused when the
-//! pool is filled by a larger-cap caller, even though it has used
-//! none of its own headroom; the reverse cannot happen, since a
-//! small-cap caller's workers are themselves bounded by the small
-//! cap.
+//! cap and, in the same atomic step, claiming the slot, so a refused
+//! caller never holds one, not even briefly, and cannot starve a
+//! higher-cap caller. The comparison has no awareness of which
+//! caller's workers already occupy the pool. A small-cap caller can
+//! therefore be refused when the pool is filled by a larger-cap
+//! caller, even though it has used none of its own headroom; the
+//! reverse cannot happen, since a small-cap caller's workers are
+//! themselves bounded by the small cap.
 //!
 //! The lookup function and the slot counter are both parameterised so
 //! tests can substitute a deterministic stub (e.g. one that

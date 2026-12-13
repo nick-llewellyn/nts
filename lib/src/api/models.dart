@@ -1386,8 +1386,10 @@ class NtsSyncedTime {
 /// independent atomic Relaxed load, so combinations across counters
 /// can be slightly stale -- e.g. [inFlight] lagging [recovered] by one
 /// bump, or `inFlight > highWaterMark` for the few-nanosecond window
-/// between a worker's admission `fetch_add` on `in_flight` and the
-/// subsequent `fetch_max` on `high_water_mark`. The actual guarantee is
+/// between a worker's admission (the compare-and-swap that increments
+/// `in_flight`) and the subsequent `fetch_max` on `high_water_mark`. A
+/// refused attempt never increments `in_flight`, so it cannot occupy a
+/// slot another caller could have used. The actual guarantee is
 /// per-counter monotonicity in each counter's natural direction
 /// (cumulative counters and [highWaterMark] never decrease across
 /// consecutive snapshots; every loaded value is one the counter

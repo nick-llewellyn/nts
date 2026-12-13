@@ -361,7 +361,11 @@ per invocation. Because admission is gated against a single
 process-wide counter, every admitted worker counts toward every
 caller's threshold. Each call's admission is decided by comparing the
 live pool size against that call's own cap, with no awareness of which
-caller's workers already occupy the pool. A small-cap caller can
+caller's workers already occupy the pool. The comparison and the
+claim of a slot are one atomic compare-and-swap, retried against the
+newly observed count if another caller wins the race, so a refused
+call never holds a slot, even for an instant, and counts as one
+`refused` only once its refusal is decided. A small-cap caller can
 therefore be refused when the pool is filled by a larger-cap caller,
 even though it has used none of its own headroom; the reverse cannot
 happen, since a small-cap caller's workers are themselves bounded by
