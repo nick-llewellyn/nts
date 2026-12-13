@@ -254,7 +254,8 @@ suite `cipher=`).
 
 The view follows the latest entries, including bursts. Scroll up to read
 older entries without being pulled forward, then scroll back to the bottom
-to resume following.
+to resume following. Dragging, the mouse wheel and the scrollbar (its thumb
+or track) all count.
 
 ### Reading round-trip times
 

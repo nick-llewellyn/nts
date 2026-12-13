@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show NtsRustLib, TrustMode;
@@ -53,6 +54,65 @@ Widget _page(
   ),
 );
 
+Future<ScrollPosition> _pumpLog(
+  WidgetTester tester,
+  AppState state, {
+  TargetPlatform? platform,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: platform == null ? null : ThemeData(platform: platform),
+      home: Scaffold(body: LogView(state: state)),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return tester
+      .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+      .controller!
+      .position;
+}
+
+// Pages the log through Flutter's own scroll action, the one a page key
+// runs, which animates with `moveTo`. A key press cannot reach it here:
+// the focused `SelectableText` consumes page intents for itself.
+Future<void> _pageLog(WidgetTester tester, AxisDirection direction) async {
+  final insideScrollable = find
+      .descendant(
+        of: find.byType(SingleChildScrollView),
+        matching: find.byType(Padding),
+      )
+      .first;
+  Actions.invoke(
+    tester.element(insideScrollable),
+    ScrollIntent(direction: direction, type: ScrollIncrementType.page),
+  );
+  await tester.pumpAndSettle();
+}
+
+// Clicks the scrollbar track, near the top or the bottom of the log. A
+// desktop scrollbar pages toward the click with `moveTo` as well.
+Future<void> _clickTrack(WidgetTester tester, {required bool top}) async {
+  final rect = tester.getRect(find.byType(SingleChildScrollView));
+  final at = Offset(rect.right - 4, top ? rect.top + 8 : rect.bottom - 8);
+  final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await mouse.addPointer(location: at);
+  // Hovering brings the scrollbar up.
+  await mouse.moveTo(at + const Offset(0, 1));
+  await tester.pump(const Duration(milliseconds: 300));
+  await mouse.down(at);
+  await mouse.up();
+  await tester.pumpAndSettle();
+  await mouse.removePointer();
+}
+
+Future<void> _wheel(WidgetTester tester, double dy) async {
+  final mouse = TestPointer(1, PointerDeviceKind.mouse);
+  final at = tester.getCenter(find.byType(SingleChildScrollView));
+  await tester.sendEventToBinding(mouse.hover(at));
+  await tester.sendEventToBinding(mouse.scroll(Offset(0, dy)));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   setUpAll(() => NtsRustLib.initMock(api: MockNtsApi()));
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -92,6 +152,96 @@ void main() {
       expect(pos.extentAfter, 0);
     },
   );
+
+  // Inputs other than a drag. Paging and the scrollbar track move the log
+  // with `moveTo`, which reports no user scroll direction.
+  final inputs =
+      <
+        String,
+        ({
+          TargetPlatform? platform,
+          Future<void> Function(WidgetTester) towardTop,
+          Future<void> Function(WidgetTester) towardBottom,
+        })
+      >{
+        'paging': (
+          platform: null,
+          towardTop: (tester) => _pageLog(tester, AxisDirection.up),
+          towardBottom: (tester) => _pageLog(tester, AxisDirection.down),
+        ),
+        'mouse wheel': (
+          platform: null,
+          towardTop: (tester) => _wheel(tester, -400),
+          towardBottom: (tester) => _wheel(tester, 400),
+        ),
+        'scrollbar track click': (
+          platform: TargetPlatform.macOS,
+          towardTop: (tester) => _clickTrack(tester, top: true),
+          towardBottom: (tester) => _clickTrack(tester, top: false),
+        ),
+      };
+  for (final MapEntry(key: name, value: input) in inputs.entries) {
+    testWidgets('$name pauses following and returning to the bottom resumes '
+        'it', (tester) async {
+      final state = await _state();
+      state.log.info('system', 'initial\n' * 80);
+      final pos = await _pumpLog(tester, state, platform: input.platform);
+      expect(pos.extentAfter, 0);
+      await input.towardTop(tester);
+      expect(pos.extentAfter, greaterThan(32));
+      final paused = pos.pixels;
+      state.log.info('system', 'second\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.pixels, paused);
+      for (var i = 0; i < 10 && pos.extentAfter > 0; i++) {
+        await input.towardBottom(tester);
+      }
+      expect(pos.extentAfter, 0);
+      state.log.info('system', 'third\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, 0);
+    });
+
+    testWidgets('$name to the bottom resumes following paused by a drag', (
+      tester,
+    ) async {
+      final state = await _state();
+      state.log.info('system', 'initial\n' * 80);
+      final pos = await _pumpLog(tester, state, platform: input.platform);
+      await tester.drag(
+        find.byType(SingleChildScrollView),
+        const Offset(0, 250),
+      );
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, greaterThan(32));
+      final paused = pos.pixels;
+      state.log.info('system', 'second\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.pixels, paused);
+      for (var i = 0; i < 10 && pos.extentAfter > 0; i++) {
+        await input.towardBottom(tester);
+      }
+      expect(pos.extentAfter, 0);
+      state.log.info('system', 'third\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, 0);
+    });
+  }
+
+  testWidgets('paging up while following a burst pauses it', (tester) async {
+    final state = await _state();
+    state.log.info('system', 'initial\n' * 80);
+    final pos = await _pumpLog(tester, state);
+    state.log.info('system', 'first\n' * 30);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    await _pageLog(tester, AxisDirection.up);
+    final paused = pos.pixels;
+    expect(pos.extentAfter, greaterThan(32));
+    state.log.info('system', 'second\n' * 30);
+    await tester.pumpAndSettle();
+    expect(pos.pixels, paused);
+  });
 
   for (final outcome in [...ShareResultStatus.values, null]) {
     testWidgets('share outcome: $outcome', (tester) async {

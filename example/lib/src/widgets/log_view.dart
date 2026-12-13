@@ -4,9 +4,11 @@
 //   * Auto-scrolls to the newest entry on every append, but only if
 //     the user hasn't manually scrolled away from the bottom — that
 //     way they can pause and read without the view yanking them
-//     forward. The scroll is driven by a signal subscription so the
-//     listener fires exactly when `entries.value` changes rather than
-//     piggy-backing on widget builds.
+//     forward. Any input counts, not just a drag: the wheel, a page
+//     action, a scrollbar thumb or track. Returning to the bottom
+//     resumes following. The scroll is driven by a signal subscription
+//     so the listener fires exactly when `entries.value` changes
+//     rather than piggy-backing on widget builds.
 //   * Renders the buffer as one long monospaced `SelectableText` so
 //     the user can select arbitrary substrings (e.g. a single error
 //     line) and copy with the standard system gesture, satisfying the
@@ -44,6 +46,12 @@ class _LogViewState extends State<LogView> {
   bool _following = true;
   bool _scheduled = false;
 
+  /// Where our in-flight follow animation is heading, or null when it
+  /// isn't running. It tells our own end-of-scroll notification from
+  /// someone else's.
+  double? _followTarget;
+  int _followRuns = 0;
+
   /// "Stickiness" tolerance, in pixels: any scroll position closer to
   /// `maxScrollExtent` than this counts as "at the bottom" and will
   /// follow new entries. Anything further up is treated as a user
@@ -80,12 +88,28 @@ class _LogViewState extends State<LogView> {
   }
 
   // Only user input changes intent. During our animation the viewport
-  // can be far behind the newest entry, especially across frames.
-  bool _onUserScroll(UserScrollNotification event) {
-    if (event.depth == 0) {
+  // can be far behind the newest entry, especially across frames, so
+  // the end of that animation must not be read as the user stopping
+  // short of the bottom.
+  //
+  // A drag or wheel reports a user scroll direction. Page actions and
+  // scrollbar track clicks animate with `moveTo` and thumb drags jump,
+  // and neither reports one, so they are read from the scroll itself:
+  // we only ever scroll down, so a move up is the user's, and a scroll
+  // that ends anywhere but where we were heading is the user's too.
+  bool _onScroll(ScrollNotification event) {
+    if (event.depth != 0) return false;
+    final metrics = event.metrics;
+    if (event is UserScrollNotification) {
       _following =
           event.direction == ScrollDirection.idle &&
-          event.metrics.extentAfter <= _stickyThresholdPx;
+          metrics.extentAfter <= _stickyThresholdPx;
+    } else if (event is ScrollUpdateNotification) {
+      if ((event.scrollDelta ?? 0) < 0) _following = false;
+    } else if (event is ScrollEndNotification) {
+      final target = _followTarget;
+      final ours = target != null && (metrics.pixels - target).abs() <= 1;
+      if (!ours) _following = metrics.extentAfter <= _stickyThresholdPx;
     }
     return false;
   }
@@ -98,11 +122,19 @@ class _LogViewState extends State<LogView> {
       if (!mounted || !_following || !_scroll.hasClients) return;
       final pos = _scroll.position;
       if (pos.extentAfter == 0) return;
-      _scroll.animateTo(
-        pos.maxScrollExtent,
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
-      );
+      final target = pos.maxScrollExtent;
+      final run = ++_followRuns;
+      _followTarget = target;
+      _scroll
+          .animateTo(
+            target,
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+          )
+          .whenComplete(() {
+            // A later animation owns the target now.
+            if (run == _followRuns) _followTarget = null;
+          });
     });
   }
 
@@ -119,8 +151,8 @@ class _LogViewState extends State<LogView> {
           _LogHeader(state: widget.state, share: widget.share),
           const Divider(height: 1),
           Expanded(
-            child: NotificationListener<UserScrollNotification>(
-              onNotification: _onUserScroll,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
               child: SignalBuilder(
                 builder: (context) {
                   final entries = widget.state.log.entries.value;
