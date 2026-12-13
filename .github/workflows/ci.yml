@@ -96,14 +96,7 @@ jobs:
               - 'android/**'
               - 'example/android/**'
               - 'example/pubspec.yaml'
-              - 'pubspec.yaml'
-              - 'hook/**'
               - 'tool/test_android_kgp_gate.sh'
-              # `android/build.gradle.kts` reads the AAR version from
-              # `rust/Cargo.lock`, so a lockfile-only bump (a Dependabot
-              # Cargo PR) changes what the Android build resolves.
-              - 'rust/Cargo.lock'
-              - 'rust/Cargo.toml'
 
       # Exercise the same matcher and rules on a local diff, not the PR's
       # files. base: HEAD selects staged/unstaged changes even on a PR.
@@ -1003,11 +996,14 @@ jobs:
     # the supported example configuration with the real Flutter embedding
     # and check what the consuming APK actually packages. Apple target
     # coverage is tracked separately in NTS-191.
+    # Use the full Rust filter: cargo check alone doesn't link the Android
+    # library, and Cargo.lock also selects the verifier AAR version.
     name: Android KGP gate matrix
     runs-on: ubuntu-latest
     needs: changes
     if: >-
       needs.changes.outputs.android == 'true'
+      || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch'
     steps:
