@@ -133,7 +133,8 @@ the selected server and only while that server is visible in the list
   current UTC, and the worst-case error bound (`errorBoundMicros`,
   the RFC 5905 root-distance recipe: half the winning sample's
   network delay, plus the server-reported root delay/dispersion
-  contribution, plus the burst's RMS jitter).
+  contribution, plus the burst's RMS jitter), rounded up to the
+  displayed precision so the figure shown is never below the real bound.
   This is the "do the whole thing for me" path; contrast a Get Time press
   with a cold NTS Query press to see what the burst-and-select layer adds.
 
@@ -191,7 +192,9 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
   does or does not give. The legacy value is read just before and just
   after the strict one and taken at the midpoint, so the order of the
   reads does not skew the difference; the `±` after it is half that
-  bracket, rounded up. If a trust-mode, crypto-policy, or custom-roots
+  bracket, rounded up (to a whole microsecond, and again to the displayed
+  precision when shown, so it never understates the bracket). If a
+  trust-mode, crypto-policy, or custom-roots
   change replaces the client mid-run, the comparison is abandoned rather
   than mixing results from two clients.
 

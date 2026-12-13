@@ -992,7 +992,9 @@ String formatWarmSuccess(NtsWarmCookiesOutcome outcome) =>
 /// ([NtsSyncedTime.errorBoundMicros], the RFC 5905 root-distance
 /// recipe: half the winning sample's network delay plus the
 /// server-reported root delay/dispersion contribution plus burst
-/// jitter) and the trust-backend attribution.
+/// jitter) and the trust-backend attribution. The bound is rounded up to
+/// the displayed precision, never to nearest, so the figure shown is
+/// never below the real bound.
 String formatGetTimeSuccess(NtsSyncedTime time) {
   final rtt = formatRtt(time.roundTripMicros).padLeft(8);
   final bound = _formatBound(time.errorBoundMicros);
@@ -1052,6 +1054,12 @@ String formatGetTimeStrictSuccess(
 /// and the `±` after it is half the bracket, rounded up to a whole
 /// microsecond: the most the midpoint can be off from the legacy
 /// projection at the strict read.
+///
+/// The `±` is then rendered rounded up to the displayed precision, so it
+/// never understates the bracket. The difference is shown in milliseconds
+/// or seconds only when that is exact, and in whole microseconds
+/// otherwise: rounding the centre of the interval could move one end of
+/// it outside the real one.
 String formatClockComparison({
   required NtsSyncedTime legacy,
   required DateTime legacyBefore,
