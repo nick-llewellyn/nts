@@ -46,13 +46,15 @@ observed during the session to negotiate post-quantum key exchange and
 
 Type any substring into the **Search** field at the top of the panel:
 hostname, operator name, country, or any free-form note attached to the
-server. Matching is case-insensitive and updates as you type.
+server. Matching is case-insensitive and updates as you type. Switching
+to **Log** and back keeps the search text and filter. Clear the field
+to remove the search filter.
 
 ### Filtering by region
 
 Use the **Region** dropdown to narrow the list to servers physically
-located in a particular country or zone. Choosing **All regions** clears
-the filter.
+located in a particular country or zone. Global entries (`All`) remain
+visible in every region. Choosing **All regions** clears this filter.
 
 ### Post-quantum servers
 
@@ -84,8 +86,9 @@ Tap the star icon on the left of a row to pin a server. Pinned servers:
 
 - Persist between launches (saved to local app preferences — no account
   or cloud sync involved).
-- Always sort to the top of the list, in the order you pinned them.
-- Can be the only servers shown by toggling the **Favourites only** chip
+- Sort above unpinned servers. Each group is alphabetical by hostname,
+  regardless of pin order.
+- Can be the only servers shown by toggling the **Favourites** chip
   next to the region dropdown.
 
 To unpin, tap the gold star a second time.
@@ -96,8 +99,10 @@ Tap any row to mark it as the active target. The row is highlighted and
 the action buttons become enabled. Only one server is active at a time;
 tapping a different row reassigns the selection.
 
-If no server is selected (e.g. immediately after launch, or when filters
-hide every row), the action buttons are greyed out.
+At launch the first catalog entry is selected, even if a favourite sorts
+above it. If the catalog is empty or a filter hides the selected server,
+all three actions are disabled. Select a visible row or clear the filter
+to use the previous selection again. Filtering never picks a substitute.
 
 ## Actions
 

@@ -6,8 +6,7 @@
 // the same trust-mode-minted client — and a clock-mode dropdown that
 // picks whether Get Time runs the legacy `getTime`, the strict
 // `getTimeStrict`, or both for comparison. Buttons are
-// disabled only when
-// no server is selected — operations are intentionally re-entrant,
+// disabled when no visible server is selected. Operations are re-entrant,
 // so the user can stack overlapping requests and watch them
 // complete asynchronously in the log on the sibling Log tab. All
 // outcome detail (sample fields, error variant, timing, trust
@@ -45,7 +44,7 @@ class ActionPanel extends StatelessWidget {
         children: [
           SignalBuilder(
             builder: (context) {
-              final selected = state.selected.value;
+              final selected = state.actionableSelection;
               return FilledButton.icon(
                 onPressed: selected == null
                     ? null
@@ -57,7 +56,7 @@ class ActionPanel extends StatelessWidget {
           ),
           SignalBuilder(
             builder: (context) {
-              final selected = state.selected.value;
+              final selected = state.actionableSelection;
               return FilledButton.tonalIcon(
                 onPressed: selected == null
                     ? null
@@ -69,7 +68,7 @@ class ActionPanel extends StatelessWidget {
           ),
           SignalBuilder(
             builder: (context) {
-              final selected = state.selected.value;
+              final selected = state.actionableSelection;
               return FilledButton.tonalIcon(
                 onPressed: selected == null
                     ? null

@@ -78,10 +78,14 @@ class _FilterBar extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          TextField(
+          // The tab may be disposed while Log is visible. Let the form
+          // field own its controller and restore the filter on remount.
+          TextFormField(
+            key: ObjectKey(state),
+            initialValue: state.searchQuery.value,
             decoration: const InputDecoration(
               prefixIcon: Icon(Icons.search),
-              hintText: 'Search hostname, owner or notes',
+              hintText: 'Search hostname, location, owner or notes',
               isDense: true,
               border: OutlineInputBorder(),
             ),
