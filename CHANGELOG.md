@@ -241,6 +241,7 @@ tarball.
   while waiting for a shared worker, even below the isolate's bridge cap.
   No network work starts for expired requests. Reduce concurrent fan-out
   rather than raising the cap to handle shared pool saturation.
+  ([#496](https://github.com/nick-llewellyn/nts/pull/496))
 
 ### Added
 
