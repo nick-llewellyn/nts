@@ -280,6 +280,10 @@ pub struct NtsTimeSample {
     /// `round_trip_micros / 2` — to estimate the server's clock at the
     /// moment the reply arrived. See
     /// `peer_delay_micros` for what the window admits.
+    ///
+    /// Changed in 13.0: a small seconds field used to be read as a date
+    /// before 1970 and so produced a negative value; it now denotes a
+    /// date from 2036 onward.
     pub utc_unix_micros: i64,
     /// Wall-clock microseconds elapsed between the AEAD-NTPv4 UDP
     /// `send` and the matching `recv`. This *is* the UDP-phase
@@ -361,7 +365,10 @@ pub struct NtsTimeSample {
     /// against the bundled server catalog — even on a steady clock.
     /// Aligning the capture points removed that bias, so
     /// `offset_micros` reads slightly lower than on 9.1 and earlier
-    /// for the same exchange.
+    /// for the same exchange. Changed in 13.0: all four timestamps are
+    /// read in the same era window (see `utc_unix_micros`), so an
+    /// exchange that straddles the 2036 seconds-field rollover on one
+    /// clock no longer distorts the result by about 2^32 seconds.
     pub offset_micros: i64,
     /// Peer delay δ = (T4−T1)−(T3−T2) in microseconds (RFC 5905
     /// §8): the network round trip excluding the server's processing
@@ -424,7 +431,10 @@ pub struct NtsTimeSample {
     /// practice. `peer_delay_micros` now reads lower than on 9.1 and
     /// earlier for the same exchange, and consumers that widened
     /// their own upper bound to accommodate the setup interval can
-    /// tighten it.
+    /// tighten it. Changed in 13.0: all four timestamps are read in
+    /// the same era window (see `utc_unix_micros`), so an exchange that
+    /// straddles the 2036 seconds-field rollover on one clock no longer
+    /// distorts the delay by about 2^32 seconds.
     pub peer_delay_micros: i64,
     /// Server-reported root delay in microseconds: total round-trip
     /// delay from the server to the reference clock (RFC 5905 §7.3,
