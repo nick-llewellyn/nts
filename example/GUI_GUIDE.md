@@ -29,7 +29,8 @@ messages and remaining controls. A swipe that starts on the server list
 scrolls only the list, so browse more servers there and swipe the
 controls below it to scroll the tab. When the on-screen keyboard and
 enlarged text leave no room for those controls beside the list, the list
-stops scrolling on its own and a swipe anywhere scrolls the tab. The
+opens out to its full length inside the tab instead, and a swipe anywhere
+scrolls the tab past every server to the controls below. The
 **Log** tab shows the full history.
 
 ## Server list

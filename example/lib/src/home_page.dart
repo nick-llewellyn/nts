@@ -114,7 +114,9 @@ class HomePage extends StatelessWidget {
 ///   fills the whole viewport: a strip of the panels stays visible
 ///   beneath it, and a swipe that starts there scrolls the tab (a swipe
 ///   that starts on the list scrolls the list instead, and the two do
-///   not chain).
+///   not chain). In a body too short for that strip, as with a keyboard
+///   up at large text, the list opens out to full length inside the tab
+///   so every swipe scrolls the tab.
 ///   Covers tablet multi-window slices, foldables in the folded
 ///   half-state, and the brief frame during a pending phone-to-portrait
 ///   rotation before the orientation lock from `_lockOrientationOnPhones`
@@ -170,8 +172,9 @@ class _ClientTabState extends State<_ClientTab> {
   /// Smallest the server list shrinks to in compact mode to leave the
   /// strip above. It always holds the stacked filter bar (~184dp,
   /// ~208dp at 1.5x text) and the start of the first row. Scaled with
-  /// the text. A body too short for this floor plus the strip (under
-  /// ~300dp, or ~400dp at 1.5x text) leaves a smaller strip, or none.
+  /// the text. A body too short for this floor plus a touch-target strip
+  /// (under ~250dp, or ~350dp at 1.5x text) lays the whole catalog out
+  /// inline in the tab instead.
   static const double _minServerListHeightDp = 200.0;
 
   final _serverListKey = GlobalKey();
@@ -216,11 +219,8 @@ class _ClientTabState extends State<_ClientTab> {
         // zero-height when TrustMode.custom is not active, so the
         // divider before it is always rendered but the panel itself
         // collapses — this avoids a double-divider artefact.
-        Widget serverList({bool catalogScrolls = true}) => ServerListView(
-          key: _serverListKey,
-          state: state,
-          scrollable: catalogScrolls,
-        );
+        Widget serverList({bool inline = false}) =>
+            ServerListView(key: _serverListKey, state: state, inline: inline);
         final bottomPanels = Column(
           key: _bottomPanelsKey,
           mainAxisSize: MainAxisSize.min,
@@ -258,20 +258,20 @@ class _ClientTabState extends State<_ClientTab> {
           final listHeight = _compactServerListHeight(constraints, scale);
           // A body too short to leave a touch-target strip under the list
           // would leave every swipe on the list, and so the controls out of
-          // reach. The list gives up scrolling on its own then, so that any
-          // swipe scrolls the tab. Little of it is in view in a body that
-          // short anyway.
-          final catalogScrolls =
-              constraints.maxHeight - listHeight >= kMinInteractiveDimension;
+          // reach. The catalog opens out to its full length in the tab then,
+          // so any swipe scrolls the tab and every server and control stays
+          // in reach, if further apart.
+          final inline =
+              constraints.maxHeight - listHeight < kMinInteractiveDimension;
           return SingleChildScrollView(
             primary: false,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(
-                  height: listHeight,
-                  child: serverList(catalogScrolls: catalogScrolls),
-                ),
+                if (inline)
+                  serverList(inline: true)
+                else
+                  SizedBox(height: listHeight, child: serverList()),
                 bottomPanels,
               ],
             ),

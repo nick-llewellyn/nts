@@ -25,11 +25,7 @@ import '../state/app_state.dart';
 import '../theme/nts_colors.dart';
 
 class ServerListView extends StatelessWidget {
-  const ServerListView({
-    super.key,
-    required this.state,
-    this.scrollable = true,
-  });
+  const ServerListView({super.key, required this.state, this.inline = false});
 
   static const _filterPadding = EdgeInsets.fromLTRB(16, 8, 16, 0);
   static const _inlineFilterWidth = 420.0;
@@ -40,45 +36,46 @@ class ServerListView extends StatelessWidget {
 
   final AppState state;
 
-  /// Whether a swipe on the rows scrolls them. When false the rows ignore
-  /// drags, so an enclosing scroll view receives every swipe over the list.
-  final bool scrollable;
+  /// Lays every row out at full length instead of filling the height it is
+  /// given. The rows then ignore drags, so an enclosing scroll view receives
+  /// each swipe over the list and reaches every server as well as whatever
+  /// follows. Needs an unbounded height, as a scroll view gives.
+  final bool inline;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final rows = SignalBuilder(
+      builder: (context) {
+        final visible = state.filtered.value;
+        if (visible.isEmpty) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                'No servers match the current filters.',
+                style: theme.textTheme.bodyMedium,
+                textAlign: TextAlign.center,
+              ),
+            ),
+          );
+        }
+        return ListView.builder(
+          shrinkWrap: inline,
+          physics: inline ? const NeverScrollableScrollPhysics() : null,
+          itemCount: visible.length,
+          itemBuilder: (context, index) =>
+              _ServerTile(state: state, entry: visible[index]),
+        );
+      },
+    );
     return Column(
+      mainAxisSize: inline ? MainAxisSize.min : MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _FilterBar(state: state),
         const SizedBox(height: 8),
-        Expanded(
-          child: SignalBuilder(
-            builder: (context) {
-              final visible = state.filtered.value;
-              if (visible.isEmpty) {
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Text(
-                      'No servers match the current filters.',
-                      style: theme.textTheme.bodyMedium,
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                );
-              }
-              return ListView.builder(
-                physics: scrollable
-                    ? null
-                    : const NeverScrollableScrollPhysics(),
-                itemCount: visible.length,
-                itemBuilder: (context, index) =>
-                    _ServerTile(state: state, entry: visible[index]),
-              );
-            },
-          ),
-        ),
+        if (inline) rows else Expanded(child: rows),
       ],
     );
   }

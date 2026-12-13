@@ -171,10 +171,10 @@ void main() {
   }
 
   // A keyboard that covers most of the screen, with enlarged text, leaves a
-  // body too short for the strip beneath the catalog. The catalog then stops
-  // scrolling on its own so that any swipe, wherever it starts, scrolls the
-  // tab; otherwise the controls would be out of reach while the editor
-  // keeps the keyboard up.
+  // body too short for the strip beneath the catalog. The catalog then opens
+  // out to its full length inside the tab, so any swipe, wherever it starts,
+  // scrolls the tab and both the servers and the controls stay reachable
+  // while the editor keeps the keyboard up.
   testWidgets('keyboard and enlarged text keep the controls reachable by '
       'swiping with the editor focused', (tester) async {
     tester.view.viewInsets = const FakeViewPadding(bottom: 195);
@@ -191,9 +191,13 @@ void main() {
     expect(tester.takeException(), isNull);
     final viewport = tester.getRect(_tabScroller);
     expect(viewport.height, 255);
-    final strip =
-        viewport.bottom - tester.getRect(find.byType(ServerListView)).bottom;
-    expect(strip, lessThan(kMinInteractiveDimension));
+    // The catalog is far taller than the body and takes no strip of it.
+    final catalog = tester.getRect(find.byType(ServerListView));
+    expect(catalog.height, greaterThan(viewport.height * 2));
+    expect(
+      viewport.bottom - catalog.bottom,
+      lessThan(kMinInteractiveDimension),
+    );
 
     final input = find.byKey(const Key('custom_roots_text_field'));
     await tester.showKeyboard(input);
@@ -216,11 +220,24 @@ void main() {
     }
     expect(_offset(tester, _tabScrollable), 0);
 
-    // From there a swipe that starts on the catalog scrolls the tab.
-    await tester.drag(find.byType(ListView), const Offset(0, -150));
+    // From there a swipe that starts on the catalog's first row scrolls the
+    // tab.
+    await tester.dragFrom(
+      Offset(viewport.center.dx, viewport.top + 240),
+      const Offset(0, -150),
+    );
     await tester.pumpAndSettle();
     expect(_offset(tester, _tabScrollable), greaterThan(0));
     expect(_offset(tester, _catalogScrollable), 0);
+
+    // The last server is reachable and selectable by swiping, with the
+    // editor still focused.
+    final last = state.filtered.value.last;
+    await _revealBySwiping(tester, find.text(last.hostname));
+    await tester.tap(find.text(last.hostname));
+    await tester.pump();
+    expect(state.selected.value, last);
+    expect(editorFocused(), isTrue);
 
     final apply = find.byKey(const Key('custom_roots_apply_button'));
     for (final target in [input, apply, find.text('NTS Query')]) {
