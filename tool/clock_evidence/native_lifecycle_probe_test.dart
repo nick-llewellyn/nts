@@ -44,7 +44,9 @@ library;
 // Each phase prints an `evidence:` line, free of `|` so it pastes
 // straight into a Markdown table cell. Paste it into the matching
 // `evidence` cell of `evidence_matrix.md` and flip that row to `pass`,
-// naming the host or device it ran on.
+// naming the host or device it ran on. The matrix takes plain text and
+// code spans only (see the header of `check_evidence_matrix.dart`), so
+// put any `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_` or `~` in backticks.
 //
 // ## One test, four phases
 //

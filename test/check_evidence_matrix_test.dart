@@ -11,9 +11,19 @@
 // tests pin the rejection paths, which the real matrix (being valid)
 // never exercises.
 //
+// The matrix is read as a deliberately narrow Markdown subset (see the
+// header of the script), one line at a time, and anything outside it is
+// rejected with a line-numbered diagnostic. The tests below pin that:
+// what is accepted, that each kind of unsupported syntax is rejected on
+// its own line, that nothing in the introduction or anywhere else can
+// hide a section or a row, and that the command line fails on a rejected
+// matrix whether or not `--require-complete` is given.
+//
 // `@TestOn('vm')` matches the tool itself, which uses `dart:io`.
 @TestOn('vm')
 library;
+
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -31,6 +41,79 @@ List<String> _table(String platform, List<String> rows) => [
 const _validRow =
     '| source-contract | pass | source review | seen in '
     'boottime.rs | |';
+
+const _header = '| dimension | status | method | evidence | next-action |';
+const _delimiter = '|---|---|---|---|---|';
+
+const _dimensions = [
+  'source-contract',
+  'compilation',
+  'rust-unit-tests',
+  'dart-hermetic-tests',
+  'native-runtime-read',
+  'multi-engine',
+  'bridge-teardown',
+  'process-relaunch',
+  'descriptor-compatibility',
+  'suspend-resume',
+  'locked-after-first-unlock',
+  'rtc-change',
+  'process-death',
+  'reboot',
+  'uptime-after-boot',
+];
+
+/// Every dimension, all settled, so a test can make exactly one row
+/// defective and see only that problem reported.
+List<String> _completeRows() => [
+  for (final dimension in _dimensions)
+    '| $dimension | pass | host | observed | |',
+];
+
+/// A realistic introduction: a title, prose with code spans, and a
+/// two-column legend table, as the checked-in matrix opens.
+const _intro = [
+  '# Strict clock evidence matrix (NTS-180)',
+  '',
+  'Machine-checked record of what has been observed for the strict',
+  'clock (`lib/src/api/strict_clock.dart`) on each platform.',
+  '',
+  '| Status | Meaning |',
+  '|---|---|',
+  '| `pass` | Observed, on the stated platform. Requires `evidence`. |',
+  '',
+];
+
+/// The five platform sections, each complete, android's rows replaced by
+/// [androidRows] when given.
+List<String> _allPlatforms({
+  List<String>? androidRows,
+  List<String>? androidLines,
+}) => [
+  for (final p in ['android', 'ios', 'macos', 'linux', 'windows'])
+    if (p == 'android' && androidLines != null) ...[
+      '## android',
+      ...androidLines,
+    ] else
+      ..._table(
+        p,
+        p == 'android' && androidRows != null ? androidRows : _completeRows(),
+      ),
+];
+
+/// Diagnostics from reading [lines], the parser's alone.
+List<String> _parseProblems(List<String> lines) {
+  final problems = <String>[];
+  parseEvidenceRows(lines, problems);
+  return problems;
+}
+
+/// Parser and coverage diagnostics together, as the command reports.
+List<String> _problemsFor(List<String> lines) {
+  final problems = <String>[];
+  checkEvidenceCoverage(parseEvidenceRows(lines, problems), problems);
+  return problems;
+}
 
 void main() {
   group('parseEvidenceRows', () {
@@ -108,49 +191,12 @@ void main() {
         '| $dimension | pass | host | observed | |',
     ];
 
-    const header = '| dimension | status | method | evidence | next-action |';
-    const delimiter = '|---|---|---|---|---|';
-
-    /// Rows only count inside a table, so a run of pipe-prefixed lines
-    /// that resumes after prose, a blank line or a hidden block gets its
-    /// own header and delimiter row, as a document would need.
-    List<String> tableize(List<String> lines) {
-      final out = <String>[];
-      var i = 0;
-      while (i < lines.length) {
-        if (!lines[i].startsWith('|')) {
-          out.add(lines[i++]);
-          continue;
-        }
-        var end = i;
-        while (end < lines.length && lines[end].startsWith('|')) {
-          end++;
-        }
-        final run = lines.sublist(i, end);
-        final hasDelimiter = run.skip(1).any((l) => l.startsWith('|--'));
-        if (!hasDelimiter) out.addAll([header, delimiter]);
-        out.addAll(run);
-        i = end;
-      }
-      return out;
-    }
-
-    /// The five platform sections. [androidRows] go after a header and
-    /// delimiter row (see [tableize]); [androidLines] replace the android
-    /// section's lines verbatim.
-    List<String> allPlatforms({
-      List<String>? androidRows,
-      List<String>? androidLines,
-    }) => [
+    List<String> allPlatforms({List<String>? androidRows}) => [
       ...['android', 'ios', 'macos', 'linux', 'windows'].expand(
-        (p) => p == 'android' && androidLines != null
-            ? ['## android', ...androidLines]
-            : _table(
-                p,
-                p == 'android' && androidRows != null
-                    ? tableize(androidRows)
-                    : completeRows(),
-              ),
+        (p) => _table(
+          p,
+          p == 'android' && androidRows != null ? androidRows : completeRows(),
+        ),
       ),
     ];
 
@@ -162,1226 +208,6 @@ void main() {
 
     test('accepts a complete matrix', () {
       expect(problemsFor(allPlatforms()), isEmpty);
-    });
-
-    test('fenced and commented rows cannot settle a dimension', () {
-      for (final (open, close) in [
-        ('```md', '```'),
-        ('  ~~~~', '  ~~~~~'),
-        ('<!--', '-->'),
-      ]) {
-        final rows = completeRows()
-          ..insert(0, open)
-          ..insert(2, close);
-        expect(problemsFor(allPlatforms(androidRows: rows)), [
-          contains('missing dimension "source-contract"'),
-        ]);
-      }
-    });
-
-    test('ignores entire hidden tables without losing visible ones', () {
-      expect(
-        problemsFor([
-          '````markdown',
-          '```',
-          '<!--',
-          ..._table('android', completeRows()),
-          '````',
-          '<!-- hidden',
-          '~~~',
-          ..._table('ios', completeRows()),
-          '-->',
-          ...allPlatforms(),
-        ]),
-        isEmpty,
-      );
-    });
-
-    test('indented code blocks cannot supply evidence rows', () {
-      // The android table indented by four spaces, a tab, and mixed
-      // leading whitespace: a code block after a blank line, whatever
-      // sits between the heading and the table.
-      for (final indent in ['    ', '\t', '  \t', ' \t ', '      ']) {
-        for (final gap in [
-          <String>[''],
-          ['', 'Notes.', ''],
-          <String>[],
-        ]) {
-          final table = [
-            for (final line in _table('android', completeRows()).skip(1))
-              line.isEmpty ? line : '$indent$line',
-          ];
-          final lines = [
-            '## android',
-            ...gap,
-            ...table,
-            ..._table('ios', completeRows()),
-            ...[
-              'macos',
-              'linux',
-              'windows',
-            ].expand((p) => _table(p, completeRows())),
-          ];
-          // No row of the section survives, so the section itself is
-          // reported missing.
-          expect(problemsFor(lines), [
-            contains('no "## android" section'),
-          ], reason: '"$indent" after $gap');
-        }
-      }
-    });
-
-    test('an indented row is excluded, whatever precedes it', () {
-      final row = completeRows().first;
-      for (final preceding in [
-        ['', '    $row'], // after a blank line
-        ['text', '    $row'], // paragraph continuation
-        ['| dimension | status | method | evidence | next-action |', '\t$row'],
-        ['## notes', '    $row'], // right after a heading
-        ['> quoted', '   \t$row'],
-      ]) {
-        final rows = completeRows()
-          ..removeAt(0)
-          ..addAll(preceding);
-        expect(problemsFor(allPlatforms(androidRows: rows)), [
-          contains('missing dimension "source-contract"'),
-        ], reason: '$preceding');
-      }
-    });
-
-    test('an indented heading does not start a platform section', () {
-      for (final heading in ['    ## macos', '\t## solaris']) {
-        final rows = completeRows();
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [...rows.take(7), '', heading, '', ...rows.skip(7)],
-            ),
-          ),
-          isEmpty,
-          reason: heading,
-        );
-      }
-    });
-
-    test('code block markers are literal and do not hide what follows', () {
-      final rows = completeRows();
-      for (final code in [
-        ['    <!-- not a comment', '    ```', '\t~~~'],
-        ['    --> still code'],
-        ['    ```md', '    | x | pass | y | z | |'],
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [...rows.take(1), '', ...code, '', ...rows.skip(1)],
-            ),
-          ),
-          isEmpty,
-          reason: '$code',
-        );
-      }
-    });
-
-    test('a comment opened inside indented paragraph text still hides', () {
-      // Indentation does not make this code: it continues the paragraph,
-      // so the opener is a real comment and swallows the row below it.
-      final rows = completeRows();
-      final problems = problemsFor(
-        allPlatforms(
-          androidRows: [
-            'Reviewed by hand',
-            '    <!-- start',
-            rows.first,
-            '    end -->',
-            ...rows.skip(1),
-          ],
-        ),
-      );
-      expect(problems, [contains('missing dimension "source-contract"')]);
-    });
-
-    test('a real comment line makes the next indented line code', () {
-      final rows = completeRows();
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              'Notes',
-              '<!-- reviewed -->',
-              '    <!-- literal in code',
-              '',
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('comment markers in code spans and escapes are literal', () {
-      final rows = completeRows();
-      for (final prose in [
-        'Marker `<!--` is quoted.',
-        'Marker ``a <!-- b`` is quoted.',
-        'Marker `` ` <!-- ` `` is quoted.',
-        r'Marker \<!-- is escaped.',
-        r'Marker \\\<!-- is escaped after a backslash.',
-        r'Both `<!--` and \<!-- and `<!-- x` appear.',
-        'Unrelated `a` then `b` spans.',
-        'Marker `<!--` and a real <!-- comment --> after.',
-      ]) {
-        expect(
-          problemsFor(allPlatforms(androidRows: [prose, '', ...rows])),
-          isEmpty,
-          reason: prose,
-        );
-      }
-    });
-
-    test('code-span and escape handling still lets real comments hide', () {
-      final rows = completeRows();
-      for (final opener in [
-        r'\\<!-- real',
-        r'\` <!-- real',
-        'a ` <!-- real',
-        '`a` <!-- real',
-        '`` ` `` <!-- real',
-        '`<!--` and <!-- real',
-        '`a <!--` `b` <!-- real',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [opener, rows.first, '-->', ...rows.skip(1)],
-            ),
-          ),
-          [contains('missing dimension "source-contract"')],
-          reason: opener,
-        );
-      }
-    });
-
-    test('a code span in a cell keeps the comment marker as evidence', () {
-      final problems = <String>[];
-      final rows = parseEvidenceRows(
-        _table('android', [
-          r'| source-contract | pass | host | saw `<!--` and \<!-- | |',
-        ]),
-        problems,
-      );
-      expect(problems, isEmpty);
-      expect(rows.single.evidence, r'saw `<!--` and \<!--');
-    });
-
-    test('a code span does not cross a table cell', () {
-      // Markdown splits the row into cells first, so the backticks of the
-      // method and next-action cells never pair up around the comment.
-      final rows = completeRows()
-        ..[0] = '| source-contract | pass | ` | <!-- hidden --> | ` |';
-      expect(problemsFor(allPlatforms(androidRows: rows)), [
-        contains('is "pass" but records no evidence'),
-      ]);
-      // A span that closes inside its own cell still hides nothing.
-      final inCell = completeRows()
-        ..[0] = '| source-contract | pass | `<!--` host | seen | `-->` |';
-      expect(problemsFor(allPlatforms(androidRows: inCell)), isEmpty);
-    });
-
-    test('rows count only from the first column', () {
-      final rows = completeRows();
-      final table = _table('android', rows).skip(1).toList();
-      for (final (name, wrap) in <(String, String Function(String))>[
-        ('one space', (l) => l.isEmpty ? l : ' $l'),
-        ('three spaces', (l) => l.isEmpty ? l : '   $l'),
-        ('list item', (l) => l.isEmpty ? l : '  $l'),
-        ('quote', (l) => l.isEmpty ? l : '> $l'),
-        ('after a comment', (l) => l.isEmpty ? l : '<!-- x -->$l'),
-      ]) {
-        final lines = [
-          ...[
-            'ios',
-            'macos',
-            'linux',
-            'windows',
-          ].expand((p) => _table(p, completeRows())),
-          '## android',
-          if (name == 'list item') '- ~~~md',
-          for (final line in table) wrap(line),
-          if (name == 'list item') '  ~~~',
-        ];
-        expect(problemsFor(lines), [
-          contains('no "## android" section'),
-        ], reason: name);
-      }
-    });
-
-    test('a code span in paragraph text can span lines', () {
-      final rows = completeRows();
-      for (final prose in [
-        ['Prose opens `a', 'then holds <!-- a marker', 'and closes` here.'],
-        ['Prose opens ``a', 'holds ` and <!-- here', 'closes`` now.'],
-        ['One `a', 'b <!--', 'c` two.', 'More prose'],
-        ['Mixed `a', '  see <!-- indented', 'closes` and `<!--` again.'],
-        // Lines that only look like block starts continue the paragraph.
-        ['Notes `a', 'x <!--', '-not-a-list', 'closes` now.'],
-        ['Notes `a', '*emphasis* <!-- c', '_also_ here', 'closes` now.'],
-        ['Notes `a', '<span>x <!-- c', 'closes` now.'],
-        ['Notes `a', '1.5 <!-- c', '-5 more', '+x', 'closes` now.'],
-      ]) {
-        expect(
-          problemsFor(allPlatforms(androidRows: [...prose, '', ...rows])),
-          isEmpty,
-          reason: '$prose',
-        );
-      }
-    });
-
-    test('a span that never closes in its paragraph is literal text', () {
-      final rows = completeRows();
-      // The only closing backtick is past a blank line, so the marker on
-      // the second line is an inline comment that nothing in its paragraph
-      // closes: it is text, and it ends with the paragraph.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              'Prose opens `a',
-              'then <!-- a real comment',
-              '',
-              ...rows,
-              '-->',
-              'closes` later.',
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-      // Closed within the paragraph, the same inline comment is real and
-      // hides what it spans.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              'Prose opens `a',
-              'then <!-- a real comment',
-              rows.first,
-              'ends --> here',
-              ...rows.skip(1),
-            ],
-          ),
-        ),
-        [contains('missing dimension "source-contract"')],
-      );
-    });
-
-    test('a span does not continue past a block boundary', () {
-      // Each boundary ends the paragraph, so the backtick before it is
-      // literal and the comment after it is real: it hides the matrix that
-      // follows until the closing marker. A lookahead that crossed the
-      // boundary would read the marker as code and accept the matrix.
-      final rows = completeRows();
-      for (final boundary in [
-        '<!--',
-        '   <!-- indented block comment',
-        '---',
-        '***',
-        '___',
-        '===',
-        '> quote',
-        '- item',
-        '1. item',
-        '# heading',
-        '<div>',
-      ]) {
-        final comment = boundary.contains('<!--') ? <String>[] : ['x <!-- c'];
-        final lines = [
-          'Notes `a',
-          boundary,
-          ...comment,
-          'closes` now.',
-          ...rows,
-          '-->',
-          '', // ends an HTML block such as `<div>`
-        ];
-        expect(problemsFor(allPlatforms(androidRows: lines)), [
-          contains('no "## android" section'),
-        ], reason: boundary);
-      }
-    });
-
-    test('text after a comment is not a row or a platform heading', () {
-      final rows = completeRows();
-      // The comment opens earlier and ends inside the row's own line.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              header,
-              delimiter,
-              ...rows.skip(1),
-              '<!--',
-              '| -->| source-contract | pass | host | observed | |',
-            ],
-          ),
-        ),
-        [contains('missing dimension "source-contract"')],
-      );
-      for (final line in [
-        '<!-- note -->| source-contract | pass | host | observed | |',
-        '  <!-- note --> | source-contract | pass | host | observed | |',
-      ]) {
-        expect(
-          problemsFor(allPlatforms(androidRows: [line, ...rows.skip(1)])),
-          [contains('missing dimension "source-contract"')],
-          reason: line,
-        );
-      }
-      // A comment inside the row, after the pipe, still leaves a row.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              '| source-contract | pass | host | observed | <!-- n --> |',
-              ...rows.skip(1),
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-      for (final heading in [
-        '<!-- note -->## android',
-        '<!-- note --> ## android',
-        '<!--\n-->## android',
-      ]) {
-        final lines = [
-          ...heading.split('\n'),
-          ..._table('android', rows).skip(1),
-          ...[
-            'ios',
-            'macos',
-            'linux',
-            'windows',
-          ].expand((p) => _table(p, completeRows())),
-        ];
-        expect(problemsFor(lines), [
-          contains('no "## android" section'),
-        ], reason: heading);
-      }
-    });
-
-    test('a comment cannot reach across a table cell', () {
-      // Markdown splits the row at the pipe inside the comment first, so
-      // stripping the comment would splice two cells into `pass`.
-      final rows = completeRows();
-      for (final row in [
-        '| source-contract | pa<!-- hidden | -->ss | host | observed | |',
-        '| source-contract | n/a | host | <!-- a | b --> |',
-        // Never closes in its cell; the marker line below ends the comment.
-        '| source-contract | pass | host | seen <!-- x | y |\n-->',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(androidRows: [...row.split('\n'), ...rows.skip(1)]),
-          ),
-          [
-            contains('reaches past its table cell'),
-            contains('missing dimension "source-contract"'),
-          ],
-          reason: row,
-        );
-      }
-    });
-
-    test('a row-shaped line inside a multi-line span is code', () {
-      final rows = completeRows();
-      // No header and delimiter row, so nothing starts a table here.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              'Opens `a span',
-              rows.first,
-              'and closes` here.',
-              '',
-              header,
-              delimiter,
-              ...rows.skip(1),
-            ],
-          ),
-        ),
-        [contains('missing dimension "source-contract"')],
-      );
-      // A table that starts after the paragraph ends the span, so the
-      // backtick stays literal and every row is read.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              'Notes `a',
-              '| dimension | status | method | evidence | next-action |',
-              '|---|---|---|---|---|',
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('text after a closing code span is not a platform heading', () {
-      final rows = completeRows();
-      for (final closing in [
-        'b` ## macos',
-        'b`  ## macos',
-        'b`<!-- c --> ## macos',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [
-                ...rows.take(7),
-                '',
-                'Prose `a',
-                closing,
-                '',
-                ...rows.skip(7),
-              ],
-            ),
-          ),
-          isEmpty,
-          reason: closing,
-        );
-      }
-    });
-
-    test('a misjudged paragraph cannot flip fence tracking', () {
-      // `-not-a-list` continues the paragraph, so the span closes after it
-      // and the marker inside is code. Reading the marker as a comment
-      // would hide the fence opener below, then treat the closing fence as
-      // an opener and expose the sample table inside it as evidence.
-      final rows = completeRows();
-      final problems = problemsFor(
-        allPlatforms(
-          androidRows: [
-            'Notes `a',
-            'x <!--',
-            '-not-a-list',
-            'closes` now.',
-            '```md',
-            '-->',
-            ...rows,
-            '```',
-          ],
-        ),
-      );
-      expect(problems, [contains('no "## android" section')]);
-    });
-
-    test('a heading is one line, so its code span never continues', () {
-      final rows = completeRows();
-      final problems = problemsFor(
-        allPlatforms(
-          androidRows: [
-            '### Notes `a',
-            'continuation <!-- hidden',
-            'closes` here.',
-            rows.first,
-            '-->',
-            ...rows.skip(1),
-          ],
-        ),
-      );
-      expect(problems, [contains('missing dimension "source-contract"')]);
-    });
-
-    test('only a non-empty item, or an ordered one at 1, ends a span', () {
-      // None of these interrupts a paragraph, so the span closes after
-      // it and the marker inside is code. Read as a comment it would hide
-      // the fence opener below and expose the sample rows inside.
-      final rows = completeRows();
-      for (final line in [
-        '2. item',
-        '10. item',
-        '0. item',
-        '+',
-        '*',
-        '1.',
-        '0000000001. item', // ten digits is not a list marker
-      ]) {
-        final problems = problemsFor(
-          allPlatforms(
-            androidRows: [
-              'Notes `a',
-              'x <!--',
-              line,
-              'closes` now.',
-              '```md',
-              '-->',
-              ...rows,
-              '```',
-            ],
-          ),
-        );
-        expect(problems, [contains('no "## android" section')], reason: line);
-      }
-      // An item that does interrupt ends the paragraph, so the backtick
-      // before it is literal and the marker after it is a real comment
-      // that hides the matrix up to the closing marker.
-      for (final line in [
-        '1. item',
-        '01. item',
-        '000000001. item',
-        '1) item',
-        '- item',
-      ]) {
-        final lines = ['Notes `a', line, 'x <!--', 'closes` now.', ...rows];
-        expect(problemsFor(allPlatforms(androidRows: [...lines, '-->'])), [
-          contains('no "## android" section'),
-        ], reason: line);
-      }
-    });
-
-    test(
-      'a pipe-prefixed paragraph is not a table, so a span runs through',
-      () {
-        final rows = completeRows();
-        const opener =
-            '| dimension | status | method | evidence | next-action | `x';
-        // No delimiter row: three paragraph lines holding one code span, so
-        // the row between the backticks is code.
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: [
-                '',
-                opener,
-                rows.first,
-                '| more ` |',
-                '',
-                header,
-                delimiter,
-                ...rows.skip(1),
-              ],
-            ),
-          ),
-          [contains('missing dimension "source-contract"')],
-        );
-        // With a delimiter row the same first line heads a table, where a
-        // span stays in its cell and cannot reach the rows below.
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [
-                '',
-                '| dimension | status | method | evidence | `next-action |',
-                '|---|---|---|---|---|',
-                ...rows,
-              ],
-            ),
-          ),
-          isEmpty,
-        );
-      },
-    );
-
-    test('a completed heading or break makes the next indented line code', () {
-      // After a setext heading or a thematic break an indented marker is
-      // code, not a comment that could hide the fence opener below it.
-      final rows = completeRows();
-      for (final lead in [
-        ['Notes', '---'],
-        ['Notes', '==='],
-        ['Notes', ''],
-        ['', '***'],
-        ['text', '', '___'],
-        ['text', '- - -'],
-      ]) {
-        final problems = problemsFor(
-          allPlatforms(
-            androidRows: [
-              ...lead,
-              '    <!-- literal in code',
-              '```md',
-              '-->',
-              ...rows,
-              '```',
-            ],
-          ),
-        );
-        // Every shape but the last (`===` ends a paragraph, too) agrees.
-        expect(problems, [
-          contains('no "## android" section'),
-        ], reason: '$lead');
-      }
-    });
-
-    test('a comment marker in a quoted HTML attribute is text', () {
-      // `<!--` inside an attribute value is not a comment, so the fence
-      // below it still opens and its sample rows stay hidden. Read as a
-      // comment it would swallow the opener and end inside the fence.
-      final rows = completeRows();
-      for (final text in [
-        'Text <span title="<!--">marker</span>',
-        "Text <span title='<!--'>marker</span>",
-        'Text <a href="x" title="a <!-- b">marker</a> more',
-      ]) {
-        final lines = ['', text, '```md', '-->', ...rows, '```'];
-        expect(problemsFor(allPlatforms(androidLines: lines)), [
-          contains('no "## android" section'),
-        ], reason: text);
-      }
-      // Outside an attribute the marker is still a comment.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: ['Text <b title="x"> <!-- real', ...rows, '-->'],
-          ),
-        ),
-        [contains('no "## android" section')],
-      );
-    });
-
-    test('rows inside a raw HTML block are not rendered', () {
-      final rows = completeRows();
-      // A fence marker inside `<pre>` is text, so the real fence below
-      // opens, and a bare closing marker later does not flip the state.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              '<pre>',
-              '```',
-              '</pre>',
-              '```',
-              '-->',
-              ...rows,
-              '```',
-            ],
-          ),
-        ),
-        [contains('no "## android" section')],
-      );
-      for (final (open, close) in [
-        ('<script>', '</script>'),
-        ('<style type="text/css">', '</STYLE>'),
-        ('<div>', ''),
-        ('<details>', ''),
-        ('<?php', '?>'),
-        ('<![CDATA[', ']]>'),
-        ('<!DOCTYPE html', '>'),
-        ('<custom-tag>', ''),
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: ['', open, header, delimiter, ...rows, close, ''],
-            ),
-          ),
-          [contains('no "## android" section')],
-          reason: open,
-        );
-      }
-      // A block that ends on its first line hides nothing after it, and a
-      // lone tag cannot interrupt a paragraph.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              '<pre>one line</pre>',
-              header,
-              delimiter,
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              'text',
-              '<custom-tag>',
-              header,
-              delimiter,
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('a row outside a table is not evidence', () {
-      final rows = completeRows();
-      // Comment removal would turn this into a five-cell `pass` row, but
-      // after a blank line it is not a row of anything.
-      const detached =
-          '| source-contract | pa<!-- hidden | -->ss | host | observed | |';
-      for (final lead in [
-        [''],
-        ['Notes.', ''],
-        ['Notes.'],
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: [
-                '',
-                header,
-                delimiter,
-                ...rows.skip(1),
-                ...lead,
-                detached,
-              ],
-            ),
-          ),
-          [contains('missing dimension "source-contract"')],
-          reason: '$lead',
-        );
-      }
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              header,
-              delimiter,
-              ...rows.skip(1),
-              '',
-              rows.first,
-            ],
-          ),
-        ),
-        [contains('missing dimension "source-contract"')],
-      );
-    });
-
-    test('a comment marker in a link title is text', () {
-      final rows = completeRows();
-      for (final text in [
-        '[marker](https://example.test "<!--")',
-        "[marker](https://example.test 'a <!-- b') and more",
-        '![alt](image.png "<!--" ) trailing',
-      ]) {
-        final lines = ['', text, '```md', '-->', ...rows, '```'];
-        expect(problemsFor(allPlatforms(androidLines: lines)), [
-          contains('no "## android" section'),
-        ], reason: text);
-      }
-    });
-
-    test('an HTML tag that spans lines is refused, not guessed at', () {
-      final rows = completeRows();
-      // The marker sits among the attributes of a tag that began on the
-      // line above, which the checker does not track, so it says so.
-      final problems = problemsFor(
-        allPlatforms(
-          androidLines: [
-            '',
-            'Text <span title="start',
-            'attribute <!--">end</span>',
-            '```md',
-            '-->',
-            ...rows,
-            '```',
-          ],
-        ),
-      );
-      expect(problems, contains(contains('HTML tag continues onto the next')));
-      // A stray `<` that no later line closes is ordinary text.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              'if a <b and',
-              'c is false',
-              '',
-              header,
-              delimiter,
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('a tag that reaches past its table cell is not a tag', () {
-      // Cells are split first, so `<span title="` and `">` are separate
-      // cells, the evidence cell holds only the comment, and it is empty.
-      final rows = completeRows()
-        ..[0] =
-            '| source-contract | pass | <span title=" | <!-- only --> | "> |';
-      expect(problemsFor(allPlatforms(androidRows: rows)), [
-        contains('is "pass" but records no evidence'),
-      ]);
-    });
-
-    test('a header hidden by a comment does not make a table', () {
-      final rows = completeRows();
-      final problems = problemsFor(
-        allPlatforms(
-          androidLines: [
-            '',
-            '<!--',
-            header,
-            delimiter,
-            '| -->| source-contract | pass | host | observed | |',
-            ...rows.skip(1),
-          ],
-        ),
-      );
-      expect(problems, [contains('no "## android" section')]);
-    });
-
-    test('links with nested parentheses are read, deeper ones refused', () {
-      final rows = completeRows();
-      for (final text in [
-        '[marker](https://example.test/a(b) "<!--")',
-        '[marker](a(b(c)) \'<!--\') then more',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: ['', text, '```md', '-->', ...rows, '```'],
-            ),
-          ),
-          [contains('no "## android" section')],
-          reason: text,
-        );
-      }
-      // Three levels is more than the link token reads: the marker after
-      // it could be a comment or part of the title, and the checker says so.
-      final problems = problemsFor(
-        allPlatforms(
-          androidLines: [
-            '',
-            '[marker](a(b(c(d))) "<!--")',
-            '```md',
-            '-->',
-            ...rows,
-            '```',
-          ],
-        ),
-      );
-      expect(problems, contains(contains('link destination the checker')));
-    });
-
-    test('a tag left open before a marker or an escape is refused', () {
-      final rows = completeRows();
-      for (final lines in [
-        ['Text <span title="<!--', 'attribute">end</span>'],
-        // Quotes may hold angle brackets, and the first line may be an
-        // indented continuation of a paragraph.
-        ['Text <span title="a <b> c', 'attribute <!--">end</span>'],
-        [
-          'A paragraph',
-          '    Text <span title="start',
-          'attribute <!--">end</span>',
-        ],
-        ["Text <span title='it <i>x", 'attribute <!--\'>end</span>'],
-        [r'Text <span title="a \* b', 'attribute <!--">end</span>'],
-        ['Text <span title="a `b` c', 'attribute <!--">end</span>'],
-      ]) {
-        final problems = problemsFor(
-          allPlatforms(
-            androidLines: ['', ...lines, '```md', '-->', ...rows, '```'],
-          ),
-        );
-        expect(
-          problems,
-          contains(contains('HTML tag continues onto the next')),
-          reason: '$lines',
-        );
-      }
-    });
-
-    test('an unreadable line is reported before the first heading too', () {
-      final rows = completeRows();
-      final problems = problemsFor([
-        'Intro <span title="start',
-        'attribute <!--">end</span>',
-        '```md',
-        '-->',
-        ...rows,
-        '```',
-        '',
-        ...allPlatforms(),
-      ]);
-      expect(
-        problems,
-        contains(
-          contains('before the first platform heading, an HTML tag continues'),
-        ),
-      );
-    });
-
-    test('an unmatched inline comment ends with its paragraph', () {
-      // Only a comment block, which starts its line, runs across blank
-      // lines. `Notes <!-- unclosed` is inline text, so the fence opener
-      // below is a fence, and the `-->` inside it is text.
-      final rows = completeRows();
-      for (final lead in ['Notes <!-- unclosed', 'Notes <!-- a', 'a <!--']) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: ['', lead, '', '```md', '-->', ...rows, '```'],
-            ),
-          ),
-          [contains('no "## android" section')],
-          reason: lead,
-        );
-      }
-      // A comment block does run across a blank line.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              '<!-- a block',
-              '',
-              '```md',
-              '-->',
-              '',
-              header,
-              delimiter,
-              ...rows,
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('blank means spaces and tabs only', () {
-      final rows = completeRows();
-      // A line of U+00A0 is text, so it does not end the HTML block that
-      // holds the table below it; a line of spaces and tabs does.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              '<div>',
-              '\u00a0',
-              header,
-              delimiter,
-              ...rows,
-              '',
-            ],
-          ),
-        ),
-        [contains('no "## android" section')],
-      );
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: ['', '<div>', ' \t ', header, delimiter, ...rows],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('an escaped parenthesis does not end a link destination', () {
-      final rows = completeRows();
-      for (final text in [
-        r'Text [marker](u\) "<!--")',
-        r'Text [marker](a\(b "<!--")',
-        r'Text [marker](u "a \" <!-- b")',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: ['', text, '```md', '-->', ...rows, '```'],
-            ),
-          ),
-          [contains('no "## android" section')],
-          reason: text,
-        );
-      }
-    });
-
-    test('a cell holding only tags around a comment shows nothing', () {
-      final rows = completeRows();
-      for (final (cells, diagnostic) in [
-        (
-          'pass | host | <span><!-- only evidence --></span> | ',
-          'is "pass" but records no evidence',
-        ),
-        ('pass | <b><!-- only method --></b> | seen | ', 'records no method'),
-        (
-          'pending | host | | <i> <!-- only action --> </i>',
-          'is "pending" but records no next action',
-        ),
-        (
-          'n/a | host | <a href="x" title="y"><br/></a> | ',
-          'is "n/a" but records no evidence',
-        ),
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: ['| source-contract | $cells |', ...rows.skip(1)],
-            ),
-          ),
-          [contains(diagnostic)],
-          reason: cells,
-        );
-      }
-      // Tags around visible text are fine.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              '| source-contract | pass | host | <b>seen</b> <!-- n --> | |',
-              ...rows.skip(1),
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-    });
-
-    test('code spans and escapes are not scanned for tags or links', () {
-      final rows = completeRows();
-      // `](` in a code span is not an open link, and `<span` in a closed
-      // span is not an open tag, however the next line reads.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidRows: [
-              '| source-contract | pass | host | saw `](` <!-- note --> | |',
-              ...rows.skip(1),
-            ],
-          ),
-        ),
-        isEmpty,
-      );
-      for (final lines in [
-        ['Notes with `<span` here <!-- note -->', 'x > y'],
-        [r'Notes with \<span here', 'x > y <!-- c -->'],
-        ['Link text `](` <!-- note -->', 'then ) later'],
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidLines: ['', ...lines, '', header, delimiter, ...rows],
-            ),
-          ),
-          isEmpty,
-          reason: '$lines',
-        );
-      }
-    });
-
-    test('a link with no label shows nothing, an image or code does', () {
-      final rows = completeRows();
-      for (final (cells, diagnostic) in [
-        (
-          'pass | host | [<!-- only evidence -->](https://example.test/run) | ',
-          'is "pass" but records no evidence',
-        ),
-        ('pass | [<b><!-- m --></b>](u "t") | seen | ', 'records no method'),
-        (
-          'pending | host | | [ ](https://e.test/a(b))',
-          'is "pending" but records no next action',
-        ),
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: ['| source-contract | $cells |', ...rows.skip(1)],
-            ),
-          ),
-          [contains(diagnostic)],
-          reason: cells,
-        );
-      }
-      for (final evidence in [
-        '![](https://e.test/run.png)',
-        '[`run`](https://e.test/run)',
-        '[seen](https://e.test/run)',
-        '[![](https://e.test/run.png)](https://e.test/run)',
-      ]) {
-        expect(
-          problemsFor(
-            allPlatforms(
-              androidRows: [
-                '| source-contract | pass | host | $evidence | |',
-                ...rows.skip(1),
-              ],
-            ),
-          ),
-          isEmpty,
-          reason: evidence,
-        );
-      }
-    });
-
-    test('a lone tag right after a table starts an HTML block', () {
-      final rows = completeRows();
-      // A table is a finished block, not an open paragraph, so the tag
-      // may start a type 7 block and the second table inside it is raw
-      // HTML, not a table.
-      expect(
-        problemsFor(
-          allPlatforms(
-            androidLines: [
-              '',
-              header,
-              delimiter,
-              ...rows.skip(1),
-              '<custom-tag>',
-              header,
-              delimiter,
-              rows.first,
-              '', // ends the HTML block
-            ],
-          ),
-        ),
-        [contains('missing dimension "source-contract"')],
-      );
-    });
-
-    test('a comment after a multi-line span still hides', () {
-      final rows = completeRows();
-      final problems = problemsFor(
-        allPlatforms(
-          androidRows: [
-            'Prose `a',
-            'b` <!-- real',
-            rows.first,
-            '-->',
-            ...rows.skip(1),
-          ],
-        ),
-      );
-      expect(problems, [contains('missing dimension "source-contract"')]);
-    });
-
-    test('comments do not supply methods, evidence or next actions', () {
-      for (final (row, diagnostic) in [
-        ('pass | <!-- method --> | seen |', 'no method'),
-        ('pass | host | <!-- x --> <!-- y --> |', 'no evidence'),
-        ('pending | host | | <!-- later -->', 'no next action'),
-      ]) {
-        final rows = completeRows()..[0] = '| source-contract | $row |';
-        expect(problemsFor(allPlatforms(androidRows: rows)), [
-          contains(diagnostic),
-        ]);
-      }
-      final rows = completeRows()
-        ..[0] = '| source-contract | pass | host | <!-- note --> seen | |';
-      expect(problemsFor(allPlatforms(androidRows: rows)), isEmpty);
     });
 
     test('reports a missing platform section', () {
@@ -1486,6 +312,560 @@ void main() {
             row(platform, status),
       ];
       expect(gatingRows(rows), isEmpty);
+    });
+  });
+
+  group('accepted format', () {
+    test('reads a realistic introduction and five complete sections', () {
+      expect(_problemsFor([..._intro, ..._allPlatforms()]), isEmpty);
+    });
+
+    test('a title, prose, code spans and legend tables are all plain', () {
+      final lines = [
+        '# Title with (parentheses), a colon: and an apostrophe\'s',
+        '',
+        'Prose over two lines, with `code`, an arrow → and a dash —',
+        'and a number 391 passed / 0 failed; also 2026-09-29.',
+        '',
+        '| One | Two | Three |',
+        '|---|---|---|',
+        '| `a` | b: c | 1.5 + 2 |',
+        '',
+        '| Second | Table |',
+        '|----|----|',
+        '| x | y |',
+        '',
+        ..._allPlatforms(),
+      ];
+      expect(_problemsFor(lines), isEmpty);
+    });
+
+    test('every unsupported character is literal inside a code span', () {
+      const evidence = [
+        '`<!--`',
+        '`-->`',
+        '`<div>` and `</div>`',
+        '`[text](https://example.test "t")`',
+        '`snake_case *star* ~tilde~`',
+        r'`a \* b`',
+        '`&amp;`',
+        '``a ` b``',
+        '```` ``` ````',
+        'seen `<` then `>` then plain',
+      ];
+      for (final cell in evidence) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(
+          _table('android', ['| source-contract | pass | host | $cell | |']),
+          problems,
+        );
+        expect(problems, isEmpty, reason: cell);
+        expect(rows.single.evidence, cell, reason: cell);
+      }
+    });
+
+    test('trailing spaces and spaces-only lines are blank', () {
+      final lines = [
+        ..._intro,
+        '   ',
+        for (final line in _allPlatforms()) '$line  ',
+      ];
+      expect(_problemsFor(lines), isEmpty);
+    });
+
+    test('evidence lines the probes print paste into a cell', () {
+      // The formats of `native_lifecycle_probe_test.dart` and
+      // `clock_probe_main.dart`, with the descriptor's own toString.
+      const lines = [
+        'macos Version 27.0 (Build 26A428) :: backend=appleContinuous '
+            'micros=45383586503 generation=1',
+        'macos Version 27.0 (Build 26A428) :: elapsed over a 250ms delay = '
+            '250412us',
+        'two contexts in one process agree on ClockSourceDescriptor('
+            'backend: appleContinuous, semanticsVersion: 1, '
+            'conversionVersion: 1)',
+        '2026-09-24T17:29:00.123Z resolved provenance=native '
+            'descriptor=ClockSourceDescriptor(backend: linuxBoottime, '
+            'semanticsVersion: 1) generation=1',
+        'dispose() invalidated a live context with bridgeReset',
+      ];
+      for (final line in lines) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(
+          _table('macos', ['| native-runtime-read | pass | host | $line | |']),
+          problems,
+        );
+        expect(problems, isEmpty, reason: line);
+        expect(rows.single.evidence, line);
+      }
+    });
+  });
+
+  group('rejected syntax', () {
+    // One sample per construct. Each sits on line 3 of a file that is
+    // otherwise valid, and must produce exactly one diagnostic, on that
+    // line and from the reader alone.
+    const samples = <String, String>{
+      'inline comment': 'text <!-- c --> text',
+      'comment opener': '<!-- hidden',
+      'comment closer': '-->',
+      'html block': '<div>',
+      'raw html block': '<pre>',
+      'script block': '<script>',
+      'inline tag': 'text <span title="x">y</span>',
+      'autolink': '<https://example.test>',
+      'lone tag': '<custom-tag>',
+      'backtick fence': '```',
+      'backtick fence with info': '```md',
+      'tilde fence': '~~~',
+      'indented code': '    code',
+      'one-space indent': ' text',
+      'tab indent': '\tcode',
+      'tab in text': 'a\tb',
+      'bullet': '- item',
+      'plus bullet': '+ item',
+      'star bullet': '* item',
+      'ordered item': '1. item',
+      'ordered item paren': '10) item',
+      'block quote': '> quote',
+      'thematic break': '---',
+      'spaced thematic break': '- - -',
+      'star rule': '***',
+      'underscore rule': '___',
+      'setext underline': '===',
+      'link': '[text](https://example.test)',
+      'reference link': 'see [text][ref]',
+      'image': '![alt](image.png)',
+      'bold': '**bold**',
+      'emphasis': 'a *b* c',
+      'underscore emphasis': 'a _b_ c',
+      'snake case': 'a_b',
+      'strikethrough': '~~gone~~',
+      'backslash escape': r'a \* b',
+      'entity': 'a &amp; b',
+      'numeric entity': 'a &#60; b',
+      'pipe in prose': 'a | b',
+      'sub heading': '### Sub',
+      'hashtag': '#tag',
+      'empty heading': '## ',
+      'unspaced heading': '##android',
+      'unclosed code span': 'a `b c',
+      'mismatched code span': 'a ``b` c',
+      'no-break space': 'a\u00a0b',
+      'zero-width space': 'a\u200bb',
+      'em space': 'a\u2003b',
+      'bell character': 'a\u0007b',
+      'byte order mark': '\ufeffa',
+    };
+
+    for (final MapEntry(:key, :value) in samples.entries) {
+      test('$key is rejected on its own line', () {
+        final problems = _parseProblems([
+          '# Title',
+          '',
+          value,
+          '',
+          ..._allPlatforms(),
+        ]);
+        expect(problems, hasLength(1), reason: '$problems');
+        expect(
+          problems.single,
+          startsWith('tool/clock_evidence/evidence_matrix.md:3: '),
+        );
+      });
+    }
+
+    test('a title is plain text and only before the first section', () {
+      expect(_parseProblems(['# A <b>title</b>']), [
+        contains('evidence_matrix.md:1: in the title'),
+      ]);
+      expect(_parseProblems([..._allPlatforms(), '# Late title']), [
+        contains('only allowed before the first platform section'),
+      ]);
+    });
+
+    test('an unknown or differently cased section heading is rejected', () {
+      for (final name in ['solaris', 'Android', 'android notes', 'ANDROID']) {
+        final problems = _problemsFor([
+          ..._allPlatforms(),
+          ..._table(name, _completeRows()),
+        ]);
+        expect(problems, [
+          contains('unknown platform section "## $name"'),
+        ], reason: name);
+      }
+    });
+
+    test('rejected markup in a section line cannot settle a dimension', () {
+      // What a renderer would hide, wrapped around real rows, is rejected
+      // on its marker lines, so the matrix as a whole fails.
+      for (final (open, close) in [
+        ('```md', '```'),
+        ('~~~', '~~~'),
+        ('<!--', '-->'),
+        ('<pre>', '</pre>'),
+        ('<div>', '</div>'),
+      ]) {
+        final problems = _problemsFor(
+          _allPlatforms(
+            androidLines: [
+              '',
+              open,
+              '',
+              _header,
+              _delimiter,
+              ..._completeRows(),
+              '',
+              close,
+            ],
+          ),
+        );
+        expect(problems, hasLength(2), reason: '$open: $problems');
+        expect(problems.first, contains('evidence_matrix.md:3: '));
+        expect(problems.last, contains('evidence_matrix.md:23: '));
+      }
+      // Indented rows are rejected too, not trimmed back into rows.
+      for (final indent in ['    ', '\t', ' ', '  \t']) {
+        final rows = _completeRows()..[0] = '$indent${_completeRows().first}';
+        final problems = _problemsFor(_allPlatforms(androidRows: rows));
+        expect(problems, contains(contains(':5: ')), reason: '"$indent"');
+        expect(
+          problems,
+          contains(contains('missing dimension "source-contract"')),
+          reason: '"$indent"',
+        );
+      }
+    });
+  });
+
+  group('the introduction cannot hide a section', () {
+    // Every line is read on its own, so whatever opens in the
+    // introduction (a comment, a fence, an HTML block, a quote) closes
+    // nowhere and changes nothing after it. Each attempt is one
+    // diagnostic on its own line, and all five sections still read.
+    const attempts = <List<String>>[
+      ['<!--'],
+      ['<!-- start of a long comment'],
+      ['<!--', 'still hidden?', '-->'],
+      ['```'],
+      ['```md', 'inside?'],
+      ['~~~'],
+      ['<pre>'],
+      ['<script>'],
+      ['<div>'],
+      ['<style>', '.x { }', '</style>'],
+      ['<![CDATA['],
+      ['<?php'],
+      ['<!DOCTYPE html>'],
+      ['> quote'],
+      ['- list item'],
+      ['1. ordered'],
+      ['    indented code'],
+      ['Text <span title="a', 'b <!--">c</span>'],
+      ['[ref]: https://example.test "<!--"'],
+      ['[x](u "<!--")'],
+      ['Notes <!-- unclosed'],
+    ];
+
+    for (final attempt in attempts) {
+      test('${attempt.first} (${attempt.length} line(s))', () {
+        final lines = [
+          '# Title',
+          '',
+          ...attempt,
+          '',
+          ..._intro,
+          ..._allPlatforms(),
+        ];
+        final problems = _problemsFor(lines);
+        // Rejected lines are exactly those holding unsupported syntax;
+        // every platform is present and complete, so nothing else is
+        // reported: no missing section, no missing dimension.
+        expect(problems, isNotEmpty);
+        expect(
+          problems,
+          everyElement(matches(RegExp(r'evidence_matrix\.md:[3-9]: '))),
+        );
+        for (final platform in ['android', 'ios', 'macos', 'linux']) {
+          expect(
+            problems,
+            isNot(contains(contains('no "## $platform" section'))),
+          );
+        }
+        expect(problems, isNot(contains(contains('missing dimension'))));
+      });
+    }
+
+    test('a section after a rejected construct is still read', () {
+      final rows = <EvidenceRow>[];
+      final problems = <String>[];
+      rows.addAll(
+        parseEvidenceRows([
+          '<!--',
+          '```',
+          '<pre>',
+          ..._allPlatforms(),
+        ], problems),
+      );
+      expect(problems, hasLength(3));
+      expect(rows, hasLength(75));
+    });
+  });
+
+  group('platform sections', () {
+    List<String> section(List<String> body) => ['## android', ...body];
+
+    test('hold their one table and blank lines only', () {
+      final rows = <EvidenceRow>[];
+      final problems = <String>[];
+      rows.addAll(
+        parseEvidenceRows(
+          section([
+            '',
+            'Notes about android.',
+            '',
+            _header,
+            _delimiter,
+            _validRow,
+          ]),
+          problems,
+        ),
+      );
+      expect(problems, [
+        contains('evidence_matrix.md:3: a platform section holds only its'),
+      ]);
+      expect(rows, hasLength(1));
+    });
+
+    test('text right after the table is rejected', () {
+      final problems = _parseProblems(
+        section(['', _header, _delimiter, _validRow, 'Trailing note.']),
+      );
+      expect(problems, [
+        contains('evidence_matrix.md:6: a table must be followed by a blank'),
+      ]);
+    });
+
+    test('a second table is rejected and its rows are not read', () {
+      final problems = <String>[];
+      final rows = parseEvidenceRows(
+        section([
+          '',
+          _header,
+          _delimiter,
+          _validRow,
+          '',
+          _header,
+          _delimiter,
+          '| compilation | pass | host | seen | |',
+        ]),
+        problems,
+      );
+      expect(problems, [
+        contains('evidence_matrix.md:7: a platform section holds exactly one'),
+      ]);
+      expect(rows.map((r) => r.dimension), ['source-contract']);
+    });
+
+    test('a table must follow a blank line or a heading', () {
+      expect(
+        _parseProblems(['## android', _header, _delimiter, _validRow]),
+        isEmpty,
+      );
+      expect(
+        _parseProblems([
+          '# Title',
+          'Prose right above a table.',
+          '| a | b |',
+          '|---|---|',
+          '| c | d |',
+        ]),
+        [contains('evidence_matrix.md:3: a table must follow a blank line')],
+      );
+    });
+
+    test('the header must be exactly the five column names', () {
+      for (final header in [
+        '| status | dimension | method | evidence | next-action |',
+        '| Dimension | status | method | evidence | next-action |',
+        '| dimension | status | method | evidence |',
+        '| dimension | status | method | evidence | next-action | extra |',
+        '| dimension | status | method | evidence | next action |',
+      ]) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(
+          section(['', header, _delimiter, _validRow]),
+          problems,
+        );
+        expect(problems, hasLength(1), reason: header);
+        expect(problems.single, contains(':3: the table header must be'));
+        expect(rows, isEmpty, reason: 'rows of a rejected table are dropped');
+      }
+    });
+
+    test('the delimiter row must be dashes in five cells', () {
+      for (final delimiter in [
+        '|--|--|--|--|--|',
+        '|:---|---|---|---|---|',
+        '|---|---|---|---|',
+        '|---|---|---|---|---|---|',
+        '| a | b | c | d | e |',
+        _validRow,
+      ]) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(
+          section(['', _header, delimiter, _validRow]),
+          problems,
+        );
+        expect(problems, hasLength(1), reason: delimiter);
+        expect(problems.single, contains(':4: the line under the table'));
+        expect(rows, isEmpty, reason: delimiter);
+      }
+    });
+
+    test('rows start and end with a pipe and have exactly five cells', () {
+      for (final row in [
+        'source-contract | pass | host | seen | |',
+        '| source-contract | pass | host | seen | ',
+        '| source-contract | pass | host | seen |',
+        '| source-contract | pass | host | seen | | extra |',
+        '||',
+      ]) {
+        final problems = _parseProblems(
+          section(['', _header, _delimiter, row]),
+        );
+        expect(problems, hasLength(1), reason: row);
+        expect(problems.single, startsWith('tool/clock_evidence/'));
+      }
+    });
+
+    test('unsupported text in a cell drops the row and is reported', () {
+      for (final (cell, why) in [
+        ('| source-contract | pass | <b>host</b> | seen | |', 'in column 3'),
+        ('| source-contract | pass | host | [a](b) | |', 'in column 4'),
+        ('| source-contract | pass | host | seen | a_b |', 'in column 5'),
+        ('| source-contract | pass | host | `unclosed | |', 'in column 4'),
+        ('| source-contract | pass | host | `a | b` | |', 'expected 5 columns'),
+        (r'| source-contract | pass | host | a \| b | |', 'a pipe always'),
+        ('| source-contract | pass | host | a &amp; b | |', 'in column 4'),
+      ]) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(
+          section(['', _header, _delimiter, cell]),
+          problems,
+        );
+        expect(rows, isEmpty, reason: cell);
+        expect(problems, hasLength(1), reason: '$cell: $problems');
+        expect(problems.single, contains(':5: '), reason: cell);
+        expect(problems.single, contains(why), reason: cell);
+      }
+    });
+
+    test('a cell that shows nothing records nothing', () {
+      for (final cell in ['` `', '`  `', '`` ``', ' ']) {
+        final rows = _completeRows()
+          ..[0] = '| source-contract | pass | host | $cell | |';
+        expect(_problemsFor(_allPlatforms(androidRows: rows)), [
+          contains('is "pass" but records no evidence'),
+        ], reason: '"$cell"');
+      }
+      final method = _completeRows()
+        ..[0] = '| source-contract | pass | ` ` | seen | |';
+      expect(_problemsFor(_allPlatforms(androidRows: method)), [
+        contains('records no method'),
+      ]);
+      final action = _completeRows()
+        ..[0] = '| source-contract | pending | host | | ` ` |';
+      expect(_problemsFor(_allPlatforms(androidRows: action)), [
+        contains('is "pending" but records no next action'),
+      ]);
+      // Code with content is content.
+      final code = _completeRows()
+        ..[0] = '| source-contract | pass | host | `x` | |';
+      expect(_problemsFor(_allPlatforms(androidRows: code)), isEmpty);
+    });
+
+    test('a repeated section is a duplicate, not a replacement', () {
+      final problems = _problemsFor([
+        ..._allPlatforms(),
+        ..._table('ios', [])..addAll(_completeRows()),
+      ]);
+      expect(problems, hasLength(15));
+      expect(problems, everyElement(contains('ios records')));
+    });
+  });
+
+  group('command line', () {
+    late Directory dir;
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('evidence-matrix-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      Directory('${dir.path}/tool/clock_evidence').createSync(recursive: true);
+    });
+
+    /// Run the command in a scratch directory whose matrix holds [lines].
+    Future<ProcessResult> run(
+      List<String> lines, [
+      List<String> args = const [],
+    ]) {
+      File('${dir.path}/tool/clock_evidence/evidence_matrix.md')
+          .writeAsStringSync('${lines.join('\n')}\n');
+      final script = File('tool/clock_evidence/check_evidence_matrix.dart')
+          .absolute
+          .path;
+      return Process.run('dart', [
+        'run',
+        script,
+        ...args,
+      ], workingDirectory: dir.path);
+    }
+
+    List<String> outstanding() => _allPlatforms(
+      androidRows: [
+        ..._completeRows().take(14),
+        '| uptime-after-boot | pending | device | | Launch after boot. |',
+      ],
+    );
+
+    test(
+      'a complete matrix passes with and without --require-complete',
+      () async {
+        for (final args in [
+          <String>[],
+          ['--require-complete'],
+        ]) {
+          final result = await run([..._intro, ..._allPlatforms()], args);
+          expect(result.exitCode, 0, reason: '$args ${result.stderr}');
+          expect(result.stdout, contains('75 rows'));
+        }
+      },
+    );
+
+    test('an outstanding android row fails only --require-complete', () async {
+      final lines = [..._intro, ...outstanding()];
+      final plain = await run(lines);
+      expect(plain.exitCode, 0, reason: '${plain.stderr}');
+      expect(plain.stdout, contains('android/uptime-after-boot [pending]'));
+      final gated = await run(lines, ['--require-complete']);
+      expect(gated.exitCode, 1);
+      expect(gated.stderr, contains('1 android/ios row(s) still outstanding'));
+    });
+
+    test('rejected syntax fails with a line number in both modes', () async {
+      final lines = ['# Title', '', '<!-- hidden', '', ..._allPlatforms()];
+      for (final args in [
+        <String>[],
+        ['--require-complete'],
+      ]) {
+        final result = await run(lines, args);
+        expect(result.exitCode, 1, reason: '$args');
+        expect(
+          result.stderr,
+          contains('tool/clock_evidence/evidence_matrix.md:3: '),
+        );
+        expect(result.stdout, isNot(contains('rows')));
+      }
     });
   });
 }

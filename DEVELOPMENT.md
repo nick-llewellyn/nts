@@ -274,8 +274,26 @@ and audited.
 | File | Role |
 |------|------|
 | `evidence_matrix.md` | The record: one row per platform × dimension, each with a status, the method used, the evidence, and — for anything not yet settled — a next action. |
-| `check_evidence_matrix.dart` | Structural validator over that file. Fails on a missing platform or dimension, a duplicated row, an unknown status, a `pass` with no evidence, or an outstanding row with no next action. |
+| `check_evidence_matrix.dart` | Structural validator over that file. Fails on a missing platform or dimension, a duplicated row, an unknown status, a `pass` with no evidence, an outstanding row with no next action, or any line outside the narrow format described below. |
 | `native_lifecycle_probe_test.dart` | Opt-in probes over a real native bridge. Settles `native-runtime-read`; narrows `descriptor-compatibility` and `bridge-teardown`, which also need a relaunch and a second engine respectively. |
+
+`evidence_matrix.md` is written in a deliberately narrow Markdown
+subset, and the validator reads it one line at a time. Nothing a line
+contains can change how a later line is read, so no construct can hide a
+row or a section; a line outside the subset is rejected with
+`evidence_matrix.md:<line>: <reason>` instead of being interpreted. The
+file holds blank lines; before the first section, a `# title`, prose and
+tables of any width; and then `## android`, `## ios`, `## macos`,
+`## linux` and `## windows`, each followed by its one table: the header
+`| dimension | status | method | evidence | next-action |`, a `|---|`
+delimiter row, and rows of exactly five cells. Text is plain text and
+code spans (a run of backticks closed by an equal run on the same line).
+Outside a code span, `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~` and `|`
+are rejected, which leaves no HTML (comments included), links, images,
+emphasis or escapes. Indentation, list markers, quotes, fences, tabs and
+non-ASCII spaces are rejected as well, and a pipe splits a cell wherever
+it appears, so a cell cannot contain one. The header of
+`check_evidence_matrix.dart` is the full specification.
 
 ```bash
 dart run tool/clock_evidence/check_evidence_matrix.dart
@@ -317,7 +335,10 @@ happen with no tool attached.
 
 Both print `evidence:` lines naming the host they ran on, free of `|`
 so they paste straight into a table cell; paste one into the matching
-cell and flip that row to `pass`. The host test's four phases are one
+cell and flip that row to `pass`. The validator takes plain text and
+code spans only, so wrap anything holding `<`, `>`, `[`, `]`, `\`, `&`,
+`*`, `_` or `~` in backticks first (it names the line if one is missed).
+The host test's four phases are one
 sequential test rather than four, because the context taken in the
 first phase has to survive until the teardown phase: that phase
 disposes the bridge, which retires the process-wide generation, checks
