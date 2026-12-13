@@ -179,7 +179,8 @@ const _closeTag = r'</[A-Za-z][A-Za-z0-9-]*[ \t]*>';
 /// quoted title is text. Parentheses in the destination may nest two deep;
 /// anything deeper is reported rather than read (see [_hasUnclosedLink]).
 const _linkTail =
-    r'''\]\((?:[^()\n"']|\((?:[^()\n]|\([^()\n]*\))*\)|"[^"\n]*"|'[^'\n]*')*\)''';
+    r'''\]\((?:\\.|[^()\\\n"']|\((?:\\.|[^()\\\n]|\((?:\\.|[^()\\\n])*\))*\)|'''
+    r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')*\)''';
 
 /// What starts a Markdown inline construct that can hide a comment marker:
 /// a backslash escape, a backtick run, the comment opener itself, or an
@@ -220,7 +221,9 @@ bool _hasUnclosedLink(String text) {
   int? quote;
   for (var i = start + 2; i < text.length; i++) {
     final unit = text.codeUnitAt(i);
-    if (quote != null) {
+    if (unit == 0x5C) {
+      i++; // a backslash escapes the next character
+    } else if (quote != null) {
       if (unit == quote) quote = null;
     } else if (unit == 0x22 || unit == 0x27) {
       quote = unit;
@@ -249,6 +252,15 @@ int _cellEnd(String line, int from) {
   }
   return line.length;
 }
+
+/// Markdown's blank line holds only spaces and tabs; `String.trim` also
+/// strips other Unicode whitespace, such as U+00A0, which is text.
+bool _isBlank(String line) => !line.contains(_notBlank);
+final _notBlank = RegExp(r'[^ \t]');
+
+/// [text] without leading and trailing spaces and tabs.
+String _trimBlanks(String text) =>
+    text.replaceAll(RegExp(r'^[ \t]+|[ \t]+$'), '');
 
 /// The cells of a table row: its pipe-separated parts, ignoring a leading
 /// and a trailing pipe, with a pipe after a backslash left in its cell.
@@ -313,6 +325,9 @@ Set<int> _tableLines(List<String> lines) {
 /// span must close within its own cell. A backtick run that nothing
 /// closes on the line is literal text, unless [stopAtUnmatched] asks the
 /// caller to decide, in which case the scan stops there and reports it.
+/// [block] says the comment [inComment] carries in is a block, and comes
+/// back saying whether the one still open at the end is.
+///
 /// Returns the text outside comments (up to that run, when it stopped),
 /// the comment state the next line starts in, whether the line began in or
 /// with a comment, whether a comment in a [tableRow] does not close inside
@@ -320,6 +335,7 @@ Set<int> _tableLines(List<String> lines) {
 ({
   String visible,
   bool inComment,
+  bool block,
   bool leading,
   bool crossing,
   bool openTag,
@@ -329,6 +345,7 @@ Set<int> _tableLines(List<String> lines) {
 _scanComments(
   String line,
   bool inComment, {
+  bool block = false,
   int from = 0,
   bool tableRow = false,
   bool stopAtUnmatched = false,
@@ -349,6 +366,7 @@ _scanComments(
       final end = line.indexOf('-->', offset);
       if (end < 0) break;
       inComment = false;
+      block = false;
       offset = end + 3;
       continue;
     }
@@ -362,12 +380,20 @@ _scanComments(
       final before = visible.toString();
       if (_unclosedTag.hasMatch(before)) openTag = true;
       if (_hasUnclosedLink(before)) ambiguous = true;
-      if (visible.toString().trim().isEmpty) leading = true;
+      if (_isBlank(visible.toString())) leading = true;
       if (tableRow) {
         final close = line.indexOf('-->', token.end);
         if (close < 0 || _cellEnd(line, token.end) < close) crossing = true;
       }
       inComment = true;
+      // An HTML comment block starts at the beginning of its line (after
+      // at most three spaces) and runs to the next `-->`, blank lines
+      // included; a comment that starts later is inline and ends with its
+      // paragraph.
+      block =
+          from == 0 &&
+          token.start <= 3 &&
+          _isBlank(line.substring(0, token.start));
       offset = token.end;
       continue;
     }
@@ -391,6 +417,7 @@ _scanComments(
         return (
           visible: visible.toString(),
           inComment: inComment,
+          block: block,
           leading: leading,
           crossing: crossing,
           openTag: false,
@@ -405,6 +432,7 @@ _scanComments(
   return (
     visible: visible.toString(),
     inComment: inComment,
+    block: block,
     leading: leading,
     crossing: crossing,
     openTag: openTag || _unclosedTag.hasMatch(visible.toString()),
@@ -533,6 +561,7 @@ List<String> _visiblePass(
   RegExp? htmlEnd;
   var htmlBlank = false;
   var inComment = false;
+  var commentBlock = false;
   // Whether an indented line would start a code block rather than
   // continue a paragraph.
   var codeAllowed = true;
@@ -558,6 +587,7 @@ List<String> _visiblePass(
       final result = _scanComments(
         line,
         inComment,
+        block: commentBlock,
         from: column,
         tableRow: tableRow,
         stopAtUnmatched: !tableRow && !heading.hasMatch(line),
@@ -568,6 +598,7 @@ List<String> _visiblePass(
       ambiguous |= result.ambiguous;
       text.write(result.visible);
       inComment = result.inComment;
+      commentBlock = result.block;
       final run = result.unmatched;
       if (run == null) {
         return (
@@ -581,7 +612,7 @@ List<String> _visiblePass(
       final close = RegExp('(?<!`)`{${run.end - run.start}}(?!`)');
       for (var next = row + 1; next < lines.length; next++) {
         final candidate = lines[next];
-        if (candidate.trim().isEmpty ||
+        if (_isBlank(candidate) ||
             table.contains(next) ||
             opener.hasMatch(candidate) ||
             endsParagraph(candidate)) {
@@ -608,6 +639,13 @@ List<String> _visiblePass(
 
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
+    // An inline comment that its paragraph does not close is text: it ends
+    // where the paragraph does, unlike a comment block.
+    if (inComment &&
+        !commentBlock &&
+        (_isBlank(line) || opener.hasMatch(line) || endsParagraph(line))) {
+      inComment = false;
+    }
     if (i <= spanThrough) {
       hidden.add(i);
       visibleLines.add('');
@@ -620,7 +658,7 @@ List<String> _visiblePass(
       continue;
     }
     if (htmlEnd != null || htmlBlank) {
-      if (htmlBlank ? line.trim().isEmpty : htmlEnd!.hasMatch(line)) {
+      if (htmlBlank ? _isBlank(line) : htmlEnd!.hasMatch(line)) {
         htmlEnd = null;
         htmlBlank = false;
         codeAllowed = true;
@@ -631,7 +669,7 @@ List<String> _visiblePass(
     }
     spanned = false;
     final from = resumeAt[i] ?? 0;
-    if (from == 0 && !inComment && line.trim().isNotEmpty) {
+    if (from == 0 && !inComment && !_isBlank(line)) {
       if (_indentColumns(line) >= 4) {
         if (!codeAllowed) scan(i, 0, tableRow: false);
         hidden.add(i);
@@ -662,7 +700,7 @@ List<String> _visiblePass(
       }
     }
     final scanned = scan(i, from, tableRow: table.contains(i));
-    var visible = scanned.text.trim();
+    var visible = _trimBlanks(scanned.text);
     // A thematic break completes its block, and so does a setext underline
     // for the paragraph above it; a code block can follow either.
     final completes =
@@ -686,7 +724,7 @@ List<String> _visiblePass(
     if (scanned.openTag && !table.contains(i)) {
       for (var next = i + 1; next < lines.length; next++) {
         final candidate = lines[next];
-        if (candidate.trim().isEmpty || endsParagraph(candidate)) break;
+        if (_isBlank(candidate) || endsParagraph(candidate)) break;
         if (candidate.contains('>')) {
           notes[i] =
               'an HTML tag continues onto the next line; the checker does '

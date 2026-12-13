@@ -440,21 +440,39 @@ void main() {
     test('a span that never closes in its paragraph is literal text', () {
       final rows = completeRows();
       // The only closing backtick is past a blank line, so the marker on
-      // the second line is a real comment and hides the first row.
-      final problems = problemsFor(
-        allPlatforms(
-          androidRows: [
-            'Prose opens `a',
-            'then <!-- a real comment',
-            '',
-            rows.first,
-            '-->',
-            'closes` later.',
-            ...rows.skip(1),
-          ],
+      // the second line is an inline comment that nothing in its paragraph
+      // closes: it is text, and it ends with the paragraph.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Prose opens `a',
+              'then <!-- a real comment',
+              '',
+              ...rows,
+              '-->',
+              'closes` later.',
+            ],
+          ),
         ),
+        isEmpty,
       );
-      expect(problems, [contains('missing dimension "source-contract"')]);
+      // Closed within the paragraph, the same inline comment is real and
+      // hides what it spans.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Prose opens `a',
+              'then <!-- a real comment',
+              rows.first,
+              'ends --> here',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        [contains('missing dimension "source-contract"')],
+      );
     });
 
     test('a span does not continue past a block boundary', () {
@@ -1095,6 +1113,92 @@ void main() {
           contains('before the first platform heading, an HTML tag continues'),
         ),
       );
+    });
+
+    test('an unmatched inline comment ends with its paragraph', () {
+      // Only a comment block, which starts its line, runs across blank
+      // lines. `Notes <!-- unclosed` is inline text, so the fence opener
+      // below is a fence, and the `-->` inside it is text.
+      final rows = completeRows();
+      for (final lead in ['Notes <!-- unclosed', 'Notes <!-- a', 'a <!--']) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: ['', lead, '', '```md', '-->', ...rows, '```'],
+            ),
+          ),
+          [contains('no "## android" section')],
+          reason: lead,
+        );
+      }
+      // A comment block does run across a blank line.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              '<!-- a block',
+              '',
+              '```md',
+              '-->',
+              '',
+              header,
+              delimiter,
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('blank means spaces and tabs only', () {
+      final rows = completeRows();
+      // A line of U+00A0 is text, so it does not end the HTML block that
+      // holds the table below it; a line of spaces and tabs does.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              '<div>',
+              '\u00a0',
+              header,
+              delimiter,
+              ...rows,
+              '',
+            ],
+          ),
+        ),
+        [contains('no "## android" section')],
+      );
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: ['', '<div>', ' \t ', header, delimiter, ...rows],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('an escaped parenthesis does not end a link destination', () {
+      final rows = completeRows();
+      for (final text in [
+        r'Text [marker](u\) "<!--")',
+        r'Text [marker](a\(b "<!--")',
+        r'Text [marker](u "a \" <!-- b")',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: ['', text, '```md', '-->', ...rows, '```'],
+            ),
+          ),
+          [contains('no "## android" section')],
+          reason: text,
+        );
+      }
     });
 
     test('a comment after a multi-line span still hides', () {
