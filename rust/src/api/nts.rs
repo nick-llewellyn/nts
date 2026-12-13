@@ -2221,7 +2221,9 @@ struct HandshakeSlot {
     /// sibling's completed error. A slot that completed as a non-retirable
     /// cache-only success ran no handshake, so the forced-refresh successor
     /// linked on it is shared by every sibling parked on it and its completed
-    /// outcome is reused regardless of readiness (the same exclusions apply).
+    /// outcome is reused regardless of readiness (the same exclusions apply,
+    /// and a completed `Timeout` or `ClockFault` is not shared without
+    /// readiness, so a sibling with budget left runs its own handshake).
     post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
     /// Whether this slot was minted as a retry successor (from a
     /// `retry_origin` in `SessionTable::elect_or_join`). Preserving this
@@ -2362,7 +2364,9 @@ impl HandshakeSlot {
     /// it, so a retry successor linked here is a forced refresh that every
     /// sibling parked on this slot may share, whether or not Android
     /// bootstrap has completed (see [`Self::can_join_as_successor`] for the
-    /// outcomes a completed successor still never shares).
+    /// outcomes a completed successor still never shares, and
+    /// [`Self::completed_outcome_is_caller_independent`] for the further
+    /// condition on the readiness bypass).
     fn completed_cache_only(&self) -> bool {
         matches!(
             lock_recover(&self.result).as_ref(),
@@ -2370,6 +2374,25 @@ impl HandshakeSlot {
                 retire_on_android_platform_init: false
             }))
         )
+    }
+
+    /// Whether this slot's completed result says nothing about the leader's
+    /// own time budget or clock reader: a success, or a failure other than
+    /// `Timeout` and `ClockFault`. A `Timeout` reflects the leader's deadline
+    /// (a longer-budget sibling still has time to run its own handshake) and
+    /// a `ClockFault` reflects the leader's reader, so neither is handed to a
+    /// sibling that only resumes after the leader has finished. Server-side
+    /// failures are, since a retry moments later would most likely repeat
+    /// them. An in-flight slot has no outcome yet and reports `false`.
+    fn completed_outcome_is_caller_independent(&self) -> bool {
+        match lock_recover(&self.result).as_ref() {
+            None => false,
+            Some(Ok(_)) => true,
+            Some(Err(err)) => !matches!(
+                err.error,
+                NtsError::Timeout { .. } | NtsError::ClockFault { .. }
+            ),
+        }
     }
 
     /// The phase the leader was most recently observed in, mapped onto
@@ -3839,7 +3862,10 @@ impl SessionTable {
     ///   non-retirable cache-only origin ([`HandshakeSlot::completed_cache_only`])
     ///   is joinable under the same outcome exclusions without waiting for
     ///   Android readiness, so a sibling delayed past a completed forced
-    ///   refresh shares it instead of starting another handshake.
+    ///   refresh shares it instead of starting another handshake. A completed
+    ///   `Timeout` or `ClockFault` is the exception: it reflects the
+    ///   leader's own budget or reader, so it still needs Android readiness
+    ///   to be shared and a delayed sibling otherwise runs its own handshake.
     /// - Otherwise (no joinable successor along the chain), adopts an
     ///   already-active `inflight[key]` slot if present or mints a fresh slot
     ///   as `Role::Leader` in `inflight[key]`, and flattens every visited node
@@ -3869,10 +3895,13 @@ impl SessionTable {
                 // A cache-only origin ran no handshake, so a successor linked
                 // directly on it is a forced refresh shared by every sibling
                 // parked on the origin; its completed outcome does not wait
-                // for Android readiness. Later hops keep the readiness rule.
+                // for Android readiness, unless it is a timeout or clock fault
+                // that only the leader's own budget or reader explains. Those,
+                // and later hops, keep the readiness rule.
                 let cache_only_origin = cursor.completed_cache_only();
                 if successor.can_join_as_successor(|| {
-                    cache_only_origin || *init_ready.get_or_insert_with(&mut can_reuse_completed)
+                    (cache_only_origin && successor.completed_outcome_is_caller_independent())
+                        || *init_ready.get_or_insert_with(&mut can_reuse_completed)
                 }) {
                     reusable = Some(successor);
                     break;

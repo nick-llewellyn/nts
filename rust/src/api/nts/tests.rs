@@ -10794,19 +10794,92 @@ enum SiblingRefresh {
     Success,
     Failure,
     Retirable,
+    TimedOut,
+    ClockFault,
+}
+
+impl SiblingRefresh {
+    fn host(self) -> &'static str {
+        match self {
+            Self::Success => "warm-cache-only-ok.test",
+            Self::Failure => "warm-cache-only-err.test",
+            Self::Retirable => "warm-cache-only-retire.test",
+            Self::TimedOut => "warm-cache-only-timeout.test",
+            Self::ClockFault => "warm-cache-only-clock.test",
+        }
+    }
+
+    /// Outcome of the `n`th handshake: the scripted refresh first, then, for
+    /// the cases where a sibling must refresh for itself, a plain success.
+    fn handshake(
+        self,
+        host: &str,
+        n: usize,
+    ) -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
+        let ok = |session| Ok((session, KePhaseTimings::default()));
+        let fail = |err| Err(HandshakeSlotErr::non_retriable(err));
+        match (n, self) {
+            (0, Self::Success) => ok(make_test_session_with_cookies(host, 123, 41, 7)),
+            (0, Self::Failure) => Err(platform_retry_error()),
+            (0, Self::Retirable) => ok(pre_init_webpki_session(host, 41, 5)),
+            (0, Self::TimedOut) => fail(NtsError::Timeout {
+                phase: TimeoutPhase::Connect,
+                trust_backend: None,
+            }),
+            (0, Self::ClockFault) => fail(NtsError::clock_fault(
+                ClockFaultStage::Session,
+                &SequentialReader::bind(),
+            )(
+                crate::nts::boottime::ClockFault::SyscallFailed { errno: 5 },
+            )),
+            (1, Self::Retirable | Self::TimedOut | Self::ClockFault) => {
+                ok(platform_session(host, 42, 7))
+            }
+            (n, _) => panic!("unexpected handshake #{n}"),
+        }
+    }
+
+    /// Check what the first (fast) and second (delayed) warm-up returned.
+    fn assert_outcomes(
+        self,
+        fast: Result<WarmCookiesResult, NtsError>,
+        slow: Result<WarmCookiesResult, NtsError>,
+        handshakes: usize,
+    ) {
+        let cookies = |r: Result<WarmCookiesResult, NtsError>| r.expect("refresh").fresh_cookies;
+        match self {
+            Self::Success => {
+                assert_eq!((cookies(fast), cookies(slow), handshakes), (7, 7, 1));
+            }
+            Self::Failure => {
+                assert!(matches!(fast, Err(NtsError::KeProtocol { .. })));
+                assert!(matches!(slow, Err(NtsError::KeProtocol { .. })));
+                assert_eq!(handshakes, 1);
+            }
+            // A retirable refresh is a pre-bootstrap outcome: never shared
+            // while JNI readiness is unobserved, so the sibling refreshes.
+            Self::Retirable => assert_eq!((cookies(fast), cookies(slow), handshakes), (5, 7, 2)),
+            // A timeout belongs to the leader's own budget and a clock fault
+            // to its reader. The delayed sibling still has budget, so it runs
+            // its own handshake rather than inheriting either.
+            Self::TimedOut => {
+                assert!(matches!(fast, Err(NtsError::Timeout { .. })));
+                assert_eq!((cookies(slow), handshakes), (7, 2));
+            }
+            Self::ClockFault => {
+                assert!(matches!(fast, Err(NtsError::ClockFault { .. })));
+                assert_eq!((cookies(slow), handshakes), (7, 2));
+            }
+        }
+    }
 }
 
 /// Two warm-ups park on a cache-only query leader's slot. The first one
 /// refreshes; the second only resumes after that refresh has completed.
 fn run_warm_siblings_on_cache_only_slot_case(refresh: SiblingRefresh) {
     let table = Arc::new(SessionTable::new());
-    let host = match refresh {
-        SiblingRefresh::Success => "warm-cache-only-ok.test",
-        SiblingRefresh::Failure => "warm-cache-only-err.test",
-        SiblingRefresh::Retirable => "warm-cache-only-retire.test",
-    };
     let spec = NtsServerSpec {
-        host: host.into(),
+        host: refresh.host().into(),
         port: 4460,
     };
     let key = session_key(&spec);
@@ -10829,25 +10902,9 @@ fn run_warm_siblings_on_cache_only_slot_case(refresh: SiblingRefresh) {
                 })));
             }
             let clock = SequentialReader::bind();
-            let hs =
-                |sp: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| match (
-                    calls.fetch_add(1, Ordering::SeqCst),
-                    refresh,
-                ) {
-                    (0, SiblingRefresh::Success) => Ok((
-                        make_test_session_with_cookies(&sp.host, 123, 41, 7),
-                        KePhaseTimings::default(),
-                    )),
-                    (0, SiblingRefresh::Failure) => Err(platform_retry_error()),
-                    (0, SiblingRefresh::Retirable) => Ok((
-                        pre_init_webpki_session(&sp.host, 41, 5),
-                        KePhaseTimings::default(),
-                    )),
-                    (1, SiblingRefresh::Retirable) => {
-                        Ok((platform_session(&sp.host, 42, 7), KePhaseTimings::default()))
-                    }
-                    (n, _) => panic!("unexpected handshake #{n}"),
-                };
+            let hs = |sp: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                refresh.handshake(&sp.host, calls.fetch_add(1, Ordering::SeqCst))
+            };
             t.warm_cookies_with_android_init(&clock, &s, test_deadline_5s(&clock), 4, &hs, &|| {
                 false
             })
@@ -10866,25 +10923,7 @@ fn run_warm_siblings_on_cache_only_slot_case(refresh: SiblingRefresh) {
         .is_none());
     delay.release();
     let slow_res = slow.join().expect("delayed warm-up");
-    match refresh {
-        SiblingRefresh::Success => {
-            assert_eq!(fast_res.expect("fast refresh").fresh_cookies, 7);
-            assert_eq!(slow_res.expect("shared refresh").fresh_cookies, 7);
-            assert_eq!(handshakes.load(Ordering::SeqCst), 1);
-        }
-        SiblingRefresh::Failure => {
-            assert!(matches!(fast_res, Err(NtsError::KeProtocol { .. })));
-            assert!(matches!(slow_res, Err(NtsError::KeProtocol { .. })));
-            assert_eq!(handshakes.load(Ordering::SeqCst), 1);
-        }
-        SiblingRefresh::Retirable => {
-            // A retirable refresh is a pre-bootstrap outcome: never shared
-            // while JNI readiness is unobserved, so the sibling refreshes.
-            assert_eq!(fast_res.expect("fast refresh").fresh_cookies, 5);
-            assert_eq!(slow_res.expect("own refresh").fresh_cookies, 7);
-            assert_eq!(handshakes.load(Ordering::SeqCst), 2);
-        }
-    }
+    refresh.assert_outcomes(fast_res, slow_res, handshakes.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -10903,6 +10942,13 @@ fn warm_waiters_on_a_cache_only_slot_share_a_completed_refresh_failure() {
 fn warm_waiters_on_a_cache_only_slot_do_not_share_a_retirable_refresh() {
     let _shared = crate::nts::boottime::test_sync::shared();
     run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::Retirable);
+}
+
+#[test]
+fn warm_waiters_on_a_cache_only_slot_do_not_inherit_a_leaders_timeout_or_clock_fault() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::TimedOut);
+    run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::ClockFault);
 }
 
 fn spawn_blocking_policy_leader(
