@@ -1221,8 +1221,12 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
   across consecutive snapshots.
 - `androidPlatformInitSucceeded` — `true` once
   `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
-  invoked at least once and reported success. `false` on every
-  other platform (no JNI bootstrap step exists). A `false` value
+  invoked at least once and reported success. Loading `libnts_rust.so`
+  alone is not enough: the JVM can still throw `UnsatisfiedLinkError`
+  on the first call to `nativeInit`. `PlatformInit.init` catches that
+  error at either step and leaves its success flag unset, so a later
+  engine attachment can retry. `false` on every other platform (no JNI
+  bootstrap step exists). A `false` value
   on Android means the platform verifier is unavailable:
   `TrustMode.platformWithFallback` falls back to the static bundle,
   `TrustMode.platformOnly` fails with
