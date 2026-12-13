@@ -65,10 +65,14 @@ Future<AppState> _pumpHome(
   addTearDown(controller.dispose);
   await tester.pumpWidget(
     MaterialApp(
-      home: MediaQuery(
-        data: MediaQueryData.fromView(tester.view)
-            .copyWith(textScaler: TextScaler.linear(textScale)),
-        child: HomePage(state: state, controller: controller),
+      // Built from the app's own `MediaQuery`, so later changes to the
+      // view's insets still reach the page.
+      home: Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(textScale)),
+          child: HomePage(state: state, controller: controller),
+        ),
       ),
     ),
   );
@@ -77,9 +81,10 @@ Future<AppState> _pumpHome(
 }
 
 // Brings [target] into view the way a user does: by swiping the tab from
-// the lower part of the screen. That point sits over the panels, never the
-// server list, which keeps vertical drags to itself and does not pass them
-// on to the tab once they hit its ends. Every swipe must move the tab.
+// the lower part of the screen. That point sits over the panels, or over a
+// catalog laid out in full, never over one that scrolls: that keeps vertical
+// drags to itself and does not pass them on to the tab once they hit its
+// ends. Every swipe must move the tab.
 Future<void> _revealBySwiping(WidgetTester tester, Finder target) async {
   final viewport = tester.getRect(_tabScroller);
   final start = Offset(viewport.center.dx, viewport.bottom - 24);
@@ -244,6 +249,62 @@ void main() {
       await _revealBySwiping(tester, target);
     }
     expect(editorFocused(), isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  // The keyboard can come and go while the editor holds focus, which moves
+  // the catalog between its bounded box and its full-length layout in the
+  // tab. The editor, its text and the keyboard must survive both ways, and
+  // the controls stay reachable in each layout.
+  testWidgets('the focused editor survives the keyboard coming and going at '
+      'enlarged text', (tester) async {
+    final state = await _pumpHome(
+      tester,
+      width: 451,
+      height: 554,
+      textScale: 1.5,
+      clockMode: ClockMode.legacy,
+    );
+    state.trustMode.value = TrustMode.custom;
+    await tester.pumpAndSettle();
+    final viewport = tester.getRect(_tabScroller);
+    double catalogHeight() =>
+        tester.getSize(find.byType(ServerListView)).height;
+    expect(catalogHeight(), lessThan(viewport.height));
+
+    final input = find.byKey(const Key('custom_roots_text_field'));
+    final apply = find.byKey(const Key('custom_roots_apply_button'));
+    await _revealBySwiping(tester, input);
+    const pasted = 'not a certificate';
+    await tester.enterText(input, pasted);
+    await tester.pumpAndSettle();
+
+    void expectEditorKept() {
+      final editable = tester.widget<EditableText>(
+        find.descendant(of: input, matching: find.byType(EditableText)),
+      );
+      expect(editable.focusNode.hasFocus, isTrue);
+      expect(editable.controller.text, pasted);
+      expect(tester.testTextInput.isVisible, isTrue);
+    }
+
+    expectEditorKept();
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 195);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(_tabScroller).height, 255);
+    expect(catalogHeight(), greaterThan(viewport.height * 2));
+    expectEditorKept();
+    await _revealBySwiping(tester, apply);
+    await _revealBySwiping(tester, find.text('NTS Query'));
+
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(catalogHeight(), lessThan(viewport.height));
+    expectEditorKept();
+    await _revealBySwiping(tester, apply);
+    await _revealBySwiping(tester, find.text('NTS Query'));
     expect(tester.takeException(), isNull);
   });
 
