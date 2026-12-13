@@ -135,6 +135,41 @@ fn main() {}
   // bodies, but only after a best-effort redaction of obvious secret-shaped
   // tokens. These pin that redaction down without exercising the full
   // (process-spawning) failure path.
+  group('prepareSnippet', () {
+    const declarations = [
+      'final class FinalExample {}',
+      'sealed class SealedExample {}',
+      'abstract interface class InterfaceExample {}',
+      'abstract base class BaseExample {}',
+      'base mixin ExampleMixin {}',
+    ];
+    const fragment = "final message = 'sealed class';\nprint(message);";
+
+    test('leaves modified declarations at top level', () {
+      for (final declaration in declarations) {
+        final source = prepareSnippet('  $declaration');
+        expect(source, contains(declaration));
+        expect(source, isNot(contains('main()')), reason: declaration);
+      }
+    });
+
+    test('still wraps a final local and statements in main', () {
+      expect(prepareSnippet(fragment), contains('main() async {'));
+      expect(prepareSnippet(fragment), contains('$fragment\n}'));
+    });
+
+    test('generated declarations and fragment pass dart analyze', () async {
+      final dir = await Directory.current.createTemp('snippet_test_');
+      addTearDown(() => dir.delete(recursive: true));
+      for (final (index, snippet) in [...declarations, fragment].indexed) {
+        await File('${dir.path}/sample_$index.dart')
+            .writeAsString(prepareSnippet(snippet));
+      }
+      final result = await Process.run('dart', ['analyze', dir.path]);
+      expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+    });
+  });
+
   group('redactSnippetSecrets', () {
     test('redacts secret-keyed assignments while preserving structure', () {
       const body = 'final apiKey = "sk-LIVE-abcdef123456";';

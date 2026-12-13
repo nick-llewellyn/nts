@@ -204,27 +204,41 @@ String _readPinnedFrbVersion() {
     );
     exit(1);
   }
-  // Match `  flutter_rust_bridge: 2.12.0` (indented under `dependencies:`,
-  // no version range, no quotes). Strict on the key name and line-anchored
-  // indentation; whitespace after the colon is intentionally flexible to
-  // tolerate `pub add` / YAML-formatter disagreement on the single-space
-  // convention. The version literal is digits-and-dots only, so any complex
-  // range or suffix would fail loudly here rather than slip past as a
-  // partial match.
-  final pattern = RegExp(
-    r'^\s+flutter_rust_bridge:\s*([\d.]+)\s*$',
-    multiLine: true,
-  );
-  final match = pattern.firstMatch(pubspec.readAsStringSync());
-  if (match == null) {
+  final version = dartFrbPin(pubspec.readAsStringSync());
+  if (version == null) {
     stderr.writeln(
       '${_errorPrefix}could not find pinned `flutter_rust_bridge:` '
       'version in pubspec.yaml',
     );
     exit(1);
   }
-  return match.group(1)!;
+  return version;
 }
+
+// Compare the entire version token, including prerelease and build suffixes.
+// The package managers remain responsible for validating SemVer itself.
+const _identifiers = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*';
+const _frbVersion =
+    r'(\d+\.\d+\.\d+'
+    '(?:-$_identifiers)?(?:\\+$_identifiers)?)';
+
+/// Extracts the exact, unquoted bridge version from a pubspec.
+String? dartFrbPin(String pubspec) => RegExp(
+  '^[ \t]+flutter_rust_bridge:[ \t]*$_frbVersion(?:[ \t]+#.*)?[ \t]*\$',
+  multiLine: true,
+).firstMatch(pubspec)?.group(1);
+
+/// Requires `=x.y.z` inside the quotes: Cargo treats bare `x.y.z` as a range.
+String? cargoFrbPin(String cargoToml) => RegExp(
+  '^flutter_rust_bridge[ \t]*=[ \t]*"=$_frbVersion"[ \t]*(?:#.*)?\$',
+  multiLine: true,
+).firstMatch(cargoToml)?.group(1);
+
+/// Reads the installed version from `flutter_rust_bridge_codegen --version`.
+String? codegenVersion(String output) =>
+    RegExp('^flutter_rust_bridge_codegen\\s+$_frbVersion\$')
+        .firstMatch(output.trim())
+        ?.group(1);
 
 String _readRustPinnedFrbVersion() {
   final cargoToml = File('rust/Cargo.toml');
@@ -234,29 +248,15 @@ String _readRustPinnedFrbVersion() {
     );
     exit(1);
   }
-  // Match `flutter_rust_bridge = "=2.12.0"` or `flutter_rust_bridge = "2.12.0"`.
-  // Strict on the dependency key/value shape (anchored to a line that starts
-  // with the bare `flutter_rust_bridge` key, a single `=` separator, and a
-  // double-quoted version literal with an optional leading `=` cargo-pin
-  // marker); whitespace around the `=` is intentionally flexible because
-  // `cargo add` / `cargo edit` and various TOML formatters disagree on
-  // whether to surround the assignment with a single space. The version
-  // literal itself is digits-and-dots only, so SemVer pre-release / build
-  // metadata suffixes would not match and would fail loudly here rather
-  // than slip past as a partial match.
-  final pattern = RegExp(
-    r'^flutter_rust_bridge\s*=\s*"=?([\d.]+)"',
-    multiLine: true,
-  );
-  final match = pattern.firstMatch(cargoToml.readAsStringSync());
-  if (match == null) {
+  final version = cargoFrbPin(cargoToml.readAsStringSync());
+  if (version == null) {
     stderr.writeln(
-      '${_errorPrefix}could not find pinned `flutter_rust_bridge` '
-      'version in rust/Cargo.toml',
+      '${_errorPrefix}expected an exact `flutter_rust_bridge = "=x.y.z"` '
+      'pin in rust/Cargo.toml',
     );
     exit(1);
   }
-  return match.group(1)!;
+  return version;
 }
 
 void _ensureCodegenAvailable(String pinnedVersion) {
@@ -285,9 +285,7 @@ void _ensureCodegenAvailable(String pinnedVersion) {
   }
   // `--version` prints something like: `flutter_rust_bridge_codegen 2.12.0`.
   final versionText = '${result.stdout}'.trim();
-  final installed = RegExp(r'(\d+\.\d+\.\d+)')
-      .firstMatch(versionText)
-      ?.group(1);
+  final installed = codegenVersion(versionText);
   if (installed != pinnedVersion) {
     stderr.writeln(
       '${_errorPrefix}flutter_rust_bridge_codegen version mismatch.\n'

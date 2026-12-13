@@ -156,7 +156,7 @@ Future<void> main(List<String> args) async {
         );
         snippetFile.parent.createSync(recursive: true);
 
-        final wrappedContent = _prepareSnippet(snippet);
+        final wrappedContent = prepareSnippet(snippet);
         snippetFile.writeAsStringSync(wrappedContent);
         snippetMeta[snippetFile.path] = (
           fileName: fileName,
@@ -600,7 +600,7 @@ void _assertSnippetDirSafe(Directory dir) {
 /// CRLF line endings are normalised so Windows checkouts behave identically
 /// to POSIX ones. The captured body is returned verbatim, including any
 /// leading indentation -- Dart is whitespace-insensitive at the statement
-/// level, so the downstream wrapper in [_prepareSnippet] does not need a
+/// level, so the downstream wrapper in [prepareSnippet] does not need a
 /// dedent pass.
 List<String> extractDartSnippets(String content) {
   final normalized = content.replaceAll('\r\n', '\n');
@@ -636,7 +636,8 @@ bool _isHistoricalSnippet(String snippet) {
   return historicalMarkers.any((marker) => snippet.contains(marker));
 }
 
-String _prepareSnippet(String snippet) {
+/// Builds an analyzable Dart file, wrapping statement fragments in `main`.
+String prepareSnippet(String snippet) {
   // Extract imports using a regex that handles multi-line imports.
   // Matches from 'import ' at the start of a (possibly indented) line until
   // the next ';'.  The leading `\s*` is required because fenced code blocks
@@ -685,10 +686,11 @@ String _prepareSnippet(String snippet) {
   );
   final hasMain = mainPattern.hasMatch(snippet);
 
-  // Detect other top-level declarations that cannot be wrapped in a main()
-  // function body (class, enum, extension, mixin, typedef).
+  // A modifier alone (notably `final` on a local) is not a declaration
+  // that requires top-level placement. Match through the class keyword.
   final topLevelPattern = RegExp(
-    r'^\s*(?:class|enum|extension|mixin|typedef)\s+',
+    r'^\s*(?:(?:abstract\s+)?(?:(?:base|final|interface|sealed)\s+)?'
+    r'(?:mixin\s+)?class|(?:base\s+)?mixin|enum|extension|typedef)\s+',
     multiLine: true,
   );
   final hasTopLevel = topLevelPattern.hasMatch(snippet);

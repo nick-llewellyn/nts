@@ -54,10 +54,10 @@ library separately. Confirm the CHANGELOG says so.
 
 ## The sealed `NtsError` hierarchy
 
-Defined in `lib/src/api/errors.dart` as a `sealed class` with ten
-concrete variants: `InvalidSpec`, `Network`, `KeProtocol`,
-`NtpProtocol`, `Authentication`, `Timeout`, `NoCookies`,
-`TrustBackendUnavailable`, `Internal`, `AbiMismatch`.
+Use the concrete subclasses of `NtsError` in `lib/src/api/errors.dart`
+as the source of truth, including `NtsErrorClockFault`. Cross-check
+`_variantKind` and `_expectedTag` in `example/test/nts_format_test.dart`
+for the exhaustive mapping from each variant to its public tag.
 
 Adding a variant is a **breaking change**. Any consumer with an
 exhaustive `switch` over `NtsError` fails to compile. It requires a
