@@ -515,6 +515,35 @@ void main() {
       expect(sub.listSync().map((e) => e.path), [input.path]);
     }, skip: Platform.isWindows);
 
+    test('names one entry across spellings of one directory', () async {
+      final sub = Directory('${dir.path}/sub')..createSync();
+      final hard = '${dir.path}/hard';
+      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      final inOther = '${sub.path}/catalog.yml';
+      expect((await Process.run('ln', [catalog.path, inOther])).exitCode, 0);
+      DirectoryEntry entry(String d, String n) => (dir: d, name: n);
+      final plain = entry(dir.path, 'catalog.yml');
+
+      // The same directory reached by a different string, equal names:
+      // one entry, so replacing it would replace the catalog itself.
+      expect(
+        isSameDirectoryEntry(entry('${sub.path}/..', 'catalog.yml'), plain),
+        isTrue,
+      );
+      expect(isSameDirectoryEntry(plain, plain), isTrue);
+      // Another hard link, in this directory or another, is its own entry.
+      expect(
+        isSameDirectoryEntry(entry('${sub.path}/..', 'hard'), plain),
+        isFalse,
+      );
+      expect(
+        isSameDirectoryEntry(entry(sub.path, 'catalog.yml'), plain),
+        isFalse,
+      );
+      // A name that does not exist cannot be an existing entry.
+      expect(isSameDirectoryEntry(entry(dir.path, 'absent'), plain), isFalse);
+    }, skip: Platform.isWindows);
+
     test('keeps a backslash in a POSIX file name', () {
       final out = '${dir.path}/back\\slash.json';
       replaceFileAtomically(out, manifest);

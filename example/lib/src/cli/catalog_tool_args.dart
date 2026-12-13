@@ -173,10 +173,10 @@ Never usageError(String message, {required String usage}) {
   exit(kExitUsage);
 }
 
-/// A directory entry named by its already-resolved parent and its name.
-typedef _Entry = ({String dir, String name});
+/// A directory entry named by the directory holding it and its name.
+typedef DirectoryEntry = ({String dir, String name});
 
-String _entryPath(_Entry entry) {
+String _entryPath(DirectoryEntry entry) {
   final sep = Platform.pathSeparator;
   return entry.dir.endsWith(sep)
       ? '${entry.dir}${entry.name}'
@@ -192,21 +192,24 @@ String _baseName(String path) {
   return path.substring(cut + 1);
 }
 
-_Entry _entryOf(File file) =>
+DirectoryEntry _entryOf(File file) =>
     (dir: file.parent.resolveSymbolicLinksSync(), name: _baseName(file.path));
 
 /// Whether [a] and [b] are one directory entry rather than two entries
-/// that merely share an inode.
+/// that merely share an inode. Public for `catalog_tool_args_test.dart`.
 ///
-/// Names are not compared as strings: a case- or normalization-
-/// insensitive filesystem resolves `CATALOG.yml` to the entry stored as
-/// `catalog.yml`, so identity comes from the filesystem. Two entries
-/// whose directories and inodes (checked without following links) match
-/// are one entry when at least one of the names is not stored verbatim
-/// in the directory, because then it is a second spelling of the other.
-/// When both names are stored as given they are two hard links, and
-/// replacing one leaves the other, and the inode behind it, untouched.
-bool _isSameEntry(_Entry a, _Entry b) {
+/// Neither the directories nor the names are compared as strings: two
+/// spellings can reach one directory (a bind mount, a path that differs
+/// only in case), and a case- or normalization-insensitive filesystem
+/// resolves `CATALOG.yml` to the entry stored as `catalog.yml`, so
+/// identity comes from the filesystem. Entries in one directory (checked
+/// without following links) with one inode are one entry when the names
+/// are equal, because a directory holds one entry of a given name, and
+/// when at least one name is not stored verbatim, because then it is a
+/// second spelling of the other. Two different names that are both
+/// stored as given are two hard links: replacing one leaves the other,
+/// and the inode behind it, untouched.
+bool isSameDirectoryEntry(DirectoryEntry a, DirectoryEntry b) {
   if (a.dir == b.dir && a.name == b.name) return true;
   final pathA = _entryPath(a);
   final pathB = _entryPath(b);
@@ -220,6 +223,7 @@ bool _isSameEntry(_Entry a, _Entry b) {
       !FileSystemEntity.identicalSync(pathA, pathB)) {
     return false;
   }
+  if (a.name == b.name) return true;
   final stored = {
     for (final e in Directory(a.dir).listSync(followLinks: false))
       _baseName(e.path),
@@ -272,7 +276,7 @@ void replaceFileAtomically(
     dir: destination.parent.resolveSymbolicLinksSync(),
     name: name,
   );
-  final protectedEntries = <_Entry>[];
+  final protectedEntries = <DirectoryEntry>[];
   if (protectedPath != null) {
     final input = File(protectedPath).absolute;
     protectedEntries
@@ -284,7 +288,7 @@ void replaceFileAtomically(
     final staged = File('${staging.path}${Platform.pathSeparator}staged')
       ..writeAsStringSync(contents, flush: true);
     for (final entry in protectedEntries) {
-      if (_isSameEntry(target, entry)) {
+      if (isSameDirectoryEntry(target, entry)) {
         throw FileSystemException(
           'refusing to replace the input catalog',
           path,
