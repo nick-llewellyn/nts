@@ -11295,6 +11295,122 @@ fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
     assert!(lock_recover(&table.inflight).is_empty());
 }
 
+/// A detached leader that panics must still wake its own waiters with the
+/// abort error, and must leave the replacement slot a later caller elected
+/// for the same key registered, so callers keep joining it.
+#[test]
+fn panicking_detached_leader_aborts_old_waiters_and_spares_the_replacement() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    for clear in [false, true] {
+        check_detached_leader_panic(clear);
+    }
+}
+
+type HandshakeBody =
+    Box<dyn Fn(&NtsServerSpec) -> Result<(Session, KePhaseTimings), NtsError> + Send>;
+
+fn check_detached_leader_panic(clear: bool) {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: if clear {
+            "retire-panic-clear.test"
+        } else {
+            "retire-panic.test"
+        }
+        .into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (old_gate, new_gate) = (BoundedRelease::new(), BoundedRelease::new());
+    let (old_entered, old_started) = std::sync::mpsc::channel();
+    let (new_entered, new_started) = std::sync::mpsc::channel();
+    let spawn_caller = |hs: HandshakeBody| {
+        let (t, s) = (Arc::clone(&table), spec.clone());
+        thread::spawn(move || {
+            let _shared = crate::nts::boottime::test_sync::shared();
+            let clock = SequentialReader::bind();
+            t.checkout_with(&clock, &s, test_deadline_5s(&clock), 4, &|sp, _, _, _| {
+                hs(sp)
+            })
+        })
+    };
+
+    let gate = old_gate.handle();
+    let old_leader = spawn_caller(Box::new(move |_| {
+        old_entered.send(()).unwrap();
+        gate.wait_release(Duration::from_secs(5)).unwrap();
+        panic!("detached handshake panics");
+    }));
+    old_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let old_waiter = spawn_caller(Box::new(|_| panic!("old waiter must not handshake")));
+    // Registry entry + leader guard + parked waiter.
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 3)
+    });
+
+    if clear {
+        table.clear();
+    } else {
+        assert!(!table.invalidate(&spec));
+    }
+    assert!(lock_recover(&table.inflight).is_empty());
+
+    let gate = new_gate.handle();
+    let replacement = spawn_caller(Box::new(move |sp| {
+        new_entered.send(()).unwrap();
+        gate.wait_release(Duration::from_secs(5)).unwrap();
+        Ok((
+            make_test_session_with_cookies(&sp.host, 123, 41, 4),
+            KePhaseTimings::default(),
+        ))
+    }));
+    new_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let replacement_slot = Arc::as_ptr(
+        lock_recover(&table.inflight)
+            .get(&default_sf_key(&key))
+            .expect("replacement leader registers its own slot"),
+    );
+    let late_joiner = spawn_caller(Box::new(|_| {
+        panic!("late caller must join the replacement")
+    }));
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 3)
+    });
+
+    old_gate.release();
+    assert!(
+        old_leader.join().is_err(),
+        "old handshake must have panicked"
+    );
+    match old_waiter.join().expect("old waiter").err() {
+        Some(NtsError::Internal(msg)) => assert!(msg.contains("aborted"), "{msg}"),
+        other => panic!("old waiter must receive the abort error, got {other:?}"),
+    }
+    {
+        let inflight = lock_recover(&table.inflight);
+        let survivor = inflight
+            .get(&default_sf_key(&key))
+            .expect("old leader's unwind removed the replacement slot");
+        assert!(std::ptr::eq(Arc::as_ptr(survivor), replacement_slot));
+        assert_eq!(Arc::strong_count(survivor), 3, "late caller left the slot");
+    }
+
+    new_gate.release();
+    assert_eq!(
+        replacement.join().unwrap().unwrap().0.session_generation,
+        41
+    );
+    assert_eq!(
+        late_joiner.join().unwrap().unwrap().0.session_generation,
+        41
+    );
+    assert_eq!(
+        lock_recover(&table.map)[&default_sf_key(&key)].generation,
+        41
+    );
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
 #[test]
 fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();

@@ -354,7 +354,9 @@ class NtsClient {
   /// Even when this returns `false`, handshakes already in progress for
   /// this endpoint are detached. They may finish for existing callers but
   /// cannot refill the table or satisfy later calls. Other endpoints are
-  /// unaffected.
+  /// unaffected. Detaching active handshakes is new in 13.0: earlier
+  /// releases only removed cached sessions, so a handshake still in
+  /// progress could repopulate the table after this call.
   ///
   /// Synchronous; no isolate hop. The wrapper validates `spec` first — a
   /// blank host or a port outside the FRB-encodable range `1..65535`
@@ -389,7 +391,10 @@ class NtsClient {
   ///
   /// Like [invalidate], this detaches active handshakes without cancelling
   /// existing calls, but applies to every endpoint and policy. Later callers
-  /// cannot reuse those handshakes. Synchronous; no isolate hop.
+  /// cannot reuse those handshakes. Detaching active handshakes is new in
+  /// 13.0: earlier releases only emptied the table, so a handshake still in
+  /// progress could repopulate it after this call. Synchronous; no isolate
+  /// hop.
   ///
   /// Requires `await NtsBridge.ensureInitialized()` to have completed
   /// on the
