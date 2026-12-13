@@ -623,6 +623,7 @@ void main() {
       final lines = [..._allPlatforms(), '', '## android'];
       final problems = _problemsFor(lines);
       expect(problems, [
+        contains('evidence_matrix.md:${lines.length}: a second "## android"'),
         contains('evidence_matrix.md:${lines.length}: the "## android" '),
       ]);
     });
@@ -685,6 +686,115 @@ void main() {
           result.stderr,
           contains('the "## android" section has no table'),
         );
+      }
+    });
+  });
+
+  group('one section per platform', () {
+    // Enforced on the heading, so it holds whatever the sections contain:
+    // a split table whose halves share no dimension passes the check for
+    // a dimension recorded twice, and must still be rejected.
+    int line(List<String> lines, String text, {int occurrence = 1}) {
+      var seen = 0;
+      for (final (i, l) in lines.indexed) {
+        if (l == text && ++seen == occurrence) return i + 1;
+      }
+      throw StateError('"$text" x$occurrence not found');
+    }
+
+    /// The android section split after [firstHalf] rows by a second
+    /// heading, header and delimiter row. The halves share no dimension.
+    List<String> splitAndroid(int firstHalf) {
+      final rows = _completeRows();
+      return _allPlatforms(
+        androidLines: [
+          '',
+          _header,
+          _delimiter,
+          ...rows.take(firstHalf),
+          '',
+          '## android',
+          '',
+          _header,
+          _delimiter,
+          ...rows.skip(firstHalf),
+        ],
+      );
+    }
+
+    test('a split table with non-empty halves is rejected on the heading', () {
+      for (final firstHalf in [1, 7, 14]) {
+        final lines = splitAndroid(firstHalf);
+        final rows = parseEvidenceRows(lines, <String>[]);
+        expect(rows, hasLength(75), reason: 'all 75 dimensions stay unique');
+        final problems = _problemsFor(lines);
+        expect(problems, hasLength(1), reason: '$firstHalf: $problems');
+        expect(
+          problems.single,
+          contains(
+            'evidence_matrix.md:${line(lines, '## android', occurrence: 2)}: '
+            'a second "## android" section (the first is on line 1)',
+          ),
+        );
+      }
+    });
+
+    test('an empty first half before a second heading is rejected', () {
+      final lines = splitAndroid(0);
+      expect(_problemsFor(lines), [contains('a second "## android" section')]);
+    });
+
+    test('a second heading right after the delimiter row is rejected', () {
+      final rows = _completeRows();
+      final lines = _allPlatforms(
+        androidLines: ['', _header, _delimiter, '## android', ...rows],
+      );
+      final problems = _problemsFor(lines);
+      expect(
+        problems,
+        contains(contains('evidence_matrix.md:5: a second "## android"')),
+      );
+    });
+
+    test('an empty heading appended after a complete matrix is rejected', () {
+      for (final platform in ['android', 'ios', 'windows']) {
+        final lines = [..._allPlatforms(), '', '## $platform'];
+        final problems = _problemsFor(lines);
+        expect(problems, [
+          contains('a second "## $platform" section'),
+          contains('the "## $platform" section has no table'),
+        ], reason: platform);
+      }
+    });
+
+    test('a repeated unknown heading is reported as unknown each time', () {
+      final problems = _parseProblems(['## solaris', '', '## solaris']);
+      expect(problems, [
+        contains('unknown platform section "## solaris"'),
+        contains('unknown platform section "## solaris"'),
+      ]);
+    });
+
+    test('every command mode fails on a split section', () async {
+      final dir = Directory.systemTemp.createTempSync('evidence-matrix-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      Directory('${dir.path}/tool/clock_evidence').createSync(recursive: true);
+      File('${dir.path}/tool/clock_evidence/evidence_matrix.md')
+          .writeAsStringSync('${splitAndroid(7).join('\n')}\n');
+      final script = File('tool/clock_evidence/check_evidence_matrix.dart')
+          .absolute
+          .path;
+      for (final args in [
+        <String>[],
+        ['--require-complete'],
+      ]) {
+        final result = await Process.run('dart', [
+          'run',
+          script,
+          ...args,
+        ], workingDirectory: dir.path);
+        expect(result.exitCode, 1, reason: '$args ${result.stdout}');
+        expect(result.stderr, contains('a second "## android" section'));
       }
     });
   });
@@ -994,13 +1104,16 @@ void main() {
       expect(_problemsFor(_allPlatforms(androidRows: code)), isEmpty);
     });
 
-    test('a repeated section is a duplicate, not a replacement', () {
+    test('a repeated section is rejected and its rows still counted twice', () {
+      // The heading is rejected on its own; the duplicate-dimension
+      // diagnostics for the rows it repeats are kept as well.
       final problems = _problemsFor([
         ..._allPlatforms(),
         ..._table('ios', [])..addAll(_completeRows()),
       ]);
-      expect(problems, hasLength(15));
-      expect(problems, everyElement(contains('ios records')));
+      expect(problems, hasLength(16));
+      expect(problems.first, contains('a second "## ios" section'));
+      expect(problems.skip(1), everyElement(contains('ios records')));
     });
   });
 

@@ -41,12 +41,13 @@ library;
 // this test runner, and the two packaging paths do not currently
 // meet. See `DEVELOPMENT.md`'s evidence-harness section.
 //
-// Each phase prints an `evidence:` line, free of `|` so it pastes
-// straight into a Markdown table cell. Paste it into the matching
-// `evidence` cell of `evidence_matrix.md` and flip that row to `pass`,
-// naming the host or device it ran on. The matrix takes plain text and
-// code spans only (see the header of `check_evidence_matrix.dart`), so
-// put any `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_` or `~` in backticks.
+// Each phase prints an `evidence:` line, free of `|` so it does not split
+// a Markdown table cell. Paste it into the matching `evidence` cell of
+// `evidence_matrix.md` and flip that row to `pass`, naming the host or
+// device it ran on. The matrix takes plain text and code spans only (see
+// the header of `check_evidence_matrix.dart`), so a line holding `<`, `>`,
+// `[`, `]`, `\`, `&`, `*`, `_` or `~` needs that text in backticks first;
+// the validator names the line if one is missed.
 //
 // ## One test, four phases
 //

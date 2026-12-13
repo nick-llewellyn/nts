@@ -284,9 +284,11 @@ row or a section; a line outside the subset is rejected with
 `evidence_matrix.md:<line>: <reason>` instead of being interpreted. The
 file holds blank lines; before the first section, a `# title`, prose and
 tables of any width; and then `## android`, `## ios`, `## macos`,
-`## linux` and `## windows`, each followed by its one table: the header
-`| dimension | status | method | evidence | next-action |`, a `|---|`
-delimiter row, and rows of exactly five cells. Text is plain text and
+`## linux` and `## windows`, each exactly once and followed by its one
+table: the header `| dimension | status | method | evidence | next-action |`,
+a `|---|` delimiter row, and rows of exactly five cells. A second heading
+for a platform, a section with no table and a table with no delimiter row
+are each rejected on their own line. Text is plain text and
 code spans (a run of backticks closed by an equal run on the same line).
 Outside a code span, `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~` and `|`
 are rejected, which leaves no HTML (comments included), links, images,
@@ -295,9 +297,13 @@ rejected as well, and a pipe splits a cell wherever it appears, so a cell
 cannot contain one. A line holds printable ASCII and the symbols
 `µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only; any other character (tabs,
 invisible characters and non-ASCII spaces included) is rejected, in a
-code span too, so a cell cannot look filled in while showing nothing. A
-table must have its delimiter row. The header of
-`check_evidence_matrix.dart` is the full specification.
+code span too, so a cell cannot look filled in while showing nothing. The
+header of `check_evidence_matrix.dart` is the full specification.
+
+Raw probe output does not always paste as it is: the `evidence:` lines
+the probes print are free of `|`, but not of the other characters above.
+When the validator names a line after a paste, wrap the offending text in
+backticks (or reword it) before flipping the row.
 
 ```bash
 dart run tool/clock_evidence/check_evidence_matrix.dart
@@ -339,10 +345,7 @@ happen with no tool attached.
 
 Both print `evidence:` lines naming the host they ran on, free of `|`
 so they paste straight into a table cell; paste one into the matching
-cell and flip that row to `pass`. The validator takes plain text and
-code spans only, so wrap anything holding `<`, `>`, `[`, `]`, `\`, `&`,
-`*`, `_` or `~` in backticks first (it names the line if one is missed).
-The host test's four phases are one
+cell and flip that row to `pass`. The host test's four phases are one
 sequential test rather than four, because the context taken in the
 first phase has to survive until the teardown phase: that phase
 disposes the bridge, which retires the process-wide generation, checks

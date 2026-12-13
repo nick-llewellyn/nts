@@ -41,7 +41,8 @@
 //   * blank: empty, or spaces only;
 //   * `# <title>`, before the first platform section;
 //   * `## <platform>`, where the platform is `android`, `ios`, `macos`,
-//     `linux` or `windows`;
+//     `linux` or `windows`, once each: a second heading for a platform is
+//     rejected;
 //   * before the first platform section only: a line of prose, or a table
 //     of any width (a header row, a `|---|---|` delimiter row, and rows
 //     with the same number of cells), set off from prose by blank lines;
@@ -339,6 +340,12 @@ class _MatrixReader {
   var platformKnown = true;
   var sectionIndex = 0;
   var tableInSection = false;
+
+  /// The line number of each platform section's heading, so a second
+  /// heading for the same platform is rejected itself, whatever its
+  /// section holds: a split table whose halves share no dimension would
+  /// otherwise pass the per-dimension duplicate check.
+  final seenSections = <String, int>{};
   _Table? table;
   var previous = _Kind.blank;
 
@@ -421,6 +428,16 @@ class _MatrixReader {
       platformKnown = _platforms.contains(name);
       tableInSection = false;
       previous = _Kind.heading;
+      final first = seenSections[name];
+      if (platformKnown && first != null) {
+        reject(
+          index,
+          'a second "## $name" section (the first is on line $first); each '
+          'platform has exactly one section',
+        );
+      } else {
+        seenSections[name] = index + 1;
+      }
       if (!platformKnown) {
         reject(
           index,
