@@ -173,6 +173,66 @@ Never usageError(String message, {required String usage}) {
   exit(kExitUsage);
 }
 
+/// Replace the file at [path] with [contents] without opening [path].
+///
+/// A plain `File(path).writeAsStringSync` opens the destination with
+/// truncation, which follows a symlink and writes through a hard link:
+/// if either appears at [path] after an earlier alias check, the file it
+/// names is emptied and overwritten. This stages [contents] in a private
+/// directory created next to the destination (`mkdtemp`: exclusive, and
+/// never a followed link), then renames the staged file over the
+/// destination entry. A rename replaces the directory entry itself, so a
+/// link found at [path] is replaced rather than followed and the file it
+/// pointed at keeps its bytes. A failed write leaves any existing
+/// destination as it was, and the staging directory is removed on every
+/// exit path.
+///
+/// The destination's parent directory is resolved once, up front, and the
+/// staging and the rename both use that resolved directory. When
+/// [protectedPath] is given and the resolved destination is that file's
+/// own entry, nothing is written and a [FileSystemException] is thrown;
+/// this covers an output whose directory component was re-pointed at the
+/// protected file's directory after the caller's own check. A directory
+/// component swapped between the resolution and the rename is not
+/// covered: that needs the ability to rename directories, not just add
+/// links.
+///
+/// A destination that is a symlink is replaced by a regular file; the
+/// link's target is not updated. Throws [FileSystemException] when the
+/// directory cannot be resolved, staged in or renamed into.
+void replaceFileAtomically(
+  String path,
+  String contents, {
+  String? protectedPath,
+}) {
+  final entry = File(path).absolute;
+  final name = entry.uri.pathSegments.last;
+  if (name.isEmpty || name == '.' || name == '..') {
+    throw FileSystemException('not a file path', path);
+  }
+  final dir = Directory(entry.parent.resolveSymbolicLinksSync());
+  final sep = Platform.pathSeparator;
+  final target = dir.path.endsWith(sep)
+      ? '${dir.path}$name'
+      : '${dir.path}$sep$name';
+  if (protectedPath != null &&
+      target == File(protectedPath).resolveSymbolicLinksSync()) {
+    throw FileSystemException('refusing to replace the input catalog', path);
+  }
+  final staging = dir.createTempSync('.nts_staged_');
+  try {
+    final staged = File('${staging.path}${sep}staged')
+      ..writeAsStringSync(contents, flush: true);
+    staged.renameSync(target);
+  } finally {
+    try {
+      staging.deleteSync(recursive: true);
+    } on FileSystemException {
+      // Best effort: the outcome of the write was already decided.
+    }
+  }
+}
+
 /// The validated probe options shared by both tools.
 class CommonProbeArgs {
   final int port;

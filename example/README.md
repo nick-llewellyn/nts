@@ -892,7 +892,13 @@ healthy servers by region. Each entry records the NTS-KE port used for
 probing (default 4460). JSON goes to stdout unless you pass `-o manifest.json`.
 The output must be a different file from the input catalog: an equivalent
 path, symlink or hard link to the catalog is rejected before probing.
-A failed write reports the destination on stderr and exits nonzero.
+The manifest is staged in a private directory beside the output and
+renamed over it, so the output is never opened for truncation: a link
+that appears at the output path after that check is replaced rather
+than followed, and the catalog keeps its bytes. An output that is a
+symlink is therefore replaced by a regular file. A failed write leaves
+any earlier output untouched, reports the destination on stderr and
+exits nonzero.
 
 ## Shared formatting
 

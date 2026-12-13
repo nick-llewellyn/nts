@@ -185,6 +185,31 @@ void main() {
       expect(result.stderr, isNot(contains('Unhandled exception')));
       expect(input.readAsStringSync(), yaml);
     });
+
+    test('stages the write and leaves nothing but the output behind', () async {
+      final output = File('${dir.path}/out.json')..writeAsStringSync('old');
+      final result = await run(['-o', output.path]);
+      expect(result.exitCode, 0, reason: result.stderr as String);
+      expect((jsonDecode(output.readAsStringSync()) as Map)['regions'], isMap);
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        output.path,
+      });
+
+      // A destination that cannot be replaced keeps its contents and
+      // leaves no staging directory next to it.
+      final taken = Directory('${dir.path}/taken')..createSync();
+      File('${taken.path}/keep').writeAsStringSync('keep');
+      final failed = await run(['-o', taken.path]);
+      expect(failed.exitCode, 1);
+      expect(failed.stderr, contains('cannot write manifest'));
+      expect(File('${taken.path}/keep').readAsStringSync(), 'keep');
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        output.path,
+        taken.path,
+      });
+    });
   });
 
   group('buildManifest', () {

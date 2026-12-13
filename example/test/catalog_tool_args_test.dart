@@ -115,6 +115,8 @@ class _CountingApi extends MockNtsApi {
   }
 }
 
+bool _nonEmpty(String segment) => segment.isNotEmpty;
+
 void main() {
   group('loadAndProbeCatalog — trust-flag routing', () {
     // The bridge refuses a second `initMock`, so one instance serves
@@ -374,6 +376,106 @@ void main() {
       expect(byHost['TIME.XARGS.ORG']!.aeadId, 17);
       expect(byHost['TIME.XARGS.ORG']!.tlsKeyExchangeGroup, 0x11ec);
       expect(byHost['time.cloudflare.com']!.verdict, HealthVerdict.notReplying);
+    });
+  });
+
+  group('replaceFileAtomically', () {
+    late Directory dir;
+    late File catalog;
+    const catalogText = 'servers: []\n';
+    const manifest = '{"regions": {}}\n';
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('replace-file-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      catalog = File('${dir.path}/catalog.yml')..writeAsStringSync(catalogText);
+    });
+
+    List<String> names() =>
+        dir
+            .listSync()
+            .map((e) => e.uri.pathSegments.lastWhere(_nonEmpty))
+            .toList()
+          ..sort();
+
+    test('creates and replaces a file, leaving no staging litter', () {
+      // Spaces and a percent sign must survive the uri-based basename.
+      final out = '${dir.path}/out %41 file.json';
+      replaceFileAtomically(out, 'first');
+      expect(File(out).readAsStringSync(), 'first');
+      replaceFileAtomically(out, manifest);
+      expect(File(out).readAsStringSync(), manifest);
+      expect(names(), ['catalog.yml', 'out %41 file.json']);
+    });
+
+    test('replaces a symlink at the destination instead of following it', () {
+      final link = Link('${dir.path}/alias')..createSync(catalog.path);
+      replaceFileAtomically(link.path, manifest, protectedPath: catalog.path);
+      expect(catalog.readAsStringSync(), catalogText);
+      expect(FileSystemEntity.isLinkSync(link.path), isFalse);
+      expect(File(link.path).readAsStringSync(), manifest);
+      expect(names(), ['alias', 'catalog.yml']);
+    }, skip: Platform.isWindows);
+
+    test('replaces a dangling symlink without creating its target', () {
+      final target = '${dir.path}/never-created.json';
+      final link = Link('${dir.path}/alias')..createSync(target);
+      replaceFileAtomically(link.path, manifest);
+      expect(File(target).existsSync(), isFalse);
+      expect(File(link.path).readAsStringSync(), manifest);
+    }, skip: Platform.isWindows);
+
+    test('replaces a hard link without writing through it', () async {
+      final hard = '${dir.path}/hard';
+      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      replaceFileAtomically(hard, manifest, protectedPath: catalog.path);
+      expect(catalog.readAsStringSync(), catalogText);
+      expect(File(hard).readAsStringSync(), manifest);
+      expect(names(), ['catalog.yml', 'hard']);
+    }, skip: Platform.isWindows);
+
+    test('refuses the protected file reached through a directory link', () {
+      final sub = Directory('${dir.path}/sub')..createSync();
+      final through = Link('${dir.path}/through')..createSync(dir.path);
+      for (final path in [
+        catalog.path,
+        '${sub.path}/../catalog.yml',
+        '${through.path}/catalog.yml',
+      ]) {
+        expect(
+          () => replaceFileAtomically(
+            path,
+            manifest,
+            protectedPath: catalog.path,
+          ),
+          throwsA(isA<FileSystemException>()),
+          reason: path,
+        );
+      }
+      expect(catalog.readAsStringSync(), catalogText);
+      expect(names(), ['catalog.yml', 'sub', 'through']);
+    }, skip: Platform.isWindows);
+
+    test('a failed replacement keeps the destination and cleans up', () {
+      final asDir = Directory('${dir.path}/taken')..createSync();
+      File('${asDir.path}/keep').writeAsStringSync('keep');
+      expect(
+        () => replaceFileAtomically(asDir.path, manifest),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(File('${asDir.path}/keep').readAsStringSync(), 'keep');
+      expect(
+        () => replaceFileAtomically('${dir.path}/missing/out.json', manifest),
+        throwsA(isA<FileSystemException>()),
+      );
+      for (final bad in ['${dir.path}/', '${dir.path}/..', '${dir.path}/.']) {
+        expect(
+          () => replaceFileAtomically(bad, manifest),
+          throwsA(isA<FileSystemException>()),
+          reason: bad,
+        );
+      }
+      expect(names(), ['catalog.yml', 'taken']);
     });
   });
 }

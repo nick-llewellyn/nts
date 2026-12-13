@@ -104,10 +104,13 @@ Future<void> main(List<String> argv) async {
     stdout.writeln(json);
     return;
   }
-  // The destination may have changed during a long probe run.
+  // The destination may have changed during a long probe run. This
+  // re-check only narrows the window: the write itself never opens the
+  // destination, so a link that appears after it cannot redirect the
+  // write onto the catalog.
   checkDestination(output);
   try {
-    File(output).writeAsStringSync('$json\n');
+    replaceFileAtomically(output, '$json\n', protectedPath: common.path);
     stderr.writeln('wrote manifest to $output');
   } on FileSystemException catch (e) {
     stderr.writeln('error: cannot write manifest to $output: $e');
