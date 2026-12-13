@@ -169,12 +169,54 @@ List<EvidenceRow> gatingRows(List<EvidenceRow> rows) => [
       row,
 ];
 
+/// Keep one line per input line for diagnostics. A comment inside a fence
+/// is literal, as is a fence inside a comment. Strip inline comments before
+/// splitting cells so neither their text nor their pipes count as evidence.
+Iterable<String> _visibleLines(List<String> lines) sync* {
+  final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
+  RegExp? closer;
+  var inComment = false;
+  for (final line in lines) {
+    if (closer != null) {
+      if (closer.hasMatch(line)) closer = null;
+      yield '';
+      continue;
+    }
+    final fence = inComment ? null : opener.firstMatch(line);
+    if (fence != null) {
+      final marker = fence[1] ?? fence[2]!;
+      closer = RegExp('^ {0,3}${marker[0]}{${marker.length},}[ \\t]*\$');
+      yield '';
+      continue;
+    }
+    final visible = StringBuffer();
+    var offset = 0;
+    while (offset < line.length) {
+      if (inComment) {
+        final end = line.indexOf('-->', offset);
+        if (end < 0) break;
+        inComment = false;
+        offset = end + 3;
+      } else {
+        final start = line.indexOf('<!--', offset);
+        if (start < 0) {
+          visible.write(line.substring(offset));
+          break;
+        }
+        visible.write(line.substring(offset, start));
+        inComment = true;
+        offset = start + 4;
+      }
+    }
+    yield visible.toString().trim();
+  }
+}
+
 /// Collect every data row of every `## <platform>` table.
 List<EvidenceRow> parseEvidenceRows(List<String> lines, List<String> problems) {
   final rows = <EvidenceRow>[];
   var platform = '';
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i].trim();
+  for (final (i, line) in _visibleLines(lines).indexed) {
     if (line.startsWith('## ')) {
       platform = line.substring(3).trim();
       continue;

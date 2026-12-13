@@ -127,6 +127,56 @@ void main() {
       expect(problemsFor(allPlatforms()), isEmpty);
     });
 
+    test('fenced and commented rows cannot settle a dimension', () {
+      for (final (open, close) in [
+        ('```md', '```'),
+        ('  ~~~~', '  ~~~~~'),
+        ('<!--', '-->'),
+      ]) {
+        final rows = completeRows()
+          ..insert(0, open)
+          ..insert(2, close);
+        expect(problemsFor(allPlatforms(androidRows: rows)), [
+          contains('missing dimension "source-contract"'),
+        ]);
+      }
+    });
+
+    test('ignores entire hidden tables without losing visible ones', () {
+      expect(
+        problemsFor([
+          '````markdown',
+          '```',
+          '<!--',
+          ..._table('android', completeRows()),
+          '````',
+          '<!-- hidden',
+          '~~~',
+          ..._table('ios', completeRows()),
+          '-->',
+          ...allPlatforms(),
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('comments do not supply methods, evidence or next actions', () {
+      for (final (row, diagnostic) in [
+        ('pass | <!-- method --> | seen |', 'no method'),
+        ('pass | host | <!-- x --> <!-- y --> |', 'no evidence'),
+        ('n/a | host | <!-- a | b --> |', 'no evidence'),
+        ('pending | host | | <!-- later -->', 'no next action'),
+      ]) {
+        final rows = completeRows()..[0] = '| source-contract | $row |';
+        expect(problemsFor(allPlatforms(androidRows: rows)), [
+          contains(diagnostic),
+        ]);
+      }
+      final rows = completeRows()
+        ..[0] = '| source-contract | pass | host | <!-- note --> seen | |';
+      expect(problemsFor(allPlatforms(androidRows: rows)), isEmpty);
+    });
+
     test('reports a missing platform section', () {
       final problems = problemsFor(_table('android', completeRows()));
       expect(problems, contains(contains('no "## ios" section')));

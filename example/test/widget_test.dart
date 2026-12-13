@@ -8,6 +8,8 @@
 // from the asset bundle in production) but on the reactive plumbing
 // the refactor introduced.
 
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,6 +23,8 @@ import 'package:nts/nts.dart'
         StrictClockProvenance,
         TrustBackend,
         TrustMode;
+import 'package:nts_example/clock_probe_main.dart'
+    show ProbeRequests, probeHosted;
 import 'package:nts_example/main.dart' show BridgeUnavailableApp, NtsExampleApp;
 import 'package:nts_example/src/data/server_entry.dart';
 import 'package:nts_example/src/home_page.dart';
@@ -105,6 +109,74 @@ void _expectFieldKept(WidgetTester tester, Finder field, String text) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  group('second-engine clock probe', () {
+    test('offers actions only on mobile hosts with the matching build', () {
+      for (final os in ['android', 'ios', 'macos', 'windows', 'linux']) {
+        expect(probeHosted(os, debug: true, profile: false), os == 'android');
+        expect(probeHosted(os, debug: false, profile: true), os == 'ios');
+        expect(probeHosted(os, debug: false, profile: false), isFalse);
+      }
+    });
+
+    testWidgets('matches concurrent replies once, in either order', (_) async {
+      final messages = <List<Object?>>[];
+      final probe = ProbeRequests((_, args) async {
+        messages.add(args as List<Object?>);
+      });
+      final first = probe.ask('read');
+      final second = probe.ask('resolve');
+      final [a, b] = messages;
+      expect(a.last, 'read');
+      expect(b.last, 'resolve');
+      expect(b.first, isNot(a.first));
+      probe
+        ..receive([b.first, 'resolved'])
+        ..receive([b.first, 'duplicate'])
+        ..receive([a.first, 'read ok']);
+      expect(await first, 'read ok');
+      expect(await second, 'resolved');
+    });
+
+    testWidgets('late replies cannot complete the next read', (tester) async {
+      final ids = <Object?>[];
+      final probe = ProbeRequests((_, args) async {
+        ids.add((args as List<Object?>).first);
+      });
+      final expired = expectLater(
+        probe.ask('read'),
+        throwsA(isA<TimeoutException>()),
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await expired;
+      final next = probe.ask('read');
+      probe
+        ..receive([ids.first, 'stale'])
+        ..receive([ids.last, 'fresh']);
+      expect(await next, 'fresh');
+    });
+
+    testWidgets('bounds stalled dispatch despite a reply', (tester) async {
+      final dispatch = Completer<void>();
+      final probe = ProbeRequests((_, _) => dispatch.future);
+      final expired = expectLater(
+        probe.start(),
+        throwsA(isA<TimeoutException>()),
+      );
+      probe.receive([0, 'ready']);
+      await tester.pump(const Duration(seconds: 20));
+      await expired;
+      dispatch.completeError(StateError('late dispatch failure'));
+      await tester.pump();
+    });
+
+    testWidgets('dispatch failures leave no orphan timeouts', (tester) async {
+      final probe = ProbeRequests((_, _) async => throw StateError('offline'));
+      await expectLater(probe.start(), throwsStateError);
+      await expectLater(probe.ask('read'), throwsStateError);
+      await tester.pump(const Duration(seconds: 21));
+    });
+  });
+
   final mockApi = MockNtsApi();
 
   setUpAll(() {
