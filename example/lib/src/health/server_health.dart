@@ -12,12 +12,15 @@ import '../state/nts_format.dart' show aeadLabel;
 /// Coarse health buckets. [healthy] and [dnsExhausted] are kept; every
 /// other verdict is a drop candidate (see [ServerHealth.isDropCandidate]).
 ///
-/// [dnsExhausted] is deliberately *not* a drop candidate: it means every
-/// probe fast-failed inside the probe-side DNS resolver — either
-/// `dnsSaturation` (the process-wide pool was full) or `dnsSpawnFailed`
-/// (the OS refused a worker thread). These are local measurement failures,
-/// not evidence the server is unhealthy. A successful warm-up may already
-/// have contacted the server before the failed samples.
+/// [dnsExhausted] is deliberately *not* a drop candidate: it means no
+/// sample succeeded and every failed probe fast-failed inside the
+/// probe-side DNS resolver — either `dnsSaturation` (the process-wide
+/// pool was full) or `dnsSpawnFailed` (the OS refused a worker thread).
+/// These are local measurement failures, not evidence the server is
+/// unhealthy. A successful warm-up may already have contacted the server
+/// before the failed samples. A burst with any successful sample is
+/// judged on its successes instead (`healthy` or `nonStandard`), and the
+/// refusals appear only as an `intermittent` note.
 enum HealthVerdict {
   healthy,
   nonStandard,

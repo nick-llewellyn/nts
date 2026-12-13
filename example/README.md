@@ -788,7 +788,7 @@ Each host is reduced to one verdict across all its probes:
 | `nonStandard`    | ❌    | Replied, but non-baseline AEAD, unusable stratum, or median clock offset over threshold. |
 | `notReplying`    | ❌    | No successful sample; only timeouts / no-reply (no protocol-level error).                |
 | `nonConforming`  | ❌    | No successful sample, with at least one error-severity (`isErrorSeverity`) failure — authentication, KE-protocol, NTP-protocol, internal, ABI-mismatch, trust-backend-unavailable, or clock-fault — or a `--require-trust-backend` mismatch on any call the host was probed with — any call that reported a differing resolved backend, whether it went on to succeed or to fail, including one that failed before reaching TLS. A failure that reports no backend — because it fired before resolution, or because its shape carries no attribution field at all — keeps its own error type. |
-| `dnsExhausted`   | ✅    | All recorded failures were local DNS refusals: a full pool (`dnsSaturation`) or the OS refusing to start a worker (`dnsSpawnFailed`). Neither is a server fault. A successful warm-up may already have contacted the server. |
+| `dnsExhausted`   | ✅    | No sample succeeded, and every failure was a local DNS refusal: a full pool (`dnsSaturation`) or the OS refusing to start a worker (`dnsSpawnFailed`). Neither is a server fault. A successful warm-up may already have contacted the server. A burst with any successful sample is judged on its successes instead, with the refusals shown as an `intermittent` note. |
 
 A `ke:` prefix identifies a warm-up or a known key-establishment fault,
 including connect, TLS, KE record and handshake-stage clock failures
