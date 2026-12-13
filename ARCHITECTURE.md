@@ -941,6 +941,37 @@ per iteration:
    non-issuer certificate errors such as `Expired` or
    `NotValidForName`) never trigger this retry.
 
+**Cache-only leaders.** The cache miss in phase 1 and the election in
+phase 2 are not one atomic step: another leader can install a session,
+and even finish and leave the registry, in between. A newly elected
+*query* leader therefore rechecks the cache for its own resolved key
+before it handshakes, through the same TTL and retirement rules as
+phase 1. If a usable session is there it draws a cookie, publishes
+`SlotSuccess::CacheHit` (carrying that session's
+`retire_on_android_platform_init` flag), and returns cache-hit timings
+with no handshake. A forced warm-up never rechecks, since its contract
+is a fresh handshake. Waiters on a `CacheHit` slot react to what they
+need:
+
+- Query waiters loop back to phase 1 like any other. A retirable
+  `CacheHit` keeps the slot as their retry origin exactly as a retirable
+  fresh handshake does, so a sibling that resumes after another
+  waiter's failed post-bootstrap retry shares that failure instead of
+  starting another handshake.
+- Warm-up waiters cannot use the cached session, so they retry through
+  the slot's `post_init_successor`: the first becomes the leader of one
+  forced refresh and the rest join it, whether it is still in flight or
+  already complete. No handshake ran on a non-retirable cache-only
+  origin, so a completed refresh on its successor is reused without
+  waiting for Android readiness. The exclusions above still apply
+  (retirable, `pre_android_init` and `no_attempt_deadline` outcomes are
+  never shared). So is a completed `Timeout` or `ClockFault`, which
+  reflects the leader's own budget or clock reader: a sibling with
+  budget left runs its own handshake rather than inheriting it. Later
+  hops in a successor chain, and processes where Android bootstrap is
+  ready, keep the ordinary readiness rule. A waiter still parked on the
+  in-flight refresh receives its result, as with any shared handshake.
+
 Three invariants make the loop converge:
 
 - **Bounded cookie pool.** A successful KE handshake delivers
