@@ -940,7 +940,20 @@ Three invariants make the loop converge:
   wall-clock past its caller's contract. Such a waiter surfaces
   `NtsError::Timeout(TimeoutPhase::KeRecordIo)` (the most accurate
   single bucket for "stuck waiting on a KE handshake we did not
-  run ourselves") and returns immediately.
+  run ourselves") and returns immediately. The deadline also governs
+  when a result is *accepted*: one that lands at or after the caller's
+  deadline is a timeout for that caller, never a late success, and the
+  test is per caller. A leader whose handshake finishes at or after its
+  own deadline still installs the session and publishes it, because each
+  waiter re-reads the clock on wake and judges the result against its
+  own, possibly longer, deadline; the leader itself returns
+  `NtsError::Timeout(TimeoutPhase::KeRecordIo)`. A late `checkout`
+  leader also draws no cookie, leaving it for a waiter, and a late warm-up
+  leader returns the timeout after publishing its count. The UDP leg
+  applies the same rule to the strict receipt stamp taken right after
+  `recv`: socket-timeout rounding or a wake-up delay can deliver a reply
+  after expiry, so a stamp at or after the call deadline returns
+  `NtsError::Timeout(TimeoutPhase::Ntp)` before the response is parsed.
 
 Things explicitly *not* coalesced:
 
