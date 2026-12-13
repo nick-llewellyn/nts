@@ -169,16 +169,95 @@ List<EvidenceRow> gatingRows(List<EvidenceRow> rows) => [
       row,
 ];
 
+/// What starts a Markdown inline construct that can hide a comment marker:
+/// a backslash escape, a backtick run, or the comment opener itself.
+final _inlineToken = RegExp(r'\\[!-/:-@\[-`{-~]|(`+)|<!--');
+
+/// Columns of leading space and tab, with a tab advancing to the next
+/// multiple of four as CommonMark counts indentation.
+int _indentColumns(String line) {
+  var columns = 0;
+  for (var i = 0; i < line.length && columns < 4; i++) {
+    final unit = line.codeUnitAt(i);
+    if (unit == 0x20) {
+      columns++;
+    } else if (unit == 0x09) {
+      columns += 4 - columns % 4;
+    } else {
+      break;
+    }
+  }
+  return columns;
+}
+
+/// Scan one line for HTML comments, entering with [inComment] set when an
+/// earlier line left a comment open. A comment marker is literal inside a
+/// code span (a backtick run closed by a run of the same length on the
+/// line) and after a backslash escape; a backtick run with no closer is
+/// literal text. Returns the text outside comments and the comment state
+/// the next line starts in.
+({String visible, bool inComment}) _scanComments(String line, bool inComment) {
+  final visible = StringBuffer();
+  var offset = 0;
+  while (offset < line.length) {
+    if (inComment) {
+      final end = line.indexOf('-->', offset);
+      if (end < 0) break;
+      inComment = false;
+      offset = end + 3;
+      continue;
+    }
+    final token = _inlineToken.allMatches(line, offset).firstOrNull;
+    if (token == null) {
+      visible.write(line.substring(offset));
+      break;
+    }
+    if (token[0] == '<!--') {
+      visible.write(line.substring(offset, token.start));
+      inComment = true;
+      offset = token.end;
+      continue;
+    }
+    // An escape, a code span or a literal backtick run stays in the text.
+    final run = token[1];
+    final closer = run == null
+        ? null
+        : RegExp('(?<!`)`{${run.length}}(?!`)')
+              .allMatches(line, token.end)
+              .firstOrNull;
+    final end = closer?.end ?? token.end;
+    visible.write(line.substring(offset, end));
+    offset = end;
+  }
+  return (visible: visible.toString(), inComment: inComment);
+}
+
 /// Keep one line per input line for diagnostics. A comment inside a fence
 /// is literal, as is a fence inside a comment. Strip inline comments before
 /// splitting cells so neither their text nor their pipes count as evidence.
+///
+/// A line indented four columns or more is never evidence: after a blank
+/// line, a heading, a closed fence or another code line it is an indented
+/// code block, whose comment markers are literal; anywhere else it is
+/// paragraph text, whose comment markers are real but which is not a table
+/// row. Either way it is excluded before comment scanning or trimming can
+/// make it look like a row.
 Iterable<String> _visibleLines(List<String> lines) sync* {
   final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
+  final heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]|$)');
   RegExp? closer;
   var inComment = false;
+  // Whether an indented line would start a code block rather than
+  // continue a paragraph.
+  var codeAllowed = true;
   for (final line in lines) {
     if (closer != null) {
       if (closer.hasMatch(line)) closer = null;
+      yield '';
+      continue;
+    }
+    if (!inComment && line.trim().isNotEmpty && _indentColumns(line) >= 4) {
+      if (!codeAllowed) inComment = _scanComments(line, inComment).inComment;
       yield '';
       continue;
     }
@@ -186,29 +265,15 @@ Iterable<String> _visibleLines(List<String> lines) sync* {
     if (fence != null) {
       final marker = fence[1] ?? fence[2]!;
       closer = RegExp('^ {0,3}${marker[0]}{${marker.length},}[ \\t]*\$');
+      codeAllowed = true;
       yield '';
       continue;
     }
-    final visible = StringBuffer();
-    var offset = 0;
-    while (offset < line.length) {
-      if (inComment) {
-        final end = line.indexOf('-->', offset);
-        if (end < 0) break;
-        inComment = false;
-        offset = end + 3;
-      } else {
-        final start = line.indexOf('<!--', offset);
-        if (start < 0) {
-          visible.write(line.substring(offset));
-          break;
-        }
-        visible.write(line.substring(offset, start));
-        inComment = true;
-        offset = start + 4;
-      }
-    }
-    yield visible.toString().trim();
+    final scan = _scanComments(line, inComment);
+    inComment = scan.inComment;
+    final visible = scan.visible.trim();
+    codeAllowed = visible.isEmpty || heading.hasMatch(visible);
+    yield visible;
   }
 }
 

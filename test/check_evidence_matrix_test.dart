@@ -160,6 +160,183 @@ void main() {
       );
     });
 
+    test('indented code blocks cannot supply evidence rows', () {
+      // The android table indented by four spaces, a tab, and mixed
+      // leading whitespace: a code block after a blank line, whatever
+      // sits between the heading and the table.
+      for (final indent in ['    ', '\t', '  \t', ' \t ', '      ']) {
+        for (final gap in [
+          <String>[''],
+          ['', 'Notes.', ''],
+          <String>[],
+        ]) {
+          final table = [
+            for (final line in _table('android', completeRows()).skip(1))
+              line.isEmpty ? line : '$indent$line',
+          ];
+          final lines = [
+            '## android',
+            ...gap,
+            ...table,
+            ..._table('ios', completeRows()),
+            ...[
+              'macos',
+              'linux',
+              'windows',
+            ].expand((p) => _table(p, completeRows())),
+          ];
+          // No row of the section survives, so the section itself is
+          // reported missing.
+          expect(problemsFor(lines), [
+            contains('no "## android" section'),
+          ], reason: '"$indent" after $gap');
+        }
+      }
+    });
+
+    test('an indented row is excluded, whatever precedes it', () {
+      final row = completeRows().first;
+      for (final preceding in [
+        ['', '    $row'], // after a blank line
+        ['text', '    $row'], // paragraph continuation
+        ['| dimension | status | method | evidence | next-action |', '\t$row'],
+        ['## notes', '    $row'], // right after a heading
+        ['> quoted', '   \t$row'],
+      ]) {
+        final rows = completeRows()
+          ..removeAt(0)
+          ..addAll(preceding);
+        expect(problemsFor(allPlatforms(androidRows: rows)), [
+          contains('missing dimension "source-contract"'),
+        ], reason: '$preceding');
+      }
+    });
+
+    test('an indented heading does not start a platform section', () {
+      for (final heading in ['    ## macos', '\t## solaris']) {
+        final rows = completeRows();
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [...rows.take(7), '', heading, '', ...rows.skip(7)],
+            ),
+          ),
+          isEmpty,
+          reason: heading,
+        );
+      }
+    });
+
+    test('code block markers are literal and do not hide what follows', () {
+      final rows = completeRows();
+      for (final code in [
+        ['    <!-- not a comment', '    ```', '\t~~~'],
+        ['    --> still code'],
+        ['    ```md', '    | x | pass | y | z | |'],
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [...rows.take(1), '', ...code, '', ...rows.skip(1)],
+            ),
+          ),
+          isEmpty,
+          reason: '$code',
+        );
+      }
+    });
+
+    test('a comment opened inside indented paragraph text still hides', () {
+      // Indentation does not make this code: it continues the paragraph,
+      // so the opener is a real comment and swallows the row below it.
+      final rows = completeRows();
+      final problems = problemsFor(
+        allPlatforms(
+          androidRows: [
+            'Reviewed by hand',
+            '    <!-- start',
+            rows.first,
+            '    end -->',
+            ...rows.skip(1),
+          ],
+        ),
+      );
+      expect(problems, [contains('missing dimension "source-contract"')]);
+    });
+
+    test('a real comment line makes the next indented line code', () {
+      final rows = completeRows();
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Notes',
+              '<!-- reviewed -->',
+              '    <!-- literal in code',
+              '',
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('comment markers in code spans and escapes are literal', () {
+      final rows = completeRows();
+      for (final prose in [
+        'Marker `<!--` is quoted.',
+        'Marker ``a <!-- b`` is quoted.',
+        'Marker `` ` <!-- ` `` is quoted.',
+        r'Marker \<!-- is escaped.',
+        r'Marker \\\<!-- is escaped after a backslash.',
+        r'Both `<!--` and \<!-- and `<!-- x` appear.',
+        'Unrelated `a` then `b` spans.',
+        'Marker `<!--` and a real <!-- comment --> after.',
+      ]) {
+        expect(
+          problemsFor(allPlatforms(androidRows: [prose, '', ...rows])),
+          isEmpty,
+          reason: prose,
+        );
+      }
+    });
+
+    test('code-span and escape handling still lets real comments hide', () {
+      final rows = completeRows();
+      for (final opener in [
+        r'\\<!-- real',
+        r'\` <!-- real',
+        'a ` <!-- real',
+        '`a` <!-- real',
+        '`` ` `` <!-- real',
+        '`<!--` and <!-- real',
+        '`a <!--` `b` <!-- real',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [opener, rows.first, '-->', ...rows.skip(1)],
+            ),
+          ),
+          [contains('missing dimension "source-contract"')],
+          reason: opener,
+        );
+      }
+    });
+
+    test('a code span in a cell keeps the comment marker as evidence', () {
+      final problems = <String>[];
+      final rows = parseEvidenceRows(
+        _table('android', [
+          r'| source-contract | pass | host | saw `<!--` and \<!-- | |',
+        ]),
+        problems,
+      );
+      expect(problems, isEmpty);
+      expect(rows.single.evidence, r'saw `<!--` and \<!--');
+    });
+
     test('comments do not supply methods, evidence or next actions', () {
       for (final (row, diagnostic) in [
         ('pass | <!-- method --> | seen |', 'no method'),
