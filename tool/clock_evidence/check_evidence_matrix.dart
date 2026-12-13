@@ -169,9 +169,19 @@ List<EvidenceRow> gatingRows(List<EvidenceRow> rows) => [
       row,
 ];
 
+/// An HTML open tag and a closing tag, with quoted attribute values.
+const _openTag =
+    r'''<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*'''
+    r'''(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*/?>''';
+const _closeTag = r'</[A-Za-z][A-Za-z0-9-]*[ \t]*>';
+
 /// What starts a Markdown inline construct that can hide a comment marker:
-/// a backslash escape, a backtick run, or the comment opener itself.
-final _inlineToken = RegExp(r'\\[!-/:-@\[-`{-~]|(`+)|<!--');
+/// a backslash escape, a backtick run, the comment opener itself, or an
+/// HTML tag, whose quoted attribute values are text, not markup
+/// (`<span title="<!--">` holds no comment).
+final _inlineToken = RegExp(
+  '${r'\\[!-/:-@\[-`{-~]|(`+)|<!--'}|$_openTag|$_closeTag',
+);
 
 /// Columns of leading space and tab, with a tab advancing to the next
 /// multiple of four as CommonMark counts indentation.
@@ -349,11 +359,20 @@ _scanComments(
 /// is literal, as is a fence inside a comment. Strip inline comments before
 /// splitting cells so neither their text nor their pipes count as evidence.
 ///
-/// A row counts only when its line starts with `|` in the first column.
-/// Anything else that trims to a row is a code block, a list item, a quote
-/// or text after a comment, none of which is a table of its own: this
-/// fails closed on containers the scanner does not model, such as a fence
-/// opened inside a list item.
+/// A row counts only when it belongs to a table (a header row, the
+/// delimiter row under it, then rows) and its line starts with `|` in the
+/// first column. Anything else that trims to a row is a code block, a list
+/// item, a quote, text after a comment, or a pipe-prefixed line that no
+/// delimiter row turns into a table: this fails closed on containers the
+/// scanner does not model, such as a fence opened inside a list item. A
+/// row detached from its table, after prose or a blank line, needs a new
+/// header and delimiter row.
+///
+/// Raw HTML blocks (`<pre>`, `<script>`, `<div>` and the like, processing
+/// instructions, declarations, CDATA) are skipped whole: Markdown is not
+/// parsed inside them, so a fence marker there is text and a row is not
+/// rendered. Inside a line, an HTML tag is read as one token, so a comment
+/// marker in a quoted attribute value is not a comment.
 ///
 /// A line indented four columns or more is never evidence: after a blank
 /// line, a heading, a closed fence or another code line it is an indented
@@ -407,10 +426,46 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   );
   bool endsParagraph(String line) =>
       boundary.hasMatch(line) || blockTag.hasMatch(line);
+  // HTML blocks other than comments (the comment scanner has those). Types
+  // 1, 3, 4 and 5 end at a marker and may end on their first line; types 6
+  // and 7 end at a blank line, and type 7, a lone complete tag, cannot
+  // interrupt a paragraph. Markdown is not parsed inside any of them: no
+  // fence opens and no table row is rendered.
+  final rawBlock = RegExp(
+    r'^ {0,3}<(?:script|pre|style|textarea)(?:[ \t>]|$)',
+    caseSensitive: false,
+  );
+  final rawBlockEnd = RegExp(
+    r'</(?:script|pre|style|textarea)>',
+    caseSensitive: false,
+  );
+  final loneTag = RegExp('^ {0,3}(?:$_openTag|$_closeTag)[ \\t]*\$');
+  // The marker that ends the HTML block [line] opens, or null; [blank]
+  // reports a block that ends at a blank line instead.
+  ({RegExp? end, bool blank}) htmlBlockStart(String line, bool interrupts) {
+    if (rawBlock.hasMatch(line)) return (end: rawBlockEnd, blank: false);
+    if (RegExp(r'^ {0,3}<!\[CDATA\[').hasMatch(line)) {
+      return (end: RegExp(r'\]\]>'), blank: false);
+    }
+    if (RegExp(r'^ {0,3}<\?').hasMatch(line)) {
+      return (end: RegExp(r'\?>'), blank: false);
+    }
+    if (RegExp(r'^ {0,3}<![A-Za-z]').hasMatch(line)) {
+      return (end: RegExp('>'), blank: false);
+    }
+    if (blockTag.hasMatch(line) || (interrupts && loneTag.hasMatch(line))) {
+      return (end: null, blank: true);
+    }
+    return (end: null, blank: false);
+  }
+
   final table = _tableLines(lines);
   final thematic = RegExp(r'^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$');
   final setext = RegExp(r'^ {0,3}(?:=+|-+)[ \t]*$');
   RegExp? closer;
+  // The marker that ends the HTML block being skipped, or a blank line.
+  RegExp? htmlEnd;
+  var htmlBlank = false;
   var inComment = false;
   // Whether an indented line would start a code block rather than
   // continue a paragraph.
@@ -483,6 +538,15 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       yield '';
       continue;
     }
+    if (htmlEnd != null || htmlBlank) {
+      if (htmlBlank ? line.trim().isEmpty : htmlEnd!.hasMatch(line)) {
+        htmlEnd = null;
+        htmlBlank = false;
+        codeAllowed = true;
+      }
+      yield '';
+      continue;
+    }
     spanned = false;
     final from = resumeAt[i] ?? 0;
     if (from == 0 && !inComment && line.trim().isNotEmpty) {
@@ -499,6 +563,18 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       codeAllowed = true;
       yield '';
       continue;
+    }
+    if (from == 0 && !inComment) {
+      final block = htmlBlockStart(line, codeAllowed);
+      if (block.end != null || block.blank) {
+        if (block.end == null || !block.end!.hasMatch(line)) {
+          htmlEnd = block.end;
+          htmlBlank = block.blank;
+        }
+        codeAllowed = htmlEnd == null && !htmlBlank;
+        yield '';
+        continue;
+      }
     }
     final scanned = scan(i, from, tableRow: table.contains(i));
     var visible = scanned.text.trim();
@@ -520,7 +596,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
     if (scanned.leading ||
         scanned.crossing ||
         from > 0 ||
-        (visible.startsWith('|') && !line.startsWith('|'))) {
+        (visible.startsWith('|') && !table.contains(i))) {
       visible = '';
     }
     yield visible;

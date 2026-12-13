@@ -108,12 +108,49 @@ void main() {
         '| $dimension | pass | host | observed | |',
     ];
 
-    List<String> allPlatforms({List<String>? androidRows}) => [
+    const header = '| dimension | status | method | evidence | next-action |';
+    const delimiter = '|---|---|---|---|---|';
+
+    /// Rows only count inside a table, so a run of pipe-prefixed lines
+    /// that resumes after prose, a blank line or a hidden block gets its
+    /// own header and delimiter row, as a document would need.
+    List<String> tableize(List<String> lines) {
+      final out = <String>[];
+      var i = 0;
+      while (i < lines.length) {
+        if (!lines[i].startsWith('|')) {
+          out.add(lines[i++]);
+          continue;
+        }
+        var end = i;
+        while (end < lines.length && lines[end].startsWith('|')) {
+          end++;
+        }
+        final run = lines.sublist(i, end);
+        final hasDelimiter = run.skip(1).any((l) => l.startsWith('|--'));
+        if (!hasDelimiter) out.addAll([header, delimiter]);
+        out.addAll(run);
+        i = end;
+      }
+      return out;
+    }
+
+    /// The five platform sections. [androidRows] go after a header and
+    /// delimiter row (see [tableize]); [androidLines] replace the android
+    /// section's lines verbatim.
+    List<String> allPlatforms({
+      List<String>? androidRows,
+      List<String>? androidLines,
+    }) => [
       ...['android', 'ios', 'macos', 'linux', 'windows'].expand(
-        (p) => _table(
-          p,
-          p == 'android' && androidRows != null ? androidRows : completeRows(),
-        ),
+        (p) => p == 'android' && androidLines != null
+            ? ['## android', ...androidLines]
+            : _table(
+                p,
+                p == 'android' && androidRows != null
+                    ? tableize(androidRows)
+                    : completeRows(),
+              ),
       ),
     ];
 
@@ -447,6 +484,7 @@ void main() {
           'closes` now.',
           ...rows,
           '-->',
+          '', // ends an HTML block such as `<div>`
         ];
         expect(problemsFor(allPlatforms(androidRows: lines)), [
           contains('no "## android" section'),
@@ -541,11 +579,14 @@ void main() {
       expect(
         problemsFor(
           allPlatforms(
-            androidRows: [
+            androidLines: [
+              '',
               'Opens `a span',
               rows.first,
               'and closes` here.',
               '',
+              header,
+              delimiter,
               ...rows.skip(1),
             ],
           ),
@@ -672,19 +713,21 @@ void main() {
       'a pipe-prefixed paragraph is not a table, so a span runs through',
       () {
         final rows = completeRows();
-        const header =
+        const opener =
             '| dimension | status | method | evidence | next-action | `x';
         // No delimiter row: three paragraph lines holding one code span, so
         // the row between the backticks is code.
         expect(
           problemsFor(
             allPlatforms(
-              androidRows: [
+              androidLines: [
                 '',
-                header,
+                opener,
                 rows.first,
                 '| more ` |',
                 '',
+                header,
+                delimiter,
                 ...rows.skip(1),
               ],
             ),
@@ -738,6 +781,151 @@ void main() {
           contains('no "## android" section'),
         ], reason: '$lead');
       }
+    });
+
+    test('a comment marker in a quoted HTML attribute is text', () {
+      // `<!--` inside an attribute value is not a comment, so the fence
+      // below it still opens and its sample rows stay hidden. Read as a
+      // comment it would swallow the opener and end inside the fence.
+      final rows = completeRows();
+      for (final text in [
+        'Text <span title="<!--">marker</span>',
+        "Text <span title='<!--'>marker</span>",
+        'Text <a href="x" title="a <!-- b">marker</a> more',
+      ]) {
+        final lines = ['', text, '```md', '-->', ...rows, '```'];
+        expect(problemsFor(allPlatforms(androidLines: lines)), [
+          contains('no "## android" section'),
+        ], reason: text);
+      }
+      // Outside an attribute the marker is still a comment.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: ['Text <b title="x"> <!-- real', ...rows, '-->'],
+          ),
+        ),
+        [contains('no "## android" section')],
+      );
+    });
+
+    test('rows inside a raw HTML block are not rendered', () {
+      final rows = completeRows();
+      // A fence marker inside `<pre>` is text, so the real fence below
+      // opens, and a bare closing marker later does not flip the state.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              '<pre>',
+              '```',
+              '</pre>',
+              '```',
+              '-->',
+              ...rows,
+              '```',
+            ],
+          ),
+        ),
+        [contains('no "## android" section')],
+      );
+      for (final (open, close) in [
+        ('<script>', '</script>'),
+        ('<style type="text/css">', '</STYLE>'),
+        ('<div>', ''),
+        ('<details>', ''),
+        ('<?php', '?>'),
+        ('<![CDATA[', ']]>'),
+        ('<!DOCTYPE html', '>'),
+        ('<custom-tag>', ''),
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: ['', open, header, delimiter, ...rows, close, ''],
+            ),
+          ),
+          [contains('no "## android" section')],
+          reason: open,
+        );
+      }
+      // A block that ends on its first line hides nothing after it, and a
+      // lone tag cannot interrupt a paragraph.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              '<pre>one line</pre>',
+              header,
+              delimiter,
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              'text',
+              '<custom-tag>',
+              header,
+              delimiter,
+              ...rows,
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('a row outside a table is not evidence', () {
+      final rows = completeRows();
+      // Comment removal would turn this into a five-cell `pass` row, but
+      // after a blank line it is not a row of anything.
+      const detached =
+          '| source-contract | pa<!-- hidden | -->ss | host | observed | |';
+      for (final lead in [
+        [''],
+        ['Notes.', ''],
+        ['Notes.'],
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: [
+                '',
+                header,
+                delimiter,
+                ...rows.skip(1),
+                ...lead,
+                detached,
+              ],
+            ),
+          ),
+          [contains('missing dimension "source-contract"')],
+          reason: '$lead',
+        );
+      }
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              header,
+              delimiter,
+              ...rows.skip(1),
+              '',
+              rows.first,
+            ],
+          ),
+        ),
+        [contains('missing dimension "source-contract"')],
+      );
     });
 
     test('a comment after a multi-line span still hides', () {
