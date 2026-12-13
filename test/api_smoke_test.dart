@@ -998,6 +998,39 @@ class _ScriptedNativeApi extends NtsRustLibApiImpl {
   int crateApiNtsNtsClockInvalidate() => ++generation;
 }
 
+// A scripted native implementation that also answers the legacy
+// boottime read and the query endpoint, so a test can park a call in the
+// bridge gate on a context whose provenance is `native`. The boottime
+// read delegates to [boottime] so the isolate-wide `MonotonicClock`
+// stays on the shared mock's timeline, and the gate in [queryGate] holds
+// the dispatched call open. Nothing crosses the boundary.
+class _GatedNativeApi extends _ScriptedNativeApi {
+  _GatedNativeApi({
+    required super.handler,
+    required super.wire,
+    required super.generalizedFrbRustBinding,
+    required super.portManager,
+    required this.boottime,
+  });
+
+  final int Function() boottime;
+  Future<void> Function()? queryGate;
+
+  @override
+  int crateApiNtsNtsBoottimeMicros() => boottime();
+
+  @override
+  Future<ffi.NtsTimeSample> crateApiNtsNtsQuery({
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) async {
+    await queryGate?.call();
+    return _ffiSample();
+  }
+}
+
 // Scripted `BootScopeProvider`: `current()` answers with the next
 // scripted entry (the last one is sticky) and counts its calls, so a
 // test can assert the provider was never consulted, or that a change
@@ -6703,6 +6736,217 @@ void main() {
         expect(api.queryDispatches, 2);
       });
     }
+
+    test('a slot granted just before disposal fails its waiter, is released '
+        'and never dispatches', () async {
+      final gate = Completer<void>();
+      api.asyncGate = () => gate.future;
+      final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+      final waiter = expectLater(
+        ntsQuery(spec: spec, bridgeConcurrencyCap: 1),
+        throwsStateError,
+      );
+      // The releasing sweep reads the clock before it grants the slot, so
+      // a microtask scheduled from that read runs ahead of the grantee's
+      // continuation: disposal and reinstall land after the grant and
+      // before the continuation resumes.
+      var reinstalled = false;
+      api.onBoottimeRead = () {
+        api.onBoottimeRead = null;
+        scheduleMicrotask(() {
+          NtsBridge.dispose();
+          NtsRustLib.initMock(api: api);
+          reinstalled = true;
+        });
+      };
+      try {
+        gate.complete();
+        await holder;
+        await waiter.timeout(const Duration(seconds: 1));
+      } finally {
+        api.onBoottimeRead = null;
+        api.asyncGate = null;
+        if (!gate.isCompleted) gate.complete();
+      }
+      expect(reinstalled, isTrue);
+      expect(api.queryDispatches, 1);
+      expect(api.asyncInFlight, 0);
+      // The granted slot was released: a fresh cap-one call is admitted.
+      await ntsQuery(
+        spec: spec,
+        bridgeConcurrencyCap: 1,
+      ).timeout(const Duration(seconds: 1));
+      expect(api.queryDispatches, 2);
+    });
+
+    test('disposal and reinitialization keep the active slot owned until it '
+        'returns', () async {
+      final gate = Completer<void>();
+      api.asyncGate = () => gate.future;
+      final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+      NtsBridge.dispose();
+      NtsRustLib.initMock(api: api);
+      final next = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+      try {
+        await pumpEventQueue();
+        // `asyncInFlight` counts open mock calls and would not notice a
+        // reset slot count on its own; the dispatch count does.
+        expect(api.queryDispatches, 1);
+        expect(api.asyncInFlight, 1);
+      } finally {
+        api.asyncGate = null;
+        gate.complete();
+      }
+      await holder;
+      await next;
+      expect(api.queryDispatches, 2);
+      expect(api.asyncMaxInFlight, 1);
+    });
+
+    for (final timer in [false, true]) {
+      test('a sweep clock failure on ${timer ? 'timer' : 'release'} fails a '
+          'strict waiter with an admission clock fault', () async {
+        final ctx = StrictClockContext.resolveForTesting();
+        final gate = Completer<void>();
+        api.asyncGate = () => gate.future;
+        final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        final waiter = expectLater(
+          ntsQuery(
+            spec: spec,
+            bridgeConcurrencyCap: 1,
+            timeout: const Duration(milliseconds: 30),
+            context: ctx,
+          ),
+          throwsA(
+            isA<NtsErrorClockFault>()
+                .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                .having((e) => e.generation, 'generation', ctx.generation)
+                .having(
+                  (e) => e.fault,
+                  'fault',
+                  isA<StrictClockSourceFault>()
+                      .having((f) => f.kind, 'kind', SourceFaultKind.bridge)
+                      .having(
+                        (f) => f.message,
+                        'message',
+                        contains('sweep clock unavailable'),
+                      ),
+                ),
+          ),
+        );
+        // Only the legacy clock fails; the strict context keeps reading.
+        api.onBoottimeRead = () => throw StateError('sweep clock unavailable');
+        try {
+          if (!timer) gate.complete();
+          await waiter.timeout(const Duration(seconds: 1));
+        } finally {
+          api.onBoottimeRead = null;
+          if (!gate.isCompleted) gate.complete();
+          await holder;
+        }
+        expect(ctx.isValid, isTrue);
+        api.asyncGate = null;
+        await ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        expect(api.queryDispatches, 2);
+      });
+    }
+
+    for (final timer in [false, true]) {
+      for (final decode in <Object>[
+        RangeError('short buffer'),
+        UnimplementedError('unknown tag'),
+      ]) {
+        test('a ${decode.runtimeType} sweep clock failure on '
+            '${timer ? 'timer' : 'release'} reaches a legacy waiter as '
+            'abiMismatch', () async {
+          final gate = Completer<void>();
+          api.asyncGate = () => gate.future;
+          final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+          final waiter = expectLater(
+            ntsQuery(
+              spec: spec,
+              bridgeConcurrencyCap: 1,
+              timeout: const Duration(milliseconds: 30),
+            ),
+            throwsA(
+              isA<NtsErrorAbiMismatch>().having(
+                (e) => e.message,
+                'message',
+                allOf(contains(decode.toString()), contains('rebuild')),
+              ),
+            ),
+          );
+          api.onBoottimeRead = () => throw decode;
+          try {
+            if (!timer) gate.complete();
+            await waiter.timeout(const Duration(seconds: 1));
+          } finally {
+            api.onBoottimeRead = null;
+            if (!gate.isCompleted) gate.complete();
+            await holder;
+          }
+          api.asyncGate = null;
+          await ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+          expect(api.queryDispatches, 2);
+        });
+      }
+    }
+
+    test('a decode-shaped sweep clock failure reaches a strict waiter on a '
+        'native context as an abiMismatch source fault', () async {
+      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
+      final binding = GeneralizedFrbRustBinding(lib);
+      final handler = BaseHandler();
+      final nativeApi = _GatedNativeApi(
+        handler: handler,
+        wire: NtsRustLibWire.fromExternalLibrary(lib),
+        generalizedFrbRustBinding: binding,
+        portManager: PortManager(binding, handler),
+        boottime: api.crateApiNtsNtsBoottimeMicros,
+      );
+      NtsRustLib.instance.resetState();
+      NtsBridge.debugReset();
+      try {
+        NtsRustLib.initMock(api: nativeApi);
+        final ctx = StrictClockContext.resolve();
+        expect(ctx.provenance, StrictClockProvenance.native);
+        final gate = Completer<void>();
+        nativeApi.queryGate = () => gate.future;
+        final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        final waiter = expectLater(
+          ntsQuery(spec: spec, bridgeConcurrencyCap: 1, context: ctx),
+          throwsA(
+            isA<NtsErrorClockFault>()
+                .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                .having(
+                  (e) => e.fault,
+                  'fault',
+                  isA<StrictClockSourceFault>()
+                      .having(
+                        (f) => f.kind,
+                        'kind',
+                        SourceFaultKind.abiMismatch,
+                      )
+                      .having((f) => f.message, 'message', contains('rebuild')),
+                ),
+          ),
+        );
+        api.onBoottimeRead = () => throw RangeError('short buffer');
+        try {
+          gate.complete();
+          await waiter.timeout(const Duration(seconds: 1));
+        } finally {
+          api.onBoottimeRead = null;
+          if (!gate.isCompleted) gate.complete();
+          await holder;
+        }
+        expect(ctx.isValid, isTrue);
+      } finally {
+        NtsRustLib.instance.resetState();
+        NtsBridge.debugReset();
+        NtsRustLib.initMock(api: api);
+      }
+    });
 
     test('budget elapsing while queued fails with bridgeSaturation and '
         'never dispatches', () async {
