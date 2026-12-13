@@ -273,6 +273,12 @@ int _cellEnd(String line, int from) {
   return line.length;
 }
 
+/// Whether a table cell shows nothing: after HTML tags are removed (a
+/// comment stripped from `<span><!-- x --></span>` leaves `<span></span>`)
+/// only spaces and tabs remain.
+bool _showsNothing(String cell) =>
+    _isBlank(cell.replaceAll(RegExp('$_openTag|$_closeTag'), ''));
+
 /// Markdown's blank line holds only spaces and tabs; `String.trim` also
 /// strips other Unicode whitespace, such as U+00A0, which is text.
 bool _isBlank(String line) => !line.contains(_notBlank);
@@ -371,6 +377,14 @@ _scanComments(
   bool stopAtUnmatched = false,
 }) {
   final visible = StringBuffer();
+  // The same text with the contents of code spans and escapes blanked, for
+  // the tag and link checks: a backtick span or an escape is not markup.
+  final plain = StringBuffer();
+  void emit(String text, {bool protected = false}) {
+    visible.write(text);
+    plain.write(protected ? ' ' * text.length : text);
+  }
+
   // Whether a comment, or the end of one, comes before any visible text.
   var leading = inComment;
   // Whether a comment in a table row does not close inside its own cell.
@@ -392,12 +406,12 @@ _scanComments(
     }
     final token = _inlineToken.allMatches(line, offset).firstOrNull;
     if (token == null) {
-      visible.write(line.substring(offset));
+      emit(line.substring(offset));
       break;
     }
     if (token[0] == '<!--') {
-      visible.write(line.substring(offset, token.start));
-      final before = visible.toString();
+      emit(line.substring(offset, token.start));
+      final before = plain.toString();
       if (_hasUnclosedTag(before)) openTag = true;
       if (_hasUnclosedLink(before)) ambiguous = true;
       if (_isBlank(visible.toString())) leading = true;
@@ -433,7 +447,7 @@ _scanComments(
       if (closer != null) {
         end = closer.end;
       } else if (stopAtUnmatched && !tableRow) {
-        visible.write(line.substring(offset, token.start));
+        emit(line.substring(offset, token.start));
         return (
           visible: visible.toString(),
           inComment: inComment,
@@ -446,7 +460,10 @@ _scanComments(
         );
       }
     }
-    visible.write(line.substring(offset, end));
+    emit(line.substring(offset, token.start));
+    final isEscape = token[0]!.startsWith(r'\');
+    final isSpan = run != null && end > token.end;
+    emit(line.substring(token.start, end), protected: isEscape || isSpan);
     offset = end;
   }
   return (
@@ -455,7 +472,7 @@ _scanComments(
     block: block,
     leading: leading,
     crossing: crossing,
-    openTag: openTag || _hasUnclosedTag(visible.toString()),
+    openTag: openTag || _hasUnclosedTag(plain.toString()),
     ambiguous: ambiguous,
     unmatched: null,
   );
@@ -911,13 +928,13 @@ void checkEvidenceCoverage(List<EvidenceRow> rows, List<String> problems) {
   }
   for (final row in rows) {
     final where = '$_matrixPath:${row.line}: ${row.platform}/${row.dimension}';
-    if (row.method.isEmpty) {
+    if (_showsNothing(row.method)) {
       problems.add('$where records no method');
     }
-    if (_settled.contains(row.status) && row.evidence.isEmpty) {
+    if (_settled.contains(row.status) && _showsNothing(row.evidence)) {
       problems.add('$where is "${row.status}" but records no evidence');
     }
-    if (!_settled.contains(row.status) && row.nextAction.isEmpty) {
+    if (!_settled.contains(row.status) && _showsNothing(row.nextAction)) {
       problems.add('$where is "${row.status}" but records no next action');
     }
   }

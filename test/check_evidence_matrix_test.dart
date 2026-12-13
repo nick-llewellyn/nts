@@ -1210,6 +1210,79 @@ void main() {
       }
     });
 
+    test('a cell holding only tags around a comment shows nothing', () {
+      final rows = completeRows();
+      for (final (cells, diagnostic) in [
+        (
+          'pass | host | <span><!-- only evidence --></span> | ',
+          'is "pass" but records no evidence',
+        ),
+        ('pass | <b><!-- only method --></b> | seen | ', 'records no method'),
+        (
+          'pending | host | | <i> <!-- only action --> </i>',
+          'is "pending" but records no next action',
+        ),
+        (
+          'n/a | host | <a href="x" title="y"><br/></a> | ',
+          'is "n/a" but records no evidence',
+        ),
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: ['| source-contract | $cells |', ...rows.skip(1)],
+            ),
+          ),
+          [contains(diagnostic)],
+          reason: cells,
+        );
+      }
+      // Tags around visible text are fine.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              '| source-contract | pass | host | <b>seen</b> <!-- n --> | |',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('code spans and escapes are not scanned for tags or links', () {
+      final rows = completeRows();
+      // `](` in a code span is not an open link, and `<span` in a closed
+      // span is not an open tag, however the next line reads.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidRows: [
+              '| source-contract | pass | host | saw `](` <!-- note --> | |',
+              ...rows.skip(1),
+            ],
+          ),
+        ),
+        isEmpty,
+      );
+      for (final lines in [
+        ['Notes with `<span` here <!-- note -->', 'x > y'],
+        [r'Notes with \<span here', 'x > y <!-- c -->'],
+        ['Link text `](` <!-- note -->', 'then ) later'],
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: ['', ...lines, '', header, delimiter, ...rows],
+            ),
+          ),
+          isEmpty,
+          reason: '$lines',
+        );
+      }
+    });
+
     test('a comment after a multi-line span still hides', () {
       final rows = completeRows();
       final problems = problemsFor(
