@@ -76,7 +76,7 @@ class _Boot {
   final FavoritesStore? favorites;
 }
 
-Future<_Boot> _bootstrap() async {
+Future<_Boot> _bootstrap(NtsLogBuffer log) async {
   String label;
   String? loadError;
   var mockFallback = false;
@@ -134,7 +134,9 @@ Future<_Boot> _bootstrap() async {
     final prefix = loadError == null ? '' : '$loadError\n\n';
     loadError = '${prefix}Failed to load $kNtsSourcesAsset: $e';
   }
-  final favorites = await FavoritesStore.load();
+  final favorites = await FavoritesStore.load(
+    onWarning: (message) => log.warn('favourites', message),
+  );
   return _Boot(
     label: label,
     loadError: loadError,
@@ -153,7 +155,8 @@ Future<void> main() async {
   SignalsObserver.instance = null;
   WidgetsFlutterBinding.ensureInitialized();
   await _lockOrientationOnPhones();
-  final boot = await _bootstrap();
+  final log = NtsLogBuffer();
+  final boot = await _bootstrap(log);
   if (!boot.bridgeUsable) {
     // No bridge to dispatch through, so there is nothing for the
     // controller to drive: constructing one would mint an `NtsClient`
@@ -168,7 +171,7 @@ Future<void> main() async {
     mockFallback: boot.mockFallback,
     catalog: boot.catalog,
     favorites: boot.favorites!,
-    log: NtsLogBuffer(),
+    log: log,
   );
   state.log.info(
     'system',

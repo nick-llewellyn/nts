@@ -11,6 +11,7 @@
 // [SizedBox] so it contributes no layout space.
 
 import 'dart:convert' show utf8;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -19,10 +20,24 @@ import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
 
+/// Selected file contents and the label to display once applied.
+typedef RootsFile = ({String name, Uint8List bytes});
+
+Future<RootsFile?> _readRootsFile() async {
+  final file = await FilePicker.pickFile();
+  if (file == null) return null;
+  return (name: file.name, bytes: await file.readAsBytes());
+}
+
 class CustomRootsPanel extends StatefulWidget {
-  const CustomRootsPanel({super.key, required this.state});
+  const CustomRootsPanel({
+    super.key,
+    required this.state,
+    this.readFile = _readRootsFile,
+  });
 
   final AppState state;
+  final Future<RootsFile?> Function() readFile;
 
   @override
   State<CustomRootsPanel> createState() => _CustomRootsPanelState();
@@ -36,6 +51,7 @@ class _CustomRootsPanelBody extends StatelessWidget {
     required this.controller,
     required this.validationError,
     required this.statusLabel,
+    required this.onEdit,
     required this.onApply,
     required this.onPickFile,
     required this.onClear,
@@ -44,6 +60,7 @@ class _CustomRootsPanelBody extends StatelessWidget {
   final TextEditingController controller;
   final String? validationError;
   final String? statusLabel;
+  final VoidCallback onEdit;
   final VoidCallback onApply;
   final VoidCallback onPickFile;
   final VoidCallback onClear;
@@ -59,6 +76,7 @@ class _CustomRootsPanelBody extends StatelessWidget {
           TextField(
             key: const Key('custom_roots_text_field'),
             controller: controller,
+            onChanged: (_) => onEdit(),
             maxLines: 4,
             decoration: InputDecoration(
               hintText: 'Paste PEM certificate(s) here…',
@@ -110,14 +128,42 @@ class _CustomRootsPanelBody extends StatelessWidget {
 class _CustomRootsPanelState extends State<CustomRootsPanel> {
   final _controller = TextEditingController();
   String? _validationError;
+  int _generation = 0;
+  late void Function() _unsubscribe;
+
+  void _invalidateRead() => _generation++;
+
+  void _watchMode() {
+    // Switching away and back can happen before the next build.
+    _unsubscribe = widget.state.trustMode.subscribe((_) => _invalidateRead());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _watchMode();
+  }
+
+  @override
+  void didUpdateWidget(CustomRootsPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state == widget.state) return;
+    _unsubscribe();
+    _invalidateRead();
+    _controller.clear();
+    _validationError = null;
+    _watchMode();
+  }
 
   @override
   void dispose() {
+    _unsubscribe();
     _controller.dispose();
     super.dispose();
   }
 
   void _applyPem() {
+    _invalidateRead();
     final text = _controller.text.trim();
     if (text.isEmpty) {
       setState(() => _validationError = 'Paste a PEM certificate first.');
@@ -142,31 +188,25 @@ class _CustomRootsPanelState extends State<CustomRootsPanel> {
   }
 
   Future<void> _pickFile() async {
+    final generation = ++_generation;
     try {
-      final file = await FilePicker.pickFile();
-      if (file == null) return;
-      final bytes = await file.readAsBytes();
-      // The picker dialog is modal-async: the widget can be disposed
-      // while it is open (e.g. the trust mode is flipped by another
-      // code path and the panel unmounts).
-      if (!mounted) return;
-      if (bytes.isEmpty) {
+      final file = await widget.readFile();
+      if (!mounted || generation != _generation || file == null) return;
+      if (file.bytes.isEmpty) {
         setState(() => _validationError = 'Selected file is empty.');
         return;
       }
-      widget.state.customRoots.value = bytes;
+      widget.state.customRoots.value = file.bytes;
       widget.state.customRootsLabel.value = file.name;
       setState(() => _validationError = null);
-    } on Exception catch (e) {
-      // Surface picker/read failures (e.g. MissingPluginException,
-      // I/O errors) as a validation error instead of an unhandled
-      // zone exception.
-      if (!mounted) return;
+    } catch (e) {
+      if (!mounted || generation != _generation) return;
       setState(() => _validationError = 'Could not load file: $e');
     }
   }
 
   void _clear() {
+    _invalidateRead();
     _controller.clear();
     widget.state.customRoots.value = null;
     widget.state.customRootsLabel.value = '';
@@ -189,6 +229,7 @@ class _CustomRootsPanelState extends State<CustomRootsPanel> {
               controller: _controller,
               validationError: _validationError,
               statusLabel: label.isEmpty ? null : label,
+              onEdit: _invalidateRead,
               onApply: _applyPem,
               onPickFile: _pickFile,
               onClear: _clear,
