@@ -21,6 +21,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import 'package:meta/meta.dart' show visibleForTesting;
 
 import '../ffi/frb_generated.dart' show NtsRustLib;
+import 'nts.dart' show noteBridgeQueueReset;
 import 'strict_clock.dart' show noteStrictClockBridgeReset;
 
 /// What the `flutter_rust_bridge` entrypoint currently holds on this
@@ -275,6 +276,11 @@ abstract final class NtsBridge {
   /// without clearing the latch is what makes the first of the two
   /// in-flight windows below recoverable rather than silent.
   ///
+  /// Calls awaiting bridge admission fail without dispatch: legacy calls
+  /// with [StateError], strict calls with an admission clock fault. Calls
+  /// already dispatched keep their slots until completion; disposal does
+  /// not cancel the underlying network operation.
+  ///
   /// On a native bridge this first advances the process-wide strict
   /// clock generation so every `StrictClockContext` — in this isolate
   /// and in every other isolate and engine of the process — fails
@@ -309,6 +315,7 @@ abstract final class NtsBridge {
     noteStrictClockBridgeReset(
       invalidateNative: current == NtsBridgeState.native,
     );
+    noteBridgeQueueReset();
     NtsRustLib.dispose();
     _inFlight = null;
     _settled = false;
@@ -326,6 +333,7 @@ abstract final class NtsBridge {
   @visibleForTesting
   static void debugReset() {
     noteStrictClockBridgeReset(invalidateNative: false);
+    noteBridgeQueueReset();
     _inFlight = null;
     _settled = false;
   }

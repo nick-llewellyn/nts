@@ -95,6 +95,7 @@ class _BridgeWaiter {
 const Duration _kBridgeSweepSliceCap = Duration(milliseconds: 250);
 
 int _bridgeInFlight = 0;
+int _bridgeEpoch = 0;
 final List<_BridgeWaiter> _bridgeQueue = <_BridgeWaiter>[];
 Timer? _bridgeSweep;
 
@@ -114,6 +115,7 @@ Future<T> _withBridgeSlot<T>({
   // `timeout` verbatim; the queue-wait deduction below only applies
   // to calls that actually queued.
   var remainingTimeout = timeout;
+  final epoch = _bridgeEpoch;
   // Set only by the queued branch; the deduction itself runs under
   // the slot's `try` below, because a strict elapsed read can fault.
   StrictReading? enqueued;
@@ -159,6 +161,11 @@ Future<T> _withBridgeSlot<T>({
   // queue behind this call never drains.
   try {
     if (queueStartMicros != null) {
+      // A slot may have been granted just before disposal, with this
+      // continuation still pending. Strict contexts check their own epoch.
+      if (enqueued == null && epoch != _bridgeEpoch) {
+        throw StateError('NtsBridge disposed while awaiting admission');
+      }
       remainingTimeout = enqueued == null
           ? timeout - MonotonicClock.instance.elapsedSince(queueStartMicros)
           : timeout -
@@ -209,6 +216,37 @@ void _armBridgeSweep(int nowMicros, int nearestMicros) {
   _bridgeSweep = Timer(Duration(microseconds: sliceMicros), _sweepBridgeQueue);
 }
 
+/// Called by the bridge after retiring strict contexts. Do not reset the
+/// in-flight count: each active call still owns its slot until it returns.
+void noteBridgeQueueReset() {
+  _bridgeEpoch++;
+  _failBridgeQueue(StateError('NtsBridge disposed while awaiting admission'));
+}
+
+void _failBridgeQueue(Object error) {
+  _bridgeSweep?.cancel();
+  _bridgeSweep = null;
+  for (final waiter in _bridgeQueue) {
+    if (waiter.admitted.isCompleted) continue;
+    // A retired context reports its own invalidation without touching
+    // the native clock. Prefer that over a generic bridge failure.
+    final context = waiter.context;
+    if (context != null) {
+      try {
+        context.now();
+      } on StrictClockError catch (fault) {
+        waiter.admitted.completeError(
+          _clockFaultError(context, ClockFaultStage.admission, fault),
+          waiter.enqueueTrace,
+        );
+        continue;
+      }
+    }
+    waiter.admitted.completeError(error, waiter.enqueueTrace);
+  }
+  _bridgeQueue.clear();
+}
+
 void _sweepBridgeQueue() {
   // Single-pass in-place compaction keeps the sweep O(n): expired and
   // admitted waiters are dropped, retained waiters shift down, and the
@@ -224,7 +262,15 @@ void _sweepBridgeQueue() {
   // queue exits before the read: every uncontended call runs this on
   // release, and that path should not pay for an FFI clock hop.
   if (_bridgeQueue.isEmpty) return;
-  final nowMicros = MonotonicClock.instance.nowMicros();
+  final int nowMicros;
+  try {
+    nowMicros = MonotonicClock.instance.nowMicros();
+  } catch (error) {
+    // Neither an unhandled timer error nor an exception from the
+    // releasing call's finally block can settle the parked futures.
+    _failBridgeQueue(error);
+    return;
+  }
   var kept = 0;
   // Tracked alongside the compaction rather than rescanned afterwards:
   // the retained branch below visits exactly the surviving set, so the

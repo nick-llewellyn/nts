@@ -6621,6 +6621,89 @@ void main() {
       expect(api.asyncMaxInFlight, 1);
     });
 
+    test(
+      'disposal settles both waiter types before the holder returns',
+      () async {
+        final ctx = StrictClockContext.resolveForTesting();
+        final gate = Completer<void>();
+        api.asyncGate = () => gate.future;
+        final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        final legacy = expectLater(
+          ntsQuery(spec: spec, bridgeConcurrencyCap: 1),
+          throwsStateError,
+        );
+        final strict = expectLater(
+          ntsQuery(spec: spec, bridgeConcurrencyCap: 1, context: ctx),
+          throwsA(
+            isA<NtsErrorClockFault>()
+                .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                .having(
+                  (e) => e.fault,
+                  'fault',
+                  isA<StrictClockInvalidated>().having(
+                    (e) => e.reason,
+                    'reason',
+                    StrictClockInvalidationReason.bridgeReset,
+                  ),
+                ),
+          ),
+        );
+        try {
+          NtsBridge.dispose();
+          await Future.wait([legacy, strict])
+              .timeout(const Duration(seconds: 1));
+          expect(api.asyncInFlight, 1);
+          expect(ctx.isValid, isFalse);
+          expect(api.queryDispatches, 1);
+        } finally {
+          api.asyncGate = null;
+          gate.complete();
+          try {
+            await holder;
+          } finally {
+            NtsRustLib.initMock(api: api);
+          }
+        }
+        await ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        expect(api.queryDispatches, 2);
+      },
+    );
+
+    for (final timer in [false, true]) {
+      test('a sweep clock failure on ${timer ? 'timer' : 'release'} '
+          'does not mask the active error or strand the queue', () async {
+        final gate = Completer<void>();
+        api.asyncGate = () => gate.future;
+        api.nextThrow = const ffi.NtsError.network(message: 'active error');
+        final holder = expectLater(
+          ntsQuery(spec: spec, bridgeConcurrencyCap: 1),
+          throwsA(isA<NtsErrorNetwork>()),
+        );
+        final failure = StateError('sweep clock unavailable');
+        final waiter = expectLater(
+          ntsQuery(
+            spec: spec,
+            bridgeConcurrencyCap: 1,
+            timeout: const Duration(milliseconds: 30),
+          ),
+          throwsA(same(failure)),
+        );
+        api.onBoottimeRead = () => throw failure;
+        try {
+          if (!timer) gate.complete();
+          await waiter.timeout(const Duration(seconds: 1));
+        } finally {
+          api.onBoottimeRead = null;
+          if (!gate.isCompleted) gate.complete();
+          await holder;
+        }
+        api.nextThrow = null;
+        api.asyncGate = null;
+        await ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+        expect(api.queryDispatches, 2);
+      });
+    }
+
     test('budget elapsing while queued fails with bridgeSaturation and '
         'never dispatches', () async {
       final gate = Completer<void>();

@@ -48,12 +48,8 @@ library;
 //
 // ## One test, four phases
 //
-// The teardown phase is terminal: `NtsBridge.dispose()` retires the
-// process-wide generation and `NtsRustLib.init()` refuses a second
-// call, so nothing can resolve a native context after it. Splitting the
-// phases into separate tests would make them depend on declaration
-// order, which the runner is free to randomize, so they are one
-// sequential test instead.
+// The teardown phase checks both retirement and reinitialization. Keep
+// the phases in one test so the runner cannot reorder them.
 
 import 'dart:io' show Platform, stdout;
 
@@ -85,11 +81,7 @@ void main() {
   // FFI / Native Assets path, as in `test/live/nts_live_test.dart`.
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  // One test, run in phases, rather than four. The teardown phase is
-  // terminal -- `NtsBridge.dispose()` retires the process-wide
-  // generation and `NtsRustLib.init()` refuses a second call -- so
-  // separate tests would depend on declaration order, which the runner
-  // is free to randomize.
+  // The same context must survive until the teardown phase.
   test('strict clock native lifecycle probe', () async {
     await NtsBridge.ensureInitialized();
     expect(
@@ -144,13 +136,18 @@ void main() {
       'two contexts in one process agree on ${ctx.descriptor}',
     );
 
-    // Phase 4 -- bridge-teardown. Terminal: nothing can resolve a
-    // native context after this.
+    // Phase 4 -- bridge-teardown. A new context can be resolved after
+    // reinitialization, but the original one must never revive.
     expect(ctx.isValid, isTrue);
     NtsBridge.dispose();
     expect(ctx.now, throwsA(isA<StrictClockInvalidated>()));
     expect(ctx.isValid, isFalse);
     expect(ctx.invalidationReason, StrictClockInvalidationReason.bridgeReset);
+    await NtsBridge.ensureInitialized();
+    final fresh = StrictClockContext.resolve();
+    expect(fresh.now().micros, isNonNegative);
+    expect(ctx.now, throwsA(isA<StrictClockInvalidated>()));
+    NtsBridge.dispose();
     _record(
       'bridge-teardown',
       'dispose() invalidated a live context in the calling engine with '
