@@ -4,7 +4,7 @@
 //   * Auto-scrolls to the newest entry on every append, but only if
 //     the user hasn't manually scrolled away from the bottom — that
 //     way they can pause and read without the view yanking them
-//     forward. The scroll is driven by a signals `effect()` so the
+//     forward. The scroll is driven by a signal subscription so the
 //     listener fires exactly when `entries.value` changes rather than
 //     piggy-backing on widget builds.
 //   * Renders the buffer as one long monospaced `SelectableText` so
@@ -15,19 +15,23 @@
 //     buffer as plain text. The system sheet routes to Mail / Drive /
 //     AirDrop / Files / etc. without any further plumbing.
 
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:signals/signals.dart' show effect;
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
 import '../state/log_entry.dart';
 import '../theme/nts_colors.dart';
 
+Future<ShareResult> _share(ShareParams params) =>
+    SharePlus.instance.share(params);
+
 class LogView extends StatefulWidget {
-  const LogView({super.key, required this.state});
+  const LogView({super.key, required this.state, this.share = _share});
 
   final AppState state;
+  final Future<ShareResult> Function(ShareParams) share;
 
   @override
   State<LogView> createState() => _LogViewState();
@@ -36,10 +40,9 @@ class LogView extends StatefulWidget {
 class _LogViewState extends State<LogView> {
   final ScrollController _scroll = ScrollController();
 
-  /// Cleanup function returned by `signals.effect()`. Disposed in
-  /// [dispose] so the listener does not outlive the widget when the
-  /// home page is rebuilt (e.g. on hot reload or theme switch).
-  void Function()? _disposeAutoScroll;
+  late void Function() _unsubscribe;
+  bool _following = true;
+  bool _scheduled = false;
 
   /// "Stickiness" tolerance, in pixels: any scroll position closer to
   /// `maxScrollExtent` than this counts as "at the bottom" and will
@@ -50,56 +53,51 @@ class _LogViewState extends State<LogView> {
   @override
   void initState() {
     super.initState();
-    // Register a signals `effect` so we re-evaluate exactly when the
-    // log buffer mutates, instead of running side-effects from the
-    // `SignalBuilder` builder. Reading `entries.value` once is enough to bind
-    // the dependency; we don't actually need the snapshot here.
-    _disposeAutoScroll = effect(() {
-      // ignore: unused_local_variable
-      final _ = widget.state.log.entries.value;
+    _bindLog();
+  }
+
+  @override
+  void didUpdateWidget(LogView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state.log == widget.state.log) return;
+    _unsubscribe();
+    _bindLog();
+  }
+
+  void _bindLog() {
+    _following = true;
+    _unsubscribe = widget.state.log.entries.subscribe((entries) {
+      if (entries.isEmpty) _following = true;
       _scheduleAutoScroll();
     });
   }
 
   @override
   void dispose() {
-    _disposeAutoScroll?.call();
+    _unsubscribe();
     _scroll.dispose();
     super.dispose();
   }
 
-  /// Scroll the viewport to the newest entry on the next frame, but
-  /// only when the user is already pinned within [_stickyThresholdPx]
-  /// of the bottom — readers who scrolled up to inspect an older line
-  /// are deliberately *not* yanked forward.
-  ///
-  /// The stickiness decision is made *synchronously* against the
-  /// current (pre-append) layout, before `SignalBuilder` has rebuilt and the
-  /// viewport has remeasured. Deferring it into the post-frame
-  /// callback would compare the user's unchanged `pos.pixels` against
-  /// the post-append (larger) `maxScrollExtent`, so any burst of
-  /// appends taller than [_stickyThresholdPx] would mis-classify a
-  /// reader who *was* at the bottom as "scrolled up" and skip the
-  /// follow-scroll. The animation target is still resolved inside the
-  /// post-frame callback so it reads the freshly grown extent.
-  void _scheduleAutoScroll() {
-    final bool followToBottom;
-    if (_scroll.hasClients) {
-      final pos = _scroll.position;
-      followToBottom = pos.pixels >= pos.maxScrollExtent - _stickyThresholdPx;
-    } else {
-      // First frame: nothing has been laid out yet, so the user
-      // cannot have scrolled away. Treat that as "follow".
-      followToBottom = true;
+  // Only user input changes intent. During our animation the viewport
+  // can be far behind the newest entry, especially across frames.
+  bool _onUserScroll(UserScrollNotification event) {
+    if (event.depth == 0) {
+      _following =
+          event.direction == ScrollDirection.idle &&
+          event.metrics.extentAfter <= _stickyThresholdPx;
     }
-    if (!followToBottom) return;
+    return false;
+  }
+
+  void _scheduleAutoScroll() {
+    if (!_following || _scheduled) return;
+    _scheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      _scheduled = false;
+      if (!mounted || !_following || !_scroll.hasClients) return;
       final pos = _scroll.position;
-      // animateTo is preferred here so a burst of appends (e.g. a
-      // probe-all run) reads as a smooth follow rather than a series
-      // of teleports. The 120 ms ease-out lands well below the next
-      // frame budget on a 60Hz display while still being perceptible.
+      if (pos.extentAfter == 0) return;
       _scroll.animateTo(
         pos.maxScrollExtent,
         duration: const Duration(milliseconds: 120),
@@ -118,42 +116,45 @@ class _LogViewState extends State<LogView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _LogHeader(state: widget.state),
+          _LogHeader(state: widget.state, share: widget.share),
           const Divider(height: 1),
           Expanded(
-            child: SignalBuilder(
-              builder: (context) {
-                final entries = widget.state.log.entries.value;
-                if (entries.isEmpty) {
-                  return Center(
-                    child: Text(
-                      'Log is empty — run an NTS query to populate it.',
-                      style: theme.textTheme.bodySmall,
+            child: NotificationListener<UserScrollNotification>(
+              onNotification: _onUserScroll,
+              child: SignalBuilder(
+                builder: (context) {
+                  final entries = widget.state.log.entries.value;
+                  if (entries.isEmpty) {
+                    return Center(
+                      child: Text(
+                        'Log is empty — run an NTS query to populate it.',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    );
+                  }
+                  return Scrollbar(
+                    controller: _scroll,
+                    child: SingleChildScrollView(
+                      controller: _scroll,
+                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                      child: SelectableText.rich(
+                        TextSpan(
+                          children: [
+                            for (var i = 0; i < entries.length; i++) ...[
+                              if (i > 0) const TextSpan(text: '\n'),
+                              ...buildLogEntrySpans(theme, colors, entries[i]),
+                            ],
+                          ],
+                        ),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          height: 1.35,
+                        ),
+                      ),
                     ),
                   );
-                }
-                return Scrollbar(
-                  controller: _scroll,
-                  child: SingleChildScrollView(
-                    controller: _scroll,
-                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                    child: SelectableText.rich(
-                      TextSpan(
-                        children: [
-                          for (var i = 0; i < entries.length; i++) ...[
-                            if (i > 0) const TextSpan(text: '\n'),
-                            ...buildLogEntrySpans(theme, colors, entries[i]),
-                          ],
-                        ],
-                      ),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                        height: 1.35,
-                      ),
-                    ),
-                  ),
-                );
-              },
+                },
+              ),
             ),
           ),
         ],
@@ -228,9 +229,10 @@ List<InlineSpan> buildLogEntrySpans(
 }
 
 class _LogHeader extends StatelessWidget {
-  const _LogHeader({required this.state});
+  const _LogHeader({required this.state, required this.share});
 
   final AppState state;
+  final Future<ShareResult> Function(ShareParams) share;
 
   @override
   Widget build(BuildContext context) {
@@ -251,7 +253,7 @@ class _LogHeader extends StatelessWidget {
                   IconButton(
                     tooltip: 'Share log',
                     icon: const Icon(Icons.share),
-                    onPressed: empty ? null : () => _shareLog(context, state),
+                    onPressed: empty ? null : _shareLog,
                   ),
                   IconButton(
                     tooltip: 'Clear log',
@@ -267,13 +269,21 @@ class _LogHeader extends StatelessWidget {
     );
   }
 
-  static Future<void> _shareLog(BuildContext context, AppState state) async {
+  Future<void> _shareLog() async {
     final text = state.log.exportAsText();
     if (text.isEmpty) return;
     final params = ShareParams(
       text: text,
       subject: 'nts log (${state.bridgeMode})',
     );
-    await SharePlus.instance.share(params);
+    try {
+      // Dismissal and platforms without result reporting are not errors.
+      await share(params);
+    } catch (_) {
+      state.log.warn(
+        'share',
+        'Could not share the log. Try copying it instead.',
+      );
+    }
   }
 }

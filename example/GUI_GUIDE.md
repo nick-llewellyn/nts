@@ -252,6 +252,10 @@ UTC, and an indented continuation with the cryptographic detail
 reported — the negotiated TLS 1.3 key-exchange group `kx=` and cipher
 suite `cipher=`).
 
+The view follows the latest entries, including bursts. Scroll up to read
+older entries without being pulled forward, then scroll back to the bottom
+to resume following.
+
 ### Reading round-trip times
 
 The `rtt=` field auto-selects units so the value stays compact:
@@ -276,7 +280,8 @@ substring (a single error line, the cryptographic detail of a successful
 query, the whole buffer) and copy with the standard system shortcut. A
 share button is available in the log header for handing the entire
 buffer off to Mail, Files, AirDrop, or whatever sharing destinations
-your platform exposes.
+your platform exposes. Dismissing the sheet is harmless. If sharing fails,
+the log shows a warning and you can still copy the text.
 
 ## Status banners
 
