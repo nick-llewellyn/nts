@@ -154,7 +154,8 @@ command line) without code changes.
 ### Architecture
 
 ```text
-main.dart        → bootstrap (bridge init, catalog load, favourites hydrate)
+main.dart        → bootstrap (bridge init, catalog load, favourites hydrate;
+                   unreadable preferences become a Log warning, not a crash)
                    ↓
 src/state/       → AppState + NtsController + LogBuffer (signals-based)
                    ↓

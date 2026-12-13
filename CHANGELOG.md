@@ -367,6 +367,19 @@ tarball.
   Round-trip times and JSON values are unchanged.
   ([#499](https://github.com/nick-llewellyn/nts/pull/499))
 
+- **The example app ignores stale custom-roots file reads and survives
+  favourites storage failures.** A file read that finished late could
+  overwrite a newer choice, or show its error over it. Editing the paste
+  field, Apply, Clear, picking another file, switching trust mode and closing
+  the panel now cancel a pending read, its error included. If the saved
+  favourites cannot be read, including malformed stored data, the app keeps
+  them in memory for the session without overwriting what is stored, and a
+  save that fails or is rejected leaves the current pins usable. Each case
+  adds a `favourites` warning to the Log instead of failing silently.
+  `example/GUI_GUIDE.md` describes both. The package and the Rust crate are
+  unchanged.
+  ([#497](https://github.com/nick-llewellyn/nts/pull/497))
+
 - **An unusable `--custom-roots` file is one usage error.** A roots file that
   was present but unusable (random bytes, a text file, a truncated PEM) was
   only noticed when the first handshake built its trust store, so every host
