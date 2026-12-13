@@ -1024,6 +1024,79 @@ void main() {
       expect(problems, [contains('no "## android" section')]);
     });
 
+    test('links with nested parentheses are read, deeper ones refused', () {
+      final rows = completeRows();
+      for (final text in [
+        '[marker](https://example.test/a(b) "<!--")',
+        '[marker](a(b(c)) \'<!--\') then more',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidLines: ['', text, '```md', '-->', ...rows, '```'],
+            ),
+          ),
+          [contains('no "## android" section')],
+          reason: text,
+        );
+      }
+      // Three levels is more than the link token reads: the marker after
+      // it could be a comment or part of the title, and the checker says so.
+      final problems = problemsFor(
+        allPlatforms(
+          androidLines: [
+            '',
+            '[marker](a(b(c(d))) "<!--")',
+            '```md',
+            '-->',
+            ...rows,
+            '```',
+          ],
+        ),
+      );
+      expect(problems, contains(contains('link destination the checker')));
+    });
+
+    test('a tag left open before a marker or an escape is refused', () {
+      final rows = completeRows();
+      for (final lines in [
+        ['Text <span title="<!--', 'attribute">end</span>'],
+        [r'Text <span title="a \* b', 'attribute <!--">end</span>'],
+        ['Text <span title="a `b` c', 'attribute <!--">end</span>'],
+      ]) {
+        final problems = problemsFor(
+          allPlatforms(
+            androidLines: ['', ...lines, '```md', '-->', ...rows, '```'],
+          ),
+        );
+        expect(
+          problems,
+          contains(contains('HTML tag continues onto the next')),
+          reason: '$lines',
+        );
+      }
+    });
+
+    test('an unreadable line is reported before the first heading too', () {
+      final rows = completeRows();
+      final problems = problemsFor([
+        'Intro <span title="start',
+        'attribute <!--">end</span>',
+        '```md',
+        '-->',
+        ...rows,
+        '```',
+        '',
+        ...allPlatforms(),
+      ]);
+      expect(
+        problems,
+        contains(
+          contains('before the first platform heading, an HTML tag continues'),
+        ),
+      );
+    });
+
     test('a comment after a multi-line span still hides', () {
       final rows = completeRows();
       final problems = problemsFor(

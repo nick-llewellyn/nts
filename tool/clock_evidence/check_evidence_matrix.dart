@@ -176,8 +176,10 @@ const _openTag =
 const _closeTag = r'</[A-Za-z][A-Za-z0-9-]*[ \t]*>';
 
 /// The `](destination "title")` end of an inline link or image, where a
-/// quoted title is text.
-const _linkTail = r'''\]\((?:[^()\n"']|"[^"\n]*"|'[^'\n]*')*\)''';
+/// quoted title is text. Parentheses in the destination may nest two deep;
+/// anything deeper is reported rather than read (see [_hasUnclosedLink]).
+const _linkTail =
+    r'''\]\((?:[^()\n"']|\((?:[^()\n]|\([^()\n]*\))*\)|"[^"\n]*"|'[^'\n]*')*\)''';
 
 /// What starts a Markdown inline construct that can hide a comment marker:
 /// a backslash escape, a backtick run, the comment opener itself, or an
@@ -204,9 +206,32 @@ int _indentColumns(String line) {
   return columns;
 }
 
-/// An HTML open tag that runs off the end of the line without closing:
+/// An HTML open tag that runs off the end of the text without closing:
 /// its attributes continue on the next line.
 final _unclosedTag = RegExp(r'<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[^<>]*)?$');
+
+/// Whether the last `](` in [text] opens a link destination that is still
+/// open at the end of it, counting parentheses outside quoted titles. The
+/// link token reads what closes within two levels; this catches the rest.
+bool _hasUnclosedLink(String text) {
+  final start = text.lastIndexOf('](');
+  if (start < 0) return false;
+  var depth = 1;
+  int? quote;
+  for (var i = start + 2; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (quote != null) {
+      if (unit == quote) quote = null;
+    } else if (unit == 0x22 || unit == 0x27) {
+      quote = unit;
+    } else if (unit == 0x28) {
+      depth++;
+    } else if (unit == 0x29 && --depth == 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /// A backtick run that no run of the same length closes on its line.
 typedef _Run = ({int start, int end});
@@ -298,6 +323,7 @@ Set<int> _tableLines(List<String> lines) {
   bool leading,
   bool crossing,
   bool openTag,
+  bool ambiguous,
   _Run? unmatched,
 })
 _scanComments(
@@ -312,8 +338,11 @@ _scanComments(
   var leading = inComment;
   // Whether a comment in a table row does not close inside its own cell.
   var crossing = false;
-  // Whether the line ends inside an HTML tag that has not closed yet.
+  // Whether a tag was still open at a comment marker or at the end of the
+  // line, and whether a comment marker follows a link destination that the
+  // link token could not read.
   var openTag = false;
+  var ambiguous = false;
   var offset = from;
   while (offset < line.length) {
     if (inComment) {
@@ -326,11 +355,13 @@ _scanComments(
     final token = _inlineToken.allMatches(line, offset).firstOrNull;
     if (token == null) {
       visible.write(line.substring(offset));
-      openTag = _unclosedTag.hasMatch(line.substring(offset));
       break;
     }
     if (token[0] == '<!--') {
       visible.write(line.substring(offset, token.start));
+      final before = visible.toString();
+      if (_unclosedTag.hasMatch(before)) openTag = true;
+      if (_hasUnclosedLink(before)) ambiguous = true;
       if (visible.toString().trim().isEmpty) leading = true;
       if (tableRow) {
         final close = line.indexOf('-->', token.end);
@@ -363,6 +394,7 @@ _scanComments(
           leading: leading,
           crossing: crossing,
           openTag: false,
+          ambiguous: false,
           unmatched: (start: token.start, end: token.end),
         );
       }
@@ -375,7 +407,8 @@ _scanComments(
     inComment: inComment,
     leading: leading,
     crossing: crossing,
-    openTag: openTag,
+    openTag: openTag || _unclosedTag.hasMatch(visible.toString()),
+    ambiguous: ambiguous,
     unmatched: null,
   );
 }
@@ -512,17 +545,15 @@ List<String> _visiblePass(
   /// The text of [row] outside comments, from column [from], and whether
   /// the line began in or with a comment. A span that closes on a later
   /// line ends this row's text there.
-  ({String text, bool leading, bool crossing, bool openTag}) scan(
-    int row,
-    int from, {
-    required bool tableRow,
-  }) {
+  ({String text, bool leading, bool crossing, bool openTag, bool ambiguous})
+  scan(int row, int from, {required bool tableRow}) {
     final line = lines[row];
     final text = StringBuffer();
     var column = from;
     bool? leading;
     var crossing = false;
     var openTag = false;
+    var ambiguous = false;
     while (true) {
       final result = _scanComments(
         line,
@@ -534,6 +565,7 @@ List<String> _visiblePass(
       leading ??= result.leading;
       crossing |= result.crossing;
       openTag |= result.openTag;
+      ambiguous |= result.ambiguous;
       text.write(result.visible);
       inComment = result.inComment;
       final run = result.unmatched;
@@ -543,6 +575,7 @@ List<String> _visiblePass(
           leading: leading,
           crossing: crossing,
           openTag: openTag,
+          ambiguous: ambiguous,
         );
       }
       final close = RegExp('(?<!`)`{${run.end - run.start}}(?!`)');
@@ -563,7 +596,8 @@ List<String> _visiblePass(
             text: text.toString(),
             leading: leading,
             crossing: crossing,
-            openTag: false,
+            openTag: openTag,
+            ambiguous: ambiguous,
           );
         }
       }
@@ -662,6 +696,11 @@ List<String> _visiblePass(
         }
       }
     }
+    if (scanned.ambiguous) {
+      notes[i] =
+          'a comment marker follows a link destination the checker cannot '
+          'read, so it cannot be told from a comment';
+    }
     if (scanned.leading || from > 0) hidden.add(i);
     if (scanned.leading ||
         scanned.crossing ||
@@ -707,8 +746,11 @@ List<EvidenceRow> parseEvidenceRows(List<String> lines, List<String> problems) {
   final notes = <int, String>{};
   for (final (i, line) in _visibleLines(lines, notes).indexed) {
     final note = notes[i];
-    if (platform.isNotEmpty && note != null) {
-      problems.add('$_matrixPath:${i + 1}: in the $platform section, $note');
+    if (note != null) {
+      final where = platform.isEmpty
+          ? 'before the first platform heading'
+          : 'in the $platform section';
+      problems.add('$_matrixPath:${i + 1}: $where, $note');
     }
     if (line.startsWith('## ')) {
       platform = line.substring(3).trim();
