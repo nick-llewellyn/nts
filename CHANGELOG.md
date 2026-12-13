@@ -486,6 +486,13 @@ tarball.
   500-entry limit. The package and the Rust crate are unchanged.
   ([#503](https://github.com/nick-llewellyn/nts/pull/503))
 
+- **Android plugin registration can retry a missing JNI method.** If the
+  native library loads but `nativeInit` cannot link, registration now logs
+  the failure instead of aborting startup. A later engine attachment can
+  retry. Until then, `TrustMode.platformWithFallback` can use bundled roots
+  and `TrustMode.platformOnly` reports `NtsError.trustBackendUnavailable`.
+  ([#507](https://github.com/nick-llewellyn/nts/pull/507))
+
 ## 12.0.0
 
 ### Breaking
