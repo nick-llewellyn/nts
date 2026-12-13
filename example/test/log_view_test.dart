@@ -308,6 +308,35 @@ void main() {
     });
   }
 
+  // Clearing the log starts it over, like replacing it: the old entries'
+  // scrolling must not decide whether the refilled log is followed, whether
+  // the refill lands in the same frame as the clear or a later one.
+  for (final (name, frameBetween) in [
+    ('in the same frame', false),
+    ('a frame later', true),
+  ]) {
+    testWidgets('clearing and refilling the log $name as a page-up still '
+        'runs follows the new entries', (tester) async {
+      final state = await _state();
+      state.log.info('system', 'initial\n' * 80);
+      await _pumpLog(tester, state);
+      await _pageLog(tester, AxisDirection.up, settle: false);
+      await tester.pump(const Duration(milliseconds: 16));
+      state.log.clear();
+      if (frameBetween) await tester.pump();
+      state.log.info('system', 'refill\n' * 80);
+      await tester.pumpAndSettle();
+      final pos = tester
+          .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+          .controller!
+          .position;
+      expect(pos.extentAfter, 0);
+      state.log.info('system', 'later\n' * 30);
+      await tester.pumpAndSettle();
+      expect(pos.extentAfter, 0);
+    });
+  }
+
   // A drag still held when the log is replaced is cancelled with the rest of
   // the old log's motion. Letting go afterwards must not throw, and the new
   // log follows.

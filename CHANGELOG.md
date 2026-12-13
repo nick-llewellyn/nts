@@ -421,8 +421,9 @@ tarball.
   reach the bottom or clear the log. Sharing the log now reports a failed
   share call as a Log warning and treats a dismissed sheet, or a platform
   that reports no result, as normal. When the app is given a different state,
-  its controller is replaced and the Log rebinds to the new log, dropping any
-  scrolling still in flight on the old one so the new log follows.
+  its controller is replaced and the Log rebinds to the new log. Replacing or
+  clearing the log drops any scrolling still in flight on the old entries, so
+  the new ones are followed.
   `example/GUI_GUIDE.md` and `example/README.md` describe it. The package and
   the Rust crate are unchanged.
   ([#500](https://github.com/nick-llewellyn/nts/pull/500))

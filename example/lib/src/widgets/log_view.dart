@@ -89,7 +89,13 @@ class _LogViewState extends State<LogView> {
     _discardScrollIntent();
     _following = true;
     _unsubscribe = widget.state.log.entries.subscribe((entries) {
-      if (entries.isEmpty) _following = true;
+      if (entries.isEmpty) {
+        // Cleared: a log starting over follows, whatever scrolling is still
+        // in flight over the entries it just lost, even if it is refilled
+        // before a frame shows it empty.
+        _discardScrollIntent();
+        _following = true;
+      }
       _scheduleAutoScroll();
     });
   }
