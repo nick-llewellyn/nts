@@ -124,6 +124,8 @@ void main() {
     Future<ProcessResult> run(List<String> options) => Process.run('dart', [
       'bin/nts_manifest.dart',
       '--mock',
+      // Avoid the singleton mock's random authentication failures.
+      '--trust-mode=bundled-only',
       '--samples=1',
       ...options,
       input.path,
