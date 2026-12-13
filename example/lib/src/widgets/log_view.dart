@@ -114,6 +114,25 @@ class _LogViewState extends State<LogView> {
     return false;
   }
 
+  // The follow animation completes when it reaches its target and also
+  // when something replaces it. A page action or scrollbar track click
+  // that replaces it while the viewport is still far behind scrolls
+  // down too, so neither the direction nor its own end gives it away
+  // before an append could start a new follow animation and cancel it.
+  // Stopping short of the target, with the bottom still out of reach, is
+  // the reader taking over: hand the log to them now.
+  void _followEnded(int run, double target) {
+    // A later follow animation owns the target now.
+    if (run != _followRuns) return;
+    _followTarget = null;
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if ((pos.pixels - target).abs() > 1 &&
+        pos.extentAfter > _stickyThresholdPx) {
+      _following = false;
+    }
+  }
+
   void _scheduleAutoScroll() {
     if (!_following || _scheduled) return;
     _scheduled = true;
@@ -131,10 +150,7 @@ class _LogViewState extends State<LogView> {
             duration: const Duration(milliseconds: 120),
             curve: Curves.easeOut,
           )
-          .whenComplete(() {
-            // A later animation owns the target now.
-            if (run == _followRuns) _followTarget = null;
-          });
+          .whenComplete(() => _followEnded(run, target));
     });
   }
 

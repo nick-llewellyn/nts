@@ -75,7 +75,11 @@ Future<ScrollPosition> _pumpLog(
 // Pages the log through Flutter's own scroll action, the one a page key
 // runs, which animates with `moveTo`. A key press cannot reach it here:
 // the focused `SelectableText` consumes page intents for itself.
-Future<void> _pageLog(WidgetTester tester, AxisDirection direction) async {
+Future<void> _pageLog(
+  WidgetTester tester,
+  AxisDirection direction, {
+  bool settle = true,
+}) async {
   final insideScrollable = find
       .descendant(
         of: find.byType(SingleChildScrollView),
@@ -86,19 +90,27 @@ Future<void> _pageLog(WidgetTester tester, AxisDirection direction) async {
     tester.element(insideScrollable),
     ScrollIntent(direction: direction, type: ScrollIncrementType.page),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
-// Clicks the scrollbar track, near the top or the bottom of the log. A
-// desktop scrollbar pages toward the click with `moveTo` as well.
-Future<void> _clickTrack(WidgetTester tester, {required bool top}) async {
+// Hovers a mouse over the scrollbar track, near the top or the bottom of
+// the log, which brings the scrollbar up. A desktop scrollbar pages toward
+// a click with `moveTo` as well.
+Future<(TestGesture, Offset)> _hoverTrack(
+  WidgetTester tester, {
+  required bool top,
+}) async {
   final rect = tester.getRect(find.byType(SingleChildScrollView));
   final at = Offset(rect.right - 4, top ? rect.top + 8 : rect.bottom - 8);
   final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
   await mouse.addPointer(location: at);
-  // Hovering brings the scrollbar up.
   await mouse.moveTo(at + const Offset(0, 1));
   await tester.pump(const Duration(milliseconds: 300));
+  return (mouse, at);
+}
+
+Future<void> _clickTrack(WidgetTester tester, {required bool top}) async {
+  final (mouse, at) = await _hoverTrack(tester, top: top);
   await mouse.down(at);
   await mouse.up();
   await tester.pumpAndSettle();
@@ -241,6 +253,52 @@ void main() {
     state.log.info('system', 'second\n' * 30);
     await tester.pumpAndSettle();
     expect(pos.pixels, paused);
+  });
+
+  // Paging down mid-burst is the hard case: it also scrolls toward the
+  // bottom, so only the interruption of the follow animation gives it
+  // away. An append before the reader's own animation finishes must not
+  // start another follow animation that takes the log from them.
+  testWidgets('paging down while following a burst hands the log over', (
+    tester,
+  ) async {
+    final state = await _state();
+    state.log.info('system', 'initial\n' * 80);
+    final pos = await _pumpLog(tester, state);
+    state.log.info('system', 'first\n' * 120);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(pos.extentAfter, greaterThan(1000));
+    await _pageLog(tester, AxisDirection.down, settle: false);
+    await tester.pump(const Duration(milliseconds: 16));
+    state.log.info('system', 'second\n' * 30);
+    await tester.pumpAndSettle();
+    expect(pos.extentAfter, greaterThan(32));
+    final paused = pos.pixels;
+    state.log.info('system', 'third\n' * 30);
+    await tester.pumpAndSettle();
+    expect(pos.pixels, paused);
+  });
+
+  testWidgets('a track click below the thumb while following a burst hands '
+      'the log over', (tester) async {
+    final state = await _state();
+    state.log.info('system', 'initial\n' * 80);
+    final pos = await _pumpLog(tester, state, platform: TargetPlatform.macOS);
+    // The scrollbar is already up when the burst arrives, so the click
+    // lands while the follow animation is still running.
+    final (mouse, at) = await _hoverTrack(tester, top: false);
+    state.log.info('system', 'first\n' * 120);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(pos.extentAfter, greaterThan(1000));
+    await mouse.down(at);
+    await mouse.up();
+    await tester.pump(const Duration(milliseconds: 16));
+    state.log.info('system', 'second\n' * 30);
+    await tester.pumpAndSettle();
+    await mouse.removePointer();
+    expect(pos.extentAfter, greaterThan(32));
   });
 
   for (final outcome in [...ShareResultStatus.values, null]) {
