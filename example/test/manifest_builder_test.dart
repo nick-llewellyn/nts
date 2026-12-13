@@ -179,6 +179,7 @@ void main() {
           input.path,
         ]);
         final probing = Completer<void>();
+        final stderrDone = Completer<void>();
         final stderrText = StringBuffer();
         process.stderr
             .transform(utf8.decoder)
@@ -191,17 +192,21 @@ void main() {
                 }
               },
               onDone: () {
+                stderrDone.complete();
                 if (!probing.isCompleted) probing.complete();
               },
             );
-        unawaited(process.stdout.drain<void>());
+        final stdoutDone = process.stdout.drain<void>();
         await probing.future;
         if (kind == 'symlink') {
           Link(alias).createSync(input.path);
         } else {
           expect((await Process.run('ln', [input.path, alias])).exitCode, 0);
         }
-        expect(await process.exitCode, 64, reason: stderrText.toString());
+        // The exit code can arrive before the last stderr events do.
+        final exitCode = await process.exitCode;
+        await Future.wait([stderrDone.future, stdoutDone]);
+        expect(exitCode, 64, reason: stderrText.toString());
         expect(stderrText.toString(), contains('input catalog'));
         expect(input.readAsStringSync(), original);
         // Nothing was written through, or over, the alias.
