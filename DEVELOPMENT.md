@@ -226,7 +226,10 @@ down (passes when ≥ 2 of 3 succeed); the remaining sub-tests
 an unreachable-host error-path check) are Cloudflare-only and must
 pass. Transient `NtsErrorNetwork` / `NtsErrorTimeout` failures are
 absorbed by the file's `_queryWithRetry` helper (3 attempts, 500/1000
-ms back-off), mirroring the Rust `retry_on_transient`.
+ms back-off), mirroring the Rust `retry_on_transient`. One test needs no
+public server: it stalls a loopback listener to pin that disposing a real
+native bridge settles queued calls and that the running native call still
+returns its slot after reinitialization.
 
 The suite is **opt-in** and never runs in the required `flutter test`
 gate. Every test carries the `live` tag (via the file's

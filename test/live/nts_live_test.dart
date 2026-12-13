@@ -38,7 +38,8 @@ library;
 // by [_queryWithRetry] (3 attempts, 500/1000ms back-off), mirroring the
 // Rust `retry_on_transient`.
 
-import 'dart:io' show stderr;
+import 'dart:async';
+import 'dart:io' show InternetAddress, ServerSocket, Socket, stderr;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart';
@@ -85,6 +86,91 @@ void main() {
     test('ensureInitialized is idempotent over a live native bridge', () async {
       await expectLater(NtsBridge.ensureInitialized(), completes);
       expect(NtsBridge.state, NtsBridgeState.native);
+    });
+
+    // Offline: a loopback listener stands in for a stalled NTS-KE server.
+    // Disposing a real native bridge must settle the calls still queued
+    // at the admission gate, and the call already running on a native
+    // worker must still settle and return its slot once the bridge has
+    // been reinitialized.
+    test('disposal settles queued calls and the running native call still '
+        'releases its slot after reinitialization', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final held = <Socket>[];
+      final accepted = Completer<void>();
+      server.listen((socket) {
+        held.add(socket);
+        if (!accepted.isCompleted) accepted.complete();
+      });
+      var probed = 0;
+      probe.listen((socket) {
+        probed++;
+        socket.destroy();
+      });
+      final stalled = NtsServerSpec(host: '127.0.0.1', port: server.port);
+      final fresh = NtsServerSpec(host: '127.0.0.1', port: probe.port);
+      final ctx = StrictClockContext.resolve();
+      try {
+        // The accepted connection stays silent, so the worker blocks in
+        // the TLS handshake until the test closes the socket.
+        final holder = expectLater(
+          ntsWarmCookies(
+            spec: stalled,
+            bridgeConcurrencyCap: 1,
+            timeout: const Duration(seconds: 30),
+          ),
+          throwsA(isA<NtsError>()),
+        );
+        await accepted.future.timeout(const Duration(seconds: 5));
+        var settled = 0;
+        final legacy = expectLater(
+          ntsQuery(spec: stalled, bridgeConcurrencyCap: 1),
+          throwsStateError,
+        ).whenComplete(() => settled++);
+        final strict = expectLater(
+          ntsQuery(spec: stalled, bridgeConcurrencyCap: 1, context: ctx),
+          throwsA(
+            isA<NtsErrorClockFault>().having(
+              (e) => e.stage,
+              'stage',
+              ClockFaultStage.admission,
+            ),
+          ),
+        ).whenComplete(() => settled++);
+        NtsBridge.dispose();
+        // Disposal itself settles them. Draining the event queue runs no
+        // real timer, so the gate's 250 ms sweep, which would also fail a
+        // waiter once the disposed bridge's clock read throws, cannot be
+        // what settled them.
+        await pumpEventQueue();
+        expect(settled, 2);
+        await Future.wait([legacy, strict]);
+        await NtsBridge.ensureInitialized();
+        expect(NtsBridge.state, NtsBridgeState.native);
+        expect(probed, 0);
+        for (final socket in held) {
+          socket.destroy();
+        }
+        await holder.timeout(const Duration(seconds: 10));
+        // The holder's slot came back: a cap-one call is admitted and
+        // reaches the second listener, and nothing queued ever did.
+        await expectLater(
+          ntsWarmCookies(
+            spec: fresh,
+            bridgeConcurrencyCap: 1,
+            timeout: const Duration(seconds: 5),
+          ),
+          throwsA(isA<NtsError>()),
+        );
+        expect(probed, 1);
+      } finally {
+        for (final socket in held) {
+          socket.destroy();
+        }
+        await server.close();
+        await probe.close();
+      }
     });
 
     // (1) Happy path across all three servers, >= 2/3 must pass.
