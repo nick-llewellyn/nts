@@ -247,19 +247,14 @@ fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
         with_raw_override(
             move || {
                 reads += 1;
-                // The worker thread reads the real boot clock, which on a
-                // fresh runner can be well under a minute. Anchor at zero so
-                // its reading is never below the scripted ones, which would
-                // be a regression and advance the generation off the
-                // exclusive holder.
                 match reads {
-                    1 => Ok(RawSample::Linux { sec: 0, nsec: 0 }),
+                    1 => Ok(RawSample::Linux { sec: 100, nsec: 0 }),
                     2 => {
                         // Past the claim check, inside the read.
                         reading_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         Ok(RawSample::Linux {
-                            sec: 0,
+                            sec: 100,
                             nsec: 20_000_000,
                         })
                     }
@@ -279,9 +274,14 @@ fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
     reading_rx.recv().unwrap();
     let worker = {
         let budget = Arc::clone(&budget);
+        // The raw-reader seam is per thread, so the worker gets its own
+        // script: a reading past the 60 ms deadline. Neither thread touches
+        // the real boot clock, so the test cannot depend on host uptime.
         std::thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            CallBudget::Queued(&budget).admit(&clock).map(|_| ())
+            with_raw_override(scripted_clock([100_000_000]), || {
+                let clock = SequentialReader::bind();
+                CallBudget::Queued(&budget).admit(&clock).map(|_| ())
+            })
         })
     };
     // Admission may not claim between a poll's check and its read, or that
@@ -293,9 +293,15 @@ fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
         "admission claimed the call while a poll was mid-read"
     );
     release_tx.send(()).unwrap();
-    // The worker reads the real clock, far past this scripted anchor, so it
-    // ends in a timeout. Only the ordering is under test.
-    assert!(worker.join().unwrap().is_err());
+    // Its scripted reading is past the deadline, so it ends in a timeout.
+    // Only the ordering is under test.
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(NtsError::Timeout {
+            phase: TimeoutPhase::BridgeSaturation,
+            ..
+        })
+    ));
     assert!(budget.claimed.load(Ordering::Acquire));
     admitted_tx.send(()).unwrap();
     // The poll that read first still reports its remainder; once admission
