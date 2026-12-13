@@ -105,6 +105,16 @@ zero usable rows, the app surfaces an empty-catalog state and the
 action buttons stay disabled rather than silently reverting to a
 preset.
 
+Each hostname must be unique. After extracting the visible Markdown label,
+comparison ignores surrounding whitespace, DNS case and a final root dot.
+Both catalog tools reject duplicates before probing, even across regions.
+
+In `nts_manifest` JSON, `vm` remains a boolean for existing readers and is
+true only for an explicit `vm: true`. The GUI also treats missing values as
+unmarked. Use `vm_known` to distinguish explicit false (`true` for known
+metadata) from missing or non-boolean values (`false`). Older manifests
+without `vm_known` cannot distinguish those cases when `vm` is false.
+
 The bundled file is a curated subset of the community-maintained
 [jauderho/nts-servers](https://github.com/jauderho/nts-servers) list,
 not a mirror of it. Its header comment records the upstream commit it

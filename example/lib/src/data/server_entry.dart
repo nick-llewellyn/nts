@@ -34,8 +34,9 @@ class NtsServerEntry {
     this.ownerUrl,
     this.stratum,
     this.notes,
-    this.vm = false,
-  });
+    bool? vm,
+  }) : vm = vm ?? false,
+       vmKnown = vm != null;
 
   /// Canonical DNS name used for SNI, certificate validation, and as
   /// the stable identity key for favourites / selection.
@@ -68,8 +69,11 @@ class NtsServerEntry {
   /// IPv6"). Optional.
   final String? notes;
 
-  /// Whether the operator self-identifies as running on a VM.
+  /// Whether explicitly marked as a VM. Unknown keeps the GUI default false.
   final bool vm;
+
+  /// True when the catalog supplied a boolean, including explicit false.
+  final bool vmKnown;
 
   /// Stable identity for favourites persistence and selection
   /// equality. Keyed off `hostname` because the catalog never

@@ -9,6 +9,33 @@ import 'package:nts_example/src/data/server_loader.dart';
 
 void main() {
   group('parseServerYaml', () {
+    test('rejects duplicate endpoints before probing regardless of spelling', () {
+      for (final variant in [
+        'time.example',
+        'TIME.Example',
+        'time.example.',
+        ' [Time.Example](https://operator.example) ',
+      ]) {
+        for (final hosts in [
+          ['time.example', variant],
+          [variant, 'time.example'],
+        ]) {
+          final yaml =
+              "servers:\n  - hostname: '${hosts.first}'\n  - hostname: '${hosts.last}'\n";
+          expect(
+            () => parseServerYaml(yaml),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                'duplicate catalog host: time.example',
+              ),
+            ),
+          );
+        }
+      }
+    });
+
     test('parses a plain row with all fields', () {
       const yaml = '''
 servers:
