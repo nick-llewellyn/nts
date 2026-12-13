@@ -7,6 +7,7 @@
 // bucketing, and the null-aware provenance block warrant focused,
 // bridge-free tests so regressions surface without a network probe.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -153,6 +154,69 @@ void main() {
         expect(result.stderr, contains('input catalog'));
         expect(result.stderr, isNot(contains('[1/2]')));
       }
+    }, skip: Platform.isWindows);
+
+    test('refuses an alias created while probing and writes nothing', () async {
+      // Aliases made after the first probe result, i.e. after the check
+      // before probing, which only a check at write time can catch. One
+      // host at a time stretches the run to a few seconds.
+      final hosts = [
+        for (var i = 0; i < 30; i++)
+          '  - {hostname: h$i.example, location: Germany}',
+      ];
+      input.writeAsStringSync('servers:\n${hosts.join('\n')}\n');
+      final original = input.readAsStringSync();
+      for (final kind in ['symlink', 'hard']) {
+        final alias = '${dir.path}/late-$kind';
+        final process = await Process.start('dart', [
+          'bin/nts_manifest.dart',
+          '--mock',
+          '--trust-mode=bundled-only',
+          '--samples=1',
+          '--concurrency=1',
+          '-o',
+          alias,
+          input.path,
+        ]);
+        final probing = Completer<void>();
+        final stderrText = StringBuffer();
+        process.stderr
+            .transform(utf8.decoder)
+            .listen(
+              (chunk) {
+                stderrText.write(chunk);
+                if (stderrText.toString().contains('[1/30]') &&
+                    !probing.isCompleted) {
+                  probing.complete();
+                }
+              },
+              onDone: () {
+                if (!probing.isCompleted) probing.complete();
+              },
+            );
+        unawaited(process.stdout.drain<void>());
+        await probing.future;
+        if (kind == 'symlink') {
+          Link(alias).createSync(input.path);
+        } else {
+          expect((await Process.run('ln', [input.path, alias])).exitCode, 0);
+        }
+        expect(await process.exitCode, 64, reason: stderrText.toString());
+        expect(stderrText.toString(), contains('input catalog'));
+        expect(input.readAsStringSync(), original);
+        // Nothing was written through, or over, the alias.
+        expect(File(alias).readAsStringSync(), original);
+        expect(
+          FileSystemEntity.isLinkSync(alias),
+          kind == 'symlink',
+          reason: kind,
+        );
+      }
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        '${dir.path}/late-symlink',
+        '${dir.path}/late-hard',
+      });
     }, skip: Platform.isWindows);
 
     test(
