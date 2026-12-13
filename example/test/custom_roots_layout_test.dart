@@ -8,7 +8,93 @@ import 'package:nts_example/src/state/app_state.dart';
 import 'package:nts_example/src/state/favorites_store.dart';
 import 'package:nts_example/src/state/log_buffer.dart';
 import 'package:nts_example/src/state/nts_controller.dart';
+import 'package:nts_example/src/widgets/server_list_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+// The Client tab outside custom roots chooses between a roomy layout
+// (`Expanded` server list, no scrolling) and a compact one (a
+// `SingleChildScrollView` around a fixed-height server list). The tab's
+// scroller is the only `SingleChildScrollView` under `HomePage`, so its
+// presence tells the two apart.
+final _tabScroller = find.descendant(
+  of: find.byType(HomePage),
+  matching: find.byType(SingleChildScrollView),
+);
+
+// `first` is the scroller's own `Scrollable`: it precedes the server list's
+// and the text fields' in the tree.
+final _tabScrollable = find
+    .descendant(of: _tabScroller, matching: find.byType(Scrollable))
+    .first;
+final _catalogScrollable = find
+    .descendant(of: find.byType(ListView), matching: find.byType(Scrollable))
+    .first;
+
+double _offset(WidgetTester tester, Finder scrollable) =>
+    tester.state<ScrollableState>(scrollable).position.pixels;
+
+Future<AppState> _pumpHome(
+  WidgetTester tester, {
+  required double width,
+  required double height,
+  required double textScale,
+  required ClockMode clockMode,
+}) async {
+  SharedPreferences.setMockInitialValues({});
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = Size(width, height);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPhysicalSize);
+  final state = AppState(
+    bridgeMode: 'mock',
+    bridgeLoadError: null,
+    catalog: List.generate(
+      20,
+      (i) => NtsServerEntry(
+        hostname: 'server$i.example',
+        location: 'Germany',
+        owner: 'Example',
+      ),
+    ),
+    favorites: await FavoritesStore.load(),
+    log: NtsLogBuffer(),
+  );
+  state.clockMode.value = clockMode;
+  final controller = NtsController(state);
+  addTearDown(controller.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: MediaQuery(
+        data: MediaQueryData.fromView(tester.view)
+            .copyWith(textScaler: TextScaler.linear(textScale)),
+        child: HomePage(state: state, controller: controller),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return state;
+}
+
+// Brings [target] into view the way a user does: by swiping the tab from
+// the lower part of the screen. That point sits over the panels, never the
+// server list, which keeps vertical drags to itself and does not pass them
+// on to the tab once they hit its ends. Every swipe must move the tab.
+Future<void> _revealBySwiping(WidgetTester tester, Finder target) async {
+  final viewport = tester.getRect(_tabScroller);
+  final start = Offset(viewport.center.dx, viewport.bottom - 24);
+  for (var i = 0; i < 20 && target.hitTestable().evaluate().isEmpty; i++) {
+    final below = tester.getRect(target).center.dy > viewport.center.dy;
+    final before = _offset(tester, _tabScrollable);
+    await tester.dragFrom(start, Offset(0, below ? -150 : 150));
+    await tester.pumpAndSettle();
+    expect(
+      _offset(tester, _tabScrollable),
+      isNot(before),
+      reason: 'a swipe from $start did not scroll the tab',
+    );
+  }
+  expect(target.hitTestable(), findsOneWidget);
+}
 
 void main() {
   setUpAll(() => NtsRustLib.initMock(api: MockNtsApi()));
@@ -24,67 +110,85 @@ void main() {
       testWidgets('Custom roots at $width×554, $mode, text scale $scale', (
         tester,
       ) async {
-        SharedPreferences.setMockInitialValues({});
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = Size(width.toDouble(), 554);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.view.resetPhysicalSize);
-        final state = AppState(
-          bridgeMode: 'mock',
-          bridgeLoadError: null,
-          catalog: List.generate(
-            20,
-            (i) => NtsServerEntry(
-              hostname: 'server$i.example',
-              location: 'Germany',
-              owner: 'Example',
-            ),
-          ),
-          favorites: await FavoritesStore.load(),
-          log: NtsLogBuffer(),
-        );
-        state.clockMode.value = mode;
-        final controller = NtsController(state);
-        addTearDown(controller.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData.fromView(tester.view)
-                  .copyWith(textScaler: TextScaler.linear(scale)),
-              child: HomePage(state: state, controller: controller),
-            ),
-          ),
+        final state = await _pumpHome(
+          tester,
+          width: width.toDouble(),
+          height: 554,
+          textScale: scale,
+          clockMode: mode,
         );
         state.trustMode.value = TrustMode.custom;
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+
+        // The catalog leaves a touch-target-high strip of the tab visible
+        // beneath it to swipe on.
+        final strip =
+            tester.getRect(_tabScroller).bottom -
+            tester.getRect(find.byType(ServerListView)).bottom;
+        expect(strip, greaterThanOrEqualTo(kMinInteractiveDimension));
+
+        // A swipe that starts on the catalog scrolls the catalog alone.
         await tester.drag(find.byType(ListView), const Offset(0, -210));
         await tester.pumpAndSettle();
+        final catalogOffset = _offset(tester, _catalogScrollable);
+        expect(catalogOffset, greaterThan(0));
+        expect(_offset(tester, _tabScrollable), 0);
         final row = find.byType(ListTile).hitTestable().first;
         await tester.tap(row);
         await tester.pump();
         expect(state.selected.value, isNot(state.catalog.first));
 
-        Future<void> reveal(Finder target) async {
-          await tester.ensureVisible(target);
-          await tester.pumpAndSettle();
-          expect(target.hitTestable(), findsOneWidget);
-        }
-
         final input = find.byKey(const Key('custom_roots_text_field'));
-        await reveal(input);
+        await _revealBySwiping(tester, input);
         await tester.enterText(input, 'non-ASCII é');
         final apply = find.byKey(const Key('custom_roots_apply_button'));
-        await reveal(apply);
+        await _revealBySwiping(tester, apply);
         await tester.tap(apply);
         await tester.pumpAndSettle();
         expect(find.textContaining('non-ASCII characters'), findsOneWidget);
-        await reveal(find.byKey(const Key('custom_roots_load_file_button')));
-        await reveal(find.byKey(const Key('custom_roots_clear_button')));
-        await reveal(find.text('NTS Query'));
-        await reveal(find.text('Latest result'));
+        for (final target in [
+          find.byKey(const Key('custom_roots_load_file_button')),
+          find.byKey(const Key('custom_roots_clear_button')),
+          find.text('NTS Query'),
+          find.text('Latest result'),
+        ]) {
+          await _revealBySwiping(tester, target);
+        }
+        // None of those swipes touched the catalog.
+        expect(_offset(tester, _catalogScrollable), catalogOffset);
         expect(tester.takeException(), isNull);
       });
+    }
+  }
+
+  // Outside custom roots, with a body tall enough for the roomy layout's
+  // height floor in every clock mode, only the width and the text scale
+  // can switch the tab to the compact layout.
+  for (final mode in ClockMode.values) {
+    for (final (width, scale, compact) in [
+      (452.0, 1.0, false),
+      (865.0, 1.0, false),
+      (451.0, 1.0, true),
+      (452.0, 1.1, true),
+      (865.0, 1.5, true),
+    ]) {
+      testWidgets(
+        '${compact ? 'Compact' : 'Roomy'} layout at $width×1000, $mode, '
+        'text scale $scale, platform trust',
+        (tester) async {
+          final state = await _pumpHome(
+            tester,
+            width: width,
+            height: 1000,
+            textScale: scale,
+            clockMode: mode,
+          );
+          expect(state.trustMode.value, isNot(TrustMode.custom));
+          expect(tester.takeException(), isNull);
+          expect(_tabScroller, compact ? findsOneWidget : findsNothing);
+        },
+      );
     }
   }
 }

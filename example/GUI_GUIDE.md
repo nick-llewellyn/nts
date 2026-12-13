@@ -23,9 +23,11 @@ These are the only colour codes you need to interpret at a glance.
 
 The **Client** tab shows the server list, actions, trust and clock
 controls, and latest result. On compact screens, with enlarged text, or
-when **Custom roots** is selected, scroll the tab below the server list
-to reach the editor, validation messages and remaining controls. Scroll
-inside the list to browse more servers. The **Log** tab shows the full
+when **Custom roots** is selected, the tab scrolls: swipe up from the
+controls just below the server list to reach the editor, validation
+messages and remaining controls. A swipe that starts on the server list
+scrolls only the list, so browse more servers there and swipe the
+controls below it to scroll the tab. The **Log** tab shows the full
 history.
 
 ## Server list

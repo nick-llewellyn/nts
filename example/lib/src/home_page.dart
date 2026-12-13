@@ -22,7 +22,7 @@
 // `_ClientTab` holds only the two `GlobalKey`s that carry its
 // subtrees across layout switches.
 
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show TrustMode;
@@ -110,7 +110,11 @@ class HomePage extends StatelessWidget {
 ///   `Column`. This is the normal phone-portrait and tablet path.
 /// * **Compact** (below that floor, with enlarged text, or while editing
 ///   custom roots) — a `SingleChildScrollView` with an independently
-///   scrollable server list on top and the panels below.
+///   scrollable server list on top and the panels below. The list never
+///   fills the whole viewport: a strip of the panels stays visible
+///   beneath it, and a swipe that starts there scrolls the tab (a swipe
+///   that starts on the list scrolls the list instead, and the two do
+///   not chain).
 ///   Covers tablet multi-window slices, foldables in the folded
 ///   half-state, and the brief frame during a pending phone-to-portrait
 ///   rotation before the orientation lock from `_lockOrientationOnPhones`
@@ -151,11 +155,24 @@ class _ClientTabState extends State<_ClientTab> {
   /// The actions still wrap on phones even when the filters just fit.
   static const double _narrowWidthAllowanceDp = 160.0;
 
-  /// Minimum height the server list claims in compact mode. Tuned so
+  /// Preferred height of the server list in compact mode. Tuned so
   /// the filter bar (~120dp) plus a few list rows (~50dp each)
   /// stays useful without crowding out the action / status /
   /// latest-result panels stacked below.
   static const double _compactServerListHeightDp = 320.0;
+
+  /// Height of the panels that compact mode keeps visible beneath the
+  /// server list. Swipes over the list scroll the list and do not chain
+  /// to the tab, so this strip, twice a touch target, is the surface a
+  /// user can swipe to scroll the tab and reach the controls below.
+  static const double _outerScrollStripDp = 96.0;
+
+  /// Smallest the server list shrinks to in compact mode to leave the
+  /// strip above. It always holds the stacked filter bar (~184dp,
+  /// ~208dp at 1.5x text) and the start of the first row. Scaled with
+  /// the text. A body too short for this floor plus the strip (under
+  /// ~300dp, or ~400dp at 1.5x text) leaves a smaller strip, or none.
+  static const double _minServerListHeightDp = 200.0;
 
   final _serverListKey = GlobalKey();
   final _bottomPanelsKey = GlobalKey();
@@ -170,6 +187,21 @@ class _ClientTabState extends State<_ClientTab> {
             : _tightHeightFloorDp + _strictClockPanelAllowanceDp,
         editingRoots: state.trustMode.value == TrustMode.custom,
       ),
+    );
+  }
+
+  /// Compact-mode server-list height: the preferred height, capped so
+  /// [_outerScrollStripDp] of the panels stays in view, but never less
+  /// than [_minServerListHeightDp] so the filter bar still fits.
+  double _compactServerListHeight(BoxConstraints constraints, double scale) {
+    final textScale = max(1.0, scale);
+    final preferred = max(
+      _compactServerListHeightDp * textScale,
+      constraints.maxHeight / 2,
+    );
+    return max(
+      min(preferred, constraints.maxHeight - _outerScrollStripDp),
+      _minServerListHeightDp * textScale,
     );
   }
 
@@ -225,10 +257,7 @@ class _ClientTabState extends State<_ClientTab> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 SizedBox(
-                  height: max(
-                    _compactServerListHeightDp * max(1.0, scale),
-                    constraints.maxHeight / 2,
-                  ),
+                  height: _compactServerListHeight(constraints, scale),
                   child: serverList,
                 ),
                 bottomPanels,

@@ -738,8 +738,10 @@ void main() {
     // the load-bearing assertion of this test. Sanity-check that
     // the compact branch actually rendered the catalog rows
     // (i.e. that ServerListView's inner ListView built without
-    // tripping the PrimaryScrollController collision).
-    expect(find.text('time.cloudflare.com'), findsOneWidget);
+    // tripping the PrimaryScrollController collision). The body is so
+    // short that the list claims only its floor height and builds just
+    // the rows in view, so check for any row, not a particular one.
+    expect(find.byType(ListTile), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 
