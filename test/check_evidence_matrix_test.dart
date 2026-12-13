@@ -635,6 +635,111 @@ void main() {
       expect(problems, [contains('missing dimension "source-contract"')]);
     });
 
+    test('only a non-empty item, or an ordered one at 1, ends a span', () {
+      // None of these interrupts a paragraph, so the span closes after
+      // it and the marker inside is code. Read as a comment it would hide
+      // the fence opener below and expose the sample rows inside.
+      final rows = completeRows();
+      for (final line in ['2. item', '10. item', '0. item', '+', '*', '1.']) {
+        final problems = problemsFor(
+          allPlatforms(
+            androidRows: [
+              'Notes `a',
+              'x <!--',
+              line,
+              'closes` now.',
+              '```md',
+              '-->',
+              ...rows,
+              '```',
+            ],
+          ),
+        );
+        expect(problems, [contains('no "## android" section')], reason: line);
+      }
+      // An item that does interrupt ends the paragraph, so the backtick
+      // before it is literal and the marker after it is a real comment
+      // that hides the matrix up to the closing marker.
+      for (final line in ['1. item', '01. item', '1) item', '- item']) {
+        final lines = ['Notes `a', line, 'x <!--', 'closes` now.', ...rows];
+        expect(problemsFor(allPlatforms(androidRows: [...lines, '-->'])), [
+          contains('no "## android" section'),
+        ], reason: line);
+      }
+    });
+
+    test(
+      'a pipe-prefixed paragraph is not a table, so a span runs through',
+      () {
+        final rows = completeRows();
+        const header =
+            '| dimension | status | method | evidence | next-action | `x';
+        // No delimiter row: three paragraph lines holding one code span, so
+        // the row between the backticks is code.
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [
+                '',
+                header,
+                rows.first,
+                '| more ` |',
+                '',
+                ...rows.skip(1),
+              ],
+            ),
+          ),
+          [contains('missing dimension "source-contract"')],
+        );
+        // With a delimiter row the same first line heads a table, where a
+        // span stays in its cell and cannot reach the rows below.
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [
+                '',
+                '| dimension | status | method | evidence | `next-action |',
+                '|---|---|---|---|---|',
+                ...rows,
+              ],
+            ),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    test('a completed heading or break makes the next indented line code', () {
+      // After a setext heading or a thematic break an indented marker is
+      // code, not a comment that could hide the fence opener below it.
+      final rows = completeRows();
+      for (final lead in [
+        ['Notes', '---'],
+        ['Notes', '==='],
+        ['Notes', ''],
+        ['', '***'],
+        ['text', '', '___'],
+        ['text', '- - -'],
+      ]) {
+        final problems = problemsFor(
+          allPlatforms(
+            androidRows: [
+              ...lead,
+              '    <!-- literal in code',
+              '```md',
+              '-->',
+              ...rows,
+              '```',
+            ],
+          ),
+        );
+        // Every shape but the last (`===` ends a paragraph, too) agrees.
+        expect(problems, [
+          contains('no "## android" section'),
+        ], reason: '$lead');
+      }
+    });
+
     test('a comment after a multi-line span still hides', () {
       final rows = completeRows();
       final problems = problemsFor(

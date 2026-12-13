@@ -207,6 +207,62 @@ int _cellEnd(String line, int from) {
   return line.length;
 }
 
+/// The cells of a table row: its pipe-separated parts, ignoring a leading
+/// and a trailing pipe, with a pipe after a backslash left in its cell.
+int _cellCount(String row) {
+  var body = row.trim();
+  if (body.startsWith('|')) body = body.substring(1);
+  if (body.endsWith('|') && !body.endsWith(r'\|')) {
+    body = body.substring(0, body.length - 1);
+  }
+  var cells = 1;
+  for (var i = 0; i < body.length; i++) {
+    if (body.codeUnitAt(i) == 0x7C &&
+        (i == 0 || body.codeUnitAt(i - 1) != 0x5C)) {
+      cells++;
+    }
+  }
+  return cells;
+}
+
+/// A table's delimiter row: pipe-separated cells of dashes with optional
+/// alignment colons.
+final _delimiterRow = RegExp(
+  r'^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$',
+);
+
+/// Indices of the lines that belong to a table: a pipe-prefixed header
+/// row, the delimiter row directly under it with the same number of
+/// cells, and the pipe-prefixed rows after that, up to the first line that
+/// does not start with a pipe. Without a delimiter row a pipe-prefixed
+/// line is paragraph text: Markdown does not split it into cells, so a
+/// code span or comment may cross a pipe, and a code span may continue
+/// through it onto the next line.
+Set<int> _tableLines(List<String> lines) {
+  final table = <int>{};
+  var start = 0;
+  while (start < lines.length) {
+    if (!lines[start].startsWith('|')) {
+      start++;
+      continue;
+    }
+    var end = start;
+    while (end < lines.length && lines[end].startsWith('|')) {
+      end++;
+    }
+    for (var i = start + 1; i < end; i++) {
+      if (lines[i].contains('|') &&
+          _delimiterRow.hasMatch(lines[i]) &&
+          _cellCount(lines[i - 1]) == _cellCount(lines[i])) {
+        table.addAll([for (var row = i - 1; row < end; row++) row]);
+        break;
+      }
+    }
+    start = end;
+  }
+  return table;
+}
+
 /// Scan [line] from column [from] for HTML comments, entering with
 /// [inComment] set when an earlier line left a comment open. A comment
 /// marker is literal inside a code span (a backtick run closed by a run
@@ -327,8 +383,9 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   final opener = RegExp(r'^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$');
   final heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]|$)');
   // What can interrupt a paragraph, and so ends a code span: a quote, an
-  // ATX heading, a thematic break or setext underline, a list item, or an
-  // HTML block of types 1-6 (a comment included). A line that merely
+  // ATX heading, a thematic break or setext underline, a non-empty list
+  // item (an ordered one only when it starts at 1), or an HTML block of
+  // types 1-6 (a comment included). A line that merely
   // starts with one of those characters, such as `-not-a-list` or
   // `*emphasis*`, continues the paragraph. The fence opener and table
   // starts are checked separately.
@@ -341,7 +398,7 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       'textarea|tfoot|th|thead|title|tr|track|ul';
   final boundary = RegExp(
     r'^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|'
-    r'(?:=+|-+)[ \t]*$|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|'
+    r'(?:=+|-+)[ \t]*$|(?:[-+*]|0*1[.)])[ \t]+\S|'
     r'<(?:!--|\?|![A-Za-z]|!\[CDATA\[))',
   );
   final blockTag = RegExp(
@@ -350,11 +407,9 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
   );
   bool endsParagraph(String line) =>
       boundary.hasMatch(line) || blockTag.hasMatch(line);
-  final delimiter = RegExp(
-    r'^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$',
-  );
-  bool isDelimiter(String line) =>
-      line.contains('|') && delimiter.hasMatch(line);
+  final table = _tableLines(lines);
+  final thematic = RegExp(r'^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$');
+  final setext = RegExp(r'^ {0,3}(?:=+|-+)[ \t]*$');
   RegExp? closer;
   var inComment = false;
   // Whether an indented line would start a code block rather than
@@ -398,12 +453,8 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       final close = RegExp('(?<!`)`{${run.end - run.start}}(?!`)');
       for (var next = row + 1; next < lines.length; next++) {
         final candidate = lines[next];
-        final startsTable =
-            candidate.startsWith('|') &&
-            (isDelimiter(candidate) ||
-                (next + 1 < lines.length && isDelimiter(lines[next + 1])));
         if (candidate.trim().isEmpty ||
-            startsTable ||
+            table.contains(next) ||
             opener.hasMatch(candidate) ||
             endsParagraph(candidate)) {
           break;
@@ -449,12 +500,19 @@ Iterable<String> _visibleLines(List<String> lines, List<int> crossings) sync* {
       yield '';
       continue;
     }
-    final scanned = scan(i, from, tableRow: line.startsWith('|'));
+    final scanned = scan(i, from, tableRow: table.contains(i));
     var visible = scanned.text.trim();
+    // A thematic break completes its block, and so does a setext underline
+    // for the paragraph above it; a code block can follow either.
+    final completes =
+        thematic.hasMatch(line) || (!codeAllowed && setext.hasMatch(line));
     codeAllowed =
         !spanned &&
         from == 0 &&
-        (scanned.leading || visible.isEmpty || heading.hasMatch(visible));
+        (scanned.leading ||
+            completes ||
+            visible.isEmpty ||
+            heading.hasMatch(visible));
     // What follows a comment that starts or ends the line is part of the
     // comment's own HTML block, what follows a closing backtick is
     // paragraph text, and a row must start with its pipe.
