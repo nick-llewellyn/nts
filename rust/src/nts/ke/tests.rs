@@ -1288,7 +1288,72 @@ mod validate_response {
     }
 
     #[test]
-    fn validate_response_rejects_no_common_protocol() {
+    fn validate_response_rejects_extra_protocol_ids_in_one_record() {
+        for ids in [
+            vec![NEXT_PROTO_NTPV4, 1],
+            vec![1, NEXT_PROTO_NTPV4],
+            vec![NEXT_PROTO_NTPV4, NEXT_PROTO_NTPV4],
+        ] {
+            let mut records = well_formed_response();
+            records[0] = rec(true, RecordKind::NextProtocol(ids));
+            let parsed = parse_message(&serialize_message(&records)).unwrap();
+            assert!(matches!(
+                validate_response("h", OFFERED_AEAD_IDS, &parsed),
+                Err(KeError::MultipleProtocolIds)
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_response_rejects_extra_aead_ids_in_one_record() {
+        let first = aead::AES_SIV_CMAC_256;
+        for ids in [
+            vec![first, aead::AES_128_GCM_SIV],
+            vec![first, first],
+            vec![first, 999],
+            vec![999, first],
+        ] {
+            let mut records = well_formed_response();
+            records[1] = rec(false, RecordKind::AeadAlgorithm(ids));
+            let parsed = parse_message(&serialize_message(&records)).unwrap();
+            assert!(matches!(
+                validate_response("h", OFFERED_AEAD_IDS, &parsed),
+                Err(KeError::MultipleAeadIds)
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_response_distinguishes_empty_protocol_from_missing() {
+        // No AEAD record is required if the server declines NTPv4.
+        let mut records = vec![
+            rec(true, RecordKind::NextProtocol(vec![])),
+            rec(true, RecordKind::EndOfMessage),
+        ];
+        assert!(matches!(
+            validate_response("h", OFFERED_AEAD_IDS, &records),
+            Err(KeError::NoCommonProtocol)
+        ));
+        records.remove(0);
+        assert!(matches!(
+            validate_response("h", OFFERED_AEAD_IDS, &records),
+            Err(KeError::MissingNextProtocol)
+        ));
+    }
+
+    #[test]
+    fn validate_response_checks_the_actual_offer_not_just_implementation_support() {
+        // The same ID is supported in standard mode but absent in strict mode.
+        let records = well_formed_response();
+        assert!(validate_response("h", OFFERED_AEAD_IDS, &records).is_ok());
+        assert!(matches!(
+            validate_response("h", STRICT_256BIT_AEAD_IDS, &records),
+            Err(KeError::UnsupportedAead(aead::AES_SIV_CMAC_256))
+        ));
+    }
+
+    #[test]
+    fn validate_response_rejects_unoffered_protocol() {
         let records = vec![
             rec(true, RecordKind::NextProtocol(vec![0xFFFF])),
             rec(
@@ -1299,8 +1364,8 @@ mod validate_response {
             rec(true, RecordKind::EndOfMessage),
         ];
         match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::NoCommonProtocol) => {}
-            other => panic!("expected NoCommonProtocol, got {other:?}"),
+            Err(KeError::UnofferedProtocol(0xFFFF)) => {}
+            other => panic!("expected UnofferedProtocol(0xFFFF), got {other:?}"),
         }
     }
 
@@ -1587,13 +1652,9 @@ mod validate_response {
         assert_eq!(p2.aead_id, aead::AES_128_GCM_SIV);
     }
 
-    /// RFC 8915 §4.1.5 — the `AeadAlgorithm` record may carry an empty
-    /// body as a server-side refusal signal ("the server is unwilling
-    /// to use any of the client-offered algorithms"). That shape is
-    /// materially different from a fully missing record: the former
-    /// is a policy mismatch worth surfacing to the user, the latter
-    /// is a non-conforming server. `validate_response` must distinguish
-    /// the two via dedicated error variants.
+    /// An empty record is a refusal, not an omission. Even when the
+    /// offer includes mandatory ID 15 (so RFC 8915 §4.1.5 forbids an
+    /// empty response for NTPv4), preserve that diagnostic.
     #[test]
     fn validate_response_distinguishes_empty_aead_from_missing() {
         let mut records = well_formed_response();

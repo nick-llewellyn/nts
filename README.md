@@ -753,6 +753,16 @@ RFC 8915 interoperability with classical servers:
   when the server negotiates a 256-bit AEAD (a server may still select
   the offered AES-128 baseline, which remains available for RFC 8915
   interoperability).
+- **NTS-KE response selection (both policies).** [RFC 8915 §4.1.2](https://www.rfc-editor.org/rfc/rfc8915.html#section-4.1.2)
+  requires a subset of the offered protocols. This client offers only
+  NTPv4, so success requires one critical Next Protocol record listing
+  only ID `0`, once. [Section 4.1.5](https://www.rfc-editor.org/rfc/rfc8915.html#section-4.1.5)
+  requires one AEAD Algorithm record for NTPv4. Its Critical bit is
+  optional; the server may choose any **one** algorithm actually offered.
+  A list of IDs (even repeats), an unoffered ID, a duplicate record or
+  a missing required record fails negotiation with `NtsError.keProtocol`.
+  An empty list is reported as refusal, not a missing record, even when
+  the server was required to accept the offered baseline (ID `15`).
 - **Runtime negotiation telemetry.** Both `NtsTimeSample` and
   `NtsWarmCookiesOutcome` expose `tlsKeyExchangeGroup` and
   `tlsCipherSuite` as raw IANA code points (e.g. `0x11ec` for

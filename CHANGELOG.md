@@ -292,6 +292,13 @@ tarball.
   count excludes rejected attempts, which still count as refusals.
   ([#505](https://github.com/nick-llewellyn/nts/pull/505))
 
+- **NTS-KE no longer accepts extra selection IDs.** A server must select
+  only NTPv4 and exactly one offered AEAD. A list containing the expected
+  protocol or starting with an acceptable algorithm no longer suffices;
+  repeated IDs also fail with `NtsError.keProtocol`. An unoffered protocol
+  is now identified separately from an empty refusal. Servers returning
+  multiple IDs must send a single selection instead.
+
 ### Added
 
 - **The example app's server search matches locations and its actions never
