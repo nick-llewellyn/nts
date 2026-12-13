@@ -11411,6 +11411,95 @@ fn check_detached_leader_panic(clear: bool) {
     assert!(lock_recover(&table.inflight).is_empty());
 }
 
+/// `invalidate(spec)` detaches only that endpoint's in-flight handshake. The
+/// handshake of another port on the same host, and of another host, stays
+/// registered, is joined by a later caller and still installs its session.
+#[test]
+fn targeted_invalidation_leaves_other_endpoints_in_flight_handshakes_alone() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let target = NtsServerSpec {
+        host: "invalidate-target.test".into(),
+        port: 4460,
+    };
+    let same_host = NtsServerSpec {
+        host: target.host.clone(),
+        port: 4461,
+    };
+    let other_host = NtsServerSpec {
+        host: "invalidate-other.test".into(),
+        port: 4460,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = BoundedRelease::new();
+    let leaders: Vec<_> = [(&target, 40), (&same_host, 41), (&other_host, 42)]
+        .into_iter()
+        .map(|(spec, generation)| {
+            let entered = Arc::new(BoundedRelease::new());
+            let leader = spawn_blocking_policy_leader(
+                &table, spec, None, generation, &calls, &entered, &release,
+            );
+            entered
+                .handle()
+                .wait_release(Duration::from_secs(3))
+                .expect("leader enters its handshake");
+            leader
+        })
+        .collect();
+    assert_eq!(lock_recover(&table.inflight).len(), 3);
+
+    assert!(!table.invalidate(&target));
+
+    {
+        let inflight = lock_recover(&table.inflight);
+        assert!(!inflight.contains_key(&default_sf_key(&session_key(&target))));
+        for survivor in [&same_host, &other_host] {
+            let slot = inflight
+                .get(&default_sf_key(&session_key(survivor)))
+                .expect("an unrelated endpoint's slot stays registered");
+            assert!(!slot.retired.load(Ordering::Acquire));
+        }
+    }
+    // A later caller for a surviving endpoint joins its handshake.
+    let (t, s) = (Arc::clone(&table), same_host.clone());
+    let joiner = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        t.checkout_with(&clock, &s, test_deadline_5s(&clock), 4, &|_, _, _, _| {
+            panic!("a caller for a surviving endpoint must join its handshake")
+        })
+    });
+    await_singleflight_state(
+        &table,
+        &session_key(&same_host),
+        Duration::from_secs(5),
+        |slot| slot.is_some_and(|s| Arc::strong_count(s) == 3),
+    );
+
+    release.release();
+    for leader in leaders {
+        leader.join().unwrap().unwrap();
+    }
+    assert_eq!(joiner.join().unwrap().unwrap().0.session_generation, 41);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the joiner ran no handshake"
+    );
+    let map = lock_recover(&table.map);
+    assert!(!map.contains_key(&default_sf_key(&session_key(&target))));
+    assert_eq!(
+        map[&default_sf_key(&session_key(&same_host))].generation,
+        41
+    );
+    assert_eq!(
+        map[&default_sf_key(&session_key(&other_host))].generation,
+        42
+    );
+    drop(map);
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
 #[test]
 fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
