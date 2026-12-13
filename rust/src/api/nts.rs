@@ -3061,6 +3061,11 @@ pub struct NtsWorkerBudget {
     // timer poll to worker admission, as one sequence. A fresh reader per
     // poll would accept a backwards step that stays above `started`.
     history: SharedHistory,
+    // Orders a poll's claim check and its read against the worker's claim
+    // and read. Held across both halves of each, so no poll can pass the
+    // check, lose the race to admission, and then read after the hand-off,
+    // where the worker's own reader would never see that reading.
+    handoff: Mutex<()>,
     claimed: AtomicBool,
 }
 
@@ -3076,6 +3081,7 @@ impl NtsWorkerBudget {
             started,
             timeout: effective_timeout(timeout_ms),
             history: SharedHistory::starting_at(started),
+            handoff: Mutex::new(()),
             claimed: AtomicBool::new(false),
         })
     }
@@ -3119,13 +3125,16 @@ impl NtsWorkerBudget {
     /// call atomically, so even a later clock regression cannot revive it.
     #[flutter_rust_bridge::frb(sync)]
     pub fn pending_micros(&self) -> Result<Option<i64>, NtsError> {
+        // Admission cannot claim between the check and the read below, so a
+        // poll that finds the call unclaimed finishes reading before the
+        // worker takes over, and no poll reads afterwards.
+        let _handoff = lock_recover(&self.handoff);
         if self.claimed.load(Ordering::Acquire) {
             return Ok(None);
         }
         let remaining = self.remaining(&SequentialReader::bind());
-        if !matches!(remaining, Ok(d) if !d.is_zero()) && self.claimed.swap(true, Ordering::AcqRel)
-        {
-            return Ok(None);
+        if !matches!(remaining, Ok(d) if !d.is_zero()) {
+            self.claimed.store(true, Ordering::Release);
         }
         // Bounded by u32 milliseconds.
         remaining.map(|d| Some(d.as_micros() as i64))
@@ -3223,6 +3232,8 @@ impl CallBudget<'_> {
                 Ok((started, effective_timeout(ms)))
             }
             Self::Queued(budget) => {
+                // Released on leaving this arm, before any network work.
+                let _handoff = lock_recover(&budget.handoff);
                 if budget.claimed.swap(true, Ordering::AcqRel) || budget.remaining(clock)?.is_zero()
                 {
                     return Err(NtsError::Timeout {

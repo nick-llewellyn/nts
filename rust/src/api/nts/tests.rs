@@ -232,6 +232,73 @@ fn worker_budget_accepts_equal_readings_across_polls_and_admission() {
 }
 
 #[test]
+fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    use std::sync::{atomic::Ordering, mpsc, Arc};
+    use std::time::Duration;
+    let _shared = test_sync::shared();
+    let (budget_tx, budget_rx) = mpsc::channel();
+    let (reading_tx, reading_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (admitted_tx, admitted_rx) = mpsc::channel::<()>();
+    // The poll runs on its own thread so its raw reader can park mid-read.
+    let poller = std::thread::spawn(move || {
+        let mut reads = 0;
+        with_raw_override(
+            move || {
+                reads += 1;
+                match reads {
+                    1 => Ok(RawSample::Linux { sec: 100, nsec: 0 }),
+                    2 => {
+                        // Past the claim check, inside the read.
+                        reading_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(RawSample::Linux {
+                            sec: 100,
+                            nsec: 20_000_000,
+                        })
+                    }
+                    _ => panic!("a poll read the clock after the worker's hand-off"),
+                }
+            },
+            || {
+                let budget = Arc::new(NtsWorkerBudget::new(60).unwrap());
+                budget_tx.send(Arc::clone(&budget)).unwrap();
+                let first = budget.pending_micros().unwrap();
+                admitted_rx.recv().unwrap();
+                (first, budget.pending_micros().unwrap())
+            },
+        )
+    });
+    let budget = budget_rx.recv().unwrap();
+    reading_rx.recv().unwrap();
+    let worker = {
+        let budget = Arc::clone(&budget);
+        std::thread::spawn(move || {
+            let clock = SequentialReader::bind();
+            CallBudget::Queued(&budget).admit(&clock).map(|_| ())
+        })
+    };
+    // Admission may not claim between a poll's check and its read, or that
+    // reading would land after the hand-off, where the worker's own reader
+    // never sees it.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !budget.claimed.load(Ordering::Acquire),
+        "admission claimed the call while a poll was mid-read"
+    );
+    release_tx.send(()).unwrap();
+    // The worker reads the real clock, far past this scripted anchor, so it
+    // ends in a timeout. Only the ordering is under test.
+    assert!(worker.join().unwrap().is_err());
+    assert!(budget.claimed.load(Ordering::Acquire));
+    admitted_tx.send(()).unwrap();
+    // The poll that read first still reports its remainder; once admission
+    // has claimed the call, a later poll hands over without reading.
+    assert_eq!(poller.join().unwrap(), (Some(40_000), None));
+}
+
+#[test]
 fn worker_budget_polls_from_many_threads_never_report_a_false_regression() {
     use crate::nts::boottime::test_sync;
     let _shared = test_sync::shared();
