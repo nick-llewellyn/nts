@@ -16,11 +16,12 @@ part of 'nts.dart';
 /// NTS-KE (TCP connect, TLS handshake, record I/O) and the AEAD-NTPv4
 /// UDP exchange as one shrinking deadline. It starts before the call is
 /// posted to the worker pool, so time spent waiting at the Dart bridge
-/// gate or for a native worker counts toward the budget.
+/// gate or for a native worker counts toward the budget. If omitted,
+/// `timeout` defaults to [kDefaultTimeout].
 ///
-/// A handshake or UDP reply that
-/// completes at or after that deadline is reported as a timeout, never
-/// as a late success. Defaults to [kDefaultTimeout] when omitted.
+/// Starting in 13.0, a handshake that finishes or a UDP reply that arrives
+/// at or after the caller's deadline is reported as a timeout. Earlier
+/// releases could accept these late results.
 ///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
 /// DNS resolver: if the global in-flight counter has already reached

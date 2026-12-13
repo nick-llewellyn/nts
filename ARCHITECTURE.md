@@ -941,7 +941,8 @@ Three invariants make the loop converge:
   `NtsError::Timeout(TimeoutPhase::KeRecordIo)` (the most accurate
   single bucket for "stuck waiting on a KE handshake we did not
   run ourselves") and returns immediately. The deadline also governs
-  when a result is *accepted*: one that lands at or after the caller's
+  when a result is *accepted* (new in 13.0; earlier releases could
+  accept a late completion): one that lands at or after the caller's
   deadline is a timeout for that caller, never a late success, and the
   test is per caller. A leader whose handshake finishes at or after its
   own deadline still installs the session and publishes it, because each

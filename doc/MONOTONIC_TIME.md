@@ -235,7 +235,8 @@ as a phase-attributed `NtsError.timeout` (`TimeoutPhase.dnsTimeout`,
 failure.
 
 The deadline also decides when a result is accepted, not only when a
-wait ends. A handshake that completes at or after its caller's deadline
+wait ends (new in 13.0; earlier releases could accept a late
+completion). A handshake that completes at or after its caller's deadline
 is a `keRecordIo` timeout for that caller, never a late success; other
 callers sharing the handshake judge it against their own deadlines, so a
 caller with a longer budget still receives it. A UDP reply whose strict
