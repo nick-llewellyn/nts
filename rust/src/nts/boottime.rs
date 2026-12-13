@@ -43,6 +43,7 @@ use std::ops::Add;
 #[cfg(not(test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Version of the coordinate semantics documented in the module doc.
@@ -755,6 +756,61 @@ impl SequentialReader {
     /// [`BootInstant::checked_remaining_until`].
     pub(crate) fn remaining_until(&self, deadline: BootInstant) -> Result<Duration, ClockFault> {
         self.instant()?.checked_remaining_until(deadline)
+    }
+}
+
+/// One sequence of readings that more than one [`SequentialReader`], on
+/// more than one thread, takes in turn.
+///
+/// A [`SequentialReader`] compares only the readings it took itself.
+/// An operation that is handed from reader to reader, such as a bridge
+/// call that one thread polls while another thread admits it, would
+/// therefore start a fresh history at every hand-off and accept a
+/// reading below one an earlier reader had already seen, so long as it
+/// stayed above the operation's anchor. Reading through
+/// [`read`](Self::read) compares each reading with the last one taken
+/// through this history, whichever reader and thread took it.
+///
+/// The lock is held across the read itself. That is what makes the
+/// recorded order the order the readings were taken in: two threads
+/// that read 100 and 101 cannot publish them as 101 then 100 and report
+/// a regression the source never had, which is the false report
+/// [`SequentialReader`] avoids by never sharing a history. The read is
+/// one clock call, so the critical section stays short; nothing else is
+/// ever acquired while it is held.
+#[derive(Debug)]
+pub(crate) struct SharedHistory {
+    last: Mutex<Option<i64>>,
+}
+
+impl SharedHistory {
+    /// Start the sequence at `first`, a reading taken elsewhere, so the
+    /// next one cannot be below it.
+    pub(crate) fn starting_at(first: BootInstant) -> Self {
+        Self {
+            last: Mutex::new(Some(first.micros())),
+        }
+    }
+
+    /// Take the next reading through `reader`, and fail with
+    /// [`ClockFault::Regression`] when it is strictly below the last one
+    /// this history recorded (equal is fine). A fault from `reader` is
+    /// returned as it is. As with [`SequentialReader::read`], a
+    /// regression advances the generation, and no fault updates the
+    /// history, so a later reading fails again.
+    pub(crate) fn read(&self, reader: &SequentialReader) -> Result<BootInstant, ClockFault> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let reading = reader.read()?;
+        if let Some(previous) = *last {
+            if reading.micros < previous {
+                return Err(observe_fault(ClockFault::Regression {
+                    previous,
+                    observed: reading.micros,
+                }));
+            }
+        }
+        *last = Some(reading.micros);
+        Ok(reading.into())
     }
 }
 

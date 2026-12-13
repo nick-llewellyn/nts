@@ -416,6 +416,14 @@ receive `TimeoutPhase.bridgeSaturation` before the worker dequeues the
 request. The bridge slot is held until that request actually returns.
 Expiry in either queue starts no network work and carries no backend.
 
+Every reading the budget takes, at creation, in each timer poll and at
+worker admission, joins one sequence kept under a lock, whichever
+thread reads. A reading below an earlier one fails the call with
+`NtsError.clockFault` at `admission` even when it stays above the
+anchor, so a regressed clock cannot lengthen the remainder or start
+queued work. The failure retires the call, so the worker cannot revive
+it later.
+
 For the Dart queue, both metering and cancellation read the sleep-aware
 `MonotonicClock`. Deadlines are absolute boot-clock readings, swept by
 one queue-wide timer capped at 250 ms per arming rather than a

@@ -240,7 +240,9 @@ tarball.
   warm-ups on either client surface can now fail with `bridgeSaturation`
   while waiting for a shared worker, even below the isolate's bridge cap.
   No network work starts for expired requests. Reduce concurrent fan-out
-  rather than raising the cap to handle shared pool saturation.
+  rather than raising the cap to handle shared pool saturation. A clock
+  reading below an earlier one taken for the same call, even above its
+  start, fails it as `NtsError.clockFault` at `admission`.
   ([#496](https://github.com/nick-llewellyn/nts/pull/496))
 
 ### Added

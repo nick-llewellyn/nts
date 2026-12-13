@@ -60,7 +60,7 @@ use rustls::pki_types::{ServerName, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadError, AeadKey};
-use crate::nts::boottime::{BootInstant, ClockFault, SequentialReader};
+use crate::nts::boottime::{BootInstant, ClockFault, SequentialReader, SharedHistory};
 use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
@@ -3057,6 +3057,10 @@ fn validate_verification_time(
 pub struct NtsWorkerBudget {
     started: BootInstant,
     timeout: Duration,
+    // Every reading taken for this call, from construction through each
+    // timer poll to worker admission, as one sequence. A fresh reader per
+    // poll would accept a backwards step that stays above `started`.
+    history: SharedHistory,
     claimed: AtomicBool,
 }
 
@@ -3071,13 +3075,19 @@ impl NtsWorkerBudget {
         Ok(Self {
             started,
             timeout: effective_timeout(timeout_ms),
+            history: SharedHistory::starting_at(started),
             claimed: AtomicBool::new(false),
         })
     }
 
+    /// Budget left at a fresh reading taken through `clock` and recorded in
+    /// the call-wide history, so a reading below an earlier poll's or
+    /// below the anchor is a clock fault, never a longer remainder.
     fn remaining(&self, clock: &SequentialReader) -> Result<Duration, NtsError> {
-        let elapsed = clock
-            .elapsed_since(self.started)
+        let elapsed = self
+            .history
+            .read(clock)
+            .and_then(|now| now.checked_duration_since(self.started))
             .map_err(NtsError::clock_fault(ClockFaultStage::Admission, clock))?;
         Ok(self.timeout.saturating_sub(elapsed))
     }
