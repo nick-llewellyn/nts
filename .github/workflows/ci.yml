@@ -1061,6 +1061,10 @@ jobs:
           GRADLE_OPTS: -Dorg.gradle.daemon=false
         run: |
           set -euo pipefail
+          # Flutter Native Assets uses ANDROID_NDK_HOME before SDK discovery,
+          # independently of Gradle's ndkVersion. The runner default can be
+          # r27, below the build hook's r28 floor for 16 KB page alignment.
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?Missing latest Android NDK}"
           flutter pub get
           flutter build apk --debug --no-pub --target-platform android-arm64
           apk=build/app/outputs/flutter-apk/app-debug.apk
