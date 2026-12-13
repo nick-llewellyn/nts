@@ -298,6 +298,7 @@ tarball.
   repeated IDs also fail with `NtsError.keProtocol`. An unoffered protocol
   is now identified separately from an empty refusal. Servers returning
   multiple IDs must send a single selection instead.
+  ([#510](https://github.com/nick-llewellyn/nts/pull/510))
 
 ### Added
 
