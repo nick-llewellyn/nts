@@ -377,6 +377,13 @@ tarball.
   IPv6 addresses such as `::1`.
   ([#498](https://github.com/nick-llewellyn/nts/pull/498))
 
+- **`nts_cli --json` keeps stale-library warnings machine-readable.**
+  A nonfatal library warning is now one `bridge_warning` event on stderr.
+  It does not trigger `--exit-on-error`. With `--mock`, every JSON event
+  on either stream includes `"simulated": true`; native events omit the
+  field. Help, usage errors and fatal setup diagnostics remain text.
+  ([#501](https://github.com/nick-llewellyn/nts/pull/501))
+
 - **The example mock refuses strict-policy hosts with the engine's wording.**
   Under `--mock --crypto-policy strict-post-quantum`, a valid host outside the
   known post-quantum set was refused with `mock: peer <host> does not support

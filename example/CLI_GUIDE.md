@@ -567,8 +567,9 @@ with an `Unhandled: RangeError` that looks like a protocol fault. Run
 (`rust/` unless you passed `--library`) and try again. The run is not
 blocked, because the mismatch is possible rather than certain. Under
 `--json` this is one `bridge_warning` event on stderr (`level: WARN`,
-`source: nts_bridge`, `host: -`, `message` with escaped newlines). It
-does not trigger `--exit-on-error`.
+`source: nts_bridge`, `host: -`, `message` with escaped newlines). The
+check runs before the library loads, so the warning can precede a plain
+text setup error if the library then fails to load.
 
 ## JSON output
 
@@ -692,5 +693,6 @@ mode.
 By default, a run where every host produced a `WARN` still exits `0`
 provided the engine itself initialised — the CLI treats per-host
 failures as information, not as an overall command failure. Pass
-`--exit-on-error` to opt into the stricter "any failure is a failure"
-semantics commonly expected by CI runners.
+`--exit-on-error` to fail the run on a host failure. A `bridge_warning`
+alone never changes the exit code, so use the exit code rather than the
+presence of stderr output in CI.
