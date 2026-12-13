@@ -202,6 +202,11 @@ List<InlineSpan> buildLogEntrySpans(
   final ts = e.timestamp.toIso8601String();
   final lvl = e.level.name.toUpperCase().padRight(5);
   final hostPart = e.host == null ? '' : ' [${e.host}]';
+  // Success messages already carry trust=...; failure messages do not.
+  final backend = e.trustBackend;
+  final backendPart = backend != null && e.level != NtsLogLevel.info
+      ? ' [backend=${backend.name}]'
+      : '';
   return [
     TextSpan(
       text: '$ts ',
@@ -212,7 +217,7 @@ List<InlineSpan> buildLogEntrySpans(
       style: TextStyle(color: messageColour, fontWeight: FontWeight.w600),
     ),
     TextSpan(
-      text: '${e.source}$hostPart  ',
+      text: '${e.source}$hostPart$backendPart  ',
       style: TextStyle(color: dimColour),
     ),
     TextSpan(

@@ -226,6 +226,7 @@ class MockNtsApi implements NtsRustLibApi {
     if (_random.nextInt(200) == 0) {
       throw const NtsError.authentication(
         message: 'mock: synthetic AEAD tag mismatch',
+        trustBackend: TrustBackend.platform,
       );
     }
 

@@ -65,7 +65,10 @@ exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD):
 - At launch, badges and the **`PQ`** filter are seeded from the catalog
   hosts verified to negotiate post-quantum NTS-KE (without altering the
   upstream `nts-sources.yml` schema).
-- Live badge updates are positive-only: a successful
+- With an explicit mock or automatic mock fallback, observations are
+  **simulated** from the catalog. The PQ filter includes them, but the
+  badge tooltip and accessibility label never call them verified live.
+- On the native bridge, live badge updates are positive-only: a successful
   **Strict PQ (256-bit)** query or warm-up promotes the host to a
   live-verified **`PQ`** badge, and a **Standard (PQ preferred)** query
   promotes the host only when all three dimensions (`kx=`, `cipher=`,
@@ -169,6 +172,12 @@ Below the action strip, the **Trust status** panel shows both
 `last-handshake-crypto:` (the negotiated TLS key-exchange group, TLS
 1.3 cipher suite, and NTS AEAD — highlighted in green when a
 post-quantum key-exchange group was negotiated).
+
+Failures show the originating backend when known, not necessarily a
+completed certificate verification. A result from a replaced client is
+marked superseded in the log and export, and does not update the active
+client's status. `dnsSaturation` and `dnsSpawnFailed` indicate immediate
+local refusal, not a remote server that missed a deadline.
 
 ### Clock mode
 

@@ -22,6 +22,8 @@ import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
         CryptoPolicy,
+        NtsBridge,
+        NtsBridgeState,
         StrictClockError,
         StrictClockInvalidationReason,
         StrictClockProvenance,
@@ -123,7 +125,11 @@ class AppState {
     required this.favorites,
     required this.log,
     this.mockFallback = false,
-  }) : selected = signal<NtsServerEntry?>(
+    NtsBridgeState? bridgeState,
+  }) : simulated =
+           mockFallback ||
+           (bridgeState ?? NtsBridge.state) != NtsBridgeState.native,
+       selected = signal<NtsServerEntry?>(
          catalog.isEmpty ? null : catalog.first,
        ),
        searchQuery = signal<String>(''),
@@ -159,6 +165,10 @@ class AppState {
   /// shell's corner banner, which [bridgeLoadError] cannot: a catalog
   /// error populates that field while leaving the bridge as requested.
   final bool mockFallback;
+
+  /// The bridge is fixed for this session. Never infer provenance from
+  /// the display label or from the presence of a bootstrap error.
+  final bool simulated;
 
   /// Immutable, sorted-by-hostname server catalog loaded from
   /// `assets/nts-sources.yml` during bootstrap.
@@ -240,20 +250,23 @@ class AppState {
   final Signal<HandshakeCryptoSummary?> lastHandshakeCrypto;
 
   /// Runtime per-host post-quantum observations recorded by
-  /// [NtsController] from live handshakes. Entries here override the
+  /// [NtsController] from real or simulated handshakes. Entries override the
   /// point-in-time [kKnownPostQuantumHosts] seed for badges and filtering.
   final Signal<Map<String, bool>> observedPostQuantum;
 
   /// Whether [hostname] should carry the PQ badge and pass the PQ filter:
-  /// prefers any live observation recorded this session, falling back to
+  /// prefers any observation recorded this session, falling back to
   /// the [kKnownPostQuantumHosts] catalog probe seed.
   bool isPostQuantumServer(String hostname) =>
       observedPostQuantum.value[hostname] ?? isKnownPostQuantumHost(hostname);
 
-  /// Whether [hostname]'s PQ badge reflects a live handshake observed
-  /// during this app session rather than the static catalog probe seed.
-  bool isObservedPostQuantum(String hostname) =>
-      observedPostQuantum.value.containsKey(hostname);
+  /// Source shared by badge tooltips and accessibility labels.
+  String postQuantumSource(String hostname) {
+    if (!observedPostQuantum.value.containsKey(hostname)) {
+      return 'catalog probe';
+    }
+    return simulated ? 'simulated' : 'verified live';
+  }
 
   /// Clock the Get Time action runs on. Defaults to
   /// [ClockMode.legacy], the behaviour the app had before the strict

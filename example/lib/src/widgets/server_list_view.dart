@@ -155,6 +155,9 @@ class _FilterBar extends StatelessWidget {
                   return FilterChip(
                     selected: active,
                     onSelected: (v) => state.postQuantumOnly.value = v,
+                    tooltip: state.simulated
+                        ? 'PQ: catalog and simulated observations'
+                        : 'PQ: catalog and live observations',
                     showCheckmark: false,
                     avatar: Icon(
                       Icons.enhanced_encryption_outlined,
@@ -215,7 +218,7 @@ class _ServerTile extends StatelessWidget {
         );
         final isSelected = state.selected.value?.hostname == entry.hostname;
         final isPq = state.isPostQuantumServer(entry.hostname);
-        final isLivePq = state.isObservedPostQuantum(entry.hostname);
+
         return ListTile(
           dense: true,
           selected: isSelected,
@@ -236,7 +239,11 @@ class _ServerTile extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          trailing: isPq ? _PostQuantumBadge(verifiedLive: isLivePq) : null,
+          trailing: isPq
+              ? _PostQuantumBadge(
+                  source: state.postQuantumSource(entry.hostname),
+                )
+              : null,
           onTap: () => state.selected.value = entry,
         );
       },
@@ -245,19 +252,17 @@ class _ServerTile extends StatelessWidget {
 }
 
 class _PostQuantumBadge extends StatelessWidget {
-  const _PostQuantumBadge({required this.verifiedLive});
+  const _PostQuantumBadge({required this.source});
 
-  final bool verifiedLive;
+  final String source;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = NtsColors.of(context);
-    final tooltip = verifiedLive
-        ? 'Post-quantum ML-KEM + 256-bit (verified live)'
-        : 'Post-quantum ML-KEM + 256-bit (catalog probe)';
+    final tooltip = 'Post-quantum ML-KEM + 256-bit ($source)';
     return Semantics(
-      label: 'Post-quantum supported',
+      label: 'Post-quantum supported ($source)',
       container: true,
       excludeSemantics: true,
       child: Tooltip(
