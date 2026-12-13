@@ -2218,7 +2218,10 @@ struct HandshakeSlot {
     /// [`Self::can_join_as_successor`]) — so delayed post-bootstrap siblings
     /// share one outcome without inheriting pre-bootstrap outcomes, expired
     /// no-attempt timeouts, or (in a never-ready process) a shorter-deadline
-    /// sibling's completed error.
+    /// sibling's completed error. A slot that completed as a non-retirable
+    /// cache-only success ran no handshake, so the forced-refresh successor
+    /// linked on it is shared by every sibling parked on it and its completed
+    /// outcome is reused regardless of readiness (the same exclusions apply).
     post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
     /// Whether this slot was minted as a retry successor (from a
     /// `retry_origin` in `SessionTable::elect_or_join`). Preserving this
@@ -2232,9 +2235,25 @@ struct HandshakeSlot {
 #[derive(Clone, Debug)]
 enum SlotSuccess {
     Fresh(HandshakeSlotOk),
-    // The newly elected query leader found a usable session. Queries
-    // may draw from it; forced warm-ups still need a real handshake.
-    CacheHit,
+    /// The newly elected query leader found a usable session. Queries
+    /// may draw from it; forced warm-ups still need a real handshake.
+    /// The session's retirement flag travels with the outcome so a
+    /// retirable pre-bootstrap session keeps the Android retry origin
+    /// that a `Fresh` retirable outcome would have kept.
+    CacheHit {
+        retire_on_android_platform_init: bool,
+    },
+}
+
+impl SlotSuccess {
+    fn retire_on_android_platform_init(&self) -> bool {
+        match self {
+            Self::Fresh(ok) => ok.retire_on_android_platform_init,
+            Self::CacheHit {
+                retire_on_android_platform_init,
+            } => *retire_on_android_platform_init,
+        }
+    }
 }
 
 impl HandshakeSlot {
@@ -2331,11 +2350,26 @@ impl HandshakeSlot {
             match g.as_ref() {
                 None => return true,
                 Some(Ok(SlotSuccess::Fresh(ok))) => !ok.retire_on_android_platform_init,
-                Some(Ok(SlotSuccess::CacheHit)) => false,
+                Some(Ok(SlotSuccess::CacheHit { .. })) => false,
                 Some(Err(err)) => !err.no_attempt_deadline && !err.pre_android_init,
             }
         };
         completed_post_init && can_reuse_completed()
+    }
+
+    /// Whether this slot completed by serving an already-installed session
+    /// that is not retirable on Android JNI bootstrap. No handshake ran on
+    /// it, so a retry successor linked here is a forced refresh that every
+    /// sibling parked on this slot may share, whether or not Android
+    /// bootstrap has completed (see [`Self::can_join_as_successor`] for the
+    /// outcomes a completed successor still never shares).
+    fn completed_cache_only(&self) -> bool {
+        matches!(
+            lock_recover(&self.result).as_ref(),
+            Some(Ok(SlotSuccess::CacheHit {
+                retire_on_android_platform_init: false
+            }))
+        )
     }
 
     /// The phase the leader was most recently observed in, mapped onto
@@ -3801,7 +3835,11 @@ impl SessionTable {
     ///   Android JNI bootstrap is ready — flattens every visited node onto
     ///   that slot and joins it directly, so delayed waiters from earlier
     ///   pre-bootstrap rounds (`S0 → S1 → S2`) still share `S2` instead of
-    ///   launching duplicate handshakes.
+    ///   launching duplicate handshakes. A successor linked directly on a
+    ///   non-retirable cache-only origin ([`HandshakeSlot::completed_cache_only`])
+    ///   is joinable under the same outcome exclusions without waiting for
+    ///   Android readiness, so a sibling delayed past a completed forced
+    ///   refresh shares it instead of starting another handshake.
     /// - Otherwise (no joinable successor along the chain), adopts an
     ///   already-active `inflight[key]` slot if present or mints a fresh slot
     ///   as `Role::Leader` in `inflight[key]`, and flattens every visited node
@@ -3828,8 +3866,13 @@ impl SessionTable {
                 let Some(successor) = next else {
                     break;
                 };
+                // A cache-only origin ran no handshake, so a successor linked
+                // directly on it is a forced refresh shared by every sibling
+                // parked on the origin; its completed outcome does not wait
+                // for Android readiness. Later hops keep the readiness rule.
+                let cache_only_origin = cursor.completed_cache_only();
                 if successor.can_join_as_successor(|| {
-                    *init_ready.get_or_insert_with(&mut can_reuse_completed)
+                    cache_only_origin || *init_ready.get_or_insert_with(&mut can_reuse_completed)
                 }) {
                     reusable = Some(successor);
                     break;
@@ -4083,7 +4126,7 @@ impl SessionTable {
                                 // ages out under the idle TTL.
                                 s.atime = now;
                                 let ctx = build_query_context(s, cookie);
-                                return Ok(Some(ctx));
+                                return Ok(Some((ctx, s.retire_on_android_platform_init)));
                             }
                             // Cache hit but the jar is unexpectedly empty —
                             // the cached session had completed a handshake,
@@ -4098,7 +4141,7 @@ impl SessionTable {
                 }
                 Ok(None)
             };
-            if let Some(ctx) = take_cached(android_init_ready)? {
+            if let Some((ctx, _)) = take_cached(android_init_ready)? {
                 return Ok((ctx, KePhaseTimings::default()));
             }
 
@@ -4132,8 +4175,10 @@ impl SessionTable {
                         .is_some_and(|s| s.cookies_remaining() > 0);
                     if candidate {
                         match take_cached(android_init_ready || is_android_init_ready()) {
-                            Ok(Some(ctx)) => {
-                                guard.publish(Ok(SlotSuccess::CacheHit));
+                            Ok(Some((ctx, retire_on_android_platform_init))) => {
+                                guard.publish(Ok(SlotSuccess::CacheHit {
+                                    retire_on_android_platform_init,
+                                }));
                                 return Ok((ctx, KePhaseTimings::default()));
                             }
                             Ok(None) => {}
@@ -4349,19 +4394,21 @@ impl SessionTable {
                     // waiter alone as `ClockFault { Session }`; the
                     // leader and the other waiters are unaffected.
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                        // Leader installed a session; loop back to phase
-                        // A and pop a cookie. If the slot was marked
-                        // `retire_on_android_platform_init`, preserve it as
-                        // `retry_from_slot` unconditionally: a Phase A cache
-                        // hit returns immediately and drops it, whereas any
-                        // Phase A cache miss (whether from post-bootstrap
-                        // retirement or a drained pre-bootstrap cookie jar)
-                        // links the next handshake onto `slot`'s shared
-                        // `post_init_successor` even if JNI initialization
-                        // completes after Phase A.
-                        Some(Ok(SlotSuccess::CacheHit)) => {}
-                        Some(Ok(SlotSuccess::Fresh(payload))) => {
-                            if payload.retire_on_android_platform_init {
+                        // Leader installed a session, or served one a
+                        // concurrent leader had installed (`CacheHit`); loop
+                        // back to phase A and pop a cookie. If the slot was
+                        // marked `retire_on_android_platform_init` (either
+                        // way, so a cache-only leader that reused a retirable
+                        // pre-bootstrap session keeps the same origin),
+                        // preserve it as `retry_from_slot` unconditionally: a
+                        // Phase A cache hit returns immediately and drops it,
+                        // whereas any Phase A cache miss (whether from
+                        // post-bootstrap retirement or a drained
+                        // pre-bootstrap cookie jar) links the next handshake
+                        // onto `slot`'s shared `post_init_successor` even if
+                        // JNI initialization completes after Phase A.
+                        Some(Ok(success)) => {
+                            if success.retire_on_android_platform_init() {
                                 retry_from_slot = Some(slot);
                             }
                         }
@@ -4563,14 +4610,23 @@ impl SessionTable {
             // receive the leader's harvested cookie count and
             // trust-backend via the singleflight slot's `Ok` payload
             // (`HandshakeSlotOk`), so they never re-acquire the session
-            // map. A warm waiter retries when the elected query only
-            // reused the cache, or when a post-bootstrap Android waiter
-            // wakes from a retirable
-            // pre-bootstrap outcome and links onto the slot's shared
-            // `post_init_successor` (or replaces a `no_attempt_deadline`
+            // map. A warm waiter retries through the slot's shared
+            // `post_init_successor` when the elected query only reused the
+            // cache (siblings then share one refresh, even a completed one,
+            // whether or not Android bootstrap has completed), or when a
+            // post-bootstrap Android waiter wakes from a retirable
+            // pre-bootstrap outcome (or replaces a `no_attempt_deadline`
             // successor, including when a caller joined a retry successor
             // directly via `inflight[cache_key]`).
             let retry_origin = retry_from_slot.take();
+            #[cfg(test)]
+            if retry_origin.is_some() {
+                tests::BEFORE_RETRY_ELECTION.with(|hook| {
+                    if let Some(run) = hook.take() {
+                        run();
+                    }
+                });
+            }
             let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 observed_android_init_ready || is_android_init_ready()
             });
@@ -4715,7 +4771,14 @@ impl SessionTable {
                 }
                 Role::Waiter(slot) => {
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                        Some(Ok(SlotSuccess::CacheHit)) => {}
+                        // The elected query only served a session, so no
+                        // refresh has run for this caller. Retry through the
+                        // cache-only slot's shared successor so siblings
+                        // parked on it collapse onto one forced refresh,
+                        // including one that completes before they resume.
+                        Some(Ok(SlotSuccess::CacheHit { .. })) => {
+                            retry_from_slot = Some(slot);
+                        }
                         Some(Ok(SlotSuccess::Fresh(payload))) => {
                             if payload.retire_on_android_platform_init && is_android_init_ready() {
                                 observed_android_init_ready = true;

@@ -10497,6 +10497,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
 
 thread_local! {
     pub(super) static BEFORE_QUERY_ELECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_RETRY_ELECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[test]
@@ -10656,6 +10657,252 @@ fn warm_waiter_on_a_cache_only_leader_still_forces_a_handshake() {
         lock_recover(&table.map)[&default_sf_key(&session_key(&spec))].generation,
         41
     );
+}
+
+/// Spawn a query that misses the cache, has a session installed before its
+/// election, and so becomes a cache-only leader. It holds at the election-time
+/// readiness recheck (after announcing on `rechecking`) until `gate` is
+/// released, keeping its slot in flight for the callers that join it.
+fn spawn_cache_only_query_leader(
+    table: &Arc<SessionTable>,
+    spec: &NtsServerSpec,
+    retirable: bool,
+    rechecking: std::sync::mpsc::Sender<()>,
+    gate: ReleaseHandle,
+) -> thread::JoinHandle<u64> {
+    let (t, s) = (Arc::clone(table), spec.clone());
+    thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let (other, sp) = (t.clone(), s.clone());
+        BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
+            let session = if retirable {
+                pre_init_webpki_session(&sp.host, 40, 4)
+            } else {
+                make_test_session_with_cookies(&sp.host, 123, 40, 4)
+            };
+            other.install(&sp, session);
+        })));
+        let clock = SequentialReader::bind();
+        let samples = AtomicUsize::new(0);
+        t.checkout_with_android_init(
+            &clock,
+            &s,
+            test_deadline_5s(&clock),
+            4,
+            &|_, _, _, _| panic!("cache-only leader must not handshake"),
+            &|| {
+                // Sample 0 is Phase A; sample 1 is the election-time recheck.
+                if samples.fetch_add(1, Ordering::SeqCst) == 1 {
+                    rechecking.send(()).unwrap();
+                    gate.wait_release(Duration::from_secs(5)).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap()
+        .0
+        .session_generation
+    })
+}
+
+/// A cache-only query leader that served a retirable pre-bootstrap session
+/// must leave its waiters the same retry origin a fresh retirable handshake
+/// would: once JNI is ready one waiter retries and fails, and a sibling that
+/// only resumes afterwards shares that failure instead of handshaking again.
+#[test]
+fn checkout_cache_only_retirable_leader_shares_failed_retry_with_delayed_sibling() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let host = "cache-only-retire.test";
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (enter, recheck, delay) = (
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+        BoundedRelease::new(),
+    );
+    let (at_election, both_missed) = std::sync::mpsc::channel();
+    let (rechecking, leader_ready) = std::sync::mpsc::channel();
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+
+    // Both siblings miss the empty cache, then hold before election so the
+    // cache-only leader below is the one that registers the slot.
+    let spawn_sibling = |delayed: bool| {
+        let (t, s, calls) = (Arc::clone(&table), spec.clone(), Arc::clone(&retry_calls));
+        let (enter, delay, at_election) = (enter.handle(), delay.handle(), at_election.clone());
+        thread::spawn(move || {
+            let _shared = crate::nts::boottime::test_sync::shared();
+            BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
+                at_election.send(()).unwrap();
+                enter.wait_release(Duration::from_secs(5)).unwrap();
+            })));
+            let clock = SequentialReader::bind();
+            let ready_calls = AtomicUsize::new(0);
+            let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert!(!delayed, "delayed sibling must share the failed retry");
+                Err(platform_retry_error())
+            };
+            // The second sample is the post-wake Phase A probe: hold the
+            // delayed sibling there until the other one has finished.
+            let ready = || {
+                if delayed && ready_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    delay.wait_release(Duration::from_secs(5)).unwrap();
+                }
+                true
+            };
+            t.checkout_with_android_init(&clock, &s, test_deadline_5s(&clock), 4, &hs, &ready)
+        })
+    };
+    let fast = spawn_sibling(false);
+    let slow = spawn_sibling(true);
+    for _ in 0..2 {
+        both_missed.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let leader = spawn_cache_only_query_leader(&table, &spec, true, rechecking, recheck.handle());
+    leader_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    enter.release();
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 4)
+    });
+    recheck.release();
+    assert_eq!(leader.join().expect("leader"), 40);
+    let fast_res = fast.join().expect("fast sibling");
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
+    delay.release();
+    let slow_res = slow.join().expect("delayed sibling");
+    for res in [fast_res, slow_res] {
+        assert!(matches!(
+            res,
+            Err(NtsError::KeProtocol {
+                trust_backend: Some(TrustBackend::Platform),
+                ..
+            })
+        ));
+    }
+    assert_eq!(retry_calls.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Copy)]
+enum SiblingRefresh {
+    Success,
+    Failure,
+    Retirable,
+}
+
+/// Two warm-ups park on a cache-only query leader's slot. The first one
+/// refreshes; the second only resumes after that refresh has completed.
+fn run_warm_siblings_on_cache_only_slot_case(refresh: SiblingRefresh) {
+    let table = Arc::new(SessionTable::new());
+    let host = match refresh {
+        SiblingRefresh::Success => "warm-cache-only-ok.test",
+        SiblingRefresh::Failure => "warm-cache-only-err.test",
+        SiblingRefresh::Retirable => "warm-cache-only-retire.test",
+    };
+    let spec = NtsServerSpec {
+        host: host.into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (recheck, delay) = (BoundedRelease::new(), BoundedRelease::new());
+    let (rechecking, leader_ready) = std::sync::mpsc::channel();
+    let handshakes = Arc::new(AtomicUsize::new(0));
+
+    let leader = spawn_cache_only_query_leader(&table, &spec, false, rechecking, recheck.handle());
+    leader_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let spawn_warm = |delayed: bool| {
+        let (t, s, calls) = (Arc::clone(&table), spec.clone(), Arc::clone(&handshakes));
+        let delay = delay.handle();
+        thread::spawn(move || {
+            let _shared = crate::nts::boottime::test_sync::shared();
+            if delayed {
+                // Resume only once the other warm-up's refresh has completed.
+                BEFORE_RETRY_ELECTION.set(Some(Box::new(move || {
+                    delay.wait_release(Duration::from_secs(5)).unwrap();
+                })));
+            }
+            let clock = SequentialReader::bind();
+            let hs =
+                |sp: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| match (
+                    calls.fetch_add(1, Ordering::SeqCst),
+                    refresh,
+                ) {
+                    (0, SiblingRefresh::Success) => Ok((
+                        make_test_session_with_cookies(&sp.host, 123, 41, 7),
+                        KePhaseTimings::default(),
+                    )),
+                    (0, SiblingRefresh::Failure) => Err(platform_retry_error()),
+                    (0, SiblingRefresh::Retirable) => Ok((
+                        pre_init_webpki_session(&sp.host, 41, 5),
+                        KePhaseTimings::default(),
+                    )),
+                    (1, SiblingRefresh::Retirable) => {
+                        Ok((platform_session(&sp.host, 42, 7), KePhaseTimings::default()))
+                    }
+                    (n, _) => panic!("unexpected handshake #{n}"),
+                };
+            t.warm_cookies_with_android_init(&clock, &s, test_deadline_5s(&clock), 4, &hs, &|| {
+                false
+            })
+        })
+    };
+    let fast = spawn_warm(false);
+    let slow = spawn_warm(true);
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 4)
+    });
+    recheck.release();
+    assert_eq!(leader.join().expect("cache-only leader"), 40);
+    let fast_res = fast.join().expect("fast warm-up");
+    assert!(lock_recover(&table.inflight)
+        .get(&default_sf_key(&key))
+        .is_none());
+    delay.release();
+    let slow_res = slow.join().expect("delayed warm-up");
+    match refresh {
+        SiblingRefresh::Success => {
+            assert_eq!(fast_res.expect("fast refresh").fresh_cookies, 7);
+            assert_eq!(slow_res.expect("shared refresh").fresh_cookies, 7);
+            assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        }
+        SiblingRefresh::Failure => {
+            assert!(matches!(fast_res, Err(NtsError::KeProtocol { .. })));
+            assert!(matches!(slow_res, Err(NtsError::KeProtocol { .. })));
+            assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        }
+        SiblingRefresh::Retirable => {
+            // A retirable refresh is a pre-bootstrap outcome: never shared
+            // while JNI readiness is unobserved, so the sibling refreshes.
+            assert_eq!(fast_res.expect("fast refresh").fresh_cookies, 5);
+            assert_eq!(slow_res.expect("own refresh").fresh_cookies, 7);
+            assert_eq!(handshakes.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[test]
+fn warm_waiters_on_a_cache_only_slot_share_a_completed_refresh() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::Success);
+}
+
+#[test]
+fn warm_waiters_on_a_cache_only_slot_share_a_completed_refresh_failure() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::Failure);
+}
+
+#[test]
+fn warm_waiters_on_a_cache_only_slot_do_not_share_a_retirable_refresh() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    run_warm_siblings_on_cache_only_slot_case(SiblingRefresh::Retirable);
 }
 
 fn spawn_blocking_policy_leader(
