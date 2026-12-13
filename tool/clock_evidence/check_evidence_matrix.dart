@@ -275,9 +275,14 @@ int _cellEnd(String line, int from) {
 
 /// Whether a table cell shows nothing: after HTML tags are removed (a
 /// comment stripped from `<span><!-- x --></span>` leaves `<span></span>`)
-/// only spaces and tabs remain.
-bool _showsNothing(String cell) =>
-    _isBlank(cell.replaceAll(RegExp('$_openTag|$_closeTag'), ''));
+/// and links with no label are removed (`[<!-- x -->](u)` leaves `[](u)`),
+/// only spaces and tabs remain. An image with no alt text still shows its
+/// image, and a code span still shows its code.
+bool _showsNothing(String cell) => _isBlank(
+  cell
+      .replaceAll(RegExp('$_openTag|$_closeTag'), '')
+      .replaceAll(RegExp('(?<!!)\\[[ \\t]*$_linkTail'), ''),
+);
 
 /// Markdown's blank line holds only spaces and tabs; `String.trim` also
 /// strips other Unicode whitespace, such as U+00A0, which is text.
@@ -779,11 +784,13 @@ List<String> _visiblePass(
     // for the paragraph above it; a code block can follow either.
     final completes =
         thematic.hasMatch(line) || (!codeAllowed && setext.hasMatch(line));
+    // A table is a completed block, not an open paragraph.
     codeAllowed =
         !spanned &&
         from == 0 &&
         (scanned.leading ||
             completes ||
+            table.contains(i) ||
             visible.isEmpty ||
             heading.hasMatch(visible));
     // What follows a comment that starts or ends the line is part of the

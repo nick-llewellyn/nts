@@ -1283,6 +1283,75 @@ void main() {
       }
     });
 
+    test('a link with no label shows nothing, an image or code does', () {
+      final rows = completeRows();
+      for (final (cells, diagnostic) in [
+        (
+          'pass | host | [<!-- only evidence -->](https://example.test/run) | ',
+          'is "pass" but records no evidence',
+        ),
+        ('pass | [<b><!-- m --></b>](u "t") | seen | ', 'records no method'),
+        (
+          'pending | host | | [ ](https://e.test/a(b))',
+          'is "pending" but records no next action',
+        ),
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: ['| source-contract | $cells |', ...rows.skip(1)],
+            ),
+          ),
+          [contains(diagnostic)],
+          reason: cells,
+        );
+      }
+      for (final evidence in [
+        '![](https://e.test/run.png)',
+        '[`run`](https://e.test/run)',
+        '[seen](https://e.test/run)',
+        '[![](https://e.test/run.png)](https://e.test/run)',
+      ]) {
+        expect(
+          problemsFor(
+            allPlatforms(
+              androidRows: [
+                '| source-contract | pass | host | $evidence | |',
+                ...rows.skip(1),
+              ],
+            ),
+          ),
+          isEmpty,
+          reason: evidence,
+        );
+      }
+    });
+
+    test('a lone tag right after a table starts an HTML block', () {
+      final rows = completeRows();
+      // A table is a finished block, not an open paragraph, so the tag
+      // may start a type 7 block and the second table inside it is raw
+      // HTML, not a table.
+      expect(
+        problemsFor(
+          allPlatforms(
+            androidLines: [
+              '',
+              header,
+              delimiter,
+              ...rows.skip(1),
+              '<custom-tag>',
+              header,
+              delimiter,
+              rows.first,
+              '', // ends the HTML block
+            ],
+          ),
+        ),
+        [contains('missing dimension "source-contract"')],
+      );
+    });
+
     test('a comment after a multi-line span still hides', () {
       final rows = completeRows();
       final problems = problemsFor(
