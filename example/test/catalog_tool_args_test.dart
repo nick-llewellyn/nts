@@ -130,6 +130,8 @@ void main() {
       Future<ProcessResult> run(List<String> options) => Process.run('dart', [
         'bin/$tool.dart',
         '--mock',
+        // Use the deterministic client, not the random singleton failures.
+        '--trust-mode=bundled-only',
         ...options,
         if (catalog) '--samples=1',
         if (tool == 'nts_manifest') '--output=${output.path}',
