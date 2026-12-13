@@ -928,12 +928,17 @@ class NtsStrictClockReading {
 /// burst-and-delay-compensation pattern callers should layer on top.
 class NtsTimeSample {
   /// Server transmit time as microseconds since the Unix epoch, taken
-  /// directly from the NTPv4 reply. No correction for the one-way
-  /// network delay between the server and this caller is applied; add
-  /// half the network delay — `peer_delay_micros / 2` when the peer
-  /// delay falls inside the selection window
-  /// `(0, round_trip_micros]`, else `round_trip_micros / 2` — to
-  /// estimate the server's clock at the moment the reply arrived. See
+  /// directly from the NTPv4 reply and read in the window from
+  /// 1970-01-01 through 2106-02-07 06:28:16 UTC (exclusive), so a small
+  /// seconds field denotes a date from 2036 onward, not 1900; dates
+  /// outside the window alias into it, because the packet carries no
+  /// era number (see the README's "NTP era and supported dates"). No
+  /// correction for the one-way network delay between the server and
+  /// this caller is applied; add half the network delay —
+  /// `peer_delay_micros / 2` when the peer delay falls inside the
+  /// selection window `(0, round_trip_micros]`, else
+  /// `round_trip_micros / 2` — to estimate the server's clock at the
+  /// moment the reply arrived. See
   /// `peer_delay_micros` for what the window admits.
   final PlatformInt64 utcUnixMicros;
 
