@@ -8232,6 +8232,19 @@ fn handshake_completion_deadline_is_per_caller() {
             release.release();
             let result = leader.join().unwrap();
             assert!(matches!(waiter.join().unwrap(), Ok(TrustBackend::Platform)));
+            // Warm-ups never draw a cookie. A checkout leader draws one only
+            // if it finished in time, and the waiter then draws one of its
+            // own, so a late leader must leave its cookie to the waiter.
+            let expected_cookies = if warm {
+                2
+            } else {
+                usize::from(finish >= 1_010)
+            };
+            assert_eq!(
+                lock_recover(&table.map)[&default_sf_key(&key)].cookies_remaining(),
+                expected_cookies,
+                "warm={warm} finish={finish}"
+            );
             if finish < 1_010 {
                 assert!(matches!(result, Ok(TrustBackend::Platform)));
             } else {
@@ -8250,64 +8263,88 @@ fn handshake_completion_deadline_is_per_caller() {
     }
 }
 
+/// One cached-session UDP exchange against a loopback echo. The echoed request
+/// is a client-mode packet, so a receipt the guard accepts fails parsing with
+/// `NtpProtocol`. The strict clock is a pure function of its read index: it
+/// stays at the anchor until the `expire_from`-th read, then reads
+/// `receipt_us` past it. The echo handler never touches the clock, so it
+/// cannot expire the budget before the socket re-arms. Returns the outcome and
+/// how many strict reads the call made.
+fn udp_receipt_probe(
+    receipt_us: i64,
+    expire_from: usize,
+) -> (Result<NtsTimeSample, NtsError>, usize) {
+    use crate::nts::boottime::{with_raw_override, RawSample};
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let spec = NtsServerSpec {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+    };
+    let table = SessionTable::new();
+    let mut session = make_test_session_with_cookies(&spec.host, spec.port, 42, 1);
+    let handler = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        if let Ok((len, src)) = server.recv_from(&mut buf) {
+            server.send_to(&buf[..len], src).unwrap();
+        }
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let result = with_raw_override(
+        move || {
+            let us = if counted.fetch_add(1, Ordering::SeqCst) + 1 >= expire_from {
+                receipt_us
+            } else {
+                0
+            };
+            Ok(RawSample::Linux {
+                sec: 1_000,
+                nsec: us * 1_000,
+            })
+        },
+        || {
+            session.atime = SequentialReader::bind().instant().unwrap();
+            lock_recover(&table.map).insert(SessionKey::unpinned(&session_key(&spec)), session);
+            nts_query_inner_using(
+                &table,
+                spec,
+                50,
+                64,
+                HandshakePolicy::standard(KeTrustMode::BundledOnly),
+                false,
+                None,
+                move |_, _| Ok(vec![addr]),
+            )
+        },
+    );
+    handler.join().unwrap();
+    (result, reads.load(Ordering::SeqCst))
+}
+
 #[test]
 fn udp_completion_deadline_precedes_response_parsing() {
-    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
-    let _exclusive = test_sync::exclusive();
-    for micros in [39_999, 40_000, 40_001] {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let addr = server.local_addr().unwrap();
-        let spec = NtsServerSpec {
-            host: addr.ip().to_string(),
-            port: addr.port(),
-        };
-        let table = SessionTable::new();
-        let mut session = make_test_session_with_cookies(&spec.host, spec.port, 42, 1);
-        let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sent = replied.clone();
-        let handler = thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let (len, src) = server.recv_from(&mut buf).unwrap();
-            sent.store(true, Ordering::SeqCst);
-            server.send_to(&buf[..len], src).unwrap();
-        });
-        let result = with_raw_override(
-            move || {
-                Ok(RawSample::Linux {
-                    sec: 1_000,
-                    nsec: if replied.load(Ordering::SeqCst) {
-                        micros * 1_000
-                    } else {
-                        0
-                    },
-                })
-            },
-            || {
-                session.atime = SequentialReader::bind().instant().unwrap();
-                lock_recover(&table.map).insert(SessionKey::unpinned(&session_key(&spec)), session);
-                nts_query_inner_using(
-                    &table,
-                    spec,
-                    40,
-                    64,
-                    HandshakePolicy::standard(KeTrustMode::BundledOnly),
-                    false,
-                    None,
-                    move |_, _| Ok(vec![addr]),
-                )
-            },
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    // Calibrate on a clock that never advances: the receipt stamp is then the
+    // last strict read before the parser rejects the echo, and the budget is
+    // still open when the socket re-arms.
+    let (calm, receipt_read) = udp_receipt_probe(0, usize::MAX);
+    assert!(
+        matches!(calm, Err(NtsError::NtpProtocol { .. })),
+        "{calm:?}"
+    );
+    // The 50 ms budget is also the suspend-in-flight tolerance, so the last
+    // on-time receipt (1 us short) is still accepted.
+    for (receipt_us, late) in [(49_999, false), (50_000, true), (50_001, true)] {
+        let (result, reads) = udp_receipt_probe(receipt_us, receipt_read);
+        assert_eq!(
+            reads, receipt_read,
+            "{receipt_us} us: the receipt read must be the one that moved the clock"
         );
-        handler.join().unwrap();
-        // An on-time echo reaches the parser (wrong mode); late data must not.
-        if micros < 40_000 {
-            assert!(
-                matches!(result, Err(NtsError::NtpProtocol { .. })),
-                "{result:?}"
-            );
-        } else {
+        if late {
             assert!(
                 matches!(
                     result,
@@ -8316,7 +8353,12 @@ fn udp_completion_deadline_precedes_response_parsing() {
                         trust_backend: Some(TrustBackend::Platform)
                     })
                 ),
-                "{result:?}"
+                "{receipt_us} us: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(NtsError::NtpProtocol { .. })),
+                "{receipt_us} us: {result:?}"
             );
         }
     }
