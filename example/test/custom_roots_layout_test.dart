@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show NtsRustLib, TrustMode;
@@ -146,7 +147,14 @@ void main() {
         await _revealBySwiping(tester, apply);
         await tester.tap(apply);
         await tester.pumpAndSettle();
-        expect(find.textContaining('non-ASCII characters'), findsOneWidget);
+        final error = find.textContaining('non-ASCII characters');
+        expect(error, findsOneWidget);
+        // The message wraps rather than being cut to one line.
+        await _revealBySwiping(tester, error);
+        expect(
+          tester.renderObject<RenderParagraph>(error).didExceedMaxLines,
+          isFalse,
+        );
         for (final target in [
           find.byKey(const Key('custom_roots_load_file_button')),
           find.byKey(const Key('custom_roots_clear_button')),
@@ -161,6 +169,66 @@ void main() {
       });
     }
   }
+
+  // A keyboard that covers most of the screen, with enlarged text, leaves a
+  // body too short for the strip beneath the catalog. The catalog then stops
+  // scrolling on its own so that any swipe, wherever it starts, scrolls the
+  // tab; otherwise the controls would be out of reach while the editor
+  // keeps the keyboard up.
+  testWidgets('keyboard and enlarged text keep the controls reachable by '
+      'swiping with the editor focused', (tester) async {
+    tester.view.viewInsets = const FakeViewPadding(bottom: 195);
+    addTearDown(tester.view.resetViewInsets);
+    final state = await _pumpHome(
+      tester,
+      width: 451,
+      height: 554,
+      textScale: 1.5,
+      clockMode: ClockMode.legacy,
+    );
+    state.trustMode.value = TrustMode.custom;
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final viewport = tester.getRect(_tabScroller);
+    expect(viewport.height, 255);
+    final strip =
+        viewport.bottom - tester.getRect(find.byType(ServerListView)).bottom;
+    expect(strip, lessThan(kMinInteractiveDimension));
+
+    final input = find.byKey(const Key('custom_roots_text_field'));
+    await tester.showKeyboard(input);
+    bool editorFocused() => tester
+        .widget<EditableText>(
+          find.descendant(of: input, matching: find.byType(EditableText)),
+        )
+        .focusNode
+        .hasFocus;
+    expect(editorFocused(), isTrue);
+
+    // Focusing the editor scrolled the tab down to it. Swiping back to the
+    // top leaves the catalog covering the whole body.
+    final start = Offset(viewport.center.dx, viewport.bottom - 24);
+    for (var i = 0; i < 20 && _offset(tester, _tabScrollable) > 0; i++) {
+      final before = _offset(tester, _tabScrollable);
+      await tester.dragFrom(start, const Offset(0, 150));
+      await tester.pumpAndSettle();
+      expect(_offset(tester, _tabScrollable), lessThan(before));
+    }
+    expect(_offset(tester, _tabScrollable), 0);
+
+    // From there a swipe that starts on the catalog scrolls the tab.
+    await tester.drag(find.byType(ListView), const Offset(0, -150));
+    await tester.pumpAndSettle();
+    expect(_offset(tester, _tabScrollable), greaterThan(0));
+    expect(_offset(tester, _catalogScrollable), 0);
+
+    final apply = find.byKey(const Key('custom_roots_apply_button'));
+    for (final target in [input, apply, find.text('NTS Query')]) {
+      await _revealBySwiping(tester, target);
+    }
+    expect(editorFocused(), isTrue);
+    expect(tester.takeException(), isNull);
+  });
 
   // Outside custom roots, with a body tall enough for the roomy layout's
   // height floor in every clock mode, only the width and the text scale

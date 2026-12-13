@@ -25,7 +25,11 @@ import '../state/app_state.dart';
 import '../theme/nts_colors.dart';
 
 class ServerListView extends StatelessWidget {
-  const ServerListView({super.key, required this.state});
+  const ServerListView({
+    super.key,
+    required this.state,
+    this.scrollable = true,
+  });
 
   static const _filterPadding = EdgeInsets.fromLTRB(16, 8, 16, 0);
   static const _inlineFilterWidth = 420.0;
@@ -35,6 +39,10 @@ class ServerListView extends StatelessWidget {
       _inlineFilterWidth + _filterPadding.horizontal;
 
   final AppState state;
+
+  /// Whether a swipe on the rows scrolls them. When false the rows ignore
+  /// drags, so an enclosing scroll view receives every swipe over the list.
+  final bool scrollable;
 
   @override
   Widget build(BuildContext context) {
@@ -61,6 +69,9 @@ class ServerListView extends StatelessWidget {
                 );
               }
               return ListView.builder(
+                physics: scrollable
+                    ? null
+                    : const NeverScrollableScrollPhysics(),
                 itemCount: visible.length,
                 itemBuilder: (context, index) =>
                     _ServerTile(state: state, entry: visible[index]),

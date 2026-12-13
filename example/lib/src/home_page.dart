@@ -216,7 +216,11 @@ class _ClientTabState extends State<_ClientTab> {
         // zero-height when TrustMode.custom is not active, so the
         // divider before it is always rendered but the panel itself
         // collapses — this avoids a double-divider artefact.
-        final serverList = ServerListView(key: _serverListKey, state: state);
+        Widget serverList({bool catalogScrolls = true}) => ServerListView(
+          key: _serverListKey,
+          state: state,
+          scrollable: catalogScrolls,
+        );
         final bottomPanels = Column(
           key: _bottomPanelsKey,
           mainAxisSize: MainAxisSize.min,
@@ -251,14 +255,22 @@ class _ClientTabState extends State<_ClientTab> {
           // ('ScrollController attached to multiple scroll views').
           // Marking the outer scroller non-primary leaves the inner
           // ListView as the sole PrimaryScrollController consumer.
+          final listHeight = _compactServerListHeight(constraints, scale);
+          // A body too short to leave a touch-target strip under the list
+          // would leave every swipe on the list, and so the controls out of
+          // reach. The list gives up scrolling on its own then, so that any
+          // swipe scrolls the tab. Little of it is in view in a body that
+          // short anyway.
+          final catalogScrolls =
+              constraints.maxHeight - listHeight >= kMinInteractiveDimension;
           return SingleChildScrollView(
             primary: false,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 SizedBox(
-                  height: _compactServerListHeight(constraints, scale),
-                  child: serverList,
+                  height: listHeight,
+                  child: serverList(catalogScrolls: catalogScrolls),
                 ),
                 bottomPanels,
               ],
@@ -268,7 +280,7 @@ class _ClientTabState extends State<_ClientTab> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(child: serverList),
+            Expanded(child: serverList()),
             bottomPanels,
           ],
         );
