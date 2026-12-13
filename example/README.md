@@ -885,6 +885,15 @@ through `initBridge`) and fires before any host is probed.
 
 ---
 
+## CLI: `bin/nts_manifest.dart`
+
+Run `dart run bin/nts_manifest.dart --port 4461 servers.yml` to select
+healthy servers by region. Each entry records the NTS-KE port used for
+probing (default 4460). JSON goes to stdout unless you pass `-o manifest.json`.
+The output must be a different file from the input catalog: an equivalent
+path, symlink or hard link to the catalog is rejected before probing.
+A failed write reports the destination on stderr and exits nonzero.
+
 ## Shared formatting
 
 The terminal-style log line shape — the right-padded `rtt=` column, the

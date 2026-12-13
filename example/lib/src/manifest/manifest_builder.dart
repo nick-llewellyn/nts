@@ -27,11 +27,13 @@ typedef ScoredServer = (NtsServerEntry entry, ServerHealth health);
 
 /// Build the manifest map (ready for `jsonEncode`) from the [catalog]
 /// and its [health] verdicts. [samples] and [offsetThresholdMs], when
-/// given, are echoed into the `criteria` block as provenance.
+/// given, are echoed into the `criteria` block as provenance. [port] is
+/// the NTS-KE port used to probe every host.
 Map<String, Object?> buildManifest({
   required List<NtsServerEntry> catalog,
   required List<ServerHealth> health,
   int perRegion = kDefaultPerRegion,
+  int port = kNtsKePort,
   int? samples,
   int? offsetThresholdMs,
   String? source,
@@ -62,7 +64,7 @@ Map<String, Object?> buildManifest({
     final selected = selectForRegion(candidates, perRegion);
     totalServers += selected.length;
     regions[region] = [
-      for (final p in selected) _serverJson(region, p.$1, p.$2),
+      for (final p in selected) _serverJson(region, p.$1, p.$2, port),
     ];
   }
 
@@ -123,9 +125,10 @@ Map<String, Object?> _serverJson(
   String region,
   NtsServerEntry e,
   ServerHealth h,
+  int port,
 ) => {
   'hostname': e.hostname,
-  'port': kNtsKePort,
+  'port': port,
   'region': region,
   'location': e.location,
   'owner': e.owner,

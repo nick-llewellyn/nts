@@ -7,6 +7,9 @@
 // bucketing, and the null-aware provenance block warrant focused,
 // bridge-free tests so regressions surface without a network probe.
 
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts_example/src/data/server_entry.dart';
 import 'package:nts_example/src/health/server_health.dart';
@@ -104,6 +107,84 @@ void main() {
     });
   });
 
+  group('manifest CLI', () {
+    late Directory dir;
+    late File input;
+    const yaml =
+        'servers:\n'
+        '  - {hostname: a.example, location: Germany}\n'
+        '  - {hostname: b.example, location: US}\n';
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('manifest-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      input = File('${dir.path}/catalog.yml')..writeAsStringSync(yaml);
+    });
+
+    Future<ProcessResult> run(List<String> options) => Process.run('dart', [
+      'bin/nts_manifest.dart',
+      '--mock',
+      '--samples=1',
+      ...options,
+      input.path,
+    ]);
+
+    test('refuses identical and equivalent outputs before probing', () async {
+      Directory('${dir.path}/sub').createSync();
+      for (final path in [input.path, '${dir.path}/sub/../catalog.yml']) {
+        final result = await run(['-o', path]);
+        expect(input.readAsBytesSync(), utf8.encode(yaml));
+        expect(result.exitCode, 64);
+        expect(result.stderr, contains('input catalog'));
+        expect(result.stderr, isNot(contains('[1/2]')));
+      }
+    });
+
+    test('refuses symbolic and hard links to the catalog', () async {
+      final link = Link('${dir.path}/alias')..createSync(input.path);
+      final hard = '${dir.path}/hard';
+      expect((await Process.run('ln', [input.path, hard])).exitCode, 0);
+      for (final path in [link.path, hard]) {
+        final result = await run(['-o', path]);
+        expect(input.readAsBytesSync(), utf8.encode(yaml));
+        expect(result.exitCode, 64);
+        expect(result.stderr, contains('input catalog'));
+        expect(result.stderr, isNot(contains('[1/2]')));
+      }
+    }, skip: Platform.isWindows);
+
+    test(
+      'exports the probed port in every region on stdout and disk',
+      () async {
+        final output = File('${dir.path}/out.json');
+        for (final port in [4460, 4461]) {
+          final result = await run([
+            if (port != 4460) ...['--port=$port', '-o', output.path],
+          ]);
+          expect(result.exitCode, 0, reason: result.stderr as String);
+          final json = port == 4460
+              ? result.stdout as String
+              : output.readAsStringSync();
+          final regions = (jsonDecode(json) as Map)['regions'] as Map;
+          expect(regions, hasLength(2));
+          for (final servers in regions.values.cast<List>()) {
+            expect(servers, isNotEmpty);
+            expect(servers, everyElement(containsPair('port', port)));
+          }
+          expect(input.readAsStringSync(), yaml);
+        }
+      },
+    );
+
+    test('reports failed writes without a stack trace', () async {
+      final result = await run(['-o', '${dir.path}/missing/out.json']);
+      expect(result.exitCode, isNot(0));
+      expect(result.stderr, contains('cannot write manifest'));
+      expect(result.stderr, isNot(contains('Unhandled exception')));
+      expect(input.readAsStringSync(), yaml);
+    });
+  });
+
   group('buildManifest', () {
     List<NtsServerEntry> catalog() => [
       _entry('de1', location: 'Germany', owner: 'OpA', ownerUrl: 'https://a'),
@@ -169,6 +250,18 @@ void main() {
       expect(bare.containsKey('generated_at'), isFalse);
       expect(bare.containsKey('source'), isFalse);
       expect((bare['criteria'] as Map).containsKey('samples'), isFalse);
+    });
+
+    test('all selected servers use the measured port', () {
+      for (final port in [4460, 4461]) {
+        final manifest = port == 4460
+            ? buildManifest(catalog: catalog(), health: health())
+            : buildManifest(catalog: catalog(), health: health(), port: port);
+        final regions = manifest['regions'] as Map;
+        final servers = regions.values.cast<List>().expand((rows) => rows);
+        expect(servers, hasLength(3));
+        expect(servers, everyElement(containsPair('port', port)));
+      }
     });
 
     test('server JSON carries the connect + attribution fields', () {
