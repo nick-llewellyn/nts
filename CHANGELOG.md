@@ -130,6 +130,7 @@ tarball.
   replies received before the deadline, a sleep-aware span more than
   50 ms longer than the round trip raises `SuspendedInFlight`; retry
   the query. Sleep still counts against the timeout.
+  ([#506](https://github.com/nick-llewellyn/nts/pull/506))
 
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
