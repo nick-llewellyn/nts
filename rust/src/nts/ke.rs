@@ -2646,8 +2646,7 @@ where
         .negotiated_cipher_suite()
         .map(|cs| u16::from(cs.suite()));
 
-    conn.send_close_notify();
-    let _ = Stream::new(&mut conn, &mut tcp).flush();
+    send_close_notify_best_effort(&mut conn, &mut tcp).map_err(attribute)?;
 
     let trust_backend = resolve_backend();
 
@@ -2941,6 +2940,30 @@ impl Write for DeadlineTransport<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.arm()?;
         self.tcp.flush()
+    }
+}
+
+/// Send `close_notify` after the handshake has produced its keys.
+///
+/// Delivery is best effort: the server has already answered, so an I/O
+/// error here (a reset, a broken pipe, an expired budget) says nothing
+/// about the handshake and is dropped. A strict clock fault is different.
+/// [`DeadlineTransport`] re-reads the clock to arm this write, and a fault
+/// there is a typed [`KeError::ClockFault`] wrapped in an `io::Error`;
+/// dropping it would let the handshake report success and surface the same
+/// fault later as an unattributed generation change when the session is
+/// installed. It is returned instead.
+fn send_close_notify_best_effort(
+    conn: &mut ClientConnection,
+    tcp: &mut DeadlineTransport<'_>,
+) -> Result<(), KeError> {
+    conn.send_close_notify();
+    match Stream::new(conn, tcp).flush() {
+        Err(e) => match e.downcast::<KeError>() {
+            Ok(fault @ KeError::ClockFault { .. }) => Err(fault),
+            _ => Ok(()),
+        },
+        Ok(()) => Ok(()),
     }
 }
 

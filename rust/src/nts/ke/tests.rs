@@ -2194,6 +2194,107 @@ mod deadline {
         });
     }
 
+    /// `close_notify` is sent best effort once the keys exist, but a strict
+    /// clock fault raised while arming that write is not an I/O failure: it
+    /// must be reported, with the reader's generation, rather than dropped
+    /// and surfaced later as an unattributed generation change. An expired
+    /// budget is an ordinary I/O failure and stays best effort.
+    #[test]
+    fn close_notify_reports_a_clock_fault_but_not_an_expired_budget() {
+        assert_transport_fault_translation(|t| {
+            let mut conn = handshaking_connection();
+            send_close_notify_best_effort(&mut conn, t).unwrap_err()
+        });
+        with_socket_budget(|d, tcp, _, elapsed| {
+            let mut transport = DeadlineTransport {
+                tcp,
+                deadline: Some(d),
+            };
+            elapsed.set(500);
+            let mut conn = handshaking_connection();
+            send_close_notify_best_effort(&mut conn, &mut transport).unwrap();
+        });
+    }
+
+    /// Run `connect_with_deadline_using` with a strict clock scripted by read
+    /// index, so the DNS worker's startup is the only thing that costs time:
+    /// reads 0 (anchor) and 1 (pre-start check) see the anchor, and every
+    /// later read, starting with the post-start check, sees `late_ms`
+    /// elapsed of a 5 s budget. `hold_lookup` keeps the lookup unresolved
+    /// until the test ends. Returns the outcome, how long the call really
+    /// took, and whether anything connected to the resolved address.
+    fn dns_startup_case(late_ms: i64, hold_lookup: bool) -> (Result<(), KeError>, Duration, bool) {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let reads = std::cell::Cell::new(0);
+        let (result, elapsed) = with_raw_override(
+            move || {
+                reads.set(reads.get() + 1);
+                let ms = if reads.get() > 2 { late_ms } else { 0 };
+                Ok(RawSample::Linux {
+                    sec: 100 + ms / 1_000,
+                    nsec: (ms % 1_000) * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_secs(5)).unwrap();
+                let started = Instant::now();
+                let result = connect_with_deadline_using(
+                    "dns-startup.test",
+                    addr.port(),
+                    Some(&d),
+                    4,
+                    None,
+                    move |_, _| {
+                        if hold_lookup {
+                            let _ = held.recv_timeout(Duration::from_secs(5));
+                        }
+                        Ok(vec![addr])
+                    },
+                );
+                (result.map(|_| ()), started.elapsed())
+            },
+        );
+        drop(release);
+        (result, elapsed, listener.accept().is_ok())
+    }
+
+    /// The deadline is read again after the resolver worker has started and
+    /// before the wait, so startup time is charged to the budget. Reusing
+    /// the pre-start remainder would wait the full 5 s in the first case and
+    /// connect after the budget was spent in the second.
+    #[test]
+    fn dns_wait_uses_the_budget_left_after_worker_startup() {
+        // 100 ms are left once the worker has started: the held lookup must
+        // time out after about that long, nowhere near the original 5 s.
+        let (result, elapsed, connected) = dns_startup_case(4_900, true);
+        assert!(
+            matches!(
+                result,
+                Err(KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout))
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(!connected);
+        // Startup used the whole budget: no wait, and no socket setup even
+        // though the lookup would have answered at once.
+        let (result, _, connected) = dns_startup_case(5_000, false);
+        assert!(
+            matches!(
+                result,
+                Err(KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout))
+            ),
+            "{result:?}"
+        );
+        assert!(!connected, "no connection may follow an exhausted budget");
+    }
+
     /// Phase-aware variant of `apply_to`. Translates an expired
     /// budget directly to `KeError::PhaseTimeout(phase)` so the
     /// phase tag survives without round-tripping through

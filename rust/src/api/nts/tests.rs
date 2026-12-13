@@ -1215,6 +1215,90 @@ fn bind_connected_udp_keeps_the_ke_peers_ipv6_scope() {
     }
 }
 
+/// Run `bind_connected_udp_using` with a Server-record lookup and a strict
+/// clock scripted by read index, so the resolver worker's startup is the
+/// only thing that costs time: reads 0 (the test's own anchor) and 1 (the
+/// pre-start check) see the anchor, and every later read, starting with the
+/// post-start check, sees `late_ms` elapsed of a 5 s budget. `hold_lookup`
+/// keeps the lookup unresolved until the call returns. Returns the outcome
+/// and how long the call really took.
+fn udp_dns_startup_case(
+    late_ms: i64,
+    hold_lookup: bool,
+) -> (Result<UdpBindOutcome, NtsError>, Duration) {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _exclusive = test_sync::exclusive();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let reads = std::cell::Cell::new(0);
+    let outcome = with_raw_override(
+        move || {
+            reads.set(reads.get() + 1);
+            let ms = if reads.get() > 2 { late_ms } else { 0 };
+            Ok(RawSample::Linux {
+                sec: 100 + ms / 1_000,
+                nsec: (ms % 1_000) * 1_000_000,
+            })
+        },
+        || {
+            let clock = SequentialReader::bind();
+            let deadline = deadline_after(&clock, Duration::from_secs(5));
+            let started = Instant::now();
+            let result = bind_connected_udp_using(
+                &clock,
+                "udp-dns-startup.test",
+                123,
+                NtpAddress::Lookup { ke_peer: None },
+                deadline,
+                4,
+                move |_, _| {
+                    if hold_lookup {
+                        let _ = held.recv_timeout(Duration::from_secs(5));
+                    }
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9))])
+                },
+            );
+            (result, started.elapsed())
+        },
+    );
+    drop(release);
+    outcome
+}
+
+/// The UDP leg reads the deadline again after the resolver worker has
+/// started and before it waits, so startup time is charged to the budget.
+/// Reusing the pre-start remainder would wait the full 5 s in the first case
+/// and bind a socket in the second, where the budget was already spent.
+#[test]
+fn udp_dns_wait_uses_the_budget_left_after_worker_startup() {
+    // 100 ms are left once the worker has started: the held lookup must
+    // time out after about that long, nowhere near the original 5 s.
+    let (result, elapsed) = udp_dns_startup_case(4_900, true);
+    assert!(
+        matches!(
+            result,
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // Startup used the whole budget: no wait, and no socket is bound even
+    // though the lookup would have answered at once.
+    let (result, _) = udp_dns_startup_case(5_000, false);
+    assert!(
+        matches!(
+            result,
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
 /// With a Server record the NTP host is looked up, and the addresses
 /// in the KE connection's family go first: a UDP `connect` sends
 /// nothing, so a dead address is only noticed when the `recv` times
