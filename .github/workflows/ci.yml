@@ -8,13 +8,10 @@ on:
       - '.gitignore'
       - '.beads/**'
       - 'screenshots/**'
+  # A filtered-out workflow leaves required checks pending. Only skip
+  # individual jobs on PRs, even when the diff is entirely assets.
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'LICENSE'
-      - '.gitignore'
-      - '.beads/**'
-      - 'screenshots/**'
   workflow_dispatch:
 
 # Workflow-wide GITHUB_TOKEN baseline: `contents: read` is the minimum
@@ -40,13 +37,8 @@ concurrency:
 jobs:
   changes:
     # Cheap path-filter pass that classifies the diff and gates the heavy
-    # Dart and Rust jobs below. The trigger-level `paths-ignore` only
-    # filters truly-irrelevant assets (LICENSE, top-level .gitignore,
-    # screenshots, beads issue snapshots). Markdown is intentionally NOT
-    # in `paths-ignore` so doc-only PRs still trigger the workflow and
-    # required status checks resolve (skipped jobs count as passing for
-    # branch protection); this job classifies the diff so doc-only PRs
-    # skip the heavy build/rust matrices instead.
+    # Dart and Rust jobs below. Only pushes use `paths-ignore`; skipped
+    # jobs count as passing for branch protection, skipped workflows do not.
     name: Detect changed paths
     runs-on: ubuntu-latest
     outputs:
@@ -65,7 +57,7 @@ jobs:
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
-          filters: |
+          filters: &path-filters |
             rust:
               - 'rust/**'
               - 'hook/**'
@@ -91,7 +83,7 @@ jobs:
               # touching only them passes the `Dart tests gate` by skip
               # -- the same way an `example/`-only diff did before the
               # entry above was added.
-              - 'tool/**.dart'
+              - 'tool/**/*.dart'
               - 'dart_test.yaml'
             ci:
               - '.github/workflows/**'
@@ -109,6 +101,48 @@ jobs:
               # Cargo PR) changes what the Android build resolves.
               - 'rust/Cargo.lock'
               - 'rust/Cargo.toml'
+
+      # Exercise the same matcher and rules on a local diff, not the PR's
+      # files. base: HEAD selects staged/unstaged changes even on a PR.
+      - name: Stage path filter fixtures
+        if: steps.filter.outputs.ci == 'true'
+        id: fixtures
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/paths.XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          cd "$dir"
+          git init -q -b fixture
+          git -c user.name=Fixture -c user.email=fixture@example.test commit -q --allow-empty -m baseline
+          mkdir -p screenshots .beads tool/clock_evidence/deeper rust/src
+          touch LICENSE .gitignore screenshots/app.png .beads/data.json README.md rust/src/lib.rs
+          touch tool/top.dart tool/clock_evidence/check_evidence_matrix.dart \
+            tool/clock_evidence/deeper/sub.dart tool/clock_evidence/notes.txt tool/not.dart.bak
+          git add -f .
+
+      - name: Classify path filter fixtures
+        if: steps.filter.outputs.ci == 'true'
+        id: classified
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        with:
+          working-directory: ${{ steps.fixtures.outputs.dir }}
+          base: HEAD
+          filters: *path-filters
+          list-files: json
+
+      - name: Verify path filter fixtures
+        if: steps.filter.outputs.ci == 'true'
+        env:
+          MATCHES: ${{ toJSON(steps.classified.outputs) }}
+        run: |
+          jq -e '
+            (.changes | fromjson | sort) == ["dart", "docs", "rust"] and
+            (.docs_files | fromjson) == ["README.md"] and
+            (.rust_files | fromjson) == ["rust/src/lib.rs"] and
+            (.dart_files | fromjson | sort) == [
+              "tool/clock_evidence/check_evidence_matrix.dart",
+              "tool/clock_evidence/deeper/sub.dart",
+              "tool/top.dart"
+            ]' <<< "$MATCHES"
 
   build:
     # Matrix exercises an old-SDK leg (3.47.9, ships Dart 3.13.7 — the

@@ -518,9 +518,10 @@ site.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` defines eleven jobs total. `changes` always
-runs on push and PR; `build`, `rust`, `rust-bridge-sync`,
-`cargo-deny`, and `android-kgp-gate` are job-gated and skip on
+`.github/workflows/ci.yml` defines eleven jobs total. `changes` runs
+on every PR to `main` and every non-filtered push to `main`.
+`build`, `rust`, `rust-bridge-sync`, `cargo-deny`, and
+`android-kgp-gate` are job-gated and skip on
 doc-only diffs (skipped jobs count as passing for branch
 protection). `doc-snippets` is the inverse — it is the only job a
 doc-only diff turns *on*. `build-gate` is an always-on aggregator that
@@ -688,7 +689,7 @@ skipped unless the diff actually requires them. Filters and gates:
 |--------|---------|-------|
 | `rust` | `rust/**`, `hook/**`, `flutter_rust_bridge.yaml`, `pubspec.yaml` | `build`, `rust`, `rust-bridge-sync`, `cargo-deny` |
 | `bindings` | `lib/src/ffi/**`, `tool/check_bindings.dart` | `build`, `rust-bridge-sync` |
-| `dart` | `lib/**`, `test/**`, `example/**`, `pubspec.yaml`, `analysis_options.yaml`, `sonar-project.properties` | `build` (whole job), Dart coverage upload step |
+| `dart` | `lib/**`, `test/**`, `example/**`, `pubspec.yaml`, `analysis_options.yaml`, `sonar-project.properties`, `tool/**/*.dart`, `dart_test.yaml` | `build` (whole job), Dart coverage upload step |
 | `ci` | `.github/workflows/**` | `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, `cargo-deny`, Dart coverage upload |
 | `hooks` | `tool/hooks/**` | `hooks-syntax`, `hooks-behaviour` |
 | `android` | `android/**`, `example/android/**`, `tool/test_android_kgp_gate.sh`, `rust/Cargo.lock`, `rust/Cargo.toml` | `android-kgp-gate` |
@@ -718,31 +719,22 @@ doc-only diffs even though `build`, `rust`, `rust-bridge-sync`,
 
 ### Trigger-level skips
 
-Two cheaper filters run before the workflow even queues:
+`paths-ignore` applies **only to pushes** to `main`. Never add a
+path filter to `pull_request` or use a commit-message skip directive
+such as `[skip ci]` on a PR to `main`. Skipping the entire workflow
+leaves required checks pending, unlike skipping individual jobs.
 
-- **`paths-ignore`** (`.github/workflows/ci.yml`): truly-irrelevant
-  assets — `LICENSE`, `.gitignore`, `.beads/**`, `screenshots/**` —
-  never trigger a workflow run. Markdown is **not** in this list:
-  doc-only PRs need to trigger the workflow so required status
-  checks resolve (the `build`, `rust`, `rust-bridge-sync`,
-  `hooks-syntax`, `hooks-behaviour`, and `android-kgp-gate` jobs
-  then skip via job-level `if:` and report green, since GitHub
-  treats skipped jobs as passing for branch protection).
-- **`[skip ci]` commit-message flag**: any commit whose message
-  contains `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, or
-  `[actions skip]` is bypassed by GitHub Actions. Prefer this only
-  when `paths-ignore` doesn't cover the case (e.g. a single commit
-  that touches both an ignored file and a non-ignored one but is
-  known to be CI-irrelevant); never use it on PRs to `main`, since
-  it would also bypass the required status checks.
+When workflows change, `changes` also runs the pinned matcher on a
+staged fixture diff. It checks the exact matches for Dart tools at
+multiple depths, Markdown and Rust, excluding assets and non-Dart
+tool paths. This tests job selection, not GitHub's event delivery.
 
 ### When to use each layer
 
 | Change | Behaviour |
 |--------|-----------|
 | Doc-only edit (`README.md`, `ARCHITECTURE.md`, …) | Workflow runs; `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, and `cargo-deny` skip via `if:`. `doc-snippets` runs — it is the one job a doc-only diff gates *on*. Required checks report skipped → passing. Codecov inherits the parent's report via `.codecov.yml` carryforward flags. |
-| Beads issue update (`.beads/**`) | Workflow doesn't run (`paths-ignore`). |
-| Screenshot asset swap (`screenshots/**`) | Workflow doesn't run (`paths-ignore`). |
+| Only `LICENSE`, `.gitignore`, `.beads/**` or `screenshots/**` | PR: `changes`, `build-gate` and `dependency-review` run; other jobs skip unless another filter matches. Push: workflow skipped. |
 | Pure Dart edit outside `lib/src/ffi/` | `build` runs; `rust`, `rust-bridge-sync`, and `cargo-deny` skip. |
 | Rust source change (`rust/src/**`) | All three runtime jobs run, plus `cargo-deny`. |
 | Hand-edit of generated bindings | `build` and `rust-bridge-sync` run; `rust-bridge-sync` will fail with a drift error (regenerate via `dart run tool/check_bindings.dart` instead). |
@@ -790,7 +782,7 @@ protection rules → main*:
 | Require a pull request before merging | **on** | Forces every change through the CI pipeline and creates a reviewable diff. |
 | Required number of approvals before merging | **0** | Solo-maintainer repo; CI is the gate, not a second pair of eyes. |
 | Dismiss stale pull request approvals when new commits are pushed | **off** | No-op at 0 approvals; explicitly off so the setting is unambiguous. |
-| Require status checks to pass before merging | **on** | Required checks: `Detect changed paths`, `Dart tests gate`, `Verify FRB bindings are in sync`, `Rust build + tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour check`, `Android KGP gate matrix`, `Dependency review`. Markdown is intentionally excluded from trigger-level `paths-ignore` so doc-only PRs trigger the workflow and the gated jobs all skip via `if:` (skipped → passing for branch protection). `Detect changed paths` is required directly so a `changes`-job failure (transient paths-filter error, network blip) surfaces as a hard fail rather than cascading into "skipped → passing" on every dependent gate. The `Dart tests gate` aggregator job resolves a matrix-skip naming quirk: when the `build` job is skipped via `if:`, GitHub collapses both Flutter-version matrix legs into one check using the unexpanded template name, so the per-leg names cannot be required directly; the aggregator reports one stable name regardless of expansion, and additionally requires `needs.changes.result == 'success'` for defense-in-depth so a `changes` failure cannot leak through as a skip. `Hooks shell-syntax check` and `Hooks behaviour check` are both required so the local-enforcement layer fails closed on two separate regression shapes — parse / presence / exec-bit (caught by the syntax job) and runtime policy logic (caught by the behaviour job, which is the only check that would catch a recurrence of the round-9 unquoted-heredoc bug). The surrounding `rust`/`dart`/`bindings` filters don't cover `tool/hooks/`, so without these two gates a hook regression could merge unnoticed. `Android KGP gate matrix` is required for the same fail-closed reason on the Android side: the `newDsl` / `builtInKotlin` gate in `android/build.gradle.kts` is only exercised by `tool/test_android_kgp_gate.sh`, which no other job runs, so a regression in that gate would otherwise merge unnoticed. `Dependency review` is required so a PR cannot introduce a Dart or Rust dependency version with a moderate-or-higher advisory, which is what `SECURITY.md` promises; it is PR-only, runs on every PR, and judges only what the PR introduces. `Audit Rust dependencies` is deliberately not required; see [Dependency audit](#dependency-audit-audityml). Codecov keeps reporting on doc-only commits via `.codecov.yml` carryforward flags. |
+| Require status checks to pass before merging | **on** | Required checks: `Detect changed paths`, `Dart tests gate`, `Verify FRB bindings are in sync`, `Rust build + tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour check`, `Android KGP gate matrix`, `Dependency review`. Every PR to `main` triggers the workflow regardless of paths; irrelevant jobs skip via `if:` (skipped → passing for branch protection). `Detect changed paths` is required directly so a `changes`-job failure (transient paths-filter error, network blip) surfaces as a hard fail rather than cascading into "skipped → passing" on every dependent gate. The `Dart tests gate` aggregator job resolves a matrix-skip naming quirk: when the `build` job is skipped via `if:`, GitHub collapses both Flutter-version matrix legs into one check using the unexpanded template name, so the per-leg names cannot be required directly; the aggregator reports one stable name regardless of expansion, and additionally requires `needs.changes.result == 'success'` for defense-in-depth so a `changes` failure cannot leak through as a skip. `Hooks shell-syntax check` and `Hooks behaviour check` are both required so the local-enforcement layer fails closed on two separate regression shapes — parse / presence / exec-bit (caught by the syntax job) and runtime policy logic (caught by the behaviour job, which is the only check that would catch a recurrence of the round-9 unquoted-heredoc bug). The surrounding `rust`/`dart`/`bindings` filters don't cover `tool/hooks/`, so without these two gates a hook regression could merge unnoticed. `Android KGP gate matrix` is required for the same fail-closed reason on the Android side: the `newDsl` / `builtInKotlin` gate in `android/build.gradle.kts` is only exercised by `tool/test_android_kgp_gate.sh`, which no other job runs, so a regression in that gate would otherwise merge unnoticed. `Dependency review` is required so a PR cannot introduce a Dart or Rust dependency version with a moderate-or-higher advisory, which is what `SECURITY.md` promises; it is PR-only, runs on every PR, and judges only what the PR introduces. `Audit Rust dependencies` is deliberately not required; see [Dependency audit](#dependency-audit-audityml). Codecov keeps reporting on doc-only commits via `.codecov.yml` carryforward flags. |
 | Require branches to be up to date before merging | **on** | Catches semantic conflicts CI would miss when `main` advances mid-PR. |
 | Require conversation resolution before merging | **on** | Self-applied: forces the author to mark their own follow-ups as addressed. |
 | Require linear history | **on** | Pairs with the squash-only merge policy below; matches the `vX.Y.Z` tag-driven release flow. |
