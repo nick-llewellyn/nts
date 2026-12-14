@@ -11255,6 +11255,102 @@ fn check_invalidation_order(clear: bool, immediate: bool) {
     assert!(lock_recover(&table.inflight).is_empty());
 }
 
+/// A detached leader publishes success to its waiters, but only its own
+/// caller can use that session. The parked query must elect a replacement
+/// with the time left on its original deadline.
+#[test]
+fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _exclusive = test_sync::exclusive();
+    for clear in [false, true] {
+        let table = Arc::new(SessionTable::new());
+        let spec = NtsServerSpec {
+            host: "retire-waiter.test".into(),
+            port: 4460,
+        };
+        let key = session_key(&spec);
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let release = BoundedRelease::new();
+        let gate = release.handle();
+        let (entered, started) = std::sync::mpsc::channel();
+        let leader = {
+            let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+            thread::spawn(move || {
+                test_sync::adopt_exclusive();
+                with_scripted_sec_clock(&n, |clock| {
+                    let deadline = deadline_after(clock, Duration::from_secs(20));
+                    t.checkout_with(clock, &s, deadline, 4, &|sp, _, _, _| {
+                        entered.send(()).unwrap();
+                        gate.wait_release(Duration::from_secs(5)).unwrap();
+                        Ok((
+                            make_policy_session(&sp.host, 40, 2, None),
+                            KePhaseTimings::default(),
+                        ))
+                    })
+                })
+            })
+        };
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (parking, parked) = std::sync::mpsc::channel();
+        let waiter = {
+            let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+            thread::spawn(move || {
+                test_sync::adopt_exclusive();
+                let mut reads = 0;
+                with_raw_override(
+                    move || {
+                        let sec = n.load(Ordering::SeqCst);
+                        // Deadline anchor, cache lookup, then wait_until reads
+                        // under the slot mutex, which it releases when parking.
+                        reads += 1;
+                        if reads == 3 {
+                            parking.send(()).unwrap();
+                        }
+                        Ok(RawSample::Linux { sec, nsec: 0 })
+                    },
+                    || {
+                        let clock = SequentialReader::bind();
+                        let deadline = test_deadline_5s(&clock);
+                        t.checkout_with(&clock, &s, deadline, 4, &|sp, retry_deadline, _, _| {
+                            assert_eq!(retry_deadline, deadline);
+                            assert_eq!(
+                                clock.remaining_until(retry_deadline).unwrap(),
+                                Duration::from_secs(1)
+                            );
+                            Ok((
+                                make_policy_session(&sp.host, 41, 2, None),
+                                KePhaseTimings::default(),
+                            ))
+                        })
+                    },
+                )
+            })
+        };
+        parked.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let inflight = lock_recover(&table.inflight);
+            let slot = &inflight[&default_sf_key(&key)];
+            assert_eq!(Arc::strong_count(slot), 3); // Registry, leader, waiter.
+            assert!(lock_recover(&slot.result).is_none());
+        }
+        if clear {
+            table.clear();
+        } else {
+            assert!(!table.invalidate(&spec));
+        }
+        now.store(1_004, Ordering::SeqCst);
+        release.release();
+        assert_eq!(leader.join().unwrap().unwrap().0.session_generation, 40);
+        assert_eq!(waiter.join().unwrap().unwrap().0.session_generation, 41);
+        assert_eq!(
+            lock_recover(&table.map)[&default_sf_key(&key)].generation,
+            41
+        );
+        assert!(lock_recover(&table.inflight).is_empty());
+    }
+}
+
 #[test]
 fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
     let _shared = crate::nts::boottime::test_sync::shared();
