@@ -1055,12 +1055,21 @@ pub enum KeError {
     /// downgrade by encouraging clients to skip a record they would
     /// otherwise be forced to honour; reject before any further parsing.
     NonCriticalNextProtocol,
+    /// The server returned an empty protocol subset (RFC 8915 §4.1.2).
     NoCommonProtocol,
+    /// The server selected one protocol ID, but not NTPv4 (ID `0`), the
+    /// only protocol this client offers.
+    UnofferedProtocol(u16),
+    /// One record with multiple IDs, not a duplicate record. This client
+    /// only offers NTPv4, so even a repeated ID is not a single selection.
+    MultipleProtocolIds,
     MissingAead,
+    /// RFC 8915 §4.1.5 limits a response record to at most one ID.
+    MultipleAeadIds,
     /// RFC 8915 §4.1.5 — an `AeadAlgorithm` record was present but its
-    /// body listed no algorithm IDs. The spec permits an empty body as
-    /// a server-side refusal signal ("the server is unwilling to use
-    /// any of the client-offered algorithms"). Distinct from
+    /// body listed no algorithm IDs. Report refusal even when the server
+    /// was required to accept the mandatory baseline (NTPv4 selected and
+    /// ID 15 offered); never proceed with an empty selection. Distinct from
     /// [`Self::MissingAead`] (no `AeadAlgorithm` record at all) so the
     /// diagnostic preserves the difference between "server refused
     /// negotiation" and "server omitted a required record" — the two
@@ -1283,7 +1292,14 @@ impl std::fmt::Display for KeError {
                 f.write_str("Next Protocol record received without Critical bit (RFC 8915 §4.1.2)")
             }
             Self::NoCommonProtocol => f.write_str("server does not support NTPv4"),
+            Self::UnofferedProtocol(id) => write!(f, "server selected unoffered protocol ID {id}"),
+            Self::MultipleProtocolIds => {
+                f.write_str("Next Protocol record contains multiple IDs; only NTPv4 was offered")
+            }
             Self::MissingAead => f.write_str("response missing AEAD Algorithm record"),
+            Self::MultipleAeadIds => {
+                f.write_str("AEAD Algorithm record contains multiple IDs (RFC 8915 §4.1.5)")
+            }
             Self::AeadNegotiationRefused => f.write_str(
                 "server returned empty AEAD Algorithm record (RFC 8915 §4.1.5 \
                  negotiation refusal)",
@@ -1431,9 +1447,8 @@ fn exporter_context(aead_id: u16, s2c: bool) -> [u8; 5] {
 
 /// Build the client request blob: NextProtocol(NTPv4), AeadAlgorithm(prefs), EOM.
 ///
-/// All three records are critical (RFC 8915 §4.1.2 mandates NextProtocol
-/// and §4.1.5 mandates AEAD Algorithm Negotiation as critical; we mark
-/// EOM critical to match every reference implementation).
+/// RFC 8915 §§4.1.1–2 require critical EOM and NextProtocol. We also set
+/// the AEAD record's optional Critical bit (§4.1.5).
 fn build_request(aead_algorithms: &[u16]) -> Vec<u8> {
     serialize_message(&[
         Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
@@ -1514,12 +1529,8 @@ fn scan_for_fatal_or_log_deviations(records: &[Record]) -> Result<(), KeError> {
 /// channel, and the selected ID is validated against `offered_aead`
 /// before it is returned.
 ///
-/// The record's body slice is bound (rather than just
-/// `first().copied()`) so an `AeadAlgorithm` record with an empty body
-/// is distinguished from a fully missing record: the spec permits an
-/// empty body as a server-side refusal signal, and collapsing it onto
-/// [`KeError::MissingAead`] would hide that the server explicitly
-/// declined every offered algorithm.
+/// An empty record signals refusal, distinct from [`KeError::MissingAead`].
+/// A server may choose any offered ID, but never a list of choices.
 ///
 /// Split out of [`validate_response`] to keep that function under the
 /// `clippy::too_many_lines` cap; behaviour is identical to running the
@@ -1545,7 +1556,11 @@ fn select_aead(
             aead_body.len(),
         );
     }
-    let aead_id = *aead_body.first().ok_or(KeError::AeadNegotiationRefused)?;
+    let aead_id = match aead_body {
+        [] => return Err(KeError::AeadNegotiationRefused),
+        [id] => *id,
+        _ => return Err(KeError::MultipleAeadIds),
+    };
     if !offered_aead.contains(&aead_id) {
         return Err(KeError::UnsupportedAead(aead_id));
     }
@@ -1561,9 +1576,9 @@ pub(crate) fn validate_response(
     records: &[Record],
 ) -> Result<KeOutcomePartial, KeError> {
     scan_for_fatal_or_log_deviations(records)?;
-    // RFC 8915 §4.1.2 / §4.1.5 / §4.1.6 / §4.1.7: the NextProtocol and
-    // AEAD Algorithm records MUST appear exactly once in a server
-    // response, and the Server / Port redirects at most once each.
+    // RFC 8915 §§4.1.2, 4.1.5, 4.1.7 and 4.1.8: exactly one NextProtocol,
+    // exactly one AEAD Algorithm when NTPv4 is selected, and at most
+    // one of each redirect.
     // Detect duplicates before the `find_map` walks below — those would
     // otherwise silently take the first occurrence and mask the
     // violation, allowing a duplicate record (server bug or on-path
@@ -1610,8 +1625,13 @@ pub(crate) fn validate_response(
     if !np_critical {
         return Err(KeError::NonCriticalNextProtocol);
     }
-    if !next_proto.contains(&NEXT_PROTO_NTPV4) {
-        return Err(KeError::NoCommonProtocol);
+    // §4.1.2 allows a subset. build_request offers only NTPv4, so we
+    // accept exactly [0] for success, not a list that merely contains it.
+    match next_proto {
+        [] => return Err(KeError::NoCommonProtocol),
+        [NEXT_PROTO_NTPV4] => {}
+        [id] => return Err(KeError::UnofferedProtocol(*id)),
+        _ => return Err(KeError::MultipleProtocolIds),
     }
     let aead_id = select_aead(request_host, offered_aead, records)?;
     // `b: &Zeroizing<Vec<u8>>`; `b.clone()` delegates to the inner
