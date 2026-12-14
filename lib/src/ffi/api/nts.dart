@@ -638,9 +638,11 @@ sealed class NtsClockFault with _$NtsClockFault {
 /// independent atomic `Relaxed` load, so combinations across counters
 /// can be slightly stale — e.g. `in_flight` lagging `recovered` by one
 /// bump, or `in_flight > high_water_mark` for the few-nanosecond
-/// window between a worker's admission `fetch_add` on `in_flight` and
-/// the subsequent `fetch_max` on `high_water_mark` in
-/// `try_acquire_slot`. The actual guarantee is per-counter
+/// window between a worker's admission (the compare-and-swap that
+/// increments `in_flight`) and the subsequent `fetch_max` on
+/// `high_water_mark` in `try_acquire_slot`. A refused attempt never
+/// increments `in_flight`, so it cannot occupy a slot another caller
+/// could have used. The actual guarantee is per-counter
 /// monotonicity in each counter's natural direction (cumulative
 /// counters and `high_water_mark` never decrease across consecutive
 /// snapshots; every loaded value is one the counter actually held at

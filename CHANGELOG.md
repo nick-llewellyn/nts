@@ -278,6 +278,12 @@ tarball.
   the regenerated bindings.
   ([#496](https://github.com/nick-llewellyn/nts/pull/496))
 
+- **Rejected DNS lookups no longer occupy a worker slot.** With one lookup
+  active, a caller limited to one worker is refused without preventing a
+  concurrent caller limited to two from starting its lookup. The live
+  count excludes rejected attempts, which still count as refusals.
+  ([#505](https://github.com/nick-llewellyn/nts/pull/505))
+
 ### Added
 
 - **The example app's server search matches locations and its actions never

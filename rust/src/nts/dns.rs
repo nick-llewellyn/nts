@@ -38,12 +38,14 @@
 //! against this single process-wide counter, every admitted worker
 //! counts toward every caller's threshold. Each call's admission is
 //! decided by comparing the live pool size against that call's own
-//! cap, with no awareness of which caller's workers already occupy
-//! the pool. A small-cap caller can therefore be refused when the
-//! pool is filled by a larger-cap caller, even though it has used
-//! none of its own headroom; the reverse cannot happen, since a
-//! small-cap caller's workers are themselves bounded by the small
-//! cap.
+//! cap and, in the same atomic step, claiming the slot, so a refused
+//! caller never holds one, not even briefly, and cannot starve a
+//! higher-cap caller. The comparison has no awareness of which
+//! caller's workers already occupy the pool. A small-cap caller can
+//! therefore be refused when the pool is filled by a larger-cap
+//! caller, even though it has used none of its own headroom; the
+//! reverse cannot happen, since a small-cap caller's workers are
+//! themselves bounded by the small cap.
 //!
 //! The lookup function and the slot counter are both parameterised so
 //! tests can substitute a deterministic stub (e.g. one that
@@ -269,32 +271,37 @@ impl Drop for SlotGuard {
 
 /// Try to claim one slot in the bounded resolver pool guarded by
 /// `stats` / `cap`. Returns `Some(SlotGuard)` on success; on failure
-/// (cap reached) the increment is rolled back, the `refused` counter
-/// is incremented, and `None` is returned so the caller can fail fast
+/// (cap reached) only the `refused` counter is incremented, and
+/// `None` is returned so the caller can fail fast
 /// without spawning a worker. On success the high-water mark is
 /// updated monotonically against the post-admission count.
 fn try_acquire_slot(stats: &'static PoolStats, cap: usize) -> Option<SlotGuard> {
-    // `fetch_add` then check-and-rollback is cheaper than a CAS loop
-    // and equivalent under contention: a transient over-count of at
-    // most `cap + n_callers` is observed for a few nanoseconds before
-    // the losers' `fetch_sub` restores the invariant. The cap is a
-    // ceiling on long-lived threads, not a hard real-time bound.
-    let prev = stats.in_flight.fetch_add(1, Ordering::AcqRel);
-    if prev >= cap {
-        stats.in_flight.fetch_sub(1, Ordering::Release);
-        // `Relaxed` is sufficient — the counter is a cumulative event
-        // tally for human / dashboard consumption, not a sync point.
-        stats.refused.fetch_add(1, Ordering::Relaxed);
-        return None;
+    // Never publish a rejected reservation, even briefly: another
+    // caller may have a higher cap and still be eligible. Recheck
+    // this caller's cap whenever a concurrent update wins the race.
+    let mut live = stats.in_flight.load(Ordering::Acquire);
+    while live < cap {
+        match stats.in_flight.compare_exchange_weak(
+            live,
+            live + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                stats.high_water_mark.fetch_max(live + 1, Ordering::AcqRel);
+                return Some(SlotGuard { stats });
+            }
+            Err(observed) => live = observed,
+        }
     }
-    // Update HWM monotonically against the *post-admission* count
-    // (`prev + 1`). `fetch_max` is a single CAS-loop primitive on
-    // modern targets; `AcqRel` keeps the load-side `Relaxed` reads in
-    // [`pool_snapshot`] from observing a partially-published update
-    // when the increment side races a snapshot.
-    let after = prev + 1;
-    let _ = stats.high_water_mark.fetch_max(after, Ordering::AcqRel);
-    Some(SlotGuard { stats })
+    #[cfg(test)]
+    tests::ON_REFUSAL.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
+    stats.refused.fetch_add(1, Ordering::Relaxed);
+    None
 }
 
 /// Resolve `host:port` to a list of socket addresses, returning a
@@ -595,6 +602,46 @@ mod tests {
         assert!(
             elapsed < cap,
             "resolve_with took {elapsed:?} (> {cap:?}); recv_timeout did not honour the budget",
+        );
+    }
+
+    thread_local! {
+        // Pause the rejecting thread at its decision, before accounting.
+        pub(super) static ON_REFUSAL: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn mixed_caps_refusal_never_occupies_a_slot() {
+        static STATS: PoolStats = PoolStats::new();
+        let first = try_acquire_slot(&STATS, 1).expect("admit first worker");
+        let (decided, rejected) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let low = thread::spawn(move || {
+            ON_REFUSAL.set(Some(Box::new(move || {
+                decided.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            assert!(try_acquire_slot(&STATS, 1).is_none());
+        });
+        rejected.recv_timeout(Duration::from_secs(3)).unwrap();
+        let during = snapshot_of(&STATS);
+        let second = try_acquire_slot(&STATS, 2);
+        release.send(()).unwrap();
+        low.join().unwrap();
+        assert_eq!((during.in_flight, during.high_water_mark), (1, 1));
+        let second = second.expect("cap-1 rejection must leave room for a cap-2 caller");
+        let peak = snapshot_of(&STATS);
+        assert_eq!(
+            (peak.in_flight, peak.high_water_mark, peak.refused),
+            (2, 2, 1)
+        );
+        assert!(try_acquire_slot(&STATS, 2).is_none());
+        drop((first, second));
+        let drained = snapshot_of(&STATS);
+        assert_eq!((drained.in_flight, drained.high_water_mark), (0, 2));
+        assert_eq!(
+            (drained.refused, drained.recovered, drained.spawn_failed),
+            (2, 2, 0)
         );
     }
 
