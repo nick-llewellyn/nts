@@ -276,17 +276,31 @@ I/O paths:
 - `nts::ke::Deadline` (TCP) wraps a `BootInstant` and exposes
   `remaining()` plus `apply_to(&TcpStream)`. `perform_handshake`
   builds one `Deadline` at the top of the call and threads it through
-  DNS resolution, TCP connect, post-connect socket-timeout setup,
-  pre-write/pre-flush refreshes, and the read loop. The connect step
+  DNS resolution, TCP connect, and the TLS stream. The connect step
   (`connect_resolved`) tries the resolved addresses one at a time,
   alternating IPv6 and IPv4 (RFC 8305 §4), and gives each attempt an
   equal share of the time left rather than all of it, so an address
   that never answers cannot use up the budget before the other family
-  is tried. The KE-side
-  reader (`read_to_end_capped`) refreshes the underlying socket's
-  read/write timeouts on every iteration so a server that drip-feeds
-  the NTS-KE response cannot stretch the read phase past the global
-  deadline.
+  is tried. Once connected, the socket is wrapped in `DeadlineTransport`,
+  which sits *below* rustls and calls `apply_to` before every underlying
+  read, write and flush. A single rustls call can perform several
+  partial reads and writes (the handshake, a record that arrives in
+  fragments, `close_notify`), so refreshing only before each rustls call
+  would let a server that drip-feeds the NTS-KE response stretch one
+  call past the global deadline. A budget that has run out surfaces as
+  the phase's `KeError::PhaseTimeout`. A strict clock fault raised while
+  re-arming crosses rustls's `io::Result` boundary wrapped in an
+  `io::Error`; `phase_io_to_ke` downcasts it, so it stays a typed
+  `KeError::ClockFault` carrying the reader's generation and is not
+  reported as a generic I/O failure. The transport keeps the first such
+  fault and returns it from every later operation: rustls's
+  `Stream::write` discards the error of the transport write it attempts
+  after buffering application data, and a retired generation would
+  otherwise make the next flush report only `GenerationChanged`. The
+  closing `close_notify` flush goes through the same wrapper: its I/O
+  errors are best effort and dropped, but a clock fault there fails the
+  handshake with the original fault instead of surfacing later as an
+  unattributed generation change at install time.
 - `api::nts::UdpDeadline` mirrors the helper for `UdpSocket` with a
   `remaining_or_timeout()` accessor that short-circuits to
   `NtsError::Timeout` once the budget is exhausted (rather than
@@ -323,7 +337,14 @@ would corrupt the measurement under either clock.
 `nts::dns` provides the resolver shared by both paths. It offloads
 `getaddrinfo` to a detached worker and bounds the wait via
 `mpsc::Receiver::recv_timeout`, returning `io::ErrorKind::TimedOut`
-once the remaining budget is exhausted. A global atomic counter caps
+once the remaining budget is exhausted. The lookup is split into a
+start and a wait: `resolve_with_global` only admits the lookup and
+starts the worker, returning a `PendingLookup`, and the KE and UDP
+callers re-read the absolute deadline *after* it returns before calling
+`PendingLookup::wait`. A slow worker start (a thread spawn that blocks)
+is therefore charged to the same budget instead of being credited back
+as a fresh wait, and a budget already spent during startup fails as
+`DnsTimeout` without waiting. A global atomic counter caps
 in-flight resolver workers; cap exhaustion surfaces as
 `io::ErrorKind::WouldBlock` from the resolver entry point and is
 mapped to `NtsError::Timeout` at both KE and UDP call sites. The

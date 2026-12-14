@@ -1987,30 +1987,370 @@ mod deadline {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// `apply_to` must shrink the socket's read/write timeouts to the
-    /// remaining budget (not re-arm the original duration). Pinning
-    /// both bounds — strictly positive and bounded above by the
-    /// configured budget — guarantees that subsequent socket syscalls
-    /// will trip well before the original `req.timeout` could have
-    /// allowed them to.
-    #[test]
-    fn deadline_apply_to_sets_socket_timeouts_within_remaining_budget() {
-        let clock = SequentialReader::bind();
-        let budget = Duration::from_millis(500);
-        let d = Deadline::new(&clock, budget).expect("strict clock");
+    fn with_socket_budget(
+        test: impl FnOnce(&Deadline<'_>, TcpStream, TcpStream, &std::cell::Cell<i64>),
+    ) {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        d.apply_to(&tcp).expect("non-zero remaining");
-        let read_t = tcp.read_timeout().unwrap().expect("read timeout set");
-        let write_t = tcp.write_timeout().unwrap().expect("write timeout set");
-        assert!(
-            read_t > Duration::ZERO && read_t <= budget,
-            "read timeout {read_t:?} must be in (0, {budget:?}]",
+        let (peer, _) = listener.accept().unwrap();
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let read = elapsed.clone();
+        with_raw_override(
+            move || {
+                Ok(RawSample::Linux {
+                    sec: 100,
+                    nsec: read.get() * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                elapsed.set(200);
+                test(&d, tcp, peer, &elapsed);
+            },
         );
-        assert!(
-            write_t > Duration::ZERO && write_t <= budget,
-            "write timeout {write_t:?} must be in (0, {budget:?}]",
+    }
+
+    fn assert_socket_budget(tcp: &TcpStream, expected_ms: u64) {
+        for t in [tcp.read_timeout(), tcp.write_timeout()] {
+            let t = t.unwrap().expect("timeout set");
+            // Allow a coarse OS timer tick, not the original 500 ms.
+            assert!(
+                t.abs_diff(Duration::from_millis(expected_ms)) <= Duration::from_millis(16),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_apply_to_sets_socket_timeouts_within_remaining_budget() {
+        with_socket_budget(|d, tcp, _, _| {
+            d.apply_to(&tcp).unwrap();
+            assert_socket_budget(&tcp, 300);
+        });
+    }
+
+    #[test]
+    fn fragmented_transport_rearms_inside_one_read_exact() {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        // Supply a new byte only at each transport read. read_exact must
+        // therefore perform at least two reads to complete a pair.
+        let mut script = [0, 200, 350, 500].into_iter();
+        with_raw_override(
+            move || {
+                let ms = script.next().unwrap();
+                if ms != 0 {
+                    peer.write_all(b"x").unwrap();
+                }
+                Ok(RawSample::Linux {
+                    sec: 100,
+                    nsec: ms * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
+                let mut pair = [0; 2];
+                transport.read_exact(&mut pair).unwrap();
+                assert_eq!(&pair, b"xx");
+                assert_socket_budget(&transport.tcp, 150);
+                let err = transport.read_exact(&mut [0]).unwrap_err();
+                assert!(matches!(
+                    phase_io_to_ke(err, KeTimeoutPhase::KeRecordIo),
+                    KeError::PhaseTimeout(KeTimeoutPhase::KeRecordIo)
+                ));
+                // The expired read never touched the socket.
+                transport.tcp.read_exact(&mut [0]).unwrap();
+            },
         );
+    }
+
+    #[test]
+    fn transport_refreshes_writes_and_stops_at_expiry() {
+        with_socket_budget(|d, tcp, mut peer, elapsed| {
+            let mut transport = DeadlineTransport::new(tcp, Some(d));
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            transport.write_all(b"a").unwrap();
+            assert_socket_budget(&transport.tcp, 300);
+            elapsed.set(400);
+            transport.write_all(b"b").unwrap();
+            assert_socket_budget(&transport.tcp, 100);
+            elapsed.set(500);
+            let err = transport.write_all(b"c").unwrap_err();
+            assert!(matches!(
+                phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+            ));
+            transport.tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            assert_eq!(received, b"ab");
+        });
+    }
+
+    /// Run `test` against a `DeadlineTransport` whose strict clock steps back
+    /// right after the deadline is anchored, so the first transport operation
+    /// fails with a typed `KeError::ClockFault` wrapped in an `io::Error`.
+    /// `test` returns the translated error. The helper then asserts that the
+    /// translation kept the typed fault and the reader's bound generation
+    /// (which the fault has since retired), and that no byte reached the peer.
+    fn assert_transport_fault_translation(
+        test: impl FnOnce(&mut DeadlineTransport<'_>) -> KeError,
+    ) {
+        use crate::nts::boottime::{generation, test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let reads = std::cell::Cell::new(0);
+        with_raw_override(
+            move || {
+                reads.set(reads.get() + 1);
+                // The first reading anchors the deadline; later ones regress.
+                let sec = if reads.get() == 1 { 100 } else { 90 };
+                Ok(RawSample::Linux { sec, nsec: 0 })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let bound = clock.generation();
+                let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
+                match test(&mut transport) {
+                    KeError::ClockFault {
+                        fault: ClockFault::Regression { previous, observed },
+                        generation: carried,
+                    } => {
+                        assert_eq!((previous, observed), (100_000_000, 90_000_000));
+                        assert_eq!(carried, bound);
+                        assert_ne!(generation(), bound, "the fault retired the generation");
+                    }
+                    other => panic!("clock fault lost its type across the transport: {other:?}"),
+                }
+                transport.tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            },
+        );
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty(), "the fault must precede any socket I/O");
+    }
+
+    fn handshaking_connection() -> ClientConnection {
+        let build = build_tls_config(KeTrustMode::BundledOnly, None).unwrap();
+        let name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
+        ClientConnection::new(build.config, name).unwrap()
+    }
+
+    /// The `downcast` in `phase_io_to_ke` is what keeps a strict clock fault
+    /// typed across rustls's `io::Result` boundary. Without it the fault
+    /// would reach callers as a generic `KeError::Io` (a network failure).
+    /// Pins it for every `DeadlineTransport` operation, for the TLS and the
+    /// record-I/O phase translators, and through a real rustls stream.
+    #[test]
+    fn transport_clock_fault_stays_typed_with_its_generation() {
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.read(&mut [0u8]).unwrap_err(), KeTimeoutPhase::KeRecordIo)
+        });
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.write(b"x").unwrap_err(), KeTimeoutPhase::Tls)
+        });
+        assert_transport_fault_translation(|t| {
+            phase_io_to_ke(t.flush().unwrap_err(), KeTimeoutPhase::Tls)
+        });
+        for policy in [KeCryptoPolicy::Standard, KeCryptoPolicy::StrictPostQuantum] {
+            assert_transport_fault_translation(|t| {
+                let mut conn = handshaking_connection();
+                let mut stream = Stream::new(&mut conn, t);
+                let e = stream.write_all(b"request").unwrap_err();
+                tls_stream_io_to_ke(stream.conn, e, policy)
+            });
+            assert_transport_fault_translation(|t| {
+                let mut conn = handshaking_connection();
+                let mut stream = Stream::new(&mut conn, t);
+                let e = stream.flush().unwrap_err();
+                tls_stream_io_to_ke(stream.conn, e, policy)
+            });
+        }
+        assert_transport_fault_translation(|t| {
+            let mut conn = handshaking_connection();
+            read_to_end_capped(&mut Stream::new(&mut conn, t)).unwrap_err()
+        });
+    }
+
+    /// rustls's `Stream::write` discards the error of the transport write it
+    /// attempts after buffering application data. A clock fault raised while
+    /// the request is being sent is therefore swallowed there, and the
+    /// following flush would reach a reader the fault has already retired
+    /// and report only the resulting `GenerationChanged`. The transport must
+    /// remember the first fault and replay it, so the original is reported.
+    /// The handshake is completed on a calm clock first, so the fault lands
+    /// during application-data transmission rather than the handshake.
+    #[test]
+    fn clock_fault_while_sending_the_request_is_replayed_on_the_next_flush() {
+        use super::loopback_preferred_aeads::{
+            spawn_reject_ke_server, test_ca_der, TEST_VERIFY_TIME_MS,
+        };
+        use crate::nts::boottime::{generation, test_sync, with_raw_override, RawSample};
+        use rustls::pki_types::{ServerName, UnixTime};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _exclusive = test_sync::exclusive();
+        let (port, server) = spawn_reject_ke_server();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let build = build_tls_config(
+            KeTrustMode::Custom(CustomRootsBytes::new(test_ca_der())),
+            Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+                Duration::from_millis(TEST_VERIFY_TIME_MS as u64),
+            ))),
+        )
+        .unwrap();
+        let mut conn = ClientConnection::new(
+            build.config,
+            ServerName::try_from("127.0.0.1").unwrap().to_owned(),
+        )
+        .unwrap();
+        let regress = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = regress.clone();
+        with_raw_override(
+            move || {
+                let sec = if flag.load(Ordering::SeqCst) { 90 } else { 100 };
+                Ok(RawSample::Linux { sec, nsec: 0 })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let bound = clock.generation();
+                let d = Deadline::new(&clock, Duration::from_secs(5)).unwrap();
+                let mut transport = DeadlineTransport::new(tcp, Some(&d));
+                let mut stream = Stream::new(&mut conn, &mut transport);
+                stream.flush().expect("TLS completes on a calm clock");
+                assert!(!stream.conn.is_handshaking());
+                regress.store(true, Ordering::SeqCst);
+                stream
+                    .write_all(b"request")
+                    .expect("rustls drops the transport error of its post-buffer write");
+                for _ in 0..2 {
+                    let err = stream.flush().unwrap_err();
+                    match phase_io_to_ke(err, KeTimeoutPhase::Tls) {
+                        KeError::ClockFault {
+                            fault: ClockFault::Regression { previous, observed },
+                            generation: carried,
+                        } => {
+                            assert_eq!((previous, observed), (100_000_000, 90_000_000));
+                            assert_eq!(carried, bound);
+                        }
+                        other => panic!("the original clock fault was lost: {other:?}"),
+                    }
+                }
+                assert_ne!(generation(), bound, "the fault retired the generation");
+            },
+        );
+        server.join().unwrap();
+    }
+
+    /// `close_notify` is sent best effort once the keys exist, but a strict
+    /// clock fault raised while arming that write is not an I/O failure: it
+    /// must be reported, with the reader's generation, rather than dropped
+    /// and surfaced later as an unattributed generation change. An expired
+    /// budget is an ordinary I/O failure and stays best effort.
+    #[test]
+    fn close_notify_reports_a_clock_fault_but_not_an_expired_budget() {
+        assert_transport_fault_translation(|t| {
+            let mut conn = handshaking_connection();
+            send_close_notify_best_effort(&mut conn, t).unwrap_err()
+        });
+        with_socket_budget(|d, tcp, _, elapsed| {
+            let mut transport = DeadlineTransport::new(tcp, Some(d));
+            elapsed.set(500);
+            let mut conn = handshaking_connection();
+            send_close_notify_best_effort(&mut conn, &mut transport).unwrap();
+        });
+    }
+
+    /// Run `connect_with_deadline_using` with a strict clock scripted by read
+    /// index, so the DNS worker's startup is the only thing that costs time:
+    /// reads 0 (anchor) and 1 (pre-start check) see the anchor, and every
+    /// later read, starting with the post-start check, sees `late_ms`
+    /// elapsed of a 5 s budget. `hold_lookup` keeps the lookup unresolved
+    /// until the test ends. Returns the outcome, how long the call really
+    /// took, and whether anything connected to the resolved address.
+    fn dns_startup_case(late_ms: i64, hold_lookup: bool) -> (Result<(), KeError>, Duration, bool) {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let reads = std::cell::Cell::new(0);
+        let (result, elapsed) = with_raw_override(
+            move || {
+                reads.set(reads.get() + 1);
+                let ms = if reads.get() > 2 { late_ms } else { 0 };
+                Ok(RawSample::Linux {
+                    sec: 100 + ms / 1_000,
+                    nsec: (ms % 1_000) * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let d = Deadline::new(&clock, Duration::from_secs(5)).unwrap();
+                let started = Instant::now();
+                let result = connect_with_deadline_using(
+                    "dns-startup.test",
+                    addr.port(),
+                    Some(&d),
+                    4,
+                    None,
+                    move |_, _| {
+                        if hold_lookup {
+                            let _ = held.recv_timeout(Duration::from_secs(5));
+                        }
+                        Ok(vec![addr])
+                    },
+                );
+                (result.map(|_| ()), started.elapsed())
+            },
+        );
+        drop(release);
+        (result, elapsed, listener.accept().is_ok())
+    }
+
+    /// The deadline is read again after the resolver worker has started and
+    /// before the wait, so startup time is charged to the budget. Reusing
+    /// the pre-start remainder would wait the full 5 s in the first case and
+    /// connect after the budget was spent in the second.
+    #[test]
+    fn dns_wait_uses_the_budget_left_after_worker_startup() {
+        // 100 ms are left once the worker has started: the held lookup must
+        // time out after about that long, nowhere near the original 5 s.
+        let (result, elapsed, connected) = dns_startup_case(4_900, true);
+        assert!(
+            matches!(
+                result,
+                Err(KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout))
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(!connected);
+        // Startup used the whole budget: no wait, and no socket setup even
+        // though the lookup would have answered at once.
+        let (result, _, connected) = dns_startup_case(5_000, false);
+        assert!(
+            matches!(
+                result,
+                Err(KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout))
+            ),
+            "{result:?}"
+        );
+        assert!(!connected, "no connection may follow an exhausted budget");
     }
 
     /// Phase-aware variant of `apply_to`. Translates an expired
@@ -2051,23 +2391,10 @@ mod deadline {
     /// but exercising the phase-aware entry point.
     #[test]
     fn deadline_apply_to_with_phase_sets_socket_timeouts_within_remaining() {
-        let clock = SequentialReader::bind();
-        let budget = Duration::from_millis(500);
-        let d = Deadline::new(&clock, budget).expect("strict clock");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
-            .expect("non-zero remaining");
-        let read_t = tcp.read_timeout().unwrap().expect("read timeout set");
-        let write_t = tcp.write_timeout().unwrap().expect("write timeout set");
-        assert!(
-            read_t > Duration::ZERO && read_t <= budget,
-            "read timeout {read_t:?} must be in (0, {budget:?}]",
-        );
-        assert!(
-            write_t > Duration::ZERO && write_t <= budget,
-            "write timeout {write_t:?} must be in (0, {budget:?}]",
-        );
+        with_socket_budget(|d, tcp, _, _| {
+            d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls).unwrap();
+            assert_socket_budget(&tcp, 300);
+        });
     }
 
     /// `check_or_timeout` is the funnel `connect_with_deadline_using`

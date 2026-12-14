@@ -8,7 +8,11 @@
 //! `api::nts::bind_connected_udp_using`) need to honour a wall-clock budget
 //! that includes name resolution; this module bounds that step by
 //! offloading the call to a one-shot thread and waiting for it on a
-//! channel with `recv_timeout`.
+//! channel with `recv_timeout`. Starting the worker and waiting for it
+//! are separate steps ([`resolve_with_global`] returns a
+//! [`PendingLookup`] whose `wait` takes the budget), so a caller can
+//! re-read its absolute deadline after the worker has started and
+//! charge a slow start to the same budget.
 //!
 //! When the deadline fires the spawned thread is detached: there is no
 //! portable way to cancel an in-flight `getaddrinfo`, so we let the
@@ -306,21 +310,19 @@ pub(crate) fn resolve_with_timeout(
     port: u16,
     timeout: Duration,
 ) -> io::Result<Vec<SocketAddr>> {
-    resolve_with_global(
+    resolve_with(
+        &GLOBAL_POOL_STATS,
+        DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
         host,
         port,
         timeout,
-        DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
         system_lookup,
     )
 }
 
-/// Bounded resolution against the global pool with a caller-supplied
-/// concurrency cap and lookup closure. Production NTS-KE / UDP callers
-/// route through this helper so the slow-resolver test seam in
-/// `nts::ke` and `api::nts` (which needs to inject a sleeping closure)
-/// shares the same cap-enforcement and slot-tracking as
-/// [`resolve_with_timeout`].
+/// Start a lookup against the global pool. KE and UDP re-read the
+/// absolute deadline *after* this returns, just before `wait`. Dropping
+/// the pending lookup on expiry leaves the worker holding its slot.
 ///
 /// `cap` is compared against the *global* counter; concurrent callers
 /// that pass different caps see the global ceiling track whichever
@@ -329,14 +331,30 @@ pub(crate) fn resolve_with_timeout(
 pub(crate) fn resolve_with_global<F>(
     host: &str,
     port: u16,
-    timeout: Duration,
     cap: usize,
     lookup: F,
-) -> io::Result<Vec<SocketAddr>>
+) -> io::Result<PendingLookup<'_>>
 where
     F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    resolve_with(&GLOBAL_POOL_STATS, cap, host, port, timeout, lookup)
+    start_with_spawner(
+        &GLOBAL_POOL_STATS,
+        cap,
+        host,
+        port,
+        lookup,
+        spawn_dns_worker,
+    )
+}
+
+/// A lookup whose worker has started. [`Self::wait`] takes the budget
+/// remaining at that point; dropping it without waiting abandons the
+/// result but leaves the worker holding its pool slot until the system
+/// resolver returns.
+pub(crate) struct PendingLookup<'a> {
+    host: &'a str,
+    port: u16,
+    rx: mpsc::Receiver<io::Result<Vec<SocketAddr>>>,
 }
 
 /// Bounded resolution with a caller-supplied counter, cap, and lookup
@@ -407,6 +425,23 @@ where
     F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
 {
+    let started = std::time::Instant::now();
+    let pending = start_with_spawner(stats, cap, host, port, lookup, spawn)?;
+    pending.wait(timeout.saturating_sub(started.elapsed()))
+}
+
+fn start_with_spawner<'a, F, S>(
+    stats: &'static PoolStats,
+    cap: usize,
+    host: &'a str,
+    port: u16,
+    lookup: F,
+    spawn: S,
+) -> io::Result<PendingLookup<'a>>
+where
+    F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+{
     let Some(slot) = try_acquire_slot(stats, cap) else {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -444,15 +479,28 @@ where
             format!("{SPAWN_FAILED_PREFIX}{host}:{port}: {e}"),
         ));
     }
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("DNS lookup for {host}:{port} exceeded {timeout:?}"),
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "DNS resolver thread terminated without delivering a result",
-        )),
+    Ok(PendingLookup { host, port, rx })
+}
+
+impl PendingLookup<'_> {
+    pub(crate) fn wait(self, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+        let Self { host, port, rx } = self;
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS budget exhausted during startup",
+            ));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DNS lookup for {host}:{port} exceeded {timeout:?}"),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+                "DNS resolver thread terminated without delivering a result",
+            )),
+        }
     }
 }
 
@@ -845,87 +893,152 @@ mod tests {
     /// stays at N (monotonic, not pinned to the live `in_flight`).
     #[test]
     fn high_water_mark_tracks_concurrent_admissions() {
-        use std::sync::{Arc, Barrier};
-
         static STATS: PoolStats = PoolStats::new();
-        const N: usize = 4;
+        run_high_water(&STATS, false).unwrap();
+    }
 
-        // All admitted workers park on the same barrier so the slot
-        // guards overlap. The test thread is barrier-party N+1 and
-        // releases everyone once it has observed the high-water mark.
-        // Driver threads deliberately do not assert on the
-        // `resolve_with` return value — depending on whether
-        // `recv_timeout` fires before or after the barrier completes,
-        // the call may legally surface either `Ok(vec![])` or
-        // `TimedOut`. The test asserts only what it is actually
-        // measuring: HWM bookkeeping under concurrent admissions.
-        let release = Arc::new(Barrier::new(N + 1));
-        let mut joins = Vec::with_capacity(N);
-        for _ in 0..N {
-            let release = Arc::clone(&release);
-            let join = thread::spawn(move || {
-                let _ = resolve_with(
-                    &STATS,
+    #[test]
+    fn high_water_releases_workers_when_last_spawn_fails() {
+        static STATS: PoolStats = PoolStats::new();
+        let err = run_high_water(&STATS, true).unwrap_err();
+        assert!(err.to_string().contains("injected final spawn failure"));
+        assert_eq!(snapshot_of(&STATS).spawn_failed, 1);
+        assert_eq!(snapshot_of(&STATS).recovered, 3);
+    }
+
+    fn run_high_water(stats: &'static PoolStats, fail_last: bool) -> io::Result<()> {
+        const N: usize = 4;
+        const LIMIT: Duration = Duration::from_secs(5);
+        let mut releases = Vec::new();
+        let mut joins = Vec::new();
+        let mut failure = None;
+        for i in 0..N {
+            let (release, resume) = mpsc::channel();
+            let (arrived, started) = mpsc::channel();
+            releases.push(release);
+            joins.push(thread::spawn(move || {
+                resolve_with_spawner(
+                    stats,
                     N,
                     "ignored.invalid",
                     0,
-                    Duration::from_secs(5),
-                    move |_host, _port| {
-                        release.wait();
+                    LIMIT,
+                    move |_, _| {
+                        arrived.send(()).unwrap();
+                        resume.recv_timeout(LIMIT).expect("release worker");
                         Ok(vec![])
                     },
-                );
-            });
-            joins.push(join);
-        }
-
-        // Spin until the mark catches up to N. Each `resolve_with`
-        // call increments `in_flight` *before* spawning the worker,
-        // so the mark publishes well before the workers reach the
-        // barrier — but we still poll under a 5 s ceiling to keep CI
-        // jitter from flaking the test.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let snap = snapshot_of(&STATS);
-            if snap.high_water_mark >= N {
-                break;
+                    move |work| {
+                        if fail_last && i == N - 1 {
+                            return Err(io::Error::other("injected final spawn failure"));
+                        }
+                        spawn_dns_worker(work)
+                    },
+                )
+            }));
+            // A failed spawn drops the arrival sender. Don't wait for
+            // the high-water mark: it counts admissions, not starts.
+            match started.recv_timeout(LIMIT) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("worker startup stalled"),
             }
-            assert!(
-                Instant::now() < deadline,
-                "high_water_mark stuck at {} (expected {N}); in_flight = {}",
-                snap.high_water_mark,
-                snap.in_flight,
-            );
-            thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            snapshot_of(&STATS).high_water_mark,
-            N,
-            "mark must equal the number of concurrently admitted workers",
-        );
-
-        // Release the workers and wait for them to drain.
-        release.wait();
+        let peak = snapshot_of(stats);
+        for release in releases {
+            let _ = release.send(());
+        }
         for j in joins {
-            j.join().expect("driver thread must not panic");
+            if let Err(e) = j.join().unwrap() {
+                assert!(failure.replace(e).is_none(), "multiple driver failures");
+            }
+        }
+        assert_eq!(peak.high_water_mark, N);
+        if !fail_last {
+            assert_eq!(peak.in_flight, N);
         }
         // Slot guards are dropped on the worker thread, which the
         // driver join above does not synchronise with. Spin briefly
         // until the in-flight counter drains; the workers have at
         // most a millisecond of post-barrier work left.
         let drain_deadline = Instant::now() + Duration::from_secs(1);
-        while snapshot_of(&STATS).in_flight > 0 {
+        while snapshot_of(stats).in_flight > 0 {
             assert!(
                 Instant::now() < drain_deadline,
                 "in_flight failed to drain after worker join: {}",
-                snapshot_of(&STATS).in_flight,
+                snapshot_of(stats).in_flight,
             );
             thread::sleep(Duration::from_millis(5));
         }
-        let final_snap = snapshot_of(&STATS);
-        assert_eq!(
-            final_snap.high_water_mark, N,
-            "high_water_mark is monotonic; must stay at peak after drain",
+        assert_eq!(snapshot_of(stats).high_water_mark, N);
+        failure.map_or(Ok(()), Err)
+    }
+
+    #[test]
+    fn lookup_wait_uses_the_post_spawn_remainder() {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample, SequentialReader};
+        let _exclusive = test_sync::exclusive();
+        static STATS: PoolStats = PoolStats::new();
+        for delay in [4, 5] {
+            let now = std::rc::Rc::new(std::cell::Cell::new(100));
+            let read = now.clone();
+            with_raw_override(
+                move || {
+                    Ok(RawSample::Linux {
+                        sec: read.get(),
+                        nsec: 0,
+                    })
+                },
+                || {
+                    let clock = SequentialReader::bind();
+                    let end = clock
+                        .instant()
+                        .unwrap()
+                        .checked_add(Duration::from_secs(5))
+                        .unwrap();
+                    let pending = start_with_spawner(
+                        &STATS,
+                        1,
+                        "ignored.invalid",
+                        0,
+                        |_, _| Ok(vec![]),
+                        |work| {
+                            now.set(100 + delay);
+                            work();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    let remaining = clock.remaining_until(end).unwrap();
+                    assert_eq!(remaining.as_secs(), (5 - delay) as u64);
+                    let result = pending.wait(remaining);
+                    if delay == 5 {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    } else {
+                        assert!(result.unwrap().is_empty());
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn dns_startup_consumes_the_wait_budget() {
+        static STATS: PoolStats = PoolStats::new();
+        let result = resolve_with_spawner(
+            &STATS,
+            1,
+            "ignored.invalid",
+            0,
+            Duration::from_millis(5),
+            |_, _| Ok(vec![]),
+            |work| {
+                thread::sleep(Duration::from_millis(10));
+                work(); // Result already queued; zero must not poll it.
+                Ok(())
+            },
         );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(snapshot_of(&STATS).in_flight, 0);
     }
 }

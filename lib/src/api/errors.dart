@@ -74,10 +74,14 @@ enum TimeoutPhase {
   /// [NtsDnsPoolStats.spawnFailed].
   dnsSpawnFailed,
 
-  /// System resolver took longer than the remaining budget. Lengthening
-  /// `timeout` *or* swapping in a faster recursive resolver are the
-  /// appropriate remediations; raising the concurrency cap would only
-  /// allow more threads to wedge in the same lookup.
+  /// DNS resolution exceeded the remaining budget. Since 13.0, time
+  /// spent starting the resolver worker reduces the time left to wait
+  /// for its result. Earlier releases used the budget measured before
+  /// startup.
+  ///
+  /// Lengthening `timeout` *or* swapping in a faster recursive resolver
+  /// are the appropriate remediations; raising the concurrency cap would
+  /// only allow more threads to wedge in the same lookup.
   dnsTimeout,
 
   /// Per-address `TcpStream::connect_timeout` budget elapsed before any
@@ -87,7 +91,10 @@ enum TimeoutPhase {
 
   /// TLS handshake / initial NTS-KE request write tripped the deadline.
   /// In TLS 1.3 the first write is what completes the
-  /// ClientHello/ServerHello/Finished round-trip.
+  /// ClientHello/ServerHello/Finished round-trip. Since 13.0, the client
+  /// sets the socket timeout to the remaining call budget before each
+  /// read, write and flush. Earlier releases could exceed the deadline
+  /// within a single TLS stream call if a message arrived in fragments.
   tls,
 
   /// Read of the NTS-KE response records exceeded the remaining budget

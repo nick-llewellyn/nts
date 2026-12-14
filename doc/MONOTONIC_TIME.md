@@ -220,10 +220,14 @@ boot clock at admission and carried unchanged through the session
 checkout into the handshake rather than re-derived from a fresh
 reading at each layer (which would credit back any preemption or
 suspend between two readings). Each phase consults `remaining()`
-(saturating at zero) before issuing any blocking syscall, and
-socket-level read/write timeouts are re-armed between phases so a
-slow trickle from the server cannot stretch the total wall-clock cost
-past the caller's budget. The same pattern (`UdpDeadline`, bound to
+(saturating at zero) before issuing any blocking syscall. Once
+connected, a socket adapter below the TLS library re-arms the socket's
+read/write timeout from what remains before every underlying read,
+write and flush, so neither a slow trickle from the server nor a TLS
+message delivered in fragments can stretch the total wall-clock cost
+past the caller's budget. The DNS step reads the deadline again after
+the resolver worker has started, so a slow start is charged to the
+same budget. The same pattern (`UdpDeadline`, bound to
 the same endpoint) covers the UDP setup and the final `recv`.
 
 Anchoring these deadlines to a monotonic source is what makes
