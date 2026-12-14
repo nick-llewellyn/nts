@@ -235,14 +235,12 @@ class _WorkerQueueWait {
 }
 
 // Shared validate -> gate -> convert -> catch scaffolding for the four
-// query/warmCookies entry points (top-level and per-client). Each entry
-// point supplies only its own FFI invocation via `call`, receiving the
-// already-converted FFI-shaped arguments.
+// query/warmCookies entry points. The per-client wrappers also pass the
+// handle used by `call` so it can be checked after bridge admission.
 Future<T> _dispatch<T>({
   required NtsServerSpec spec,
   required Duration timeout,
-  required int dnsConcurrencyCap,
-  required int bridgeConcurrencyCap,
+  required ({int dns, int bridge}) caps,
   required VerificationTime? verificationTime,
   required StrictClockContext? context,
   required Future<T> Function(
@@ -257,15 +255,15 @@ Future<T> _dispatch<T>({
   final resolvedVerificationTime = _validateRanges(
     spec: spec,
     timeout: timeout,
-    dnsConcurrencyCap: dnsConcurrencyCap,
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    dnsConcurrencyCap: caps.dns,
+    bridgeConcurrencyCap: caps.bridge,
     verificationTime: verificationTime,
   );
   // The caller may finish before FRB dequeues expired work. Only the
   // actual dispatch future releases the gate slot, even on late error.
   final expiry = Completer<T>();
   final operation = _withBridgeSlot<T>(
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    bridgeConcurrencyCap: caps.bridge,
     timeout: timeout,
     context: context,
     body: (remainingTimeout) async {

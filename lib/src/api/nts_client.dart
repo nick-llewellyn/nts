@@ -209,8 +209,7 @@ class NtsClient {
   }) => _dispatch(
     spec: spec,
     timeout: timeout,
-    dnsConcurrencyCap: dnsConcurrencyCap,
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
     verificationTime: verificationTime,
     context: context,
     client: _inner,
@@ -268,8 +267,7 @@ class NtsClient {
   }) => _dispatch(
     spec: spec,
     timeout: timeout,
-    dnsConcurrencyCap: dnsConcurrencyCap,
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
     verificationTime: verificationTime,
     context: context,
     client: _inner,

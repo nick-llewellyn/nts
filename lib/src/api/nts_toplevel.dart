@@ -175,8 +175,7 @@ Future<NtsTimeSample> ntsQuery({
 }) => _dispatch(
   spec: spec,
   timeout: timeout,
-  dnsConcurrencyCap: dnsConcurrencyCap,
-  bridgeConcurrencyCap: bridgeConcurrencyCap,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
   verificationTime: verificationTime,
   context: context,
   call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
@@ -512,8 +511,7 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 }) => _dispatch(
   spec: spec,
   timeout: timeout,
-  dnsConcurrencyCap: dnsConcurrencyCap,
-  bridgeConcurrencyCap: bridgeConcurrencyCap,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
   verificationTime: verificationTime,
   context: context,
   call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
