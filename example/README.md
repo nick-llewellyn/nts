@@ -105,6 +105,25 @@ zero usable rows, the app surfaces an empty-catalog state and the
 action buttons stay disabled rather than silently reverting to a
 preset.
 
+Each hostname must be unique across the entire catalog, even across
+regions. The parser takes the visible label of a Markdown link and ignores
+surrounding whitespace, DNS case and a final root dot for comparison.
+For example, `Time.Example.` and `[time.example](https://example.org)`
+conflict. Remove the duplicate rather than relying on row order:
+`nts_health` and `nts_manifest` exit `64` before probing.
+
+In `nts_manifest` JSON, `vm` remains a boolean for existing readers. The
+GUI still marks only explicitly listed VMs. Read both fields to tell a
+negative answer from missing information:
+
+| Catalog `vm`          | Manifest `vm` | Manifest `vm_known` |
+| --------------------- | ------------- | ------------------- |
+| `true`                | `true`        | `true`              |
+| `false`               | `false`       | `true`              |
+| Missing or non-boolean | `false`      | `false`             |
+
+If an older manifest omits `vm_known`, `vm: false` alone is inconclusive.
+
 The bundled file is a curated subset of the community-maintained
 [jauderho/nts-servers](https://github.com/jauderho/nts-servers) list,
 not a mirror of it. Its header comment records the upstream commit it

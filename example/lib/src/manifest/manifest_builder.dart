@@ -13,6 +13,7 @@
 // via RTT-ascending with a hostname tiebreak — is total, so the same
 // inputs always yield byte-identical JSON.
 
+import '../data/server_catalog.dart' show requireUniqueHosts;
 import '../data/server_entry.dart' show NtsServerEntry, kNtsKePort;
 import '../health/server_health.dart' show HealthVerdict, ServerHealth;
 import '../state/nts_format.dart' show aeadLabel;
@@ -39,6 +40,10 @@ Map<String, Object?> buildManifest({
   String? source,
   String? generatedAt,
 }) {
+  // Direct callers can bypass YAML ingestion. Never let completion order
+  // decide which result wins, or one endpoint occupy multiple slots.
+  requireUniqueHosts(catalog.map((e) => e.hostname), source: 'catalog');
+  requireUniqueHosts(health.map((h) => h.hostname), source: 'health');
   final byHost = {for (final h in health) h.hostname: h};
 
   // Pair each catalog entry with its verdict, keeping only hosts that
@@ -139,4 +144,5 @@ Map<String, Object?> _serverJson(
   'median_rtt_micros': h.medianRttMicros,
   'offset_micros': h.offsetMicros,
   'vm': e.vm,
+  'vm_known': e.vmKnown,
 };

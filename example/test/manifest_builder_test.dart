@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nts_example/src/data/server_catalog.dart';
 import 'package:nts_example/src/data/server_entry.dart';
 import 'package:nts_example/src/health/server_health.dart';
 import 'package:nts_example/src/manifest/manifest_builder.dart';
@@ -309,6 +310,58 @@ void main() {
       expect((m['totals'] as Map)['servers'], 3);
       final eu = regions[kRegionEurope] as List;
       expect((eu.first as Map)['hostname'], 'de1');
+    });
+
+    test('conflicting results and repeated catalog rows never win slots', () {
+      final conflict = [
+        _healthy('de1', rtt: 100),
+        const ServerHealth(
+          hostname: 'de1',
+          verdict: HealthVerdict.notReplying,
+          reasons: [],
+          probes: 1,
+          successes: 0,
+        ),
+      ];
+      for (final rows in [conflict, conflict.reversed.toList()]) {
+        expect(
+          () => buildManifest(catalog: catalog(), health: rows),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              'duplicate health host: de1',
+            ),
+          ),
+        );
+      }
+      expect(
+        () => buildManifest(
+          catalog: [
+            ...catalog(),
+            _entry('DE1', location: 'US', owner: 'other'),
+          ],
+          health: health(),
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('VM export retains explicit false separately from GUI default', () {
+      final entries = parseServerYaml('''
+servers:
+  - {hostname: a, location: Germany, vm: true}
+  - {hostname: b, location: Germany, vm: false}
+  - {hostname: c, location: Germany}
+''');
+      expect(entries.map((e) => e.vm), [true, false, false]);
+      final m = buildManifest(
+        catalog: entries,
+        health: [for (final e in entries) _healthy(e.hostname, rtt: 100)],
+      );
+      final rows = ((m['regions'] as Map)[kRegionEurope] as List).cast<Map>();
+      expect(rows.map((row) => row['vm']), [true, false, false]);
+      expect(rows.map((row) => row['vm_known']), [true, true, false]);
     });
 
     test('drops healthy hosts with no median RTT', () {

@@ -49,7 +49,8 @@ final RegExp _markdownLink = RegExp(r'^\[([^\]]+)\]\((.*)\)$');
 /// Pure and Flutter-free: takes the raw document text directly, so both
 /// the asset-bundle path and file-path-based CLI tools share one
 /// parser. Returns an empty list for a missing or non-list `servers:`
-/// key rather than throwing.
+/// key rather than throwing. Duplicate hosts throw [FormatException]
+/// before either catalog tool starts a probe.
 List<NtsServerEntry> parseServerYaml(String source) {
   final doc = loadYaml(source);
   if (doc is! YamlMap) return const [];
@@ -62,14 +63,27 @@ List<NtsServerEntry> parseServerYaml(String source) {
     final entry = _entryFromMap(raw);
     if (entry != null) out.add(entry);
   }
+  requireUniqueHosts(out.map((e) => e.hostname), source: 'catalog');
   out.sort((a, b) => a.hostname.compareTo(b.hostname));
   return out;
+}
+
+/// Reject repeated DNS names without rewriting the original spelling used
+/// for display or connection. All rows use the same NTS-KE port.
+void requireUniqueHosts(Iterable<String> hosts, {required String source}) {
+  final seen = <String>{};
+  for (final host in hosts) {
+    final name = host.trim().toLowerCase();
+    final key = name.endsWith('.') ? name.substring(0, name.length - 1) : name;
+    if (!seen.add(key)) throw FormatException('duplicate $source host: $key');
+  }
 }
 
 NtsServerEntry? _entryFromMap(YamlMap row) {
   final rawHost = row['hostname'];
   if (rawHost is! String || rawHost.isEmpty) return null;
-  final (host, hostUrl) = _splitMarkdownLink(rawHost);
+  final (label, hostUrl) = _splitMarkdownLink(rawHost);
+  final host = label.trim();
   if (host.isEmpty) return null;
 
   final rawOwner = row['owner'];
@@ -83,7 +97,7 @@ NtsServerEntry? _entryFromMap(YamlMap row) {
       : 'Unknown';
   final notes = row['notes'] is String ? row['notes'] as String : null;
   final stratum = row['stratum'] is int ? row['stratum'] as int : null;
-  final vm = row['vm'] == true;
+  final vm = row['vm'];
 
   return NtsServerEntry(
     hostname: host,
@@ -93,7 +107,7 @@ NtsServerEntry? _entryFromMap(YamlMap row) {
     location: location,
     stratum: stratum,
     notes: notes,
-    vm: vm,
+    vm: vm is bool ? vm : null,
   );
 }
 
