@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 216438171;
+  int get rustContentHash => 990882199;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -118,6 +118,42 @@ abstract class NtsRustLibApi extends BaseApi {
 
   NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode});
 
+  NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs});
+
+  PlatformInt64? crateApiNtsNtsWorkerBudgetPendingMicros({
+    required NtsWorkerBudget that,
+  });
+
+  Future<NtsTimeSample> crateApiNtsNtsWorkerBudgetQuery({
+    required NtsWorkerBudget that,
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  Future<NtsTimeSample> crateApiNtsNtsWorkerBudgetQueryDefault({
+    required NtsWorkerBudget that,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  Future<NtsWarmCookiesOutcome> crateApiNtsNtsWorkerBudgetWarmCookies({
+    required NtsWorkerBudget that,
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  Future<NtsWarmCookiesOutcome> crateApiNtsNtsWorkerBudgetWarmCookiesDefault({
+    required NtsWorkerBudget that,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
   Future<void> crateApiSimpleInitApp();
 
   PlatformInt64 crateApiNtsNtsBoottimeMicros();
@@ -159,6 +195,15 @@ abstract class NtsRustLibApi extends BaseApi {
   get rust_arc_decrement_strong_count_NtsClient;
 
   CrossPlatformFinalizerArg get rust_arc_decrement_strong_count_NtsClientPtr;
+
+  RustArcIncrementStrongCountFnType
+  get rust_arc_increment_strong_count_NtsWorkerBudget;
+
+  RustArcDecrementStrongCountFnType
+  get rust_arc_decrement_strong_count_NtsWorkerBudget;
+
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_NtsWorkerBudgetPtr;
 }
 
 class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
@@ -474,6 +519,266 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       );
 
   @override
+  NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(timeoutMs, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetNewConstMeta,
+        argValues: [timeoutMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetNewConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_new',
+        argNames: ['timeoutMs'],
+      );
+
+  @override
+  PlatformInt64? crateApiNtsNtsWorkerBudgetPendingMicros({
+    required NtsWorkerBudget that,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_box_autoadd_i_64,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetPendingMicrosConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetPendingMicrosConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_pending_micros',
+        argNames: ['that'],
+      );
+
+  @override
+  Future<NtsTimeSample> crateApiNtsNtsWorkerBudgetQuery({
+    required NtsWorkerBudget that,
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+            that,
+            serializer,
+          );
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
+            client,
+            serializer,
+          );
+          sse_encode_box_autoadd_nts_server_spec(spec, serializer);
+          sse_encode_u_32(dnsConcurrencyCap, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_nts_time_sample,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetQueryConstMeta,
+        argValues: [that, client, spec, dnsConcurrencyCap, verificationTime],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetQueryConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_query',
+        argNames: [
+          'that',
+          'client',
+          'spec',
+          'dnsConcurrencyCap',
+          'verificationTime',
+        ],
+      );
+
+  @override
+  Future<NtsTimeSample> crateApiNtsNtsWorkerBudgetQueryDefault({
+    required NtsWorkerBudget that,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+            that,
+            serializer,
+          );
+          sse_encode_box_autoadd_nts_server_spec(spec, serializer);
+          sse_encode_u_32(dnsConcurrencyCap, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_nts_time_sample,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetQueryDefaultConstMeta,
+        argValues: [that, spec, dnsConcurrencyCap, verificationTime],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetQueryDefaultConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_query_default',
+        argNames: ['that', 'spec', 'dnsConcurrencyCap', 'verificationTime'],
+      );
+
+  @override
+  Future<NtsWarmCookiesOutcome> crateApiNtsNtsWorkerBudgetWarmCookies({
+    required NtsWorkerBudget that,
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+            that,
+            serializer,
+          );
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
+            client,
+            serializer,
+          );
+          sse_encode_box_autoadd_nts_server_spec(spec, serializer);
+          sse_encode_u_32(dnsConcurrencyCap, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 14,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_nts_warm_cookies_outcome,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetWarmCookiesConstMeta,
+        argValues: [that, client, spec, dnsConcurrencyCap, verificationTime],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetWarmCookiesConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_warm_cookies',
+        argNames: [
+          'that',
+          'client',
+          'spec',
+          'dnsConcurrencyCap',
+          'verificationTime',
+        ],
+      );
+
+  @override
+  Future<NtsWarmCookiesOutcome> crateApiNtsNtsWorkerBudgetWarmCookiesDefault({
+    required NtsWorkerBudget that,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+            that,
+            serializer,
+          );
+          sse_encode_box_autoadd_nts_server_spec(spec, serializer);
+          sse_encode_u_32(dnsConcurrencyCap, serializer);
+          sse_encode_opt_box_autoadd_verification_time(
+            verificationTime,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 15,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_nts_warm_cookies_outcome,
+          decodeErrorData: sse_decode_nts_error,
+        ),
+        constMeta: kCrateApiNtsNtsWorkerBudgetWarmCookiesDefaultConstMeta,
+        argValues: [that, spec, dnsConcurrencyCap, verificationTime],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiNtsNtsWorkerBudgetWarmCookiesDefaultConstMeta =>
+      const TaskConstMeta(
+        debugName: 'NtsWorkerBudget_warm_cookies_default',
+        argNames: ['that', 'spec', 'dnsConcurrencyCap', 'verificationTime'],
+      );
+
+  @override
   Future<void> crateApiSimpleInitApp() {
     return handler.executeNormal(
       NormalTask(
@@ -482,7 +787,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 16,
             port: port_,
           );
         },
@@ -506,7 +811,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_i_64,
@@ -528,7 +833,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -550,7 +855,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_clock_descriptor,
@@ -572,7 +877,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_i_64,
@@ -594,7 +899,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_dns_pool_stats,
@@ -631,7 +936,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 22,
             port: port_,
           );
         },
@@ -660,7 +965,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_opt_box_autoadd_i_64(boundGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_strict_clock_reading,
@@ -685,7 +990,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_nts_trust_status,
@@ -722,7 +1027,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 25,
             port: port_,
           );
         },
@@ -751,7 +1056,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 26,
             port: port_,
           );
         },
@@ -777,6 +1082,14 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   get rust_arc_decrement_strong_count_NtsClient => wire
       .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient;
 
+  RustArcIncrementStrongCountFnType
+  get rust_arc_increment_strong_count_NtsWorkerBudget => wire
+      .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget;
+
+  RustArcDecrementStrongCountFnType
+  get rust_arc_decrement_strong_count_NtsWorkerBudget => wire
+      .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget;
+
   @protected
   NtsClient
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
@@ -784,6 +1097,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return NtsClientImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  NtsWorkerBudget
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalDcoDecode(raw as List<dynamic>);
   }
 
   @protected
@@ -796,12 +1118,30 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  NtsWorkerBudget
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
   NtsClient
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
     dynamic raw,
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return NtsClientImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  NtsWorkerBudget
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalDcoDecode(raw as List<dynamic>);
   }
 
   @protected
@@ -1240,6 +1580,18 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  NtsWorkerBudget
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
   NtsClient
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
     SseDeserializer deserializer,
@@ -1252,12 +1604,36 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  NtsWorkerBudget
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
   NtsClient
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return NtsClientImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
+  NtsWorkerBudget
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return NtsWorkerBudgetImpl.frbInternalSseDecode(
       sse_decode_usize(deserializer),
       sse_decode_i_32(deserializer),
     );
@@ -1824,6 +2200,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
   @protected
   void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    NtsWorkerBudget self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+      (self as NtsWorkerBudgetImpl).frbInternalSseEncode(move: true),
+      serializer,
+    );
+  }
+
+  @protected
+  void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
     NtsClient self,
     SseSerializer serializer,
@@ -1837,6 +2226,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
   @protected
   void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    NtsWorkerBudget self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+      (self as NtsWorkerBudgetImpl).frbInternalSseEncode(move: false),
+      serializer,
+    );
+  }
+
+  @protected
+  void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsClient(
     NtsClient self,
     SseSerializer serializer,
@@ -1844,6 +2246,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_usize(
       (self as NtsClientImpl).frbInternalSseEncode(move: null),
+      serializer,
+    );
+  }
+
+  @protected
+  void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    NtsWorkerBudget self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+      (self as NtsWorkerBudgetImpl).frbInternalSseEncode(move: null),
       serializer,
     );
   }
@@ -2426,6 +2841,85 @@ class NtsClientImpl extends RustOpaque implements NtsClient {
     that: this,
     spec: spec,
     timeoutMs: timeoutMs,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+}
+
+@sealed
+class NtsWorkerBudgetImpl extends RustOpaque implements NtsWorkerBudget {
+  // Not to be used by end users
+  NtsWorkerBudgetImpl.frbInternalDcoDecode(List<dynamic> wire)
+    : super.frbInternalDcoDecode(wire, _kStaticData);
+
+  // Not to be used by end users
+  NtsWorkerBudgetImpl.frbInternalSseDecode(BigInt ptr, int externalSizeOnNative)
+    : super.frbInternalSseDecode(ptr, externalSizeOnNative, _kStaticData);
+
+  static final _kStaticData = RustArcStaticData(
+    rustArcIncrementStrongCount:
+        NtsRustLib.instance.api.rust_arc_increment_strong_count_NtsWorkerBudget,
+    rustArcDecrementStrongCount:
+        NtsRustLib.instance.api.rust_arc_decrement_strong_count_NtsWorkerBudget,
+    rustArcDecrementStrongCountPtr: NtsRustLib
+        .instance
+        .api
+        .rust_arc_decrement_strong_count_NtsWorkerBudgetPtr,
+  );
+
+  /// None hands responsibility to the worker. Zero retires this queued
+  /// call atomically, so even a later clock regression cannot revive it.
+  PlatformInt64? pendingMicros() => NtsRustLib.instance.api
+      .crateApiNtsNtsWorkerBudgetPendingMicros(that: this);
+
+  /// Dispatch a query on the selected client.
+  Future<NtsTimeSample> query({
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) => NtsRustLib.instance.api.crateApiNtsNtsWorkerBudgetQuery(
+    that: this,
+    client: client,
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  /// Dispatch a query on the process-wide default client.
+  Future<NtsTimeSample> queryDefault({
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) => NtsRustLib.instance.api.crateApiNtsNtsWorkerBudgetQueryDefault(
+    that: this,
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  /// Dispatch a warm-up on the selected client.
+  Future<NtsWarmCookiesOutcome> warmCookies({
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) => NtsRustLib.instance.api.crateApiNtsNtsWorkerBudgetWarmCookies(
+    that: this,
+    client: client,
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  /// Dispatch a warm-up on the process-wide default client.
+  Future<NtsWarmCookiesOutcome> warmCookiesDefault({
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  }) => NtsRustLib.instance.api.crateApiNtsNtsWorkerBudgetWarmCookiesDefault(
+    that: this,
+    spec: spec,
     dnsConcurrencyCap: dnsConcurrencyCap,
     verificationTime: verificationTime,
   );

@@ -9,11 +9,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_retry_successor`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new_retry_successor`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `verification_time_satisfies`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_retry_successor`, `with_trust_backend`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionKey`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These functions are ignored because they are not marked as `pub`: `admit`, `android_platform_init_ready`, `arm_recv_against_call_deadline`, `arm_send_against_call_deadline`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `clear`, `clock_fault`, `complete`, `complete`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_retry_successor`, `ke_warning_redirect_note`, `lock_recover`, `log_oversized_cookie_drops`, `new_retry_successor`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `remaining_budget_or_ntp_timeout`, `remaining_or_timeout`, `remaining`, `remaining`, `resolve_ntp_host`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `verification_time_satisfies`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_retry_successor`, `with_trust_backend`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CallBudget`, `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SessionKey`, `SessionTable`, `Session`, `UdpBindOutcome`, `UdpDeadline`, `WarmCookiesResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
-/// Snapshot the bounded DNS resolver pool counters. Reads four atomics
+/// Snapshot the bounded DNS resolver pool counters. Reads five atomics
 /// with `Relaxed` ordering; the snapshot is intended for
 /// human / dashboard consumption, not for synchronisation. See
 /// [NtsDnsPoolStats] for the diagnostic signatures and
@@ -404,6 +404,47 @@ abstract class NtsClient implements RustOpaqueInterface {
       .crateApiNtsNtsClientWithTrustMode(trustMode: trustMode);
 }
 
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NtsWorkerBudget>>
+abstract class NtsWorkerBudget implements RustOpaqueInterface {
+  /// Anchor on the same sleep-aware coordinate used by the network pipeline.
+  factory NtsWorkerBudget({required int timeoutMs}) => NtsRustLib.instance.api
+      .crateApiNtsNtsWorkerBudgetNew(timeoutMs: timeoutMs);
+
+  /// None hands responsibility to the worker. Zero retires this queued
+  /// call atomically, so even a later clock regression cannot revive it.
+  PlatformInt64? pendingMicros();
+
+  /// Dispatch a query on the selected client.
+  Future<NtsTimeSample> query({
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  /// Dispatch a query on the process-wide default client.
+  Future<NtsTimeSample> queryDefault({
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  /// Dispatch a warm-up on the selected client.
+  Future<NtsWarmCookiesOutcome> warmCookies({
+    required NtsClient client,
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+
+  /// Dispatch a warm-up on the process-wide default client.
+  Future<NtsWarmCookiesOutcome> warmCookiesDefault({
+    required NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    VerificationTime? verificationTime,
+  });
+}
+
 /// Where in an operation a strict clock fault was observed. Carried by
 /// [NtsError.clockFault] so a caller can tell a failed budget anchor
 /// from a failed receipt stamp without parsing text.
@@ -606,7 +647,7 @@ sealed class NtsClockFault with _$NtsClockFault {
 /// that want windowed measurements snapshot at `t0` and `t1` and
 /// subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError::Timeout` in the hot-path
 /// error contract:
 ///
@@ -621,6 +662,11 @@ sealed class NtsClockFault with _$NtsClockFault {
 ///   cap, `recovered` is flat, `refused` is climbing. The system
 ///   resolver is not making progress; raising the cap would only push
 ///   more threads into the same wedge.
+/// - **Thread or memory ceiling** — `spawn_failed` is climbing while
+///   `refused` stays flat: admission succeeded but the OS refused the
+///   worker thread. The cap was not the binding constraint, so raising
+///   it would make matters worse; shed concurrent load elsewhere
+///   instead.
 class NtsDnsPoolStats {
   /// Live count of resolver workers currently pinned in the system
   /// resolver. The next admission decision will compare its `cap`
@@ -1548,6 +1594,9 @@ enum TimeoutPhase {
   /// Either the destination is unreachable or the wire round-trip
   /// time was too long for the configured budget.
   ntp,
+
+  /// The shared bridge worker queue consumed the call's budget before admission.
+  bridgeSaturation,
 }
 
 /// Trust-anchor backend that authenticated a TLS chain, or that a

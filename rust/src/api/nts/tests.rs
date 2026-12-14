@@ -2,6 +2,333 @@ use super::*;
 use crate::nts::records::aead as aead_ids;
 
 #[test]
+fn worker_budget_counts_queue_time_and_does_not_reanchor_on_admission() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _shared = test_sync::shared();
+    let mut nanos = [0, 20_000_000, 59_999_000].into_iter();
+    with_raw_override(
+        move || {
+            Ok(RawSample::Linux {
+                sec: 100,
+                nsec: nanos.next().unwrap(),
+            })
+        },
+        || {
+            let budget = NtsWorkerBudget::new(60).unwrap();
+            assert_eq!(budget.pending_micros().unwrap(), Some(40_000));
+            let clock = SequentialReader::bind();
+            let (start, total) = CallBudget::Queued(&budget).admit(&clock).unwrap();
+            assert_eq!(start.checked_add(total).unwrap().micros(), 100_060_000);
+            assert_eq!(budget.pending_micros().unwrap(), None);
+        },
+    );
+}
+
+#[test]
+fn worker_budget_rejects_expired_work_with_or_without_the_dart_timer() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _shared = test_sync::shared();
+    for poll in [false, true] {
+        for elapsed in [60_000_000, 61_000_000] {
+            let mut nanos = [0, elapsed].into_iter();
+            with_raw_override(
+                move || {
+                    Ok(RawSample::Linux {
+                        sec: 100,
+                        nsec: nanos.next().unwrap(),
+                    })
+                },
+                || {
+                    let budget = NtsWorkerBudget::new(60).unwrap();
+                    if poll {
+                        assert_eq!(budget.pending_micros().unwrap(), Some(0));
+                    }
+                    let spec = NtsServerSpec {
+                        host: "127.0.0.1".into(),
+                        port: 4460,
+                    };
+                    let result = budget.warm_cookies_default(spec, 1, None);
+                    assert!(matches!(
+                        result,
+                        Err(NtsError::Timeout {
+                            phase: TimeoutPhase::BridgeSaturation,
+                            trust_backend: None,
+                        })
+                    ));
+                },
+            );
+        }
+    }
+}
+
+/// Raw reader that answers each call with the next offset, in
+/// nanoseconds past a fixed second, and panics once the script runs out
+/// so a test cannot pass on a read it did not plan for.
+fn scripted_clock<const N: usize>(
+    nanos: [i64; N],
+) -> impl FnMut() -> Result<crate::nts::boottime::RawSample, ClockFault> + 'static {
+    let mut nanos = nanos.into_iter();
+    move || {
+        Ok(crate::nts::boottime::RawSample::Linux {
+            sec: 100,
+            nsec: nanos.next().expect("clock read beyond the script"),
+        })
+    }
+}
+
+fn admission_regression(err: &NtsError, previous: i64, observed: i64) -> bool {
+    matches!(
+        err,
+        NtsError::ClockFault {
+            stage: ClockFaultStage::Admission,
+            fault: NtsClockFault::Regression { previous: p, observed: o },
+            ..
+        } if *p == previous && *o == observed
+    )
+}
+
+#[test]
+fn worker_budget_rejects_a_backwards_poll_that_stays_above_the_anchor() {
+    use crate::nts::boottime::{test_sync, with_raw_override};
+    // A regression advances the process-wide clock generation.
+    let _exclusive = test_sync::exclusive();
+    // 60 ms budget polled at +40 ms and then at +20 ms: both are above
+    // the +0 ms anchor, but the second is below what the first saw. It
+    // must not read as a longer remainder (20 ms, then 40 ms).
+    with_raw_override(scripted_clock([0, 40_000_000, 20_000_000]), || {
+        let budget = NtsWorkerBudget::new(60).unwrap();
+        assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
+        let err = budget.pending_micros().unwrap_err();
+        assert!(admission_regression(&err, 100_040_000, 100_020_000));
+        // The faulted poll retired the call: it neither reports a
+        // remainder nor reads the clock again, and the worker that
+        // dequeues it later is refused without touching the network.
+        assert_eq!(budget.pending_micros().unwrap(), None);
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: 4460,
+        };
+        assert!(matches!(
+            budget.query_default(spec, 1, None),
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::BridgeSaturation,
+                trust_backend: None,
+            })
+        ));
+    });
+}
+
+#[test]
+fn worker_admission_rejects_a_backwards_step_after_a_poll_above_the_anchor() {
+    use crate::nts::boottime::{test_sync, with_raw_override};
+    let _exclusive = test_sync::exclusive();
+    // The poll and the worker take different readers; the hand-off must
+    // carry the poll's history. Reading +20 ms at admission would
+    // otherwise leave 40 ms and start work on a regressed timeline.
+    with_raw_override(scripted_clock([0, 40_000_000, 20_000_000]), || {
+        let budget = NtsWorkerBudget::new(60).unwrap();
+        assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
+        let worker = SequentialReader::bind();
+        let err = CallBudget::Queued(&budget).admit(&worker).unwrap_err();
+        assert!(admission_regression(&err, 100_040_000, 100_020_000));
+        // Claimed by the failed admission, so nothing can revive it.
+        assert_eq!(budget.pending_micros().unwrap(), None);
+        let retry = SequentialReader::bind();
+        assert!(matches!(
+            CallBudget::Queued(&budget).admit(&retry),
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::BridgeSaturation,
+                trust_backend: None,
+            })
+        ));
+    });
+}
+
+#[test]
+fn worker_budget_refuses_a_stale_generation_without_reading_the_source() {
+    use crate::nts::boottime::{
+        generation, invalidate_generation, test_sync, with_raw_override, RawSample,
+    };
+    use std::{cell::Cell, rc::Rc};
+    let _exclusive = test_sync::exclusive();
+    let reads = Rc::new(Cell::new(0u32));
+    let counted = Rc::clone(&reads);
+    with_raw_override(
+        move || {
+            counted.set(counted.get() + 1);
+            // Only the two constructions below may read the source. Any
+            // later read is a source fault, and a fault retires whichever
+            // generation is live.
+            if counted.get() <= 2 {
+                Ok(RawSample::Linux { sec: 100, nsec: 0 })
+            } else {
+                Err(ClockFault::SyscallFailed { errno: 5 })
+            }
+        },
+        || {
+            let polled = NtsWorkerBudget::new(60).unwrap();
+            let admitted = NtsWorkerBudget::new(60).unwrap();
+            let anchored = polled.started.generation();
+            // A bridge reset while both jobs sit in the native queue.
+            let live = invalidate_generation();
+            assert_ne!(live, anchored);
+            let stale = |err: &NtsError| {
+                matches!(
+                    err,
+                    NtsError::ClockFault {
+                        stage: ClockFaultStage::Admission,
+                        fault: NtsClockFault::GenerationChanged { expected, observed },
+                        generation,
+                        ..
+                    } if *expected == anchored && *observed == live && *generation == anchored
+                )
+            };
+            // The timer's poll binds a reader to the live generation.
+            let err = polled.pending_micros().unwrap_err();
+            assert!(stale(&err), "{err:?}");
+            // So does the worker that finally dequeues the job.
+            let worker = SequentialReader::bind();
+            assert_eq!(worker.generation(), live);
+            let err = CallBudget::Queued(&admitted).admit(&worker).unwrap_err();
+            assert!(stale(&err), "{err:?}");
+            // Neither touched the source, so neither could retire the new
+            // generation, and both calls stay retired.
+            assert_eq!(reads.get(), 2);
+            assert_eq!(generation(), live);
+            assert_eq!(polled.pending_micros().unwrap(), None);
+            assert_eq!(admitted.pending_micros().unwrap(), None);
+        },
+    );
+}
+
+#[test]
+fn worker_budget_rejects_a_reading_below_the_anchor() {
+    use crate::nts::boottime::{test_sync, with_raw_override};
+    let _exclusive = test_sync::exclusive();
+    with_raw_override(scripted_clock([30_000_000, 10_000_000]), || {
+        let budget = NtsWorkerBudget::new(60).unwrap();
+        let err = budget.pending_micros().unwrap_err();
+        assert!(admission_regression(&err, 100_030_000, 100_010_000));
+        assert_eq!(budget.pending_micros().unwrap(), None);
+    });
+}
+
+#[test]
+fn worker_budget_accepts_equal_readings_across_polls_and_admission() {
+    use crate::nts::boottime::{test_sync, with_raw_override};
+    let _shared = test_sync::shared();
+    with_raw_override(
+        scripted_clock([0, 40_000_000, 40_000_000, 40_000_000]),
+        || {
+            let budget = NtsWorkerBudget::new(60).unwrap();
+            assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
+            assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
+            let worker = SequentialReader::bind();
+            let (start, total) = CallBudget::Queued(&budget).admit(&worker).unwrap();
+            assert_eq!(start.checked_add(total).unwrap().micros(), 100_060_000);
+            assert_eq!(budget.pending_micros().unwrap(), None);
+        },
+    );
+}
+
+#[test]
+fn worker_admission_waits_for_a_poll_that_already_passed_the_claim_check() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    use std::sync::{atomic::Ordering, mpsc, Arc};
+    use std::time::Duration;
+    let _shared = test_sync::shared();
+    let (budget_tx, budget_rx) = mpsc::channel();
+    let (reading_tx, reading_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (admitted_tx, admitted_rx) = mpsc::channel::<()>();
+    // The poll runs on its own thread so its raw reader can park mid-read.
+    let poller = std::thread::spawn(move || {
+        let mut reads = 0;
+        with_raw_override(
+            move || {
+                reads += 1;
+                match reads {
+                    1 => Ok(RawSample::Linux { sec: 100, nsec: 0 }),
+                    2 => {
+                        // Past the claim check, inside the read.
+                        reading_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(RawSample::Linux {
+                            sec: 100,
+                            nsec: 20_000_000,
+                        })
+                    }
+                    _ => panic!("a poll read the clock after the worker's hand-off"),
+                }
+            },
+            || {
+                let budget = Arc::new(NtsWorkerBudget::new(60).unwrap());
+                budget_tx.send(Arc::clone(&budget)).unwrap();
+                let first = budget.pending_micros().unwrap();
+                admitted_rx.recv().unwrap();
+                (first, budget.pending_micros().unwrap())
+            },
+        )
+    });
+    let budget = budget_rx.recv().unwrap();
+    reading_rx.recv().unwrap();
+    let worker = {
+        let budget = Arc::clone(&budget);
+        // The raw-reader seam is per thread, so the worker gets its own
+        // script: a reading past the 60 ms deadline. Neither thread touches
+        // the real boot clock, so the test cannot depend on host uptime.
+        std::thread::spawn(move || {
+            with_raw_override(scripted_clock([100_000_000]), || {
+                let clock = SequentialReader::bind();
+                CallBudget::Queued(&budget).admit(&clock).map(|_| ())
+            })
+        })
+    };
+    // Admission may not claim between a poll's check and its read, or that
+    // reading would land after the hand-off, where the worker's own reader
+    // never sees it.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !budget.claimed.load(Ordering::Acquire),
+        "admission claimed the call while a poll was mid-read"
+    );
+    release_tx.send(()).unwrap();
+    // Its scripted reading is past the deadline, so it ends in a timeout.
+    // Only the ordering is under test.
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(NtsError::Timeout {
+            phase: TimeoutPhase::BridgeSaturation,
+            ..
+        })
+    ));
+    assert!(budget.claimed.load(Ordering::Acquire));
+    admitted_tx.send(()).unwrap();
+    // The poll that read first still reports its remainder; once admission
+    // has claimed the call, a later poll hands over without reading.
+    assert_eq!(poller.join().unwrap(), (Some(40_000), None));
+}
+
+#[test]
+fn worker_budget_polls_from_many_threads_never_report_a_false_regression() {
+    use crate::nts::boottime::test_sync;
+    let _shared = test_sync::shared();
+    let budget = NtsWorkerBudget::new(u32::MAX).unwrap();
+    // Readers on different threads must publish readings in the order
+    // they were taken, or the shared history reports a regression the
+    // clock never had. Every poll here races the other threads' polls.
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    assert!(matches!(budget.pending_micros(), Ok(Some(_))));
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn validate_rejects_empty_host() {
     let err = validate(&NtsServerSpec {
         host: String::new(),

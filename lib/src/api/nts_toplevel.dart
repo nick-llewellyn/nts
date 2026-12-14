@@ -14,7 +14,9 @@ part of 'nts.dart';
 ///
 /// `timeout` is a single global wall-clock budget that spans DNS,
 /// NTS-KE (TCP connect, TLS handshake, record I/O) and the AEAD-NTPv4
-/// UDP exchange as one shrinking deadline. Defaults to
+/// UDP exchange as one shrinking deadline. It starts before the call is
+/// posted to the worker pool, so time spent queued, at the Dart bridge
+/// gate or waiting for a native worker, is charged to it too. Defaults to
 /// [kDefaultTimeout] when omitted.
 ///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
@@ -54,12 +56,12 @@ part of 'nts.dart';
 /// own calls independently, while the FRB worker pool they land on
 /// is shared process-wide, so a multi-isolate app's combined
 /// occupancy is bounded by the sum of each isolate's cap, not by one
-/// cap. Queue wait is charged against `timeout`: the budget
-/// forwarded to the Rust pipeline shrinks by the time spent queued,
-/// so the caller's total wall-clock budget stays honest, and a call
-/// whose whole budget elapses while queued fails with
-/// [NtsError.timeout] ([TimeoutPhase.bridgeSaturation]) without ever
-/// dispatching. Admission compares the live in-flight count against
+/// cap. Both the Dart gate and the shared native worker queue charge
+/// waiting time against `timeout`. Expiry in either queue fails with
+/// [NtsError.timeout] ([TimeoutPhase.bridgeSaturation]) without starting
+/// network work. A request already posted to the worker pool still holds
+/// its gate slot until a worker drains it, even after the caller returns.
+/// Admission compares the live in-flight count against
 /// each call's own cap — the same asymmetric mixed-cap semantics
 /// documented for `dnsConcurrencyCap` above — with one FIFO
 /// refinement: a queued call is only overtaken by a later call whose
@@ -173,18 +175,24 @@ Future<NtsTimeSample> ntsQuery({
 }) => _dispatch(
   spec: spec,
   timeout: timeout,
-  dnsConcurrencyCap: dnsConcurrencyCap,
-  bridgeConcurrencyCap: bridgeConcurrencyCap,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
-    await ffi.ntsQuery(
-      spec: ffiSpec,
-      timeoutMs: ffiTimeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: ffiVerificationTime,
-    ),
-  ),
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicSample(
+        budget != null
+            ? await budget.queryDefault(
+                spec: ffiSpec,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              )
+            : await ffi.ntsQuery(
+                spec: ffiSpec,
+                timeoutMs: ffiTimeoutMs,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              ),
+      ),
 );
 
 /// One-call "give me the correct time" convenience built on
@@ -460,9 +468,10 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// documented on [ntsQuery] apply here on identical terms: each
 /// dispatched call pins one `flutter_rust_bridge` worker thread for up
 /// to `timeout`, and the same isolate-wide gate bounds concurrent
-/// dispatch (queue wait charged against `timeout`, saturation
-/// surfaced as [TimeoutPhase.bridgeSaturation]) when warming many
-/// distinct hosts concurrently.
+/// dispatch (queue wait, in the gate or for a native worker, charged
+/// against `timeout`, saturation surfaced as
+/// [TimeoutPhase.bridgeSaturation]) when warming many distinct hosts
+/// concurrently.
 ///
 /// The returned [NtsWarmCookiesOutcome.phaseTimings] only covers the
 /// KE pipeline (DNS, connect, TLS, KE record I/O); there is no UDP
@@ -502,27 +511,33 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 }) => _dispatch(
   spec: spec,
   timeout: timeout,
-  dnsConcurrencyCap: dnsConcurrencyCap,
-  bridgeConcurrencyCap: bridgeConcurrencyCap,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
-    await ffi.ntsWarmCookies(
-      spec: ffiSpec,
-      timeoutMs: ffiTimeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: ffiVerificationTime,
-    ),
-  ),
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicWarm(
+        budget != null
+            ? await budget.warmCookiesDefault(
+                spec: ffiSpec,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              )
+            : await ffi.ntsWarmCookies(
+                spec: ffiSpec,
+                timeoutMs: ffiTimeoutMs,
+                dnsConcurrencyCap: dnsConcurrencyCap,
+                verificationTime: ffiVerificationTime,
+              ),
+      ),
 );
 
 /// Snapshot the bounded DNS resolver pool counters. Synchronous (no
-/// future / isolate hop): backed by four atomic-relaxed loads, cheap
+/// future / isolate hop): backed by five atomic-relaxed loads, cheap
 /// enough to call from a UI poll loop.
 ///
 /// Requires `await NtsBridge.ensureInitialized()` to have completed on
 /// the calling
-/// isolate before invocation: the four atomic reads happen on the Rust
+/// isolate before invocation: the five atomic reads happen on the Rust
 /// side and dispatch through the FRB v2 dispatch table even though the
 /// call returns synchronously, so a missed initialization fails with a
 /// low-level FRB error rather than a structured [NtsError]. See the
@@ -545,11 +560,11 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 /// loaded value is one the counter actually held at some real
 /// moment), not a cross-counter invariant within a single snapshot.
 ///
-/// Cumulative counters (`recovered`, `refused`) and the
+/// Cumulative counters (`recovered`, `refused`, `spawnFailed`) and the
 /// `highWaterMark` are *not* reset by this call. For windowed
 /// measurements, snapshot at `t0` and `t1` and subtract.
 ///
-/// Operators can use the four counters to distinguish three failure
+/// Operators can use the five counters to distinguish four failure
 /// modes that all collapse onto `NtsError.timeout` in the hot-path
 /// error contract:
 ///
@@ -565,6 +580,11 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
 ///   progress; raising the cap would only push more threads into the
 ///   same wedge. This is the saturation signature operators should
 ///   alert on.
+/// - **Thread or memory ceiling** — `spawnFailed` is climbing while
+///   `refused` stays flat: admission succeeded but the operating system
+///   refused the worker thread. The cap was not the binding
+///   constraint, so raising it would make matters worse; shed
+///   concurrent load elsewhere instead.
 NtsDnsPoolStats ntsDnsPoolStats() =>
     _syncGuard(() => _publicStats(ffi.ntsDnsPoolStats()));
 

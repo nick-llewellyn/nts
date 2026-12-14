@@ -39,7 +39,8 @@ library;
 // Rust `retry_on_transient`.
 
 import 'dart:async';
-import 'dart:io' show InternetAddress, ServerSocket, Socket, stderr;
+import 'dart:io' show InternetAddress, Platform, ServerSocket, Socket, stderr;
+import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart';
@@ -78,6 +79,131 @@ void main() {
       await NtsBridge.ensureInitialized();
       expect(NtsBridge.state, NtsBridgeState.native);
     });
+
+    test(
+      'shared worker queue expires calls without late loopback I/O',
+      () async {
+        // The bridge initializer itself needs a worker. Finish it in
+        // both isolates before deliberately blocking the shared pool.
+        final ready = ReceivePort();
+        final other = _queueInAnotherIsolate(ready.sendPort);
+        final start =
+            await ready.first.timeout(const Duration(seconds: 5)) as SendPort;
+        ready.close();
+        final workers = Platform.numberOfProcessors;
+        final cap = workers + 4;
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final spec = NtsServerSpec(host: '127.0.0.1', port: server.port);
+        final target = NtsServerSpec(host: '127.0.0.1', port: probe.port);
+        final full = Completer<void>();
+        final held = <Socket>[];
+        server.listen((socket) {
+          held.add(socket);
+          if (held.length == workers) full.complete();
+        });
+        var connections = 0;
+        probe.listen((socket) {
+          connections++;
+          socket.destroy();
+        });
+        // Separate tables prevent a singleflight join. Each accepted TCP
+        // connection holds a worker in TLS until the test releases it.
+        final clients = List.generate(workers, (_) => NtsClient());
+        final holders = [
+          for (final client in clients)
+            expectLater(
+              client.warmCookies(
+                spec: spec,
+                bridgeConcurrencyCap: cap,
+                dnsConcurrencyCap: cap,
+                timeout: const Duration(seconds: 15),
+              ),
+              throwsA(isA<NtsError>()),
+            ),
+        ];
+        final expired = throwsA(
+          isA<NtsErrorTimeout>()
+              .having((e) => e.phase, 'phase', TimeoutPhase.bridgeSaturation)
+              .having((e) => e.trustBackend, 'backend', isNull),
+        );
+        const short = Duration(milliseconds: 60);
+        try {
+          try {
+            await full.future.timeout(const Duration(seconds: 5));
+            await Future.wait([
+              expectLater(
+                ntsQuery(
+                  spec: target,
+                  timeout: short,
+                  bridgeConcurrencyCap: cap,
+                ),
+                expired,
+              ),
+              expectLater(
+                ntsWarmCookies(
+                  spec: target,
+                  timeout: short,
+                  bridgeConcurrencyCap: cap,
+                ),
+                expired,
+              ),
+              expectLater(
+                clients.first.query(
+                  spec: target,
+                  timeout: short,
+                  bridgeConcurrencyCap: cap,
+                ),
+                expired,
+              ),
+              expectLater(
+                clients.first.warmCookies(
+                  spec: target,
+                  timeout: short,
+                  bridgeConcurrencyCap: cap,
+                ),
+                expired,
+              ),
+            ]).timeout(const Duration(seconds: 2));
+            // A disposed client would fail at dispatch. Expiry at the gate
+            // proves the four retired jobs still count until dequeued.
+            final disposed = NtsClient()..dispose();
+            await expectLater(
+              disposed.query(
+                spec: target,
+                timeout: short,
+                bridgeConcurrencyCap: cap,
+              ),
+              expired,
+            );
+            start.send(probe.port);
+            expect(
+              await other.timeout(const Duration(seconds: 3)),
+              TimeoutPhase.bridgeSaturation,
+            );
+            expect(connections, 0);
+          } finally {
+            await server.close();
+            for (final socket in held) {
+              socket.destroy();
+            }
+            await Future.wait(holders);
+          }
+          // A cap of one forces all late callbacks to drain first. Only
+          // this fresh request should ever reach the second listener.
+          await expectLater(
+            ntsWarmCookies(spec: target, bridgeConcurrencyCap: 1),
+            throwsA(isA<NtsError>()),
+          );
+          expect(connections, 1);
+        } finally {
+          for (final client in clients) {
+            client.dispose();
+          }
+          await probe.close();
+        }
+      },
+    );
 
     // Repeats the call the whole suite already depends on, so a
     // regression that dropped the completed latch (and so re-entered
@@ -448,6 +574,26 @@ void main() {
     });
   });
 }
+
+// Keep the closure outside the test so it captures only the port.
+Future<TimeoutPhase> _queueInAnotherIsolate(SendPort ready) => Isolate.run(
+  () async {
+    await NtsBridge.ensureInitialized();
+    final start = ReceivePort();
+    ready.send(start.sendPort);
+    final port = await start.first.timeout(const Duration(seconds: 12)) as int;
+    start.close();
+    try {
+      await ntsWarmCookies(
+        spec: NtsServerSpec(host: '127.0.0.1', port: port),
+        timeout: const Duration(milliseconds: 60),
+      );
+      throw StateError('queued call unexpectedly succeeded');
+    } on NtsErrorTimeout catch (error) {
+      return error.phase;
+    }
+  },
+);
 
 /// `true` for the `NtsError` variants treated as network weather rather
 /// than a real failure: [NtsErrorNetwork] (TCP/UDP I/O, connection

@@ -209,18 +209,26 @@ class NtsClient {
   }) => _dispatch(
     spec: spec,
     timeout: timeout,
-    dnsConcurrencyCap: dnsConcurrencyCap,
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicSample(
-      await _inner.query(
-        spec: ffiSpec,
-        timeoutMs: ffiTimeoutMs,
-        dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTime: ffiVerificationTime,
-      ),
-    ),
+    client: _inner,
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+        _publicSample(
+          budget != null
+              ? await budget.query(
+                  client: _inner,
+                  spec: ffiSpec,
+                  dnsConcurrencyCap: dnsConcurrencyCap,
+                  verificationTime: ffiVerificationTime,
+                )
+              : await _inner.query(
+                  spec: ffiSpec,
+                  timeoutMs: ffiTimeoutMs,
+                  dnsConcurrencyCap: dnsConcurrencyCap,
+                  verificationTime: ffiVerificationTime,
+                ),
+        ),
   );
 
   /// Per-client equivalent of the top-level [ntsWarmCookies]. Forces
@@ -259,18 +267,26 @@ class NtsClient {
   }) => _dispatch(
     spec: spec,
     timeout: timeout,
-    dnsConcurrencyCap: dnsConcurrencyCap,
-    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
     verificationTime: verificationTime,
     context: context,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime) async => _publicWarm(
-      await _inner.warmCookies(
-        spec: ffiSpec,
-        timeoutMs: ffiTimeoutMs,
-        dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTime: ffiVerificationTime,
-      ),
-    ),
+    client: _inner,
+    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+        _publicWarm(
+          budget != null
+              ? await budget.warmCookies(
+                  client: _inner,
+                  spec: ffiSpec,
+                  dnsConcurrencyCap: dnsConcurrencyCap,
+                  verificationTime: ffiVerificationTime,
+                )
+              : await _inner.warmCookies(
+                  spec: ffiSpec,
+                  timeoutMs: ffiTimeoutMs,
+                  dnsConcurrencyCap: dnsConcurrencyCap,
+                  verificationTime: ffiVerificationTime,
+                ),
+        ),
   );
 
   /// Per-client equivalent of the top-level [ntsGetTime]: one-call

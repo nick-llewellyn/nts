@@ -28,9 +28,15 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64Util;
+    show PlatformInt64Util, RustArc;
+// FRB 2.13.0 does not re-export the disposed-handle exception. Use the
+// same type as its encoder without starting a dispatch that cannot finish.
+// ignore: implementation_imports
+import 'package:flutter_rust_bridge/src/droppable/droppable.dart'
+    show DroppableDisposedException;
 
 import '../ffi/api/nts.dart' as ffi;
+import 'bridge.dart' show NtsBridge, NtsBridgeState;
 import 'clock.dart';
 import 'errors.dart';
 import 'models.dart';
@@ -56,7 +62,8 @@ part 'nts_convert.dart';
 /// to "the package's tuned default" rather than hardcoding the number.
 /// Override per-call by passing an explicit `timeout` argument; values
 /// must lie between 1 ms and 4294967295 ms (the FFI encoding range,
-/// validated at the wrapper boundary).
+/// validated at the wrapper boundary). Time a call spends queued, at the
+/// Dart bridge gate or for a shared native worker, counts against it.
 const Duration kDefaultTimeout = Duration(milliseconds: 5000);
 
 /// Default per-call ceiling on in-flight DNS resolver workers, applied
@@ -89,7 +96,12 @@ const int kDefaultDnsConcurrencyCap = 4;
 /// this package's calls occupy workers at once; calls beyond it queue
 /// on the Dart side (holding no worker thread) and fail with
 /// [NtsError.timeout] ([TimeoutPhase.bridgeSaturation]) if the whole
-/// `timeout` budget elapses before a slot frees. Sized to the
+/// `timeout` budget elapses before a slot frees. The cap does not add
+/// native workers: a call within it can still wait in the shared native
+/// worker queue, where an expired budget fails the same way without
+/// starting network work, and a request already posted to the pool keeps
+/// its slot until a worker drains it, even after the caller has
+/// returned. Sized to the
 /// smallest common mobile pool (4 logical CPUs) so even a saturating
 /// burst cannot occupy more workers than the smallest pool holds.
 /// Raise per-call on hosts with more headroom by passing an explicit

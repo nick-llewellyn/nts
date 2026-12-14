@@ -154,6 +154,18 @@ budget that expires while queued fails with
 `TimeoutPhase.bridgeSaturation` without ever crossing the FFI
 boundary.
 
+A call the gate has admitted can still wait for a shared native worker,
+and that wait is charged to the same budget. Before the call is
+posted, Dart creates a budget anchored on the strict boot clock, and
+both a Dart timer and the worker consult it. Whichever reaches it first
+decides: a timer that finds the budget spent fails the call as
+`bridgeSaturation` and the worker later refuses the request, while a
+worker that dequeues it in time carries the original endpoint into the
+handshake. Either way an expired request starts no network work.
+Readings taken for one budget by the timer and by the worker form a
+single sequence, so a clock that steps backwards between them is a
+clock fault rather than extra time.
+
 Cancellation of a still-queued waiter reads the same clock. Deadlines
 are held as absolute boot-clock readings and swept by a single
 queue-wide timer, capped at 250 ms per arming. A plain `Timer` armed
@@ -229,18 +241,20 @@ Dart caller
   └─ MonotonicClock.instance          (CLOCK_BOOTTIME family, via FFI;
      meters getTime budget + queue     StateError pre-init)
      wait, anchors NtsSyncedTime
-        └─ FFI: remaining budget crosses as a plain ms int
-             └─ Rust: Deadline / UdpDeadline (std::time::Instant)
+        └─ FFI: remaining budget crosses as a plain ms int; the
+           native worker-queue wait is metered by an NtsWorkerBudget
+           on the strict boot clock
+             └─ Rust: Deadline / UdpDeadline (BootInstant)
                 meter DNS, TCP, TLS, KE record I/O, UDP send/recv;
-                RTT measured with the same Instant
+                RTT measured with a monotonic clock
 ```
 
 The Dart layer uses the *suspend-inclusive* clock because its budgets
 span long-lived app states (a phone can sleep mid-`getTime`). The
-Rust layer keeps `Instant` because its deadlines live inside one
-blocking network call, where suspend simply pauses the thread along
-with the clock — and every phase re-checks the Dart-metered remainder
-it was handed.
+Rust deadlines are anchored on the same sleep-aware boot clock, so a
+suspend inside one blocking network call cannot stretch the budget the
+caller was promised — and every phase re-checks the remainder it was
+handed.
 
 ## Developer integration
 

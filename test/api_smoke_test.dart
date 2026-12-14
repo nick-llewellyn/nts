@@ -29,6 +29,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
         BaseApiImpl,
         BaseHandler,
         ExternalLibrary,
+        FrbException,
         NativePortType,
         PlatformGeneralizedUint8ListPtr,
         PlatformInt64,
@@ -771,6 +772,26 @@ class _CodecProbe extends NtsRustLibApiImpl {
     );
   }
 
+  // Only the opaque handle requires native storage. Replace that field
+  // with an inert word; the real generated query encoder writes the rest.
+  ffi.NtsWorkerBudget? workerBudget;
+
+  @override
+  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) =>
+      workerBudget ?? _FrameBudget(this);
+
+  @override
+  ffi.NtsClient crateApiNtsNtsClientNew() => _FakeFfiNtsClient();
+
+  @override
+  void
+  // The override must match the generated codec's spelling.
+  // ignore: non_constant_identifier_names
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerNtsWorkerBudget(
+    ffi.NtsWorkerBudget self,
+    SseSerializer serializer,
+  ) => sse_encode_usize(BigInt.zero, serializer);
+
   // Runs [decode] over [bytes] and returns whatever it threw. Returns
   // `null` if the decode unexpectedly succeeded, which the caller
   // asserts against — a buffer that stops being malformed would
@@ -818,6 +839,96 @@ class _CodecProbe extends NtsRustLibApiImpl {
       binding.rustVecU8Free(raw.ptr, raw.rustVecLen);
     }
   }
+}
+
+// Script worker admission separately from dispatch completion. Timer tests
+// drive the polling intervals with the widget test's virtual clock.
+class _ParkedBudget implements ffi.NtsWorkerBudget {
+  _ParkedBudget(this.reads);
+  final List<Object?> reads;
+  final release = Completer<void>();
+  int disposals = 0;
+
+  @override
+  PlatformInt64? pendingMicros() {
+    final next = reads.removeAt(0);
+    if (next == null) return null;
+    if (next is int) return PlatformInt64Util.from(next);
+    throw next;
+  }
+
+  @override
+  Future<ffi.NtsTimeSample> query({
+    required ffi.NtsClient client,
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => queryDefault(
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  Future<ffi.NtsTimeSample> queryDefault({
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) async {
+    await release.future;
+    return _ffiSample(utcUnixMicros: 1234);
+  }
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> warmCookies({
+    required ffi.NtsClient client,
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => warmCookiesDefault(
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> warmCookiesDefault({
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) async {
+    await release.future;
+    return _ffiWarm(3);
+  }
+
+  @override
+  void dispose() => disposals++;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FrameBudget implements ffi.NtsWorkerBudget {
+  _FrameBudget(this.api);
+  final _CodecProbe api;
+
+  @override
+  Future<ffi.NtsTimeSample> queryDefault({
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => api.crateApiNtsNtsWorkerBudgetQueryDefault(
+    that: this,
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  void dispose() {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 typedef _MallocNative = dart_ffi.Pointer<dart_ffi.Uint8> Function(
@@ -998,12 +1109,9 @@ class _ScriptedNativeApi extends NtsRustLibApiImpl {
   int crateApiNtsNtsClockInvalidate() => ++generation;
 }
 
-// A scripted native implementation that also answers the legacy
-// boottime read and the query endpoint, so a test can park a call in the
-// bridge gate on a context whose provenance is `native`. The boottime
-// read delegates to [boottime] so the isolate-wide `MonotonicClock`
-// stays on the shared mock's timeline, and the gate in [queryGate] holds
-// the dispatched call open. Nothing crosses the boundary.
+// Keep the native clock provenance and the shared mock's boottime.
+// Each installation scripts one worker dispatch without crossing the
+// native boundary; other calls can wait behind it in the Dart gate.
 class _GatedNativeApi extends _ScriptedNativeApi {
   _GatedNativeApi({
     required super.handler,
@@ -1014,20 +1122,19 @@ class _GatedNativeApi extends _ScriptedNativeApi {
   });
 
   final int Function() boottime;
-  Future<void> Function()? queryGate;
+  final holderBudget = _ParkedBudget([null]);
+  int budgetsCreated = 0;
 
   @override
   int crateApiNtsNtsBoottimeMicros() => boottime();
 
   @override
-  Future<ffi.NtsTimeSample> crateApiNtsNtsQuery({
-    required ffi.NtsServerSpec spec,
-    required int timeoutMs,
-    required int dnsConcurrencyCap,
-    ffi.VerificationTime? verificationTime,
-  }) async {
-    await queryGate?.call();
-    return _ffiSample();
+  ffi.NtsClient crateApiNtsNtsClientNew() => _FakeFfiNtsClient();
+
+  @override
+  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) {
+    budgetsCreated++;
+    return holderBudget;
   }
 }
 
@@ -1340,11 +1447,11 @@ void main() {
         );
 
         // 2. Drive the public `ntsQuery` wrapper through the real generated
-        //    `NtsRustLibApiImpl` (not `_RecordingApi`) and capture the actual
-        //    SSE argument frame handed to `pdeFfiDispatcherPrimary`.
+        //    query encoder (only the native budget handle is stubbed) and
+        //    capture the frame handed to `pdeFfiDispatcherPrimary`.
         final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
         final handler = BaseHandler();
-        final realApi = NtsRustLibApiImpl(
+        final realApi = _CodecProbe(
           handler: handler,
           wire: NtsRustLibWire.fromExternalLibrary(lib),
           generalizedFrbRustBinding: libcBinding,
@@ -1375,7 +1482,7 @@ void main() {
             VerificationTime.atLeast(atLeastSubSec),
           );
 
-          // The prefix (spec, timeoutMs, dnsConcurrencyCap) is identical; the
+          // The prefix (budget, spec, dnsConcurrencyCap) is identical; the
           // final argument is `Option<VerificationTime>`.
           final prefixLen = nullFrame.length - 1;
           expect(nullFrame.sublist(prefixLen), <int>[0]);
@@ -1792,6 +1899,12 @@ void main() {
           (
             const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
             const NtsError.timeout(phase: TimeoutPhase.ntp),
+          ),
+          (
+            const ffi.NtsError.timeout(
+              phase: ffi.TimeoutPhase.bridgeSaturation,
+            ),
+            const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation),
           ),
           (
             const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsSaturation),
@@ -6563,6 +6676,115 @@ void main() {
     });
   });
 
+  group('native worker queue', () {
+    const spec = NtsServerSpec(host: 'time.example', port: 4460);
+    late _CodecProbe probe;
+
+    setUp(() {
+      probe = _CodecProbe.forTestProcess();
+      NtsRustLib.instance.resetState();
+      NtsRustLib.initMock(api: probe);
+    });
+
+    tearDown(() {
+      NtsRustLib.instance.resetState();
+      NtsRustLib.initMock(api: api);
+    });
+
+    testWidgets(
+      're-arms for the remaining interval and drains a late error once',
+      (tester) async {
+        final budget = _ParkedBudget([5000, 0]);
+        probe.workerBudget = budget;
+        final expired = expectLater(
+          ntsWarmCookies(spec: spec),
+          throwsA(const NtsError.timeout(phase: TimeoutPhase.bridgeSaturation)),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(budget.reads, [0]);
+        await tester.pump(const Duration(milliseconds: 5));
+        await expired;
+        expect(budget.disposals, 0);
+        budget.release.completeError(
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.bridgeSaturation),
+        );
+        await tester.pump();
+        expect(budget.disposals, 1);
+      },
+    );
+
+    testWidgets(
+      'admitted client calls keep their own result and stop polling',
+      (tester) async {
+        final client = NtsClient();
+        addTearDown(client.dispose);
+        for (final warm in [true, false]) {
+          final budget = _ParkedBudget([null]);
+          probe.workerBudget = budget;
+          final result = warm
+              ? client.warmCookies(spec: spec).then((o) => o.freshCookies)
+              : client.query(spec: spec).then((s) => s.utcUnixMicros);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(budget.reads, isEmpty);
+          await tester.pump(const Duration(seconds: 1));
+          budget.release.complete();
+          await tester.pump();
+          expect(await result, warm ? 3 : 1234);
+          expect(budget.disposals, 1);
+        }
+      },
+    );
+
+    testWidgets('raw entrypoint disposal leaves completion to the worker', (
+      tester,
+    ) async {
+      final budget = _ParkedBudget([null]);
+      probe.workerBudget = budget;
+      final result = ntsWarmCookies(spec: spec);
+      // Bypassing NtsBridge also bypasses its queue reset.
+      NtsRustLib.dispose();
+      await tester.pump(const Duration(milliseconds: 500));
+      budget.release.complete();
+      await tester.pump();
+      expect((await result).freshCookies, 3);
+      expect(budget.reads, [null]);
+      expect(budget.disposals, 1);
+    });
+
+    testWidgets('polling failures retain the public error mapping', (
+      tester,
+    ) async {
+      for (final (failure, matcher) in <(Object, Matcher)>[
+        (
+          const ffi.NtsError.clockFault(
+            stage: ffi.ClockFaultStage.admission,
+            fault: ffi.NtsClockFault.unsupported(),
+            generation: 1,
+          ),
+          isA<NtsErrorClockFault>().having(
+            (e) => e.stage,
+            'stage',
+            ClockFaultStage.admission,
+          ),
+        ),
+        (RangeError('bad frame'), isA<NtsErrorAbiMismatch>()),
+        (StateError('bridge gone'), isStateError),
+      ]) {
+        final budget = _ParkedBudget([failure]);
+        probe.workerBudget = budget;
+        final failed = expectLater(
+          ntsWarmCookies(spec: spec),
+          throwsA(matcher),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        await failed;
+        budget.release.complete();
+        await tester.pump();
+        expect(budget.disposals, 1);
+      }
+    });
+  });
+
   group('bridge admission gate', () {
     const spec = NtsServerSpec(host: 'time.example', port: 4460);
 
@@ -6892,26 +7114,146 @@ void main() {
       }
     }
 
-    test('a decode-shaped sweep clock failure reaches a strict waiter on a '
-        'native context as an abiMismatch source fault', () async {
+    _GatedNativeApi gatedNativeApi() {
       final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
       final binding = GeneralizedFrbRustBinding(lib);
       final handler = BaseHandler();
-      final nativeApi = _GatedNativeApi(
+      return _GatedNativeApi(
         handler: handler,
         wire: NtsRustLibWire.fromExternalLibrary(lib),
         generalizedFrbRustBinding: binding,
         portManager: PortManager(binding, handler),
         boottime: api.crateApiNtsNtsBoottimeMicros,
       );
+    }
+
+    test('client disposal refuses queued query and warmCookies before '
+        'creating a worker budget but lets the holder finish', () async {
+      final native = gatedNativeApi();
+      NtsRustLib.instance.resetState();
+      NtsBridge.debugReset();
+      try {
+        NtsRustLib.initMock(api: native);
+        final client = NtsClient();
+        final holder = client.query(spec: spec, bridgeConcurrencyCap: 1);
+        final query = client.query(spec: spec, bridgeConcurrencyCap: 1);
+        final warm = client.warmCookies(spec: spec, bridgeConcurrencyCap: 1);
+        client.dispose();
+        expect(native.budgetsCreated, 1);
+        final disposed = throwsA(
+          isA<FrbException>().having(
+            (e) => e.toString(),
+            'diagnostic',
+            startsWith('DroppableDisposedException:'),
+          ),
+        );
+        final refused = Future.wait([
+          expectLater(query, disposed),
+          expectLater(warm, disposed),
+        ]);
+        native.holderBudget.release.complete();
+        expect((await holder).utcUnixMicros, 1234);
+        await refused.timeout(const Duration(seconds: 2));
+        // Even an immediately admitted call must not encode a budget first.
+        await expectLater(client.query(spec: spec), disposed);
+        await expectLater(client.warmCookies(spec: spec), disposed);
+        expect(native.budgetsCreated, 1);
+        expect(native.holderBudget.disposals, 1);
+      } finally {
+        NtsRustLib.instance.resetState();
+        NtsBridge.debugReset();
+        NtsRustLib.initMock(api: api);
+      }
+    });
+
+    for (final replaceEarly in [false, true]) {
+      testWidgets(
+        'disposal stops worker polling and holds the slot until drain '
+        '(reinitialize before poll: $replaceEarly)',
+        (tester) async {
+          final native = gatedNativeApi();
+          final budget = native.holderBudget;
+          final replacement = gatedNativeApi();
+          replacement.holderBudget.release.complete();
+          NtsRustLib.instance.resetState();
+          NtsBridge.debugReset();
+          try {
+            NtsRustLib.initMock(api: native);
+            final ctx = StrictClockContext.resolve();
+            Object? outcome;
+            final holder =
+                ntsQuery(
+                  spec: spec,
+                  bridgeConcurrencyCap: 1,
+                  context: ctx,
+                ).then<void>(
+                  (sample) => outcome = sample,
+                  onError: (Object error) => outcome = error,
+                );
+            NtsBridge.dispose();
+            // The generated pendingMicros() reads the current entrypoint's
+            // API, which throws StateError until a new bridge is installed.
+            if (replaceEarly) {
+              NtsRustLib.initMock(api: replacement);
+            } else {
+              budget.reads[0] = StateError('entrypoint cleared');
+            }
+            await tester.pump(const Duration(milliseconds: 500));
+            expect(outcome, isNull);
+            expect(budget.reads, hasLength(1));
+            expect(budget.disposals, 0);
+
+            if (!replaceEarly) NtsRustLib.initMock(api: replacement);
+            final next = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+            await tester.pump();
+            expect(replacement.holderBudget.disposals, 0);
+            budget.release.completeError(
+              ffi.NtsError.clockFault(
+                stage: ffi.ClockFaultStage.admission,
+                fault: ffi.NtsClockFault.generationChanged(
+                  expected: ctx.generation,
+                  observed: native.generation,
+                ),
+                generation: ctx.generation,
+              ),
+            );
+            await tester.pump();
+            await holder;
+            expect(
+              outcome,
+              isA<NtsErrorClockFault>()
+                  .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                  .having((e) => e.generation, 'generation', ctx.generation)
+                  .having(
+                    (e) => e.fault,
+                    'fault',
+                    isA<StrictClockInvalidated>(),
+                  ),
+            );
+            await next;
+            expect(budget.disposals, 1);
+            expect(replacement.holderBudget.disposals, 1);
+          } finally {
+            if (!budget.release.isCompleted) budget.release.complete();
+            await tester.pump();
+            NtsRustLib.instance.resetState();
+            NtsBridge.debugReset();
+            NtsRustLib.initMock(api: api);
+          }
+        },
+      );
+    }
+
+    test('a decode-shaped sweep clock failure reaches a strict waiter on a '
+        'native context as an abiMismatch source fault', () async {
+      final nativeApi = gatedNativeApi();
       NtsRustLib.instance.resetState();
       NtsBridge.debugReset();
       try {
         NtsRustLib.initMock(api: nativeApi);
         final ctx = StrictClockContext.resolve();
         expect(ctx.provenance, StrictClockProvenance.native);
-        final gate = Completer<void>();
-        nativeApi.queryGate = () => gate.future;
+        final gate = nativeApi.holderBudget.release;
         final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
         final waiter = expectLater(
           ntsQuery(spec: spec, bridgeConcurrencyCap: 1, context: ctx),
@@ -6940,6 +7282,7 @@ void main() {
           if (!gate.isCompleted) gate.complete();
           await holder;
         }
+        expect(nativeApi.holderBudget.disposals, 1);
         expect(ctx.isValid, isTrue);
       } finally {
         NtsRustLib.instance.resetState();
