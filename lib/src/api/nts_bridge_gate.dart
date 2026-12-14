@@ -52,6 +52,15 @@ part of 'nts.dart';
 // on a refreshed budget. The `MonotonicClock` deadline is still
 // recorded for a strict waiter, but only as input to the sweep timer's
 // arming — a scheduling hint, not a clock decision.
+//
+// `NtsBridge.dispose()` and a failing scheduling clock settle every
+// parked waiter instead of leaving it to hang. A legacy waiter gets the
+// original error (a `StateError` for disposal, `NtsError.abiMismatch`
+// for a decode-shaped clock failure); a strict waiter always gets
+// `NtsError.clockFault(stage: admission)`. Disposal never touches
+// `_bridgeInFlight`: a dispatched call owns its slot until it returns,
+// and `_bridgeEpoch` fails a waiter whose slot was granted but whose
+// continuation had not yet run.
 
 class _BridgeWaiter {
   final int cap;
@@ -95,6 +104,7 @@ class _BridgeWaiter {
 const Duration _kBridgeSweepSliceCap = Duration(milliseconds: 250);
 
 int _bridgeInFlight = 0;
+int _bridgeEpoch = 0;
 final List<_BridgeWaiter> _bridgeQueue = <_BridgeWaiter>[];
 Timer? _bridgeSweep;
 
@@ -114,6 +124,7 @@ Future<T> _withBridgeSlot<T>({
   // `timeout` verbatim; the queue-wait deduction below only applies
   // to calls that actually queued.
   var remainingTimeout = timeout;
+  final epoch = _bridgeEpoch;
   // Set only by the queued branch; the deduction itself runs under
   // the slot's `try` below, because a strict elapsed read can fault.
   StrictReading? enqueued;
@@ -159,6 +170,11 @@ Future<T> _withBridgeSlot<T>({
   // queue behind this call never drains.
   try {
     if (queueStartMicros != null) {
+      // A slot may have been granted just before disposal, with this
+      // continuation still pending. Strict contexts check their own epoch.
+      if (enqueued == null && epoch != _bridgeEpoch) {
+        throw StateError('NtsBridge disposed while awaiting admission');
+      }
       remainingTimeout = enqueued == null
           ? timeout - MonotonicClock.instance.elapsedSince(queueStartMicros)
           : timeout -
@@ -209,6 +225,67 @@ void _armBridgeSweep(int nowMicros, int nearestMicros) {
   _bridgeSweep = Timer(Duration(microseconds: sliceMicros), _sweepBridgeQueue);
 }
 
+/// Called by the bridge after retiring strict contexts. Do not reset the
+/// in-flight count: each active call still owns its slot until it returns.
+void noteBridgeQueueReset() {
+  _bridgeEpoch++;
+  _failBridgeQueue(StateError('NtsBridge disposed while awaiting admission'));
+}
+
+/// Settles every parked waiter with [error] and empties the queue.
+///
+/// A legacy waiter receives [error] itself. A strict waiter always
+/// receives `NtsError.clockFault(stage: admission)`, so a caller that
+/// handles [NtsError] never sees a raw error from a strict call; see
+/// [_strictWaiterFault] for the fault it carries.
+void _failBridgeQueue(Object error) {
+  _bridgeSweep?.cancel();
+  _bridgeSweep = null;
+  for (final waiter in _bridgeQueue) {
+    if (waiter.admitted.isCompleted) continue;
+    final context = waiter.context;
+    waiter.admitted.completeError(
+      context == null
+          ? error
+          : _clockFaultError(
+              context,
+              ClockFaultStage.admission,
+              _strictWaiterFault(context, error),
+            ),
+      waiter.enqueueTrace,
+    );
+  }
+  _bridgeQueue.clear();
+}
+
+/// The fault a strict waiter fails with when the queue is torn down
+/// for [error].
+///
+/// A retired context reports its own invalidation without touching the
+/// native clock, and that is preferred over a generic bridge failure.
+/// A context that still reads successfully is not the clock at fault:
+/// [error] came from the scheduling clock or the disposal itself, and
+/// is reported as a bridge source fault on that context's call.
+StrictClockError _strictWaiterFault(StrictClockContext context, Object error) {
+  try {
+    context.now();
+  } on StrictClockError catch (fault) {
+    return fault;
+  }
+  // `error` is already classified by the entry points' decode guard: a
+  // decode failure on a native bridge keeps the rebuild guidance the
+  // strict clock reports for the same shape. A test double decodes
+  // nothing, so there every throw stays a generic bridge fault.
+  if (error is NtsErrorAbiMismatch &&
+      context.provenance == StrictClockProvenance.native) {
+    return StrictClockSourceFault(
+      kind: SourceFaultKind.abiMismatch,
+      detail: error.message,
+    );
+  }
+  return StrictClockSourceFault(kind: SourceFaultKind.bridge, detail: '$error');
+}
+
 void _sweepBridgeQueue() {
   // Single-pass in-place compaction keeps the sweep O(n): expired and
   // admitted waiters are dropped, retained waiters shift down, and the
@@ -224,7 +301,19 @@ void _sweepBridgeQueue() {
   // queue exits before the read: every uncontended call runs this on
   // release, and that path should not pay for an FFI clock hop.
   if (_bridgeQueue.isEmpty) return;
-  final nowMicros = MonotonicClock.instance.nowMicros();
+  final int nowMicros;
+  try {
+    // The same decode classification the entry points apply: a failed
+    // decode of the clock read reaches a parked legacy call as
+    // `NtsError.abiMismatch`, while anything else (a `StateError`, say)
+    // passes through unchanged.
+    nowMicros = _syncGuard(() => MonotonicClock.instance.nowMicros());
+  } catch (error) {
+    // Neither an unhandled timer error nor an exception from the
+    // releasing call's finally block can settle the parked futures.
+    _failBridgeQueue(error);
+    return;
+  }
   var kept = 0;
   // Tracked alongside the compaction rather than rescanned afterwards:
   // the retained branch below visits exactly the surviving set, so the

@@ -124,7 +124,9 @@ enum TimeoutPhase {
 enum ClockFaultStage {
   /// Binding the call-wide budget on entry (Rust), or admitting the
   /// call through the Dart bridge gate — the enqueue read, the sweep,
-  /// or the re-read on admission.
+  /// or the re-read on admission. A strict call parked in the gate also
+  /// fails here when `NtsBridge.dispose()` runs or the gate's own clock
+  /// fails (13.0), whether or not its context still reads.
   admission,
 
   /// Inside the NTS-KE handshake's own deadline: DNS, connect, TLS or

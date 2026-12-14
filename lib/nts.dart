@@ -97,4 +97,4 @@ export 'src/api/strict_clock.dart'
 // dartdoc that consumers see and applies the package's default values
 // for optional parameters; it forwards to the FRB-generated bindings
 // for the actual FFI call.
-export 'src/api/nts.dart';
+export 'src/api/nts.dart' hide noteBridgeQueueReset;

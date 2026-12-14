@@ -154,7 +154,15 @@ part of 'nts.dart';
 /// to its context, which is what [ntsGetTimeStrict] does for the
 /// whole burst. New in 10.0.
 ///
-/// Throws an [NtsError] on every failure path.
+/// Throws an [NtsError] on every failure path, with one legacy
+/// exception introduced in 13.0: a call that passed no `context` and is
+/// still awaiting bridge admission when `NtsBridge.dispose()` runs
+/// completes with a [StateError] and never dispatches. A call with a
+/// `context` fails with [NtsError.clockFault] at
+/// [ClockFaultStage.admission] instead. In 12.x and earlier disposal
+/// did not settle such a waiter, so it could hang. A call already
+/// dispatched keeps its slot until it returns; disposal does not
+/// cancel it.
 Future<NtsTimeSample> ntsQuery({
   required NtsServerSpec spec,
   Duration timeout = kDefaultTimeout,
@@ -259,6 +267,12 @@ Future<NtsTimeSample> ntsQuery({
 ///   phase names the UDP exchange the budget ran out in front of in
 ///   both cases; [NtsError.timeout] carries no `trustBackend` in the
 ///   pre-handshake case, since no handshake ran to attribute one.
+///
+/// One legacy exception, introduced in 13.0, is not an [NtsError] and
+/// is not tolerated as a burst failure: if `NtsBridge.dispose()` runs
+/// while the handshake or a burst query is awaiting bridge admission,
+/// that call's [StateError] (see [ntsQuery]) propagates out of the
+/// whole call.
 ///
 /// `trustMode` selects the trust-anchor policy applied to the warming
 /// handshake and defaults to [TrustMode.platformWithFallback] — the
@@ -472,7 +486,12 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// fault while queued fails the call with [NtsError.clockFault] at
 /// [ClockFaultStage.admission]. New in 10.0.
 ///
-/// Throws an [NtsError] on every failure path.
+/// Throws an [NtsError] on every failure path, with the same legacy
+/// exception as [ntsQuery], introduced in 13.0: a call without a
+/// `context` that is still awaiting bridge admission when
+/// `NtsBridge.dispose()` runs completes with a [StateError] and never
+/// dispatches, while a call with a `context` fails with
+/// [NtsError.clockFault] at [ClockFaultStage.admission].
 Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   required NtsServerSpec spec,
   Duration timeout = kDefaultTimeout,

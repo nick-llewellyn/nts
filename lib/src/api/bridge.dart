@@ -21,6 +21,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import 'package:meta/meta.dart' show visibleForTesting;
 
 import '../ffi/frb_generated.dart' show NtsRustLib;
+import 'nts.dart' show noteBridgeQueueReset;
 import 'strict_clock.dart' show noteStrictClockBridgeReset;
 
 /// What the `flutter_rust_bridge` entrypoint currently holds on this
@@ -275,6 +276,18 @@ abstract final class NtsBridge {
   /// without clearing the latch is what makes the first of the two
   /// in-flight windows below recoverable rather than silent.
   ///
+  /// **New in `nts` 13.0, and separate from the 9.3 change above:**
+  /// disposal settles every call still awaiting bridge admission, and
+  /// none of them dispatches. A legacy call (no `context`) fails with a
+  /// [StateError], an exception to the `NtsError`-only contract that
+  /// `ntsQuery` and the other gated entry points document; a strict call
+  /// fails with `NtsError.clockFault` at `ClockFaultStage.admission`. In
+  /// 12.x and earlier disposal left such a waiter parked, so it could
+  /// hang. Calls already dispatched keep their slots until they return;
+  /// disposal does not cancel the underlying network operation, and a
+  /// call made after reinitialization under the same cap still queues
+  /// behind them.
+  ///
   /// On a native bridge this first advances the process-wide strict
   /// clock generation so every `StrictClockContext` — in this isolate
   /// and in every other isolate and engine of the process — fails
@@ -309,6 +322,7 @@ abstract final class NtsBridge {
     noteStrictClockBridgeReset(
       invalidateNative: current == NtsBridgeState.native,
     );
+    noteBridgeQueueReset();
     NtsRustLib.dispose();
     _inFlight = null;
     _settled = false;
@@ -326,6 +340,7 @@ abstract final class NtsBridge {
   @visibleForTesting
   static void debugReset() {
     noteStrictClockBridgeReset(invalidateNative: false);
+    noteBridgeQueueReset();
     _inFlight = null;
     _settled = false;
   }

@@ -222,6 +222,20 @@ tarball.
     strict post-quantum policy`, which each of the three messages above contains,
     rather than on the full message.
 
+- **`NtsBridge.dispose()` now fails calls waiting for bridge admission.**
+  Legacy waiters receive `StateError`; strict waiters receive a clock fault
+  at `admission`. Previously a waiter could hang and a queue sweep could
+  replace the result of an already dispatched call. Await outstanding
+  calls before disposing if they should finish normally. The `StateError`
+  is an exception to the `NtsError`-only contract of `ntsQuery`,
+  `ntsWarmCookies`, `NtsClient.query` and `NtsClient.warmCookies`, and
+  `ntsGetTime` / `NtsClient.getTime` let it propagate, so handle it where
+  those calls can race a disposal. A scheduling clock that fails while
+  calls are queued now settles them too: legacy waiters receive the
+  original error (`NtsError.abiMismatch` for a decode failure), strict
+  waiters a clock fault at `admission`.
+  ([#482](https://github.com/nick-llewellyn/nts/pull/482))
+
 ### Added
 
 - **`nts_cli --clock-mode legacy|strict|compare` and `--verification-time`.**

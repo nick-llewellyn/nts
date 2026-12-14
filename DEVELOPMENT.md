@@ -226,7 +226,10 @@ down (passes when ≥ 2 of 3 succeed); the remaining sub-tests
 an unreachable-host error-path check) are Cloudflare-only and must
 pass. Transient `NtsErrorNetwork` / `NtsErrorTimeout` failures are
 absorbed by the file's `_queryWithRetry` helper (3 attempts, 500/1000
-ms back-off), mirroring the Rust `retry_on_transient`.
+ms back-off), mirroring the Rust `retry_on_transient`. One test needs no
+public server: it stalls a loopback listener to pin that disposing a real
+native bridge settles queued calls and that the running native call still
+returns its slot after reinitialization.
 
 The suite is **opt-in** and never runs in the required `flutter test`
 gate. Every test carries the `live` tag (via the file's
@@ -306,10 +309,13 @@ happen with no tool attached.
 Both print `evidence:` lines naming the host they ran on, free of `|`
 so they paste straight into a table cell; paste one into the matching
 cell and flip that row to `pass`. The host test's four phases are one
-sequential test rather than four, because the teardown phase is
-terminal — `NtsBridge.dispose()` retires the process-wide generation,
-and `NtsRustLib.init()` refuses a second call — and separate tests
-would depend on a declaration order the runner may randomize.
+sequential test rather than four, because the context taken in the
+first phase has to survive until the teardown phase: that phase
+disposes the bridge, which retires the process-wide generation, checks
+that the retired context stays retired after
+`NtsBridge.ensureInitialized()` and that a fresh one resolves, then
+disposes again. Separate tests would depend on a declaration order the
+runner may randomize.
 
 The validator's parser and coverage rules are covered hermetically by
 `test/check_evidence_matrix_test.dart`, which runs in the normal gate.

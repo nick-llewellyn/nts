@@ -193,7 +193,12 @@ class NtsClient {
   /// `context` carries the strict bridge-gate metering described on
   /// [ntsQuery]. New in 10.0.
   ///
-  /// Throws an [NtsError] on every failure path.
+  /// Throws an [NtsError] on every failure path, with the same legacy
+  /// exception as [ntsQuery], introduced in 13.0: a call without a
+  /// `context` that is still awaiting bridge admission when
+  /// `NtsBridge.dispose()` runs completes with a [StateError] and never
+  /// dispatches, while a call with a `context` fails with
+  /// [NtsError.clockFault] at [ClockFaultStage.admission].
   Future<NtsTimeSample> query({
     required NtsServerSpec spec,
     Duration timeout = kDefaultTimeout,
@@ -238,7 +243,12 @@ class NtsClient {
   /// `context` carries the strict bridge-gate metering described on
   /// [ntsQuery]. New in 10.0.
   ///
-  /// Throws an [NtsError] on every failure path.
+  /// Throws an [NtsError] on every failure path, with the same legacy
+  /// exception as [ntsQuery], introduced in 13.0: a call without a
+  /// `context` that is still awaiting bridge admission when
+  /// `NtsBridge.dispose()` runs completes with a [StateError] and never
+  /// dispatches, while a call with a `context` fails with
+  /// [NtsError.clockFault] at [ClockFaultStage.admission].
   Future<NtsWarmCookiesOutcome> warmCookies({
     required NtsServerSpec spec,
     Duration timeout = kDefaultTimeout,
@@ -284,7 +294,8 @@ class NtsClient {
   /// because the policy is already a property of the client
   /// ([ntsGetTime]'s `trustMode` / `customRoots` parameters are the
   /// convenience spelling of constructing such a client for one
-  /// call).
+  /// call). The legacy disposal exception documented on [ntsGetTime]
+  /// applies here unchanged.
   Future<NtsSyncedTime> getTime({
     required NtsServerSpec spec,
     VerificationTime? verificationTime,

@@ -970,7 +970,10 @@ A disposal — `NtsBridge.dispose()`, or the raw `NtsRustLib.dispose()`
 — does clear that state, and a call after it is a fresh first
 initialization, but disposal is a teardown rather than a
 reconfiguration hook: it invalidates everything the disposed bridge
-was serving.
+was serving. Since 13.0 `NtsBridge.dispose()` also fails calls still
+waiting at the bridge admission gate without dispatching them, as
+described in the API table below; the raw `NtsRustLib.dispose()` does
+not touch the gate.
 
 Ignored is not the same as harmless. `ExternalLibrary.open` maps the
 library synchronously, in its own constructor, so writing
@@ -1007,7 +1010,7 @@ a second call site guarding on it maps its library anyway.
 |--------|---------|
 | `NtsBridge.ensureInitialized({externalLibrary, handler, forceSameCodegenVersion})` | **Recommended bootstrap.** Load the native dylib and wire the FRB v2 dispatch table on the calling isolate, or complete immediately when that is already done. Await before any other call, on every platform; safe to call repeatedly and concurrently, so it can live in a shared bootstrap path. Arguments configure the first initialization only. (Android-side `rustls-platform-verifier` JNI bootstrap is handled separately by the bundled `NtsPlugin` before `main()`; see "Initialization has two layers" above.) |
 | `NtsBridge.state` | Which of `NtsBridgeState.uninitialized` / `.mock` / `.native` the bridge holds on this isolate. The split is *structural*, on the installed API's type, not by initialization route or by who supplied it: `.native` means a generated FFI dispatch implementation (a `BaseApiImpl`) is installed, so calls cross into the Rust core — including when a caller passed that generated implementation to `NtsRustLib.initMock()`. `.mock` means the installed API is not one, in practice a hand-written double. |
-| `NtsBridge.dispose()` | Release the bridge's Dart-side resources, or do nothing when it was never initialized. Optional — the bridge is torn down with the process. It *is* a de-init: `NtsBridge.state` reads `.uninitialized` afterwards, and a later `NtsBridge.ensureInitialized()` runs a fresh attempt. |
+| `NtsBridge.dispose()` | Release the bridge's Dart-side resources, or do nothing when it was never initialized. Optional — the bridge is torn down with the process. It *is* a de-init: `NtsBridge.state` reads `.uninitialized` afterwards, and a later `NtsBridge.ensureInitialized()` runs a fresh attempt. New in 13.0: calls still awaiting bridge admission fail without dispatching, a legacy call with a `StateError` and a strict call (one given a `context`) with `NtsError.clockFault` at `ClockFaultStage.admission`; in 12.x and earlier they stayed parked and could hang. Calls already dispatched keep their slots until they return. |
 | `NtsRustLib.init()` | Raw generated entrypoint, for callers that must supply their own `api:` or otherwise drive it directly. Rejects a call made while the entrypoint holds state, throwing a `StateError`; either `NtsBridge.dispose()` or the raw `NtsRustLib.dispose()` clears that state, so a call after disposal succeeds. Prefer `NtsBridge.ensureInitialized()`. |
 | `ntsGetTime({required spec, trustMode, customRoots, cryptoPolicy, verificationTime})` | **Recommended entry point.** One-call convenience: fresh handshake + serial burst of up to `min(8, freshCookies)` queries, lowest-delay selection (the RFC 5905 peer delay when it falls inside the selection window `(0, roundTripMicros]`, which healthy samples normally do, else the measured round trip), `delay / 2` compensation. Returns `NtsSyncedTime`. Succeeds when at least one burst sample lands. Tuning is fixed and internal: an 8-sample burst and one 8-second **total** budget shared across the handshake and every query; deployments needing different numbers compose `ntsWarmCookies` + `ntsQuery` directly. Passing a non-default `trustMode`, `customRoots`, or `cryptoPolicy` runs the warm+burst on a private, call-scoped `NtsClient` and disposes it before returning. |
 | `ntsGetTimeStrict({required spec, required context, trustMode, customRoots, cryptoPolicy, verificationTime})` | Strict counterpart of `ntsGetTime`: the same warm + burst and budget, with every clock decision made on the supplied `StrictClockContext` and no fallback at any of them — the budget is metered on it, each sample is attributed by its native receipt stamp rather than by plausibility, and the result is anchored on it. A stamp must lie between the reading taken before the query was dispatched and the first reading taken on its return, equality allowed at both ends; since 13.0 a stamp ahead of that first reading fails the call at `attribution` even if a later reading would have caught up with it (10.0 through 12.x compared it with that later reading). Returns `StrictSyncedTime`. A clock decision that cannot be made fails the call with `NtsError.clockFault`. Requires a `StrictClockProvenance.native` context in production. |
@@ -1081,6 +1084,12 @@ constant's dartdoc.
   expires while queued fails with `TimeoutPhase.bridgeSaturation`
   without ever dispatching. Same validation range as the DNS cap;
   the gate is isolate-local, while the DNS counter is process-wide.
+  `NtsBridge.dispose()` also settles the queue (new in 13.0): a legacy
+  call fails with a `StateError`, the one exception to the `NtsError`-only
+  contract of `ntsQuery`, `ntsWarmCookies` and their `NtsClient`
+  counterparts, and a strict call with an admission `NtsError.clockFault`.
+  So does a failing scheduling clock, and a call already dispatched keeps
+  its slot until it returns.
 
 The two caps compose rather than conflict: with the bridge cap at or
 below the DNS cap (the defaults are both **4**), live calls alone

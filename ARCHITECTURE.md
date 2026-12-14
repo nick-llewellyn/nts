@@ -427,6 +427,27 @@ non-empty. Expiry runs inside the same single-pass compaction as
 admission, so a mass-timeout burst stays O(n) and a freed slot goes to
 a waiter that can still use it.
 
+**Disposal and clock failures settle the queue (13.0).**
+`NtsBridge.dispose()` fails every parked waiter without dispatching it:
+a legacy waiter with a `StateError`, a strict waiter (one given a
+`StrictClockContext`) with `NtsError.clockFault` at
+`ClockFaultStage.admission`. A legacy waiter whose slot was granted just
+before disposal but whose continuation had not yet run is failed the
+same way, because the gate keeps an epoch that disposal advances (a
+strict waiter's retired context fails its own re-read instead). The raw
+`NtsRustLib.dispose()` does not reach the gate.
+Disposal never touches the in-flight count: a dispatched call owns its
+slot until it returns, and a call made after reinitialization queues
+behind it. The gate's own clock can fail too (a timer or release sweep
+cannot read it): every parked waiter is then settled instead of left
+to hang. A legacy waiter receives the original error, with a
+decode-shaped failure (`RangeError`, `UnimplementedError`) converted to
+`NtsError.abiMismatch` and a `StateError` passed through; a strict
+waiter always receives an admission clock fault, even when its own
+context still reads. In 12.x and earlier none of this settled the
+queue, so a waiter could hang. The legacy `StateError` is the one
+exception to the `NtsError`-only contract of the gated entry points.
+
 Gate state is confined to the
 calling isolate and every mutation is synchronous between suspension
 points, so no locking is involved. Each isolate therefore gates only
