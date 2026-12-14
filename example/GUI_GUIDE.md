@@ -21,17 +21,17 @@ These are the only colour codes you need to interpret at a glance.
 
 ## Layout
 
-Three stacked panels, top to bottom:
-
-| Panel             | Role                                              |
-| ----------------- | ------------------------------------------------- |
-| **Server list**   | Browse, filter, and select an NTS server.         |
-| **Action strip**  | Trigger a time query or a cookie-warming request. |
-| **Live log**      | Read, copy, and share the results of every run.   |
-
-The panel split is fixed at roughly half-and-half between the server list
-and the log, with the action strip occupying its natural height in
-between.
+The **Client** tab shows the server list, actions, trust and clock
+controls, and latest result. On compact screens, with enlarged text, or
+when **Custom roots** is selected, the tab scrolls: swipe up from the
+controls just below the server list to reach the editor, validation
+messages and remaining controls. A swipe that starts on the server list
+scrolls only the list, so browse more servers there and swipe the
+controls below it to scroll the tab. When the on-screen keyboard and
+enlarged text leave no room for those controls beside the list, the list
+opens out to its full length inside the tab instead, and a swipe anywhere
+scrolls the tab past every server to the controls below. The
+**Log** tab shows the full history.
 
 ## Server list
 

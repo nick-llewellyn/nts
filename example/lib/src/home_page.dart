@@ -22,7 +22,10 @@
 // `_ClientTab` holds only the two `GlobalKey`s that carry its
 // subtrees across layout switches.
 
+import 'dart:math' show max, min;
+
 import 'package:material_ui/material_ui.dart';
+import 'package:nts/nts.dart' show TrustMode;
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import 'state/app_state.dart';
@@ -105,8 +108,15 @@ class HomePage extends StatelessWidget {
 ///   where the strict clock panel also shows) —
 ///   `Expanded(ServerListView)` plus the intrinsic-height panels in a
 ///   `Column`. This is the normal phone-portrait and tablet path.
-/// * **Compact** (below that floor) — a `SingleChildScrollView` with a
-///   fixed-height `ServerListView` on top and the panels below.
+/// * **Compact** (below that floor, with enlarged text, or while editing
+///   custom roots) — a `SingleChildScrollView` with an independently
+///   scrollable server list on top and the panels below. The list never
+///   fills the whole viewport: a strip of the panels stays visible
+///   beneath it, and a swipe that starts there scrolls the tab (a swipe
+///   that starts on the list scrolls the list instead, and the two do
+///   not chain). In a body too short for that strip, as with a keyboard
+///   up at large text, the list opens out to full length inside the tab
+///   so every swipe scrolls the tab.
 ///   Covers tablet multi-window slices, foldables in the folded
 ///   half-state, and the brief frame during a pending phone-to-portrait
 ///   rotation before the orientation lock from `_lockOrientationOnPhones`
@@ -144,16 +154,28 @@ class _ClientTabState extends State<_ClientTab> {
   /// to ~160dp to the stacked panels.
   static const double _strictClockPanelAllowanceDp = 160.0;
 
-  /// Extra body height the roomy layout needs on narrow phone widths
-  /// (< 420dp), where `ActionPanel`'s `Wrap` and `ServerListView`'s
-  /// filter bar stack onto additional rows.
+  /// The actions still wrap on phones even when the filters just fit.
   static const double _narrowWidthAllowanceDp = 160.0;
 
-  /// Fixed height the server list claims in compact mode. Tuned so
+  /// Preferred height of the server list in compact mode. Tuned so
   /// the filter bar (~120dp) plus a few list rows (~50dp each)
   /// stays useful without crowding out the action / status /
   /// latest-result panels stacked below.
   static const double _compactServerListHeightDp = 320.0;
+
+  /// Height of the panels that compact mode keeps visible beneath the
+  /// server list. Swipes over the list scroll the list and do not chain
+  /// to the tab, so this strip, twice a touch target, is the surface a
+  /// user can swipe to scroll the tab and reach the controls below.
+  static const double _outerScrollStripDp = 96.0;
+
+  /// Smallest the server list shrinks to in compact mode to leave the
+  /// strip above. It always holds the stacked filter bar (~184dp,
+  /// ~208dp at 1.5x text) and the start of the first row. Scaled with
+  /// the text. A body too short for this floor plus a touch-target strip
+  /// (under ~250dp, or ~350dp at 1.5x text) lays the whole catalog out
+  /// inline in the tab instead.
+  static const double _minServerListHeightDp = 200.0;
 
   final _serverListKey = GlobalKey();
   final _bottomPanelsKey = GlobalKey();
@@ -166,11 +188,27 @@ class _ClientTabState extends State<_ClientTab> {
         state.clockMode.value == ClockMode.legacy
             ? _tightHeightFloorDp
             : _tightHeightFloorDp + _strictClockPanelAllowanceDp,
+        editingRoots: state.trustMode.value == TrustMode.custom,
       ),
     );
   }
 
-  Widget _layout(double floor) {
+  /// Compact-mode server-list height: the preferred height, capped so
+  /// [_outerScrollStripDp] of the panels stays in view, but never less
+  /// than [_minServerListHeightDp] so the filter bar still fits.
+  double _compactServerListHeight(BoxConstraints constraints, double scale) {
+    final textScale = max(1.0, scale);
+    final preferred = max(
+      _compactServerListHeightDp * textScale,
+      constraints.maxHeight / 2,
+    );
+    return max(
+      min(preferred, constraints.maxHeight - _outerScrollStripDp),
+      _minServerListHeightDp * textScale,
+    );
+  }
+
+  Widget _layout(double floor, {required bool editingRoots}) {
     final state = widget.state;
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -181,7 +219,8 @@ class _ClientTabState extends State<_ClientTab> {
         // zero-height when TrustMode.custom is not active, so the
         // divider before it is always rendered but the panel itself
         // collapses — this avoids a double-divider artefact.
-        final serverList = ServerListView(key: _serverListKey, state: state);
+        Widget serverList({bool inline = false}) =>
+            ServerListView(key: _serverListKey, state: state, inline: inline);
         final bottomPanels = Column(
           key: _bottomPanelsKey,
           mainAxisSize: MainAxisSize.min,
@@ -199,8 +238,14 @@ class _ClientTabState extends State<_ClientTab> {
         );
         final effectiveFloor =
             floor +
-            (constraints.maxWidth < 420 ? _narrowWidthAllowanceDp : 0.0);
-        if (constraints.maxHeight < effectiveFloor) {
+            (constraints.maxWidth < 600 ? _narrowWidthAllowanceDp : 0.0);
+        // Root errors and scaled labels can wrap onto an arbitrary number
+        // of lines. Don't budget a fixed allowance for those panels.
+        final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        if (editingRoots ||
+            constraints.maxWidth < ServerListView.stackedFilterWidth ||
+            scale > 1 ||
+            constraints.maxHeight < effectiveFloor) {
           // `primary: false` is load-bearing here: ServerListView's
           // inner ListView.builder default-attaches to the ambient
           // PrimaryScrollController, and a SingleChildScrollView in
@@ -210,12 +255,23 @@ class _ClientTabState extends State<_ClientTab> {
           // ('ScrollController attached to multiple scroll views').
           // Marking the outer scroller non-primary leaves the inner
           // ListView as the sole PrimaryScrollController consumer.
+          final listHeight = _compactServerListHeight(constraints, scale);
+          // A body too short to leave a touch-target strip under the list
+          // would leave every swipe on the list, and so the controls out of
+          // reach. The catalog opens out to its full length in the tab then,
+          // so any swipe scrolls the tab and every server and control stays
+          // in reach, if further apart.
+          final inline =
+              constraints.maxHeight - listHeight < kMinInteractiveDimension;
           return SingleChildScrollView(
             primary: false,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(height: _compactServerListHeightDp, child: serverList),
+                if (inline)
+                  serverList(inline: true)
+                else
+                  SizedBox(height: listHeight, child: serverList()),
                 bottomPanels,
               ],
             ),
@@ -224,7 +280,7 @@ class _ClientTabState extends State<_ClientTab> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(child: serverList),
+            Expanded(child: serverList()),
             bottomPanels,
           ],
         );

@@ -350,6 +350,20 @@ tarball.
   package and the Rust crate are unchanged.
   ([#480](https://github.com/nick-llewellyn/nts/pull/480))
 
+- **The example app's Client tab keeps custom roots and the controls reachable
+  on compact displays.** With a narrow window, enlarged text or the Custom
+  roots editor open, the Client tab could clip the editor and its validation
+  message or leave the Apply and query controls out of reach, and an open
+  keyboard made that worse. The tab now scrolls as one: swipe the controls
+  below the server list to reach the editor, the error message and the query
+  controls, and swipe the list itself to browse servers. When the keyboard and
+  large text leave no room for that, the list opens out to full length inside
+  the tab so every server and control stays reachable while the editor keeps
+  focus. Validation messages wrap instead of being cut to one line. This
+  affects the example app only; the package and the Rust crate are unchanged,
+  and `example/GUI_GUIDE.md` describes the gestures.
+  ([#490](https://github.com/nick-llewellyn/nts/pull/490))
+
 ## 12.0.0
 
 ### Breaking

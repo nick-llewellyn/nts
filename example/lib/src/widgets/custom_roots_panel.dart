@@ -63,6 +63,7 @@ class _CustomRootsPanelBody extends StatelessWidget {
             decoration: InputDecoration(
               hintText: 'Paste PEM certificate(s) here…',
               errorText: validationError,
+              errorMaxLines: 8,
               border: const OutlineInputBorder(),
               isDense: true,
             ),

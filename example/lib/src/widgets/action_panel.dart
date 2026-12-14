@@ -91,6 +91,11 @@ class ActionPanel extends StatelessWidget {
   }
 }
 
+// Bound each menu to the available row when its labels are enlarged.
+bool _expandDropdown(BuildContext context, BoxConstraints constraints) =>
+    constraints.maxWidth < 420 ||
+    MediaQuery.textScalerOf(context).scale(16) > 16;
+
 /// Compact dropdown that picks the [TrustMode] applied to subsequent
 /// handshakes. Flipping the selection prompts [NtsController] to
 /// mint a fresh `NtsClient`, which drops the previous policy's
@@ -110,7 +115,7 @@ class _TrustModeDropdown extends StatelessWidget {
     final theme = Theme.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 360;
+        final narrow = _expandDropdown(context, constraints);
         return SignalBuilder(
           builder: (context) {
             final mode = state.trustMode.value;
@@ -192,7 +197,7 @@ class _CryptoPolicyDropdown extends StatelessWidget {
     final theme = Theme.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 360;
+        final narrow = _expandDropdown(context, constraints);
         return SignalBuilder(
           builder: (context) {
             final policy = state.cryptoPolicy.value;
@@ -259,7 +264,7 @@ class _ClockModeDropdown extends StatelessWidget {
     final theme = Theme.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 360;
+        final narrow = _expandDropdown(context, constraints);
         return SignalBuilder(
           builder: (context) {
             final mode = state.clockMode.value;
