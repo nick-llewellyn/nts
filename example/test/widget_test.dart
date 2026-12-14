@@ -19,6 +19,7 @@ import 'package:nts/nts.dart'
         StrictClockInvalidationReason,
         StrictClockMockOnly,
         StrictClockProvenance,
+        TrustBackend,
         TrustMode;
 import 'package:nts_example/main.dart' show BridgeUnavailableApp, NtsExampleApp;
 import 'package:nts_example/src/data/server_entry.dart';
@@ -354,6 +355,8 @@ void main() {
     'a successful per-client query populates the last-handshake row',
     (tester) async {
       final h = await _bootHarness();
+      // Unlike the default mock policy, this has a deterministic backend.
+      h.state.trustMode.value = TrustMode.bundledOnly;
       await tester.pumpWidget(
         MaterialApp(
           home: HomePage(state: h.state, controller: h.controller),
@@ -365,11 +368,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await tester.pump();
 
-      // Per-client row reflects what the just-completed handshake
-      // actually used; mock returns TrustBackend.platform on the
-      // happy path.
-      expect(h.state.lastHandshakeBackend.value, isNotNull);
-      expect(find.textContaining('last-handshake-backend: '), findsOneWidget);
+      expect(h.state.lastHandshakeBackend.value, TrustBackend.webpkiRoots);
+      expect(find.text('last-handshake-backend: webpki-roots'), findsOneWidget);
     },
   );
 
@@ -1544,12 +1544,30 @@ void main() {
       // Mark classical mock host as previously proven PQ (e.g. a server that
       // prefers classical under Standard yet supports Strict PQ).
       h.state.observedPostQuantum.value = const {'time.cloudflare.com': true};
-      await h.controller.runQuery(pqCatalog.first);
-      await h.controller.warmCookies(pqCatalog.first);
+      final server = pqCatalog.first;
+      for (final (source, run, aead) in [
+        ('nts_query', h.controller.runQuery, 15),
+        ('nts_warm_cookies', h.controller.warmCookies, null),
+      ]) {
+        final before = h.state.log.entries.value.length;
+        h.state.lastHandshakeCrypto.value = null;
+        await run(server);
 
-      // Neither Standard query nor warm should revoke proven PQ capability.
-      expect(h.state.observedPostQuantum.value['time.cloudflare.com'], isTrue);
-      expect(h.state.isPostQuantumServer('time.cloudflare.com'), isTrue);
+        final success = h.state.log.entries.value
+            .skip(before)
+            .singleWhere(
+              (e) => e.source == source && e.message.startsWith('OK '),
+            );
+        expect(success.host, server.hostname);
+        expect(success.message, contains('kx=X25519(0x001d)'));
+        final crypto = h.state.lastHandshakeCrypto.value!;
+        expect(crypto.host, server.hostname);
+        expect(crypto.tlsKeyExchangeGroup, 0x001d);
+        expect(crypto.tlsCipherSuite, 0x1302);
+        expect(crypto.aeadId, aead); // Warm does not report the NTS AEAD.
+        expect(h.state.observedPostQuantum.value[server.hostname], isTrue);
+        expect(h.state.isPostQuantumServer(server.hostname), isTrue);
+      }
     });
   });
 }
