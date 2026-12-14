@@ -55,7 +55,6 @@ const _testCatalog = <NtsServerEntry>[
 Future<({AppState state, NtsController controller})> _bootHarness({
   StrictClockContext Function() resolveStrictClock = StrictClockContext.resolve,
 }) async {
-  SharedPreferences.setMockInitialValues(<String, Object>{});
   final favorites = await FavoritesStore.load();
   final state = AppState(
     bridgeMode: 'mock',
@@ -82,7 +81,6 @@ Future<AppState> _stateWith({
   required String? loadError,
   bool mockFallback = false,
 }) async {
-  SharedPreferences.setMockInitialValues(<String, Object>{});
   return AppState(
     bridgeMode: mockFallback ? 'mock (load failed)' : 'mock',
     bridgeLoadError: loadError,
@@ -113,6 +111,10 @@ void main() {
   });
 
   setUp(() {
+    // Every harness (including the PQ-only ones) loads favourites. Reset
+    // the platform mock and its cached instance before each test.
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+
     // The default 800x600 surface clips the third row of the server
     // list under the action panel + log card stack. Bump to a tall
     // tablet-ish viewport so every test can assert on rows without
