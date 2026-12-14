@@ -5,8 +5,8 @@
 # exercises forbidden and allowed code paths, and asserts on exit codes
 # and stderr content. Catches the regression shape `Hooks shell-syntax
 # check` cannot: scripts that parse cleanly under `sh -n` but fail to
-# enforce policy at runtime. The round-9 unquoted-heredoc bug is one
-# such case -- the recipe assertion below is the explicit sentinel.
+# enforce policy at runtime. Exercise recovery with real Git state and
+# a local bare remote, never a network push or a real pull request.
 #
 # Run locally:  sh tool/hooks/test_hooks.sh
 # Run from CI:  same; trap-based cleanup keeps the workspace pristine.
@@ -61,69 +61,41 @@ git -c core.hooksPath=/dev/null commit -q -m seed
 
 echo "=== pre-commit ==="
 
+# Two unrelated stash entries, plus staged and unstaged edits to the
+# same file. A clean switch at HEAD must preserve all three snapshots.
+for label in older newer; do
+  echo "$label" >> a.txt
+  git stash push -q -m "$label"
+done
+stashes=$(git stash list --format='%H %gs')
 echo change >> a.txt
 git add a.txt
+echo unstaged >> a.txt
+echo untracked > untracked.txt
+tip=$(git rev-parse HEAD)
+index=$(git write-tree)
+work=$(git hash-object a.txt untracked.txt)
 out="$WORK_DIR/pc_main.out"
 set +e; git commit -m "should fail" >"$out" 2>&1; rc=$?; set -e
 assert_eq 1 "$rc" "pre-commit refuses commit on main"
 assert_grep 'direct commits' "$out" "pre-commit prints policy error"
-# Round-9 sentinel: the unquoted-heredoc bug aborts the hook with
-# an unbound-variable error under set -u, so the literal recipe
-# string never appears. The round-22 stash-safety rewrite
-# replaced the count-based recipe with a $$-salted marker plus
-# stash@{/$m} pop, and round-23 added '$(date +%s)' to make the
-# marker unique per invocation rather than per shell. The
-# sentinel pins the round-23 shape -- it still catches the
-# round-9 unquoted-heredoc bug (the recipe references $m, which
-# would be unbound under set -u if the heredoc weren't quoted)
-# and now also pins the invocation-unique marker.
-assert_grep 'm=park-pre-branch-$$-$(date +%s)' "$out" \
-  "pre-commit prints invocation-unique marker (round-23 shape)"
-# Round-25 sentinel: pop must carry '--index' so the staged/
-# unstaged split is preserved across the branch switch. Without
-# it, files that were staged when the hook fired come back as
-# unstaged on the new feature branch and the trailing 'git commit'
-# either fails ("nothing added to commit") or, if the user passes
-# '--allow-empty' from muscle memory, records an empty commit.
-# This sentinel still catches the round-9 unquoted-heredoc bug
-# (the recipe references $m, which would be unbound under set -u
-# if the heredoc weren't quoted) and additionally pins '--index'.
-assert_grep 'git stash pop --index "stash@{/$m}"' "$out" \
-  "pre-commit prints recipe verbatim (round-9 sentinel, round-25 --index)"
-# Round-25 negative pin: the bare 'git stash pop "stash@{/$m}"'
-# (without --index) is the exact regression shape that breaks the
-# follow-up 'git commit' step in the recipe. A 'grep -F' against
-# the bare form anchored on the leading two-space indent (the
-# recipe's indentation) catches it without false-positives from
-# the surrounding prose, which uses backticks around 'stash@{/$m}'
-# rather than the recipe's literal-quoted form.
-set +e
-grep -F '  git stash list | grep -qF "$m" && git stash pop "stash@{/$m}"' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-commit recipe does not regress to bare 'git stash pop' without --index"
-# Round-22 race-safety pin: the recipe must use a $$-salted marker
-# rather than a stash-list count guard. A regression that reverts
-# to 'n=$(git stash list | wc -l)' would leave 'git stash pop' open
-# to the cross-worktree race documented on the new comment block.
-set +e
-grep -F 'n=$(git stash list | wc -l)' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-commit recipe does not regress to the racy stash-count guard"
-# Round-23 invocation-uniqueness pin: a bare 'm=park-pre-branch-$$'
-# (without the '$(date +%s)' suffix) leaves a stale stash from an
-# aborted earlier run in the same shell matchable by a later run's
-# grep -qF, and the later run's pop applies the stale stash onto
-# the new feature branch. This negative assertion catches a
-# regression that drops the timestamp salt.
-set +e
-grep -E '^  m=park-pre-branch-\$\$$' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-commit recipe does not regress to bare \$\$ marker"
-git restore --staged a.txt
-git checkout -q -- a.txt
+# Substitute the contributor's branch name and run only the expected
+# command, never interpreting arbitrary diagnostics as shell source.
+recipe=$(awk '/^  git / {sub(/<type>\/<short-slug>/, "fix/recovered"); print}' "$out")
+assert_eq '  git switch -c fix/recovered' "$recipe" "recovery needs only a switch"
+if [ "$recipe" = '  git switch -c fix/recovered' ]; then
+  sh -ec "$recipe"
+  assert_eq fix/recovered "$(git branch --show-current)" "switched to the feature branch"
+  assert_eq "$tip" "$(git rev-parse HEAD)" "recovery starts at the current commit"
+  assert_eq "$index" "$(git write-tree)" "staged tree is unchanged"
+  assert_eq "$work" "$(git hash-object a.txt untracked.txt)" "working files are unchanged"
+  assert_eq '?? untracked.txt' "$(git status --porcelain -- untracked.txt)" "untracked file stays untracked"
+  git commit -q -m recovered
+  assert_eq "$index" "$(git rev-parse 'HEAD^{tree}')" "retry commits only staged work"
+  assert_eq "$stashes" "$(git stash list --format='%H %gs')" "both unrelated stashes remain in order"
+fi
+git restore --staged --worktree a.txt
+git checkout -q main
 
 # Legacy 'master' branch name is also covered by the main|master
 # guard. Without this assertion a regression that drops the legacy
@@ -200,28 +172,30 @@ sha=$(git rev-parse HEAD)
 zero=0000000000000000000000000000000000000000
 
 out="$WORK_DIR/pp_main.out"
+source_sha=$(git rev-parse feat/test)
+assert_eq feat/merge-target "$(git branch --show-current)" "checkout differs from the push source"
 set +e
-echo "refs/heads/feat/test $sha refs/heads/main $zero" \
+echo "refs/heads/feat/test $source_sha refs/heads/main $zero" \
   | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
 rc=$?; set -e
 assert_eq 1 "$rc" "pre-push refuses push to refs/heads/main"
 assert_grep "refs/heads/main" "$out" "pre-push prints destination ref"
-# The recovery recipe must drive its 'git push -u' line off the
-# branch name extracted from local_ref (refs/heads/feat/test ->
-# feat/test), not the ambient HEAD. A regression that reverts to
-# 'git push -u origin HEAD' would publish the wrong branch when the
-# refspec source is not the checked-out branch (e.g.
-# `git push origin release:main` from another worktree).
-assert_grep 'git push -u origin feat/test' "$out" \
-  "pre-push recipe pushes the local_ref branch by name (main case)"
-# Round-26 base-pin: the recipe must drive 'gh pr create --base'
-# off the rejected destination, not let '--fill' fall through to
-# the repo default branch. For the 'feat:main' shape the PR target
-# happens to coincide with the default, so this pin is a no-op
-# from the user's perspective -- but it locks in the explicit
-# parameterisation so the master case below stays consistent.
-assert_grep 'gh pr create --fill --base main' "$out" \
-  "pre-push recipe targets PR at the rejected destination (main case)"
+# Run the printed push against a local remote, with gh recording every
+# invocation. An unqualified merge would operate on feat/merge-target.
+git init -q --bare -b main "$WORK_DIR/.git/remote.git"
+git remote add origin "$WORK_DIR/.git/remote.git"
+recipe=$(awk '/^  (git|gh) / {print}' "$out")
+expected='  git push -u origin feat/test
+  gh pr create --fill --base main --head feat/test'
+assert_eq "$expected" "$recipe" "recovery targets the rejected refspec without a merge"
+if [ "$recipe" = "$expected" ]; then
+  sh -ec 'gh() { echo "$*" >> .git/gh-calls; }
+'"$recipe"
+  assert_eq "$source_sha" "$(git --git-dir=.git/remote.git rev-parse refs/heads/feat/test)" \
+    "recovery pushed the source tip, not HEAD"
+  assert_eq 'pr create --fill --base main --head feat/test' "$(cat .git/gh-calls)" \
+    "only the intended PR is opened"
+fi
 
 out="$WORK_DIR/pp_master.out"
 set +e
@@ -239,7 +213,7 @@ assert_grep 'git push -u origin feat/test' "$out" \
 # '--base master' surfaces the intent: if 'master' exists on
 # the remote, the PR opens there; if not, 'gh pr create' fails
 # loudly rather than retargeting silently.
-assert_grep 'gh pr create --fill --base master' "$out" \
+assert_grep 'gh pr create --fill --base master --head feat/test' "$out" \
   "pre-push recipe targets PR at the rejected destination (master case)"
 # Negative pin: a regression that drops '--base $protected_branch'
 # would emit the bare-fill form. Anchor on the recipe indent

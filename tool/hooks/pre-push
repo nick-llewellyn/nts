@@ -176,26 +176,17 @@ EOF
         refs/heads/*)
           local_branch=${local_ref#refs/heads/}
           local_branch_to_reset=
-          # '--base $protected_branch' makes the PR target explicit
-          # rather than letting 'gh pr create --fill' fall through to
-          # the repository default. Without it, a 'feat:master' push
-          # silently retargets to 'main' (the default) -- the user's
-          # rejected destination of 'master' disappears, with no
-          # signal that the hook routed them somewhere else. With it,
-          # the PR target tracks the user's intent: 'feat:main'
-          # opens against 'main' (a no-op vs the default), and
-          # 'feat:master' either opens against 'master' (if the
-          # remote has it) or fails 'gh pr create' loudly (clear
-          # error rather than silent retarget).
+          # Neither the current checkout nor the default branch needs to
+          # match the rejected refspec. Name both sides of the PR.
           cat >&2 <<EOF
 Your work is on '$local_branch'. Push that branch by name (drop the
 ':$remote_ref' destination override):
 
   git push -u $remote_name $local_branch
                                          # push '$local_branch' under its own name
-  gh pr create --fill --base $protected_branch
-                                         # PR targets '$protected_branch' (the rejected destination)
-  gh pr merge --squash --delete-branch   # self-merge once CI is green
+  gh pr create --fill --base $protected_branch --head $local_branch
+
+Leave merging to the maintainer.
 EOF
           ;;
         *)

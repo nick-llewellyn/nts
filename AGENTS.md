@@ -856,31 +856,19 @@ Before staging anything, confirm the working branch:
 git branch --show-current        # MUST NOT print 'main' or 'master'
 ```
 
-If it does, create a feature branch first. The marker below
-combines `$$` (shell PID) with `$(date +%s)` (epoch seconds) so it
-is unique *per invocation*, not just per shell. A bare `$$` would
-collide with a stale stash left by an aborted earlier run in the
-same terminal — the second run's `git stash push` is a no-op on a
-clean tree, and a `grep -qF "$m"` against the bare PID would match
-the stale entry and pop it onto the new branch. The `stash@{/$m}`
-lookup also selects the entry by message rather than stack
-position, so an unrelated push at `refs/stash` between the create
-and the pop cannot redirect a plain `git stash pop` onto the wrong
-commit. A stash-count guard would only verify that *some* entry
-was added — `refs/stash` is shared across worktrees, so it cannot
-distinguish *our* entry from a sibling shell's. The `--index` flag
-on the pop restores the staged/unstaged split as it was before
-the stash; without it, files that were staged when the hook fired
-come back as unstaged on the new branch and the obvious follow-up
-`git commit` records nothing (or worse, an empty commit if
-`--allow-empty` is in muscle memory):
+If it does, create a feature branch at the current commit. This also
+works after `pre-commit` refuses a commit: staged changes stay staged,
+unstaged edits and untracked files stay in place, and the stash shared
+by all worktrees is untouched. Substitute an unused branch name:
 
 ```bash
-m=park-pre-branch-$$-$(date +%s)
-git stash push -u -m "$m"                # no-op if working tree is clean
 git switch -c <type>/<short-slug>
-git stash list | grep -qF "$m" && git stash pop --index "stash@{/$m}"
 ```
+
+Retry the commit only after the switch succeeds. If `pre-push` instead
+rejects a feature branch pushed to `main` or `master`, push that source
+under its own name and use `gh pr create --fill --base <destination>
+--head <source>`. The source may not be the checked-out branch.
 
 ### One-time setup per clone
 
