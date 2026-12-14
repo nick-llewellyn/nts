@@ -161,7 +161,9 @@ tracing-log = "0.2"
 
 # Windows-only: `QueryInterruptTimePrecise` for the same sleep-aware
 # monotonic source (interrupt time includes sleep/hibernation; 100 ns
-# units). The feature gates just the WindowsProgramming API subset.
+# units), and `QueryUnbiasedInterruptTimePrecise` for the awake-only UDP
+# round-trip clock (excludes sleep). The feature gates just the
+# WindowsProgramming API subset.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_WindowsProgramming"] }
 

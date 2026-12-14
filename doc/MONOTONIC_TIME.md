@@ -30,11 +30,12 @@ underneath them:
 The standard answer is a monotonic clock — a counter that only moves
 forward, at a steady rate, regardless of what the system clock does.
 Dart's `Stopwatch` and Rust's `std::time::Instant` both provide one.
-But on every supported platform they read the *suspend-frozen*
-variant (`CLOCK_MONOTONIC` on Linux/Android, `mach_absolute_time` on
-Apple platforms, QPC on Windows): the counter stops while the device
-is in deep sleep. For a mobile time-sync package that breaks two
-things:
+Monotonic does not specify what happens in deep sleep. Rust's
+[`Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html#underlying-system-calls)
+uses awake time on Linux/Android and Apple platforms, but on Windows
+it uses `QueryPerformanceCounter` (QPC), which
+[includes standby and hibernation](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).
+Using a clock that stops during sleep for all purposes breaks two things:
 
 1. A synchronized-clock projection (`NtsSyncedTime.utcNow`) silently
    falls behind real UTC by however long the device slept.
@@ -55,7 +56,7 @@ compiled per-platform via `cfg` gates:
 | Android / Linux | `clock_gettime(CLOCK_BOOTTIME)` | [`libc`](https://github.com/rust-lang/libc) | Counts across suspend since Linux 2.6.39. |
 | iOS / macOS | `mach_continuous_time` | [`mach2`](https://github.com/JohnTitor/mach2) | Scaled to microseconds by the cached `mach_timebase_info`; `libc`'s mach time bindings are deprecated, hence the dedicated crate. |
 | Windows | `QueryInterruptTimePrecise` | [`windows-sys`](https://github.com/microsoft/windows-rs) | Interrupt time includes sleep/hibernation; 100 ns units; available since Windows 10. |
-| Other targets | `Instant` elapsed since a process anchor | — | Best-effort fallback: monotonic but suspend-frozen. |
+| Other targets | `Instant` elapsed since a process anchor | — | Best-effort fallback: suspend behaviour is platform-dependent. |
 
 All three crates are platform-gated dependencies of the Rust core and
 carry license attributions in the [`NOTICE`](../NOTICE) file
@@ -183,10 +184,20 @@ so. Two mechanisms matter:
 
 ### Accurate RTT measurement
 
-`ntsQuery`'s `roundTripMicros` is measured in Rust as
-`Instant::now()` captured immediately before the UDP `send` and
-elapsed immediately after the matching `recv`. Because `Instant` is
-monotonic, the measurement cannot be corrupted by an NTP slew or
+`ntsQuery` measures `roundTripMicros` from immediately before UDP
+`send` to immediately after `recv` using an awake-only clock. Starting
+in 13.0, the client uses [`QueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryunbiasedinterrupttimeprecise)
+on Windows to exclude sleep and hibernation. Earlier releases compared
+QPC with `QueryInterruptTimePrecise` and could miss sleep because both
+include it. Other supported platforms still use `Instant`.
+
+A reply received at or after the deadline times out. For a reply received
+before the deadline, the query rejects the sample as `SuspendedInFlight`
+if the sleep-aware interval exceeds the awake round trip by more than
+50 ms. The test is a heuristic: scheduling pauses between
+paired reads can also widen the gap.
+
+A monotonic measurement cannot be corrupted by an NTP slew or
 clock step landing mid-round-trip — which matters doubly here,
 because RTT is not just a diagnostic: it is the selection ceiling
 for the RFC 5905 peer delay that drives `ntsGetTime`'s burst
@@ -254,20 +265,18 @@ Dart caller
   └─ MonotonicClock.instance          (CLOCK_BOOTTIME family, via FFI;
      meters getTime budget + queue     StateError pre-init)
      wait, anchors NtsSyncedTime
-        └─ FFI: remaining budget crosses as a plain ms int; the
-           native worker-queue wait is metered by an NtsWorkerBudget
-           on the strict boot clock
+        └─ FFI: the remaining budget in milliseconds initializes
+           NtsWorkerBudget before the call enters the native queue
              └─ Rust: Deadline / UdpDeadline (BootInstant)
                 meter DNS, TCP, TLS, KE record I/O, UDP send/recv;
-                RTT measured with a monotonic clock
+                RTT measured separately with AwakeInstant
 ```
 
-The Dart layer uses the *suspend-inclusive* clock because its budgets
-span long-lived app states (a phone can sleep mid-`getTime`). The
-Rust deadlines are anchored on the same sleep-aware boot clock, so a
-suspend inside one blocking network call cannot stretch the budget the
-caller was promised — and every phase re-checks the remainder it was
-handed.
+Both layers use *suspend-inclusive* deadlines. The strict boot clock
+counts time spent waiting for a native worker, and each network phase
+checks the remaining budget. Sleep counts against that budget even
+inside a blocking network call. The awake-only round-trip measurement
+never sets the deadline.
 
 ## Developer integration
 

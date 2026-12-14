@@ -369,17 +369,16 @@ is broken, so a red run is a signal to triage, not a merge blocker.
 `fail-fast: false` keeps a Windows-only break from hiding the Linux
 result.
 
-What the Windows leg uniquely covers: `rust/Cargo.toml` declares a
-Windows-conditional `windows-sys` dependency backing the sleep-aware
-monotonic clock in `nts::boottime`, and while
-`x86_64-pc-windows-msvc` is listed in `rust/rust-toolchain.toml`,
-nothing else in CI builds — let alone runs — that arm. The Dart live
-suite, separately, has never run in CI on any platform because
-`dart_test.yaml` skips the `live` tag by default. The Rust probes are
-*not* new Linux coverage: the four Cloudflare probes in
-`rust/src/api/nts/tests.rs` are plain `#[test]`, so `ci.yml`'s existing
-`cargo test --lib --locked` already runs them on every Rust-touching
-PR.
+The Windows leg builds and exercises the `windows-sys` clocks in
+`nts::boottime` for sleep-aware deadlines and awake-only UDP round
+trips. The hosted VM does not verify physical sleep, hibernation or
+recovery after resume. Before Flutter setup, the Windows job installs
+`unzip` via Chocolatey only if it is missing from `PATH`.
+
+Both legs run the Dart live suite with `--run-skipped` because
+`dart_test.yaml` skips the `live` tag by default. The four Rust
+Cloudflare probes in `rust/src/api/nts/tests.rs` are plain `#[test]`,
+so `ci.yml` already runs them on Linux on every Rust-touching PR.
 
 Two implementation constraints worth not re-breaking:
 

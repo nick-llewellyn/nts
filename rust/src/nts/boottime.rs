@@ -14,7 +14,7 @@
 //!   already happened while the reading was being taken.
 //! - **Legacy** — [`boottime_micros`] keeps the pre-strict contract for
 //!   the bridge's `nts_boottime_micros` export: on the same faults it
-//!   degrades to [`instant_fallback_micros`], a suspend-frozen
+//!   degrades to [`instant_fallback_micros`], a platform-dependent
 //!   process-local counter. That path is best-effort and nonportable
 //!   by construction; no strict operation may reach it.
 //!
@@ -539,12 +539,55 @@ fn platform_raw_read() -> Result<RawSample, ClockFault> {
     })
 }
 
+/// The UDP round-trip clock, never a deadline. On supported Unix targets
+/// `Instant` counts awake time. Windows `Instant` uses QPC, which also
+/// counts standby and hibernation, so it cannot detect a suspend when
+/// compared with `QueryInterruptTimePrecise`.
+#[cfg(not(target_os = "windows"))]
+pub(crate) use std::time::Instant as AwakeInstant;
+
+#[cfg(target_os = "windows")]
+pub(crate) struct AwakeInstant(u64);
+
+#[cfg(target_os = "windows")]
+impl AwakeInstant {
+    #[expect(
+        unsafe_code,
+        reason = "windows-sys exposes the awake-only interrupt clock not provided by Instant"
+    )]
+    pub(crate) fn now() -> Self {
+        let mut ticks = 0;
+        // SAFETY: writable u64 out-pointer. Like QueryInterruptTimePrecise,
+        // this Windows 10 API returns no status and reports 100 ns ticks.
+        unsafe {
+            windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise(
+                &raw mut ticks,
+            );
+        }
+        Self(ticks)
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        windows_awake_elapsed(self.0, Self::now().0)
+    }
+}
+
+/// Compare spans, never the clocks' unrelated absolute coordinates.
+/// Exactly the tolerance is permitted for scheduling and read overhead.
+pub(crate) fn suspended_in_flight(boot_us: i64, awake_us: i64, tolerance_us: i64) -> bool {
+    boot_us.saturating_sub(awake_us) > tolerance_us
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_awake_elapsed(start: u64, end: u64) -> Duration {
+    // Match Instant::elapsed's saturation and floor only the difference.
+    Duration::from_micros(end.saturating_sub(start) / 10)
+}
+
 #[cfg(target_os = "windows")]
 #[expect(
     unsafe_code,
-    reason = "raw `QueryInterruptTimePrecise` call via windows-sys; \
-              std::time deliberately uses the suspend-frozen QPC \
-              source, so this is the only route to interrupt time"
+    reason = "raw `QueryInterruptTimePrecise` call via windows-sys for the sleep-aware coordinate"
 )]
 fn platform_raw_read() -> Result<RawSample, ClockFault> {
     // QueryInterruptTimePrecise reports interrupt time (includes
@@ -820,7 +863,7 @@ impl SharedHistory {
 /// Same platform readers and conversion as [`strict_read`], but on any
 /// fault it degrades to [`instant_fallback_micros`] instead of
 /// reporting. That makes the value **nonportable and non-strict**: a
-/// caller cannot tell a native reading from the suspend-frozen
+/// caller cannot tell a native reading from the platform-dependent
 /// process-local counter, and the two are on different epochs. Kept
 /// only for source compatibility; no strict operation may call it.
 ///
@@ -910,8 +953,8 @@ mod legacy_fallback {
 ///
 /// Drop-in replacement for `std::time::Instant` on the paths where a
 /// budget or a time-to-live must keep elapsing while the device is
-/// suspended. `Instant` is deliberately suspend-frozen on every
-/// platform this package targets, so an `Instant`-anchored deadline
+/// suspended. On platforms where `Instant` stops during sleep,
+/// an `Instant`-anchored deadline
 /// silently extends by the duration of a sleep — a `timeout_ms = 5000`
 /// call that suspends mid-handshake resumes with most of its original
 /// budget intact even though the caller's wall-clock limit has long
@@ -1112,8 +1155,8 @@ impl Add<Duration> for BootInstant {
 
 /// Plain monotonic elapsed time since a process-wide anchor.
 ///
-/// Suspend-frozen (`Instant` semantics), so it does NOT count time
-/// asleep. Reached only from the legacy [`boottime_micros`] path: on
+/// Suspend behaviour depends on the platform (`Instant` semantics).
+/// Reached only from the legacy [`boottime_micros`] path: on
 /// unsupported targets, and when a supported platform's read or
 /// conversion faults. Never reached from [`strict_read`].
 fn instant_fallback_micros() -> i64 {

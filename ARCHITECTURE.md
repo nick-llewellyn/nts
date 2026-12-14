@@ -318,21 +318,21 @@ I/O paths:
 
 Both newtypes anchor on `nts::boottime::BootInstant`, the sleep-aware
 counterpart to `std::time::Instant` described in the clock section
-below. `Instant` is suspend-frozen on every target platform, so an
+below. On platforms where `Instant` stops during sleep, an
 `Instant`-anchored budget silently extends by the duration of any
 device sleep that interrupts the query — a `timeout_ms` of 5000 that
 suspends mid-handshake would resume with most of its budget intact
 even though the caller's wall clock had long since passed it. The
 same reasoning covers the two other long-lived timestamps on this
 path: the `HandshakeSlot` condvar waiter's deadline (which re-reads
-the boot clock on each wake, because `Condvar::wait_timeout` is itself
-suspend-frozen) and the `SeenUidCache` TTL stamps (so replay-cache
+the boot clock on each wake, because `Condvar::wait_timeout` is not
+guaranteed to count sleep) and the `SeenUidCache` TTL stamps (so replay-cache
 entries keep ageing while the device is asleep instead of pinning
-memory for suspend-time plus the TTL). Short in-call measurements —
-per-phase durations reported in `NtsDiagnostics`, and the client-side
-RTT bracket around a single `send`/`recv` — stay on `Instant`: they
-begin and end inside one blocking call, and a suspend spanning one
-would corrupt the measurement under either clock.
+memory for suspend-time plus the TTL). Per-phase durations reported in
+`NtsDiagnostics` stay on `Instant`. The client-side RTT bracket uses
+`AwakeInstant`: `Instant` except on Windows, where unbiased interrupt
+time excludes sleep. A boot span more than 50 ms longer than the RTT
+rejects the sample; the awake clock never meters the deadline.
 
 `nts::dns` provides the resolver shared by both paths. It offloads
 `getaddrinfo` to a detached worker and bounds the wait via
@@ -504,10 +504,10 @@ high-fan-out callers should raise both caps together.
 
 ## Sleep-aware monotonic clock
 
-Dart's `Stopwatch` and `std::time::Instant` both read the
-suspend-frozen monotonic sources (`CLOCK_MONOTONIC` on Linux/Android,
-`mach_absolute_time` on Apple platforms, QPC on Windows): they stop
-counting while the device is in deep sleep. That breaks two things a
+Monotonicity alone does not guarantee suspend behaviour. Rust's
+`Instant` uses QPC on Windows, which includes sleep, but stops during
+suspend on Linux/Android and Apple platforms. A clock that stops
+counting while the device is in deep sleep breaks two things a
 time-sync package cares about — the `NtsSyncedTime.utcNow` projection
 silently falls behind real UTC by however long the device slept, and
 an in-flight `getTime` budget stalls rather than expiring.

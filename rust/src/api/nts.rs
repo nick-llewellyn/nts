@@ -60,7 +60,10 @@ use rustls::pki_types::{ServerName, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadError, AeadKey};
-use crate::nts::boottime::{generation, BootInstant, ClockFault, SequentialReader, SharedHistory};
+use crate::nts::boottime::{
+    generation, suspended_in_flight, AwakeInstant, BootInstant, ClockFault, SequentialReader,
+    SharedHistory,
+};
 use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
     resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
@@ -870,10 +873,12 @@ pub enum NtsClockFault {
     /// under.
     GenerationChanged { expected: i64, observed: i64 },
     /// The sleep-aware clock advanced materially more than the
-    /// suspend-frozen monotonic clock across the AEAD-NTPv4 `send` /
-    /// `recv` bracket: the process was suspended while the request was
-    /// in flight. `round_trip_micros` is measured on the monotonic
-    /// clock and would under-state the real round trip — making the
+    /// awake-only clock that measures the round trip across the
+    /// AEAD-NTPv4 `send` / `recv` bracket: the process was suspended
+    /// while the request was in flight. `round_trip_micros` is measured
+    /// on that awake-only clock (`Instant`, except unbiased interrupt
+    /// time on Windows, where `Instant` counts sleep) and would
+    /// under-state the real round trip — making the
     /// sample look *better* to delay-based selection than it is — so
     /// the sample is rejected. `boottime_micros` is the sleep-aware
     /// span, `monotonic_micros` the span the round trip would have
@@ -4987,7 +4992,7 @@ fn take_udp_connect_stamp() -> Option<u64> {
 /// the caller's last reading and this one.
 ///
 /// Anchored on the sleep-aware [`BootInstant`] for the same reason as
-/// the KE-side `Deadline`: `std::time::Instant` freezes across device
+/// the KE-side `Deadline`: `std::time::Instant` can freeze across device
 /// suspend, so a UDP leg interrupted by sleep would resume with a
 /// budget the caller's wall clock no longer has. Every reading goes
 /// through the operation's [`SequentialReader`], so a clock fault
@@ -5610,7 +5615,7 @@ where
         .map_err(attribute_post_handshake)?;
 
     // Suspend-in-flight bracket. `round_trip_micros` is measured on
-    // the suspend-frozen monotonic clock, so a process suspended
+    // the awake-only clock (`AwakeInstant`), so a process suspended
     // between `send` and `recv` would report a round trip shorter
     // than the one that actually happened and the sample would look
     // *better* to delay-based selection than it is. A strict
@@ -5624,7 +5629,7 @@ where
         .instant()
         .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
         .map_err(attribute_post_handshake)?;
-    let send_at = Instant::now();
+    let send_at = AwakeInstant::now();
     socket
         .send(&packet)
         .map_err(NtsError::from)
@@ -5685,7 +5690,11 @@ where
     // difference cannot be negative or foreign; `saturating_sub` only
     // guards the arithmetic.
     let sleep_aware_span_micros = recv_boottime_micros.saturating_sub(sent_at.micros());
-    if sleep_aware_span_micros.saturating_sub(rtt_micros) > SUSPEND_IN_FLIGHT_TOLERANCE_MICROS {
+    if suspended_in_flight(
+        sleep_aware_span_micros,
+        rtt_micros,
+        SUSPEND_IN_FLIGHT_TOLERANCE_MICROS,
+    ) {
         return Err(attribute_post_handshake(NtsError::ClockFault {
             stage: ClockFaultStage::Receipt,
             fault: NtsClockFault::SuspendedInFlight {
@@ -5903,7 +5912,7 @@ fn nts_warm_cookies_inner<'a>(
 /// This is used as the request's transmit timestamp (T1) and, on the
 /// return leg, as the destination timestamp (T4). The server echoes T1
 /// back as `origin_timestamp`; the round-trip is measured locally with
-/// `Instant`, so a clock that is wildly wrong here does not affect
+/// `AwakeInstant`, so a clock that is wildly wrong here does not affect
 /// accuracy.
 ///
 /// A clock reading before the Unix epoch (a device whose RTC reset to

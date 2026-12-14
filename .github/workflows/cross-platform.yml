@@ -39,12 +39,11 @@ name: Cross-platform live probes
 #
 # ## What the Windows leg uniquely covers
 #
-# `rust/Cargo.toml` declares a Windows-conditional `windows-sys`
-# dependency backing the sleep-aware monotonic clock in `nts::boottime`.
-# `x86_64-pc-windows-msvc` is listed in `rust/rust-toolchain.toml`, but
-# nothing in CI has ever built -- let alone run -- that arm. Separately,
-# the Dart live suite has never run in CI on any platform, because
-# `dart_test.yaml` skips the `live` tag by default.
+# The Windows leg builds and exercises both `windows-sys` clocks in
+# `nts::boottime`: sleep-aware deadlines and awake-only UDP round trips.
+# The hosted VM does not verify physical sleep or hibernation. Both
+# legs explicitly run the Dart live suite that `dart_test.yaml` skips
+# by default.
 #
 # Out of scope: macOS runners (that is the dev box's own platform, and
 # GHA macOS minutes are 10x Linux); uploading coverage (network-
@@ -111,8 +110,7 @@ jobs:
 
       # No `with: targets:` -- each leg builds for its own host triple.
       # On `windows-latest` that is `x86_64-pc-windows-msvc`, so the
-      # `windows-sys` arm of `rust/Cargo.toml` compiles for the first
-      # time in CI.
+      # Windows-specific clock code is compiled and linked.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
@@ -125,13 +123,23 @@ jobs:
 
       # Deliberately the whole `--lib` suite, not a name filter: (a) it
       # is the identical command `ci.yml` runs, so the Windows leg
-      # doubles as first-ever Windows coverage of the entire unit suite;
+      # covers the entire unit suite on Windows;
       # (b) a name filter would silently stop matching if a probe were
       # renamed. `--nocapture` surfaces `retry_on_transient`'s stderr
       # retry notices so a flaky run is diagnosable from the log.
       - name: Run Rust live probes
         working-directory: rust
         run: cargo test --lib --locked -- --nocapture
+
+      # flutter-action needs unzip on a cache miss. Git for Windows no
+      # longer always supplies it (actions/runner-images#15504).
+      - name: Ensure unzip is available for Flutter on Windows
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+          fi
+          unzip -v >/dev/null
 
       # No `flutter-version` matrix: this workflow validates *platform*.
       # The SDK-floor matrix already lives in `ci.yml`.

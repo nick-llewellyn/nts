@@ -609,10 +609,12 @@ sealed class NtsClockFault with _$NtsClockFault {
   }) = NtsClockFault_GenerationChanged;
 
   /// The sleep-aware clock advanced materially more than the
-  /// suspend-frozen monotonic clock across the AEAD-NTPv4 `send` /
-  /// `recv` bracket: the process was suspended while the request was
-  /// in flight. `round_trip_micros` is measured on the monotonic
-  /// clock and would under-state the real round trip — making the
+  /// awake-only clock that measures the round trip across the
+  /// AEAD-NTPv4 `send` / `recv` bracket: the process was suspended
+  /// while the request was in flight. `round_trip_micros` is measured
+  /// on that awake-only clock (`Instant`, except unbiased interrupt
+  /// time on Windows, where `Instant` counts sleep) and would
+  /// under-state the real round trip — making the
   /// sample look *better* to delay-based selection than it is — so
   /// the sample is rejected. `boottime_micros` is the sleep-aware
   /// span, `monotonic_micros` the span the round trip would have

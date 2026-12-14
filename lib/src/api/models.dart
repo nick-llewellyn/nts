@@ -54,12 +54,14 @@ class NtsServerSpec {
 /// Every field is a **monotonic elapsed duration measured inside the
 /// native call** (Rust `Instant`), not a calendar timestamp and not a
 /// sleep-inclusive boottime span: the phases are short blocking
-/// operations, and a suspend that lands inside one is not accounted
-/// for. "Wall-clock" below means elapsed-time-as-observed rather than
-/// CPU time; it does not mean calendar time. Summing the fields is
-/// sound for the in-call accounting described below; what it cannot
-/// produce is a *sleep-inclusive* span, since none of the addends
-/// counts suspend — use [MonotonicClock] or the `getTime` budget
+/// operations, and whether a suspend that lands inside one is counted
+/// follows the platform's `Instant` (it is not on Linux, Android or
+/// Apple platforms; it is on Windows). "Wall-clock" below means
+/// elapsed-time-as-observed rather than CPU time; it does not mean
+/// calendar time. Summing the fields is sound for the in-call
+/// accounting described below; what it cannot promise is a
+/// *sleep-inclusive* span, since the addends count suspend only where
+/// `Instant` does — use [MonotonicClock] or the `getTime` budget
 /// exhaustion signal for that.
 ///
 /// The four fields cover the KE-pipeline phases. The UDP send/recv

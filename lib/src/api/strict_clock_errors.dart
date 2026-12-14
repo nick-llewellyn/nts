@@ -388,12 +388,13 @@ final class StrictClockBootScopeUnavailable extends StrictClockError {
 /// The device suspended while an NTP reply was in flight.
 ///
 /// The Rust core brackets every UDP send/recv pair with strict
-/// readings; when the sleep-aware span exceeds the monotonic round
-/// trip by more than the tolerance, the round trip under-measures the
-/// network delay and the sample is rejected. This is a per-sample
-/// verdict, not a clock fault: the context that observed it stays
-/// valid and the remediation is to retry the query. Only ever carried
-/// as the `fault` of an `NtsError.clockFault`.
+/// readings; when the sleep-aware span exceeds the round trip, which is
+/// measured on an awake-only clock, by more than the tolerance, the
+/// round trip under-measures the network delay and the sample is
+/// rejected. This is a per-sample verdict, not a clock fault: the
+/// context that observed it stays valid and the remediation is to
+/// retry the query. Only ever carried as the `fault` of an
+/// `NtsError.clockFault`.
 final class StrictClockSuspendedInFlight extends StrictClockError {
   /// Construct the error.
   const StrictClockSuspendedInFlight({
@@ -405,7 +406,8 @@ final class StrictClockSuspendedInFlight extends StrictClockError {
   /// recv, in microseconds.
   final int boottimeMicros;
 
-  /// Monotonic round trip measured across the same interval.
+  /// Round trip measured across the same interval on an awake-only
+  /// clock, in microseconds.
   final int monotonicMicros;
 
   @override
