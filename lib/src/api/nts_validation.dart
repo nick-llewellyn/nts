@@ -187,6 +187,7 @@ class _WorkerQueueWait {
   }
 
   final ffi.NtsWorkerBudget budget;
+  final int _epoch = _bridgeEpoch;
   final void Function(Object, StackTrace) _fail;
   final _enqueueTrace = StackTrace.current;
   late Timer _timer;
@@ -199,6 +200,13 @@ class _WorkerQueueWait {
   }
 
   void _check() {
+    // pendingMicros() uses the current entrypoint, not the one that
+    // dispatched this call. The epoch catches a fast reinitialization;
+    // the state check also covers a raw NtsRustLib.dispose(). Leave the
+    // result, budget and slot to the original dispatch in either case.
+    if (_epoch != _bridgeEpoch || NtsBridge.state != NtsBridgeState.native) {
+      return;
+    }
     try {
       final remaining = budget.pendingMicros()?.toInt();
       if (remaining == null) return; // The worker owns the deadline.

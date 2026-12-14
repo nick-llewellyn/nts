@@ -1108,9 +1108,9 @@ class _ScriptedNativeApi extends NtsRustLibApiImpl {
   int crateApiNtsNtsClockInvalidate() => ++generation;
 }
 
-// Keep the native clock provenance and the shared mock's boottime. Only
-// the holder reaches the worker; the strict waiter stays in the Dart gate.
-// Stub the budget factory so neither call crosses the native boundary.
+// Keep the native clock provenance and the shared mock's boottime.
+// Each installation scripts one worker dispatch without crossing the
+// native boundary; other calls can wait behind it in the Dart gate.
 class _GatedNativeApi extends _ScriptedNativeApi {
   _GatedNativeApi({
     required super.handler,
@@ -6728,6 +6728,22 @@ void main() {
       },
     );
 
+    testWidgets('raw entrypoint disposal leaves completion to the worker', (
+      tester,
+    ) async {
+      final budget = _ParkedBudget([null]);
+      probe.workerBudget = budget;
+      final result = ntsWarmCookies(spec: spec);
+      // Bypassing NtsBridge also bypasses its queue reset.
+      NtsRustLib.dispose();
+      await tester.pump(const Duration(milliseconds: 500));
+      budget.release.complete();
+      await tester.pump();
+      expect((await result).freshCookies, 3);
+      expect(budget.reads, [null]);
+      expect(budget.disposals, 1);
+    });
+
     testWidgets('polling failures retain the public error mapping', (
       tester,
     ) async {
@@ -7091,18 +7107,100 @@ void main() {
       }
     }
 
-    test('a decode-shaped sweep clock failure reaches a strict waiter on a '
-        'native context as an abiMismatch source fault', () async {
+    _GatedNativeApi gatedNativeApi() {
       final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
       final binding = GeneralizedFrbRustBinding(lib);
       final handler = BaseHandler();
-      final nativeApi = _GatedNativeApi(
+      return _GatedNativeApi(
         handler: handler,
         wire: NtsRustLibWire.fromExternalLibrary(lib),
         generalizedFrbRustBinding: binding,
         portManager: PortManager(binding, handler),
         boottime: api.crateApiNtsNtsBoottimeMicros,
       );
+    }
+
+    for (final replaceEarly in [false, true]) {
+      testWidgets(
+        'disposal stops worker polling and holds the slot until drain '
+        '(reinitialize before poll: $replaceEarly)',
+        (tester) async {
+          final native = gatedNativeApi();
+          final budget = native.holderBudget;
+          final replacement = gatedNativeApi();
+          replacement.holderBudget.release.complete();
+          NtsRustLib.instance.resetState();
+          NtsBridge.debugReset();
+          try {
+            NtsRustLib.initMock(api: native);
+            final ctx = StrictClockContext.resolve();
+            Object? outcome;
+            final holder =
+                ntsQuery(
+                  spec: spec,
+                  bridgeConcurrencyCap: 1,
+                  context: ctx,
+                ).then<void>(
+                  (sample) => outcome = sample,
+                  onError: (Object error) => outcome = error,
+                );
+            NtsBridge.dispose();
+            // The generated pendingMicros() reads the current entrypoint's
+            // API, which throws StateError until a new bridge is installed.
+            if (replaceEarly) {
+              NtsRustLib.initMock(api: replacement);
+            } else {
+              budget.reads[0] = StateError('entrypoint cleared');
+            }
+            await tester.pump(const Duration(milliseconds: 500));
+            expect(outcome, isNull);
+            expect(budget.reads, hasLength(1));
+            expect(budget.disposals, 0);
+
+            if (!replaceEarly) NtsRustLib.initMock(api: replacement);
+            final next = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+            await tester.pump();
+            expect(replacement.holderBudget.disposals, 0);
+            budget.release.completeError(
+              ffi.NtsError.clockFault(
+                stage: ffi.ClockFaultStage.admission,
+                fault: ffi.NtsClockFault.generationChanged(
+                  expected: ctx.generation,
+                  observed: native.generation,
+                ),
+                generation: ctx.generation,
+              ),
+            );
+            await tester.pump();
+            await holder;
+            expect(
+              outcome,
+              isA<NtsErrorClockFault>()
+                  .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                  .having((e) => e.generation, 'generation', ctx.generation)
+                  .having(
+                    (e) => e.fault,
+                    'fault',
+                    isA<StrictClockInvalidated>(),
+                  ),
+            );
+            await next;
+            expect(budget.disposals, 1);
+            expect(replacement.holderBudget.disposals, 1);
+          } finally {
+            if (!budget.release.isCompleted) budget.release.complete();
+            await tester.pump();
+            NtsRustLib.instance.resetState();
+            NtsBridge.debugReset();
+            NtsRustLib.initMock(api: api);
+          }
+        },
+      );
+    }
+
+    test('a decode-shaped sweep clock failure reaches a strict waiter on a '
+        'native context as an abiMismatch source fault', () async {
+      final nativeApi = gatedNativeApi();
       NtsRustLib.instance.resetState();
       NtsBridge.debugReset();
       try {
