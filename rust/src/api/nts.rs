@@ -140,8 +140,11 @@ pub enum TimeoutPhase {
     /// [`NtsDnsPoolStats::spawn_failed`] (Dart:
     /// `NtsDnsPoolStats.spawnFailed`).
     DnsSpawnFailed,
-    /// System resolver took longer than the remaining budget, which
-    /// includes the time spent starting the resolver worker.
+    /// DNS resolution exceeded the remaining budget. Since 13.0, time
+    /// spent starting the resolver worker reduces the time left to wait
+    /// for its result. Earlier releases used the budget measured before
+    /// startup.
+    ///
     /// Lengthening `timeout_ms` *or* swapping in a faster recursive
     /// resolver are the appropriate remediations; raising the
     /// concurrency cap would only allow more threads to wedge in the
@@ -153,10 +156,10 @@ pub enum TimeoutPhase {
     Connect,
     /// TLS handshake / initial NTS-KE request write tripped the
     /// deadline. In TLS 1.3 the first write is what completes the
-    /// ClientHello/ServerHello/Finished round-trip. Every underlying
-    /// socket read and write is bounded by what remains of the call
-    /// deadline, so a handshake delivered in small fragments cannot
-    /// extend it.
+    /// ClientHello/ServerHello/Finished round-trip. Since 13.0, the client
+    /// sets the socket timeout to the remaining call budget before each
+    /// read, write and flush. Earlier releases could exceed the deadline
+    /// within a single TLS stream call if a message arrived in fragments.
     Tls,
     /// Read of the NTS-KE response records exceeded the remaining
     /// budget — the server completed TLS but is now drip-feeding (or
