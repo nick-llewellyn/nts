@@ -681,7 +681,20 @@ compensation. The receipt stamp closes the anchor gap: advancing
 the compensated UTC by `now − recvBoottimeMicros` (when the stamp
 passes an epoch-plausibility window; otherwise the post-`await`
 approximation) excludes scheduling latency that the pre-7.1
-arithmetic silently absorbed into the offset.
+arithmetic silently absorbed into the offset. Since 13.0 that `now` is
+also the reading `NtsSyncedTime` anchors on, instead of a second reading
+taken when the constructor runs: in 12.x and earlier a pause between the
+two readings was lost from every projection. A directly constructed
+`NtsSyncedTime` still anchors in its constructor.
+
+The strict path orders each receipt stamp against two readings of the
+caller's `StrictClockContext`: one taken before the query is dispatched
+and the first one taken on its return, equality accepted at both ends.
+Since 13.0 the upper bound is that first reading. Earlier releases
+compared the stamp with a second, later reading, so a stamp ahead of
+the return reading was accepted once that later reading caught up. A
+stamp outside the bounds is a `StrictClockRegression` at
+`ClockFaultStage.attribution` and invalidates the context.
 
 ## Session ownership and the `NtsClient` handle
 

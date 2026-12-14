@@ -10,6 +10,17 @@ tarball.
 
 ### Breaking
 
+- **`ntsGetTime` and `ntsGetTimeStrict` (including the `NtsClient` methods)
+  now use the original clock readings for compensation and receipt checks.**
+  Legacy `utcNow` and `elapsedSinceSync` no longer lose time if the process
+  pauses between compensation and construction. Direct `NtsSyncedTime`
+  construction is unchanged. Strict acquisition now rejects a receipt later
+  than the first reading on return, even if a subsequent reading would
+  have caught up. This raises `StrictClockRegression` at `attribution` and
+  invalidates the context; resolve a new context before retrying. A clock
+  fault after a failed warm-up also retains any resolved `trustBackend`.
+  ([#478](https://github.com/nick-llewellyn/nts/pull/478))
+
 - **Sealed `VerificationTime` policy replaces `DateTime? verificationTime` and adds `VerificationTime.atLeast` floor-clamping.**
   The `verificationTime` parameter on all eight public entry points
   (`ntsQuery`, `ntsWarmCookies`, `ntsGetTime`, `ntsGetTimeStrict`, and the

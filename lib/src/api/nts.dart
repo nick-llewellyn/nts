@@ -37,7 +37,7 @@ import 'models.dart';
 import 'strict_clock.dart';
 
 export 'errors.dart';
-export 'models.dart';
+export 'models.dart' hide anchoredSyncedTime;
 
 part 'nts_toplevel.dart';
 part 'nts_client.dart';

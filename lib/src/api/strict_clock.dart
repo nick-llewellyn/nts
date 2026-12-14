@@ -438,15 +438,7 @@ final class StrictClockContext {
     }
     final micros = raw.micros.toInt();
     final previous = _last;
-    if (previous != null && micros < previous) {
-      // Advance the process-wide generation too: a backwards source
-      // is not trustworthy for anyone, not just this context.
-      _tryNativeInvalidate();
-      throw _fail(
-        StrictClockRegression(previous: previous, observed: micros),
-        StrictClockInvalidationReason.regression,
-      );
-    }
+    if (previous != null) _checkOrder(previous, micros);
     _last = micros;
     return StrictReading._(
       micros: micros,
@@ -454,6 +446,17 @@ final class StrictClockContext {
       descriptor: descriptor,
       provenance: provenance,
       source: _source,
+    );
+  }
+
+  void _checkOrder(int previous, int observed) {
+    if (observed >= previous) return;
+    // A backwards source is not trustworthy for anyone, even when the
+    // regression is between a native receipt and a Dart clock reading.
+    _tryNativeInvalidate();
+    throw _fail(
+      StrictClockRegression(previous: previous, observed: observed),
+      StrictClockInvalidationReason.regression,
     );
   }
 
@@ -483,16 +486,7 @@ final class StrictClockContext {
     _checkLifecycle();
     _checkReadingBelongs(earlier);
     final current = _read();
-    if (current.micros < earlier.micros) {
-      _tryNativeInvalidate();
-      throw _fail(
-        StrictClockRegression(
-          previous: earlier.micros,
-          observed: current.micros,
-        ),
-        StrictClockInvalidationReason.regression,
-      );
-    }
+    _checkOrder(earlier.micros, current.micros);
     return Duration(microseconds: current.micros - earlier.micros);
   }
 
@@ -947,8 +941,8 @@ ClockBackend clockBackendFromFfi(ffi.NtsClockBackend backend) =>
 /// [StrictClockMissingReceipt]; one stamped under another generation
 /// or backend throws [StrictClockForeignReceipt]. Neither touches the
 /// context — the sample is unattributable, the clock is fine. A stamp
-/// that orders before [notBefore] (a reading this context took before
-/// the query was dispatched) is a cross-reader regression: it is
+/// before [notBefore] (dispatch) or after [notAfter] (the first reading
+/// on return) is a cross-reader regression: it is
 /// reported as [StrictClockRegression] and, as with
 /// [StrictClockContext.elapsedSince], invalidates the context and
 /// advances the native generation. A later successful read cannot
@@ -959,8 +953,10 @@ StrictReading attributeStrictReceipt(
   StrictClockContext context,
   NtsTimeSample sample, {
   required StrictReading notBefore,
+  required StrictReading notAfter,
 }) {
   context._checkReadingBelongs(notBefore);
+  context._checkReadingBelongs(notAfter);
   if (sample.recvClockGeneration == 0) {
     throw const StrictClockMissingReceipt();
   }
@@ -975,13 +971,8 @@ StrictReading attributeStrictReceipt(
     );
   }
   final micros = sample.recvBoottimeMicros;
-  if (micros < notBefore.micros) {
-    StrictClockContext._tryNativeInvalidate();
-    throw context._fail(
-      StrictClockRegression(previous: notBefore.micros, observed: micros),
-      StrictClockInvalidationReason.regression,
-    );
-  }
+  context._checkOrder(notBefore.micros, micros);
+  context._checkOrder(micros, notAfter.micros);
   return StrictReading._(
     micros: micros,
     generation: context.generation,

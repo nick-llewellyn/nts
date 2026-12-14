@@ -675,8 +675,13 @@ final class NtsErrorClockFault extends NtsError {
   /// failure pre-dated the call's first strict read.
   final int generation;
 
-  /// Per-handshake trust-anchor backend resolved before the failure
-  /// fired, or `null` if no handshake had run.
+  /// Most recent trust-anchor backend resolved before the clock fault,
+  /// or `null` if none was known.
+  ///
+  /// A failed query has contributed its backend since 10.0. A failed
+  /// warm-up contributes its backend only since 13.0: in 10.0 through
+  /// 12.x a clock fault that followed a failed warm-up reported `null`
+  /// here even when that warm-up had resolved a backend.
   final TrustBackend? trustBackend;
 
   /// Construct a `ClockFault` variant.
