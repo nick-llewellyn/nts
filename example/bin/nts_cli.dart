@@ -251,16 +251,18 @@ Future<void> main(List<String> argv) async {
     stderr.writeln('argument error: --port must be in 1..65535');
     exit(64);
   }
-  if (timeoutMs == null || timeoutMs <= 0) {
-    stderr.writeln('argument error: --timeout must be a positive integer');
+  if (timeoutMs == null || timeoutMs < 1 || timeoutMs > kMaxProbeValue) {
+    stderr.writeln('argument error: --timeout must be in 1..$kMaxProbeValue');
     exit(64);
   }
   final dnsCapRaw = args['dns-cap'] as String?;
   int? dnsCapOverride;
   if (dnsCapRaw != null) {
     dnsCapOverride = int.tryParse(dnsCapRaw);
-    if (dnsCapOverride == null || dnsCapOverride <= 0) {
-      stderr.writeln('argument error: --dns-cap must be a positive integer');
+    if (dnsCapOverride == null ||
+        dnsCapOverride < 1 ||
+        dnsCapOverride > kMaxProbeValue) {
+      stderr.writeln('argument error: --dns-cap must be in 1..$kMaxProbeValue');
       exit(64);
     }
   }
@@ -286,6 +288,12 @@ Future<void> main(List<String> argv) async {
   // cannot return null for a value that was given.
   final clockModeRaw = args['clock-mode'] as String?;
   final clockMode = clockModeRaw == null ? null : parseClockMode(clockModeRaw);
+  // Raw runs derive the bridge cap from this count even with --dns-cap.
+  final hostCount = args.rest.length;
+  if (clockMode == null && hostCount > kMaxProbeValue) {
+    stderr.writeln('argument error: expected at most $kMaxProbeValue hosts');
+    exit(64);
+  }
   final clockArgsError = clockModeArgsError(
     mode: clockMode,
     warm: args['warm'] as bool,
@@ -429,7 +437,6 @@ Future<void> main(List<String> argv) async {
   // distinct-host bursts. An explicit `--dns-cap` overrides the
   // DNS-side auto-sizing only; the help text flags the fast-fail
   // exposure a below-fan-out value re-opens.
-  final hostCount = args.rest.length;
   final dnsCap =
       dnsCapOverride ??
       (hostCount > kDefaultDnsConcurrencyCap

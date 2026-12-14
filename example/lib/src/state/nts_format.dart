@@ -183,6 +183,10 @@ CryptoPolicy? parseCryptoPolicy(String value) => switch (value) {
   _ => null,
 };
 
+/// Inclusive package limit for timeout milliseconds and both concurrency
+/// caps. Check raw integers before converting milliseconds to a Duration.
+const int kMaxProbeValue = 0xffffffff;
+
 /// Accepted `--trust-mode` values, in [TrustMode] declaration order.
 ///
 /// Doubles as the `allowed:` set for the CLI option, so the parser
