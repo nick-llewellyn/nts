@@ -252,6 +252,7 @@ Future<T> _dispatch<T>({
     ffi.NtsWorkerBudget? budget,
   )
   call,
+  ffi.NtsClient? client,
 }) async {
   final resolvedVerificationTime = _validateRanges(
     spec: spec,
@@ -273,6 +274,13 @@ Future<T> _dispatch<T>({
         final ms = _ffiTimeoutMs(remainingTimeout);
         // Hand-written mock APIs have no shared native worker queue.
         if (NtsBridge.state == NtsBridgeState.native) {
+          // A client can be disposed while waiting for this slot. FRB
+          // encodes the budget first: if client encoding then throws,
+          // Rust never receives the cloned budget reference to drop it.
+          // Check here, after admission and before allocating the budget.
+          if (client?.isDisposed == true) {
+            throw DroppableDisposedException('${RustArc<dynamic>}');
+          }
           wait = _WorkerQueueWait(
             ffi.NtsWorkerBudget(timeoutMs: ms),
             remainingTimeout,

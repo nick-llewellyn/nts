@@ -28,7 +28,12 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64Util;
+    show PlatformInt64Util, RustArc;
+// FRB 2.13.0 does not re-export the disposed-handle exception. Use the
+// same type as its encoder without starting a dispatch that cannot finish.
+// ignore: implementation_imports
+import 'package:flutter_rust_bridge/src/droppable/droppable.dart'
+    show DroppableDisposedException;
 
 import '../ffi/api/nts.dart' as ffi;
 import 'bridge.dart' show NtsBridge, NtsBridgeState;

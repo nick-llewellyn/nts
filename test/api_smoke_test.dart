@@ -29,6 +29,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
         BaseApiImpl,
         BaseHandler,
         ExternalLibrary,
+        FrbException,
         NativePortType,
         PlatformGeneralizedUint8ListPtr,
         PlatformInt64,
@@ -1122,13 +1123,19 @@ class _GatedNativeApi extends _ScriptedNativeApi {
 
   final int Function() boottime;
   final holderBudget = _ParkedBudget([null]);
+  int budgetsCreated = 0;
 
   @override
   int crateApiNtsNtsBoottimeMicros() => boottime();
 
   @override
-  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) =>
-      holderBudget;
+  ffi.NtsClient crateApiNtsNtsClientNew() => _FakeFfiNtsClient();
+
+  @override
+  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) {
+    budgetsCreated++;
+    return holderBudget;
+  }
 }
 
 // Scripted `BootScopeProvider`: `current()` answers with the next
@@ -7119,6 +7126,45 @@ void main() {
         boottime: api.crateApiNtsNtsBoottimeMicros,
       );
     }
+
+    test('client disposal refuses queued query and warmCookies before '
+        'creating a worker budget but lets the holder finish', () async {
+      final native = gatedNativeApi();
+      NtsRustLib.instance.resetState();
+      NtsBridge.debugReset();
+      try {
+        NtsRustLib.initMock(api: native);
+        final client = NtsClient();
+        final holder = client.query(spec: spec, bridgeConcurrencyCap: 1);
+        final query = client.query(spec: spec, bridgeConcurrencyCap: 1);
+        final warm = client.warmCookies(spec: spec, bridgeConcurrencyCap: 1);
+        client.dispose();
+        expect(native.budgetsCreated, 1);
+        final disposed = throwsA(
+          isA<FrbException>().having(
+            (e) => e.toString(),
+            'diagnostic',
+            startsWith('DroppableDisposedException:'),
+          ),
+        );
+        final refused = Future.wait([
+          expectLater(query, disposed),
+          expectLater(warm, disposed),
+        ]);
+        native.holderBudget.release.complete();
+        expect((await holder).utcUnixMicros, 1234);
+        await refused.timeout(const Duration(seconds: 2));
+        // Even an immediately admitted call must not encode a budget first.
+        await expectLater(client.query(spec: spec), disposed);
+        await expectLater(client.warmCookies(spec: spec), disposed);
+        expect(native.budgetsCreated, 1);
+        expect(native.holderBudget.disposals, 1);
+      } finally {
+        NtsRustLib.instance.resetState();
+        NtsBridge.debugReset();
+        NtsRustLib.initMock(api: api);
+      }
+    });
 
     for (final replaceEarly in [false, true]) {
       testWidgets(

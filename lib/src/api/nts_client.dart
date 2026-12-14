@@ -213,6 +213,7 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
+    client: _inner,
     call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
         _publicSample(
           budget != null
@@ -271,6 +272,7 @@ class NtsClient {
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
+    client: _inner,
     call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
         _publicWarm(
           budget != null
