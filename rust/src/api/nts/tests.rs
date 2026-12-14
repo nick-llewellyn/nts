@@ -733,7 +733,7 @@ fn ntp64_round_trips_through_micros() {
 
 #[test]
 fn ntp64_decodes_subsecond_fraction() {
-    // 0.5s after the NTP-epoch -> -2208988800.5 Unix seconds.
+    // Raw era zero: 0.5s after the NTP epoch -> -2208988799.5 Unix seconds.
     let ntp = 1u64 << 31; // top bit of low 32 set => 0.5s frac, secs=0.
     let micros = ntp64_to_unix_micros(ntp);
     assert_eq!(
@@ -783,15 +783,14 @@ fn pre_epoch_token_clamps_a_zero_reading_and_orders_by_input() {
 
 #[test]
 fn pre_epoch_fallback_stays_below_the_unix_epoch() {
-    // The value is a uniqueness token, not a time. Leaving the seconds
-    // field small (well under 2_208_988_800, so it reads as the 1900s)
-    // means a packet capture cannot mistake it for a plausible reading.
+    // The token is elapsed boot time, not a date. Check the raw seconds
+    // field here, before any era is chosen for exchange arithmetic.
     let clock = SequentialReader::bind();
     let secs_ntp = pre_epoch_fallback_ntp64(&clock).expect("token") >> 32;
     assert!(
         secs_ntp < NTP_TO_UNIX_EPOCH_SECS,
         "fallback encoded {secs_ntp} NTP seconds, which reads as a \
-         post-1970 wall-clock time",
+         post-1970 wall-clock time in era zero",
     );
 }
 
@@ -807,6 +806,69 @@ fn pre_epoch_fallback_reports_a_retired_reader_instead_of_falling_back() {
         pre_epoch_fallback_ntp64(&clock),
         Err(ClockFault::GenerationChanged { .. })
     ));
+}
+
+#[test]
+fn ntp_era_window_covers_both_sides_of_rollover_and_has_fixed_limits() {
+    const ROLLOVER: u64 = 2_085_978_496;
+    const ERA: u64 = 1 << 32;
+    for (unix, expected) in [
+        (0, 0),
+        (ROLLOVER - 1, ROLLOVER - 1),
+        (ROLLOVER, ROLLOVER),
+        (ROLLOVER + 1, ROLLOVER + 1),
+        (ERA - 1, ERA - 1),
+        (ERA, 0), // The first unsupported second aliases 1970.
+    ] {
+        let wire = unix_duration_to_ntp64(Duration::from_secs(unix));
+        let mut header = crate::nts::ntp::NtpHeader::client_request(wire);
+        header.receive_timestamp = wire;
+        assert_eq!(
+            on_wire_statistics(wire, wire, &header),
+            (expected as i64 * 1_000_000, 0, 0),
+            "Unix second {unix}"
+        );
+    }
+}
+
+#[test]
+fn ntp_era_unfolds_all_four_stamps_across_rollover() {
+    // Exact binary fractions relative to 2036-02-07 06:28:16 UTC:
+    // T1 = -750 ms, T2 = -250 ms, T3 = +125 ms, T4 = +375 ms.
+    let ts = |ms| unix_duration_to_ntp64(Duration::from_millis(ms));
+    let rollover = 2_085_978_496_000;
+    let mut header = crate::nts::ntp::NtpHeader::client_request(ts(rollover + 125));
+    header.receive_timestamp = ts(rollover - 250);
+    assert_eq!(
+        on_wire_statistics(ts(rollover - 750), ts(rollover + 375), &header),
+        (2_085_978_496_125_000, 125_000, 750_000)
+    );
+}
+
+#[test]
+fn ntp_era_delay_does_not_rely_on_both_clocks_wrapping_together() {
+    // Only T1 crosses the boundary relative to the other three stamps.
+    // If both pairs wrapped, two wrong differences could cancel in δ.
+    let ts = |ms| unix_duration_to_ntp64(Duration::from_millis(ms));
+    let rollover = 2_085_978_496_000;
+    let mut header = crate::nts::ntp::NtpHeader::client_request(ts(rollover + 250));
+    header.receive_timestamp = ts(rollover + 125);
+    assert_eq!(
+        on_wire_statistics(ts(rollover - 125), ts(rollover + 500), &header),
+        (2_085_978_496_250_000, 0, 500_000)
+    );
+}
+
+#[test]
+fn ntp_era_server_time_does_not_follow_a_reset_device_clock() {
+    // The device thinks it is 1970. Its two stamps are still 500 ms apart.
+    let ts = |ms| unix_duration_to_ntp64(Duration::from_millis(ms));
+    let mut header = crate::nts::ntp::NtpHeader::client_request(ts(2_085_978_497_125));
+    header.receive_timestamp = ts(2_085_978_497_000);
+    assert_eq!(
+        on_wire_statistics(ts(0), ts(500), &header),
+        (2_085_978_497_125_000, 2_085_978_496_812_500, 375_000)
+    );
 }
 
 #[test]

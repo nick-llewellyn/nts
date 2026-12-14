@@ -142,13 +142,22 @@ class PhaseTimings {
 /// burst-and-delay-compensation pattern callers should layer on top.
 class NtsTimeSample {
   /// Server transmit time as microseconds since the Unix epoch, taken
-  /// directly from the NTPv4 reply. No correction for the one-way
-  /// network delay between the server and this caller is applied; add
-  /// half the network delay — `peerDelayMicros / 2` when the peer
-  /// delay falls inside the selection window `(0, roundTripMicros]`,
-  /// else `roundTripMicros / 2` — to estimate the server's clock at the
+  /// directly from the NTPv4 reply and read in the window from
+  /// 1970-01-01 through 2106-02-07 06:28:16 UTC (exclusive), so a small
+  /// seconds field denotes a date from 2036 onward, not 1900; dates
+  /// outside the window alias into it, because the packet carries no
+  /// era number (see the README's "NTP era and supported dates"). No
+  /// correction for the one-way network delay between the server and
+  /// this caller is applied; add half the network delay —
+  /// `peerDelayMicros / 2` when the peer delay falls inside the
+  /// selection window `(0, roundTripMicros]`, else
+  /// `roundTripMicros / 2` — to estimate the server's clock at the
   /// moment the reply arrived. See [peerDelayMicros] for what the
   /// window admits.
+  ///
+  /// Changed in 13.0: a small seconds field used to be read as a date
+  /// before 1970 and so produced a negative value; it now denotes a
+  /// date from 2036 onward.
   final int utcUnixMicros;
 
   /// Wall-clock microseconds elapsed between the AEAD-NTPv4 UDP send
@@ -250,7 +259,10 @@ class NtsTimeSample {
   /// against the bundled server catalog — even on a steady clock.
   /// Aligning the capture points removed that bias, so [offsetMicros]
   /// reads slightly lower than on 9.1 and earlier for the same
-  /// exchange.
+  /// exchange. Changed in 13.0: all four timestamps are read in the
+  /// same era window (see [utcUnixMicros]), so an exchange that
+  /// straddles the 2036 seconds-field rollover on one clock no longer
+  /// distorts the result by about 2^32 seconds.
   final int offsetMicros;
 
   /// Peer delay δ = (T4−T1)−(T3−T2) in microseconds (RFC 5905 §8):
@@ -314,7 +326,11 @@ class NtsTimeSample {
   /// which made the window above select the fallback in practice.
   /// [peerDelayMicros] now reads lower than on 9.1 and earlier for
   /// the same exchange, and consumers that widened their own upper
-  /// bound to accommodate the setup interval can tighten it.
+  /// bound to accommodate the setup interval can tighten it. Changed
+  /// in 13.0: all four timestamps are read in the same era window (see
+  /// [utcUnixMicros]), so an exchange that straddles the 2036
+  /// seconds-field rollover on one clock no longer distorts the delay
+  /// by about 2^32 seconds.
   final int peerDelayMicros;
 
   /// Server-reported root delay in microseconds: total round-trip

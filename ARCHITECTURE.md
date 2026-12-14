@@ -707,9 +707,14 @@ the UDP `recv` returns, the worker stamps T4 on the system clock
 (the same clock that produced T1 at send) and then the wire-level
 receipt instant on the boottime clock (`recv_boottime_micros`, same
 source as `nts_boottime_micros` by construction — see the
-sleep-aware clock section above). From the four on-wire timestamps
-it computes the true offset θ = ((T2−T1)+(T3−T4))/2 and the peer
-delay δ = (T4−T1)−(T3−T2) with saturating arithmetic, and converts
+sleep-aware clock section above). It first unfolds each of the four
+on-wire timestamps into the one date it can denote in the window from
+1970-01-01 through 2106-02-07 06:28:16 UTC (exclusive), so that an
+exchange can straddle the 2036 seconds-field rollover on a single
+clock; neither the device clock nor the verification policy selects an
+era (README, "NTP era and supported dates"). From the unfolded
+timestamps it computes the true offset θ = ((T2−T1)+(T3−T4))/2 and the
+peer delay δ = (T4−T1)−(T3−T2) with saturating arithmetic, and converts
 the server-reported root delay / root dispersion from 16.16 fixed
 point to microseconds. All of these ride out on `NtsTimeSample` as
 plain `i64` fields; the FFI return, worker-thread handoff, and Dart

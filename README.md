@@ -396,6 +396,18 @@ across many reads. (`ntsGetTime` does exactly this, returning the
 projection as `NtsSyncedTime.utcNow` alongside the winning offset,
 the burst's RMS jitter, and a worst-case `errorBoundMicros`.)
 
+**NTP era and supported dates.** The 32-bit seconds field wraps at
+2036-02-07 06:28:16 UTC. For sample UTC and the four timestamps used
+in offset and delay, the client chooses the unique date in the 2³²-second
+window from 1970-01-01 00:00:00 UTC (inclusive) to 2106-02-07 06:28:16 UTC
+(exclusive). This preserves post-1970 dates before the rollover and lets
+an exchange cross it. Neither the device clock nor `verificationTime`
+selects the server's era, so a reset clock cannot move server UTC back
+to 1900. The tradeoff is that dates outside this window alias dates
+inside it: the packet carries no era number. Offset still depends on
+the client's clock and is not meaningful for pre-1970 substitute stamps;
+a clock step during the exchange can also distort peer delay.
+
 Below `ntsGetTime`, the package stops at protocol primitives by
 design: the right filter (lowest-delay, median, Marzullo across
 multiple servers, weighted by stratum), the right resampling cadence,
