@@ -176,12 +176,17 @@ class AppState {
   /// Bounded ring buffer of UI log entries.
   final NtsLogBuffer log;
 
-  /// Currently-selected server. The action buttons run against this
-  /// value; tapping a row in the list updates it.
+  /// Remember the user's choice even while a filter hides the row.
   final Signal<NtsServerEntry?> selected;
 
+  /// Never silently redirect an action to a different or hidden server.
+  NtsServerEntry? get actionableSelection {
+    final entry = selected.value;
+    return filtered.value.contains(entry) ? entry : null;
+  }
+
   /// Text typed into the search box. Matched against hostname,
-  /// owner, and notes (case-insensitive substring).
+  /// location, owner, and notes (case-insensitive substring).
   final Signal<String> searchQuery;
 
   /// Currently-selected region filter, or [kAllRegions] for none.
@@ -278,6 +283,7 @@ class AppState {
     bool matchesQuery(NtsServerEntry e) {
       if (query.isEmpty) return true;
       return e.hostname.toLowerCase().contains(query) ||
+          e.location.toLowerCase().contains(query) ||
           e.owner.toLowerCase().contains(query) ||
           (e.notes?.toLowerCase().contains(query) ?? false);
     }
