@@ -1,10 +1,7 @@
 # nts_example
 
-Showcase surfaces for the [`nts`](../) RFC 8915 package. Four
-entry points share the same Rust-backed bridge; the GUI and both CLIs
-also render through the same formatting layer
-(`lib/src/state/nts_format.dart`), while `example/main.dart` prints its
-own minimal output:
+The [`nts`](../) RFC 8915 example app and command-line tools share the
+same Rust-backed bridge:
 
 - `example/main.dart` — the minimal single-file usage snippet: one
   authenticated NTPv4 query plus an exhaustive `NtsError` switch.
@@ -16,19 +13,19 @@ own minimal output:
 - a Dart CLI (`bin/nts_health.dart`) — a catalog health auditor that
   probes every entry in a server-list file and prints an aggregated,
   removal-oriented report (usage in
-  [CLI: `bin/nts_health.dart`](#cli-binnts_healthdart); placement in
-  [Project layout](#project-layout)).
+  [CLI: `bin/nts_health.dart`](#cli-binnts_healthdart));
+- a Dart CLI ([`bin/nts_manifest.dart`](#cli-binnts_manifestdart)) —
+  exports a JSON manifest of healthy servers grouped by region.
 
-The GUI and both CLIs render identical multi-line output for `ntsQuery`
-results because the format helpers live in
-`lib/src/state/nts_format.dart` and are imported by the GUI controller
-and the CLIs alike (see [Shared formatting](#shared-formatting)).
+The GUI and `nts_cli` render the same multi-line `ntsQuery` results
+using `lib/src/state/nts_format.dart` (see [Shared formatting](#shared-formatting)).
+`nts_health` and `nts_manifest` aggregate probes instead.
 
 ## Project layout
 
-A single Dart package (`nts_example`) backs every surface, so the GUI,
-both CLIs, and their tests share one formatting layer, one mock bridge,
-and one catalog parser without duplication. Two constraints explain why
+A single Dart package (`nts_example`) lets the GUI, the three CLIs and
+their tests reuse the mock bridge and formatting helpers. The GUI and
+both catalog tools also share a YAML parser. Two constraints explain why
 the CLI tools are not a separate package and why their logic lives
 *beside* the GUI's rather than next to the `bin/` scripts:
 
@@ -47,25 +44,28 @@ omitted) sorts into CLI-only, GUI-only, and shared:
 bin/
   nts_cli.dart      — CLI entry: probe hosts passed on the command line
   nts_health.dart   — CLI entry: audit a server-list file, rank by health
+  nts_manifest.dart — CLI entry: export healthy regional endpoints as JSON
 lib/
   main.dart         — GUI entry (flutter run -t lib/main.dart)
   src/
     cli/            — CLI-only:  bridge_loader (dylib / mock wiring),
-                                 clock_run (nts_cli --clock-mode)
-    health/         — CLI-only:  server_health + health_report (nts_health)
+                                 clock_run (nts_cli --clock-mode),
+                                 catalog_tool_args (load and probe a catalog)
+    health/         — CLI-only:  probes, verdicts and health reports
+    manifest/       — CLI-only:  regional selection and JSON construction
     data/           — shared:    server_entry, server_catalog (parseServerYaml),
                                  post_quantum_hosts (kKnownPostQuantumHosts)
                       GUI-only:  server_loader (Flutter asset wrapper)
     state/          — GUI state; nts_format.dart is the shared format layer,
                       clock_mode.dart is the shared (pure-Dart) clock enum
-    mock_api.dart   — shared:    in-memory bridge (GUI + both CLIs)
+    mock_api.dart   — shared:    in-memory bridge (GUI + all three CLIs)
     theme/  widgets/  home_page.dart  — GUI-only
 main.dart           — top-level minimal single-call sample (example.md)
 ```
 
-Reading CLI-first: `bin/nts_health.dart` pulls in `lib/src/health/` and
-`lib/src/cli/bridge_loader.dart`, reusing the shared
-`lib/src/data/server_catalog.dart` and `lib/src/state/nts_format.dart`;
+`bin/nts_health.dart` and `bin/nts_manifest.dart` both call
+`loadAndProbeCatalog` in `lib/src/cli/catalog_tool_args.dart`. They use
+`lib/src/health/` and the shared catalog parser and formatting helpers;
 nothing under `theme/`, `widgets/`, or `home_page.dart` is on the CLI
 path. `bin/nts_cli.dart` is the same minus `health/` and the catalog
 parser, plus `lib/src/cli/clock_run.dart` and
@@ -884,6 +884,27 @@ bridge-load failure is shared with `nts_cli` (both route dylib loading
 through `initBridge`) and fires before any host is probed.
 
 ---
+
+## CLI: `bin/nts_manifest.dart`
+
+From `example/`, run `fvm dart run bin/nts_manifest.dart --port 4461 servers.yml`
+with your catalog. The tool selects up to `--per-region` healthy servers
+(default 3) per region, preferring distinct operators, then lower median
+round-trip times. Each entry records the NTS-KE port used for probing
+(default 4460). JSON goes to stdout unless you pass `-o manifest.json`.
+
+The tool checks `--output` before probing and again before writing. If
+either check finds an alias of the input catalog (including a symlink or
+hard link), it exits `64`. It stages the manifest beside the destination and renames
+it into place. **A symlink to an unrelated file is replaced with a regular
+file; its target is not updated.** Choose the target path itself if that
+is the file you want to update.
+
+At replacement time the tool also protects the catalog's own directory
+entry and the input symlink, including case variants on case-insensitive
+filesystems. Keep the parent directories stable during the run. A failed
+staging write leaves the previous output untouched. Write and replacement
+errors report the destination on stderr and exit `1`.
 
 ## Shared formatting
 

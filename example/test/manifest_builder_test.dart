@@ -7,6 +7,10 @@
 // bucketing, and the null-aware provenance block warrant focused,
 // bridge-free tests so regressions surface without a network probe.
 
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts_example/src/data/server_entry.dart';
 import 'package:nts_example/src/health/server_health.dart';
@@ -104,6 +108,179 @@ void main() {
     });
   });
 
+  group('manifest CLI', () {
+    late Directory dir;
+    late File input;
+    const yaml =
+        'servers:\n'
+        '  - {hostname: a.example, location: Germany}\n'
+        '  - {hostname: b.example, location: US}\n';
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('manifest-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      input = File('${dir.path}/catalog.yml')..writeAsStringSync(yaml);
+    });
+
+    Future<ProcessResult> run(List<String> options) => Process.run('dart', [
+      'bin/nts_manifest.dart',
+      '--mock',
+      // Avoid the singleton mock's random authentication failures.
+      '--trust-mode=bundled-only',
+      '--samples=1',
+      ...options,
+      input.path,
+    ]);
+
+    test('refuses identical and equivalent outputs before probing', () async {
+      Directory('${dir.path}/sub').createSync();
+      for (final path in [input.path, '${dir.path}/sub/../catalog.yml']) {
+        final result = await run(['-o', path]);
+        expect(input.readAsBytesSync(), utf8.encode(yaml));
+        expect(result.exitCode, 64);
+        expect(result.stderr, contains('input catalog'));
+        expect(result.stderr, isNot(contains('[1/2]')));
+      }
+    });
+
+    test('refuses symbolic and hard links to the catalog', () async {
+      final link = Link('${dir.path}/alias')..createSync(input.path);
+      final hard = '${dir.path}/hard';
+      expect((await Process.run('ln', [input.path, hard])).exitCode, 0);
+      for (final path in [link.path, hard]) {
+        final result = await run(['-o', path]);
+        expect(input.readAsBytesSync(), utf8.encode(yaml));
+        expect(result.exitCode, 64);
+        expect(result.stderr, contains('input catalog'));
+        expect(result.stderr, isNot(contains('[1/2]')));
+      }
+    }, skip: Platform.isWindows);
+
+    test('refuses an alias created while probing and writes nothing', () async {
+      // Aliases made after the first probe result, i.e. after the check
+      // before probing, which only a check at write time can catch. One
+      // host at a time stretches the run to a few seconds.
+      final hosts = [
+        for (var i = 0; i < 30; i++)
+          '  - {hostname: h$i.example, location: Germany}',
+      ];
+      input.writeAsStringSync('servers:\n${hosts.join('\n')}\n');
+      final original = input.readAsStringSync();
+      for (final kind in ['symlink', 'hard']) {
+        final alias = '${dir.path}/late-$kind';
+        final process = await Process.start('dart', [
+          'bin/nts_manifest.dart',
+          '--mock',
+          '--trust-mode=bundled-only',
+          '--samples=1',
+          '--concurrency=1',
+          '-o',
+          alias,
+          input.path,
+        ]);
+        final probing = Completer<void>();
+        final stderrDone = Completer<void>();
+        final stderrText = StringBuffer();
+        process.stderr
+            .transform(utf8.decoder)
+            .listen(
+              (chunk) {
+                stderrText.write(chunk);
+                if (stderrText.toString().contains('[1/30]') &&
+                    !probing.isCompleted) {
+                  probing.complete();
+                }
+              },
+              onDone: () {
+                stderrDone.complete();
+                if (!probing.isCompleted) probing.complete();
+              },
+            );
+        final stdoutDone = process.stdout.drain<void>();
+        await probing.future;
+        if (kind == 'symlink') {
+          Link(alias).createSync(input.path);
+        } else {
+          expect((await Process.run('ln', [input.path, alias])).exitCode, 0);
+        }
+        // The exit code can arrive before the last stderr events do.
+        final exitCode = await process.exitCode;
+        await Future.wait([stderrDone.future, stdoutDone]);
+        expect(exitCode, 64, reason: stderrText.toString());
+        expect(stderrText.toString(), contains('input catalog'));
+        expect(input.readAsStringSync(), original);
+        // Nothing was written through, or over, the alias.
+        expect(File(alias).readAsStringSync(), original);
+        expect(
+          FileSystemEntity.isLinkSync(alias),
+          kind == 'symlink',
+          reason: kind,
+        );
+      }
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        '${dir.path}/late-symlink',
+        '${dir.path}/late-hard',
+      });
+    }, skip: Platform.isWindows);
+
+    test(
+      'exports the probed port in every region on stdout and disk',
+      () async {
+        final output = File('${dir.path}/out.json');
+        for (final port in [4460, 4461]) {
+          final result = await run([
+            if (port != 4460) ...['--port=$port', '-o', output.path],
+          ]);
+          expect(result.exitCode, 0, reason: result.stderr as String);
+          final json = port == 4460
+              ? result.stdout as String
+              : output.readAsStringSync();
+          final regions = (jsonDecode(json) as Map)['regions'] as Map;
+          expect(regions, hasLength(2));
+          for (final servers in regions.values.cast<List>()) {
+            expect(servers, isNotEmpty);
+            expect(servers, everyElement(containsPair('port', port)));
+          }
+          expect(input.readAsStringSync(), yaml);
+        }
+      },
+    );
+
+    test('reports failed writes without a stack trace', () async {
+      final result = await run(['-o', '${dir.path}/missing/out.json']);
+      expect(result.exitCode, isNot(0));
+      expect(result.stderr, contains('cannot write manifest'));
+      expect(result.stderr, isNot(contains('Unhandled exception')));
+      expect(input.readAsStringSync(), yaml);
+    });
+
+    test('stages the write and leaves nothing but the output behind', () async {
+      final output = File('${dir.path}/out.json')..writeAsStringSync('old');
+      final result = await run(['-o', output.path]);
+      expect(result.exitCode, 0, reason: result.stderr as String);
+      expect((jsonDecode(output.readAsStringSync()) as Map)['regions'], isMap);
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        output.path,
+      });
+
+      // A destination that cannot be replaced keeps its contents and
+      // leaves no staging directory next to it.
+      final taken = Directory('${dir.path}/taken')..createSync();
+      File('${taken.path}/keep').writeAsStringSync('keep');
+      final failed = await run(['-o', taken.path]);
+      expect(failed.exitCode, 1);
+      expect(failed.stderr, contains('cannot write manifest'));
+      expect(File('${taken.path}/keep').readAsStringSync(), 'keep');
+      expect(dir.listSync().map((e) => e.path).toSet(), {
+        input.path,
+        output.path,
+        taken.path,
+      });
+    });
+  });
+
   group('buildManifest', () {
     List<NtsServerEntry> catalog() => [
       _entry('de1', location: 'Germany', owner: 'OpA', ownerUrl: 'https://a'),
@@ -169,6 +346,18 @@ void main() {
       expect(bare.containsKey('generated_at'), isFalse);
       expect(bare.containsKey('source'), isFalse);
       expect((bare['criteria'] as Map).containsKey('samples'), isFalse);
+    });
+
+    test('all selected servers use the measured port', () {
+      for (final port in [4460, 4461]) {
+        final manifest = port == 4460
+            ? buildManifest(catalog: catalog(), health: health())
+            : buildManifest(catalog: catalog(), health: health(), port: port);
+        final regions = manifest['regions'] as Map;
+        final servers = regions.values.cast<List>().expand((rows) => rows);
+        expect(servers, hasLength(3));
+        expect(servers, everyElement(containsPair('port', port)));
+      }
     });
 
     test('server JSON carries the connect + attribution fields', () {

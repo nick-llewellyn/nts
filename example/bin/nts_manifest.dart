@@ -64,11 +64,34 @@ Future<void> main(List<String> argv) async {
     usageError('--per-region must be >= 1', usage: usage);
   }
 
+  final output = args['output'] as String?;
+  void checkDestination(String path) {
+    try {
+      final destination = File(path);
+      // Resolve symlinks first: identicalSync compares links themselves.
+      // Comparing file identity also catches hard links and path aliases.
+      if (destination.existsSync() &&
+          FileSystemEntity.identicalSync(
+            File(common.path).resolveSymbolicLinksSync(),
+            destination.resolveSymbolicLinksSync(),
+          )) {
+        usageError('--output must not name the input catalog', usage: usage);
+      }
+    } on FileSystemException catch (e) {
+      usageError(
+        'cannot check --output against input catalog: $e',
+        usage: usage,
+      );
+    }
+  }
+
+  if (output != null) checkDestination(output);
   final outcome = await loadAndProbeCatalog(common);
 
   final manifest = buildManifest(
     catalog: outcome.entries,
     health: outcome.report,
+    port: common.port,
     perRegion: perRegion,
     samples: common.samples,
     offsetThresholdMs: common.offsetThresholdMs,
@@ -77,11 +100,20 @@ Future<void> main(List<String> argv) async {
   );
   final json = const JsonEncoder.withIndent('  ').convert(manifest);
 
-  final output = args['output'] as String?;
   if (output == null) {
     stdout.writeln(json);
-  } else {
-    File(output).writeAsStringSync('$json\n');
+    return;
+  }
+  // The destination may have changed during a long probe run. This
+  // re-check only narrows the window: the write itself never opens the
+  // destination, so a link that appears after it cannot redirect the
+  // write onto the catalog.
+  checkDestination(output);
+  try {
+    replaceFileAtomically(output, '$json\n', protectedPath: common.path);
     stderr.writeln('wrote manifest to $output');
+  } on FileSystemException catch (e) {
+    stderr.writeln('error: cannot write manifest to $output: $e');
+    exitCode = 1;
   }
 }
