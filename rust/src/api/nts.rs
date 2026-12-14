@@ -2205,6 +2205,9 @@ struct HandshakeSlot {
     /// rather than a blanket `KeRecordIo`. See [`PhaseReporter`] for the
     /// `Relaxed`, monotonic, advisory semantics.
     phase: PhaseReporter,
+    /// Set before detaching this slot from the registry. Only existing
+    /// participants retain it; no per-endpoint tombstone survives them.
+    retired: AtomicBool,
     /// Shared successor slot linked on demand under `SessionTable::inflight`
     /// when a waiter wakes from a retirable pre-bootstrap outcome and starts
     /// (or adopts) a follow-up handshake — either for post-bootstrap Android
@@ -2272,6 +2275,7 @@ impl HandshakeSlot {
             result: Mutex::new(None),
             cv: Condvar::new(),
             phase: PhaseReporter::new(),
+            retired: AtomicBool::new(false),
             post_init_successor: Mutex::new(None),
             retry_successor,
         }
@@ -2408,12 +2412,15 @@ impl HandshakeSlot {
     }
 }
 
-/// RAII cleanup for the leader path. Removes the `inflight` slot when
-/// the leader finishes (success or failure) and, if the leader's
-/// `establish_session` panics or the leader returns early without
-/// calling `complete`, signals waiters with an `Internal` error so
-/// they unpark and surface a meaningful failure rather than blocking
-/// against the slot until their per-call deadline elapses.
+/// RAII cleanup for the leader path. Removes its own `inflight` slot
+/// when the leader finishes (success or failure), but only while that
+/// slot is still the one registered for the key: `invalidate` and
+/// `clear` detach a slot, and a replacement leader may have registered
+/// since. If the leader's `establish_session` panics or the leader
+/// returns early without calling `complete`, the guard signals waiters
+/// with an `Internal` error so they unpark and surface a meaningful
+/// failure rather than blocking against the slot until their per-call
+/// deadline elapses.
 struct LeaderGuard<'a> {
     table: &'a SessionTable,
     key: SessionKey,
@@ -2432,9 +2439,10 @@ impl<'a> LeaderGuard<'a> {
     }
 
     /// Atomically (with respect to phase-B role election) publish
-    /// `result` to the slot and remove the inflight registration.
-    /// After this call the `Drop` impl is a no-op, so the leader can
-    /// safely return without re-completing.
+    /// `result` to the slot and remove the inflight registration, if it
+    /// is still this slot's (a detached slot leaves a replacement's
+    /// registration alone). After this call the `Drop` impl is a no-op,
+    /// so the leader can safely return without re-completing.
     ///
     /// The publish-then-remove sequence runs under one critical
     /// section on `inflight` so no new caller arriving in phase B can
@@ -2460,7 +2468,12 @@ impl<'a> LeaderGuard<'a> {
     fn publish(&mut self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.table.inflight);
         self.slot.complete(result);
-        g.remove(&self.key);
+        // Invalidation may already have detached us and elected a replacement.
+        if g.get(&self.key)
+            .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+        {
+            g.remove(&self.key);
+        }
         self.completed = true;
     }
 }
@@ -2480,12 +2493,9 @@ impl Drop for LeaderGuard<'_> {
             // become a waiter on a slot whose result is already
             // published-but-not-yet-cleared and busy-spin until the
             // remove lands.
-            let mut g = lock_recover(&self.table.inflight);
-            self.slot
-                .complete(Err(HandshakeSlotErr::non_retriable(NtsError::Internal(
-                    "singleflight leader aborted before publishing a result".into(),
-                ))));
-            g.remove(&self.key);
+            self.complete(Err(HandshakeSlotErr::non_retriable(NtsError::Internal(
+                "singleflight leader aborted before publishing a result".into(),
+            ))));
         }
     }
 }
@@ -2992,9 +3002,9 @@ impl NtsClient {
     /// port) trivially has no cached session and returns `false`.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` so cache
-    /// invalidation does not pay an isolate-hop round-trip; the
-    /// underlying operation is one mutex acquisition and a
-    /// `HashMap::retain` over the bounded (≤64-entry) table.
+    /// invalidation does not pay an isolate-hop round-trip. Active
+    /// handshakes for this endpoint may finish for existing callers,
+    /// but cannot refill the cache or satisfy later callers.
     #[flutter_rust_bridge::frb(sync)]
     pub fn invalidate(&self, spec: NtsServerSpec) -> bool {
         self.table.invalidate(&spec)
@@ -3011,8 +3021,8 @@ impl NtsClient {
     /// of cached keys and cookies.
     ///
     /// Marked `#[flutter_rust_bridge::frb(sync)]` for the same
-    /// reason as `invalidate`: one mutex acquisition and one
-    /// `HashMap::clear`.
+    /// reason as `invalidate`. Retires active handshakes across all
+    /// endpoints without cancelling calls already using them.
     #[flutter_rust_bridge::frb(sync)]
     pub fn clear(&self) {
         self.table.clear()
@@ -4350,6 +4360,19 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
+                                // Check under the cache lock. If invalidation
+                                // races after this check, its sweep must follow
+                                // our insert. Otherwise finish against a private
+                                // one-call table, never pruning or replacing a
+                                // newer session. Only detached calls allocate it.
+                                let mut detached;
+                                let g = if guard.slot.retired.load(Ordering::Acquire) {
+                                    drop(g);
+                                    detached = HashMap::new();
+                                    &mut detached
+                                } else {
+                                    &mut *g
+                                };
                                 // Bound the table before the insert.
                                 // Ask for a free slot only when the
                                 // insert will actually grow the map:
@@ -4358,7 +4381,7 @@ impl SessionTable {
                                 // headroom there would evict an
                                 // unrelated LRU entry for nothing.
                                 let headroom = usize::from(!g.contains_key(&cache_key));
-                                if let Err(fault) = prune_sessions(&mut g, now, headroom) {
+                                if let Err(fault) = prune_sessions(g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
                                         err.clone(),
@@ -4763,8 +4786,19 @@ impl SessionTable {
                                         return Err(err);
                                     }
                                 };
+                                // As on checkout, only an active slot can
+                                // publish to the shared cache. A detached
+                                // warm-up can still report its own result.
+                                let mut detached;
+                                let g = if guard.slot.retired.load(Ordering::Acquire) {
+                                    drop(g);
+                                    detached = HashMap::new();
+                                    &mut detached
+                                } else {
+                                    &mut *g
+                                };
                                 let headroom = usize::from(!g.contains_key(&cache_key));
-                                if let Err(fault) = prune_sessions(&mut g, now, headroom) {
+                                if let Err(fault) = prune_sessions(g, now, headroom) {
                                     let err = install_fault(fault);
                                     guard.complete(Err(HandshakeSlotErr::non_retriable(
                                         err.clone(),
@@ -5018,18 +5052,33 @@ impl SessionTable {
     }
 
     /// Drop every cached session for `spec`'s `host:port` (across all
-    /// verification-time policies). Returns whether at least one entry
-    /// was actually removed.
+    /// verification-time policies) and detach any in-flight handshake
+    /// for it, so that handshake can neither refill the cache nor be
+    /// joined by a later caller. Returns whether at least one *cached*
+    /// entry was actually removed.
     fn invalidate(&self, spec: &NtsServerSpec) -> bool {
         let host_port = session_key(spec);
+        // Detach first, then sweep the cache. Never nest the registry
+        // and cache locks or wait for a network operation.
+        lock_recover(&self.inflight).retain(|key, slot| {
+            if key.host_port != host_port {
+                return true;
+            }
+            slot.retired.store(true, Ordering::Release);
+            false
+        });
         let mut g = lock_recover(&self.map);
         let before = g.len();
         g.retain(|k, _| k.host_port != host_port);
         g.len() < before
     }
 
-    /// Drop every cached session.
+    /// Drop every cached session and detach every in-flight handshake,
+    /// as [`Self::invalidate`] does for one endpoint.
     fn clear(&self) {
+        for (_, slot) in lock_recover(&self.inflight).drain() {
+            slot.retired.store(true, Ordering::Release);
+        }
         lock_recover(&self.map).clear();
     }
 }

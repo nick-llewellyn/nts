@@ -781,7 +781,10 @@ Two ways to own a `SessionTable`:
    `query` / `warm_cookies` operations plus `invalidate(spec)`
    (drops every cached session for `spec`'s `host:port` across all
    `VerificationTime` policies, returns `bool`) and `clear()` (drops
-   every cached session). On the Dart side the handle also exposes
+   every cached session). Both also detach handshakes already in
+   flight (new in 13.0; see "Singleflight: collapsing concurrent cold
+   queries" below), so those handshakes cannot refill the cache or
+   serve later calls. On the Dart side the handle also exposes
    `dispose()`, which releases the underlying `RustOpaque` — and with
    it the whole `SessionTable` — at a caller-chosen moment instead of
    whenever the GC finalizer notices. It has no Rust-side counterpart:
@@ -852,7 +855,9 @@ every server it had ever queried until process exit.
 
 `invalidate(spec)` and `clear()` remain the eager controls for
 callers that need a session gone at a specific moment rather than
-whenever the bounds next require it. Dart's `dispose()` is the
+whenever the bounds next require it. Because they also detach
+in-flight handshakes, a session such a handshake was about to install
+does not reappear a moment later. Dart's `dispose()` is the
 coarsest of the three: it releases the table by dropping the handle
 that owns it, so the same `ZeroizeOnDrop` teardown runs, but the
 client does not survive the call.
@@ -1025,11 +1030,42 @@ Things explicitly *not* coalesced:
 
 `LeaderGuard` is the RAII safety net: even when the leader's
 `establish_session` panics or the leader returns early without an
-explicit `complete`, the guard's `Drop` removes the inflight slot
-and signals waiters with `NtsError::Internal("singleflight leader
-aborted before publishing a result")` so they unpark immediately
-rather than blocking against a stale slot until their per-call
-deadline elapses.
+explicit `complete`, the guard's `Drop` signals waiters with
+`NtsError::Internal("singleflight leader aborted before publishing a
+result")` so they unpark immediately rather than blocking against a
+stale slot until their per-call deadline elapses, and removes the slot
+from `inflight` — but only while it is still the slot registered for
+the key (see below).
+
+**Invalidation detaches in-flight handshakes.** `invalidate(spec)` and
+`clear()` act in a fixed order. First they *detach*: under the
+`inflight` lock they mark each matching slot `retired` and drop it from
+the registry (every policy for `spec`'s `host:port`, or every slot for
+`clear()`). Then they sweep `map`. The two locks are never held
+together, and neither call waits on the network. Nothing is cancelled:
+the leader of a detached slot keeps running and its own caller still
+gets its result, as do warm-up waiters already parked on the slot,
+while a query waiter wakes, finds nothing in the shared cache and
+elects again. What a detached slot can no longer do is leave anything
+behind:
+
+- A caller that arrives after the invalidation does not find the slot,
+  so it elects a fresh leader instead of joining the old handshake.
+- When the detached leader finishes, it checks `retired` under the
+  `map` lock and, if set, finishes against a private one-call table
+  rather than the shared one. It therefore neither inserts into, prunes
+  nor replaces anything in the shared cache, including a newer session
+  installed after the invalidation. If the invalidation lands just
+  after that check, its sweep of `map` follows the leader's insert and
+  removes it.
+- `LeaderGuard` removes its slot from `inflight` only while that slot
+  is still the registered one, so a late completion, or a panic during
+  unwind, cannot evict a replacement leader that registered after the
+  invalidation.
+
+Detaching in-flight handshakes is new in 13.0; earlier releases only
+removed cached sessions, so a handshake still in progress could
+repopulate the table after the call.
 
 ## Trust-anchor diagnostics
 

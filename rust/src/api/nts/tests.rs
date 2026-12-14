@@ -11165,6 +11165,480 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     assert!(table.map.lock().expect("table lock").is_empty());
 }
 
+#[test]
+fn invalidation_detaches_old_leaders_before_and_after_publication() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    for clear in [false, true] {
+        for immediate in [false, true] {
+            check_invalidation_order(clear, immediate);
+        }
+    }
+}
+
+fn check_invalidation_order(clear: bool, immediate: bool) {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "retire.test".into(),
+        port: 4460,
+    };
+    let other = NtsServerSpec {
+        host: spec.host.clone(),
+        port: 4461,
+    };
+    let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+        Duration::from_secs(123),
+    )));
+    let key = SessionKey::new(session_key(&spec), floor);
+    table.install(&spec, make_policy_session(&spec.host, 38, 2, None));
+    table.install(&other, make_policy_session(&other.host, 39, 2, floor));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(BoundedRelease::new());
+    let release = BoundedRelease::new();
+    let old = spawn_blocking_policy_leader(&table, &spec, floor, 40, &calls, &started, &release);
+    started
+        .handle()
+        .wait_release(Duration::from_secs(3))
+        .unwrap();
+    if clear {
+        table.clear();
+    } else {
+        assert!(table.invalidate(&spec));
+        assert!(!table.invalidate(&spec));
+    }
+    assert_eq!(
+        lock_recover(&table.map).contains_key(&SessionKey::new(session_key(&other), floor)),
+        !clear
+    );
+    assert!(!lock_recover(&table.map).contains_key(&SessionKey::unpinned(&session_key(&spec))));
+
+    let finish_old = || {
+        release.release();
+        assert_eq!(old.join().unwrap().unwrap().0.session_generation, 40);
+    };
+    let next_started = Arc::new(BoundedRelease::new());
+    let next_release = BoundedRelease::new();
+    let start_next = || {
+        spawn_blocking_policy_leader(
+            &table,
+            &spec,
+            floor,
+            41,
+            &calls,
+            &next_started,
+            &next_release,
+        )
+    };
+    let next = if immediate {
+        let next = start_next();
+        next_started
+            .handle()
+            .wait_release(Duration::from_secs(3))
+            .expect("new caller must not join old slot");
+        finish_old();
+        assert!(
+            lock_recover(&table.inflight).contains_key(&key),
+            "old completion removed new leader"
+        );
+        next
+    } else {
+        finish_old();
+        assert!(
+            !lock_recover(&table.map).contains_key(&key),
+            "old leader repopulated cache"
+        );
+        start_next()
+    };
+    next_release.release();
+    assert_eq!(next.join().unwrap().unwrap().0.session_generation, 41);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lock_recover(&table.map)[&key].generation, 41);
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+/// A detached leader publishes success to its waiters, but only its own
+/// caller can use that session. The parked query must elect a replacement
+/// with the time left on its original deadline.
+#[test]
+fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _exclusive = test_sync::exclusive();
+    for clear in [false, true] {
+        let table = Arc::new(SessionTable::new());
+        let spec = NtsServerSpec {
+            host: "retire-waiter.test".into(),
+            port: 4460,
+        };
+        let key = session_key(&spec);
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let release = BoundedRelease::new();
+        let gate = release.handle();
+        let (entered, started) = std::sync::mpsc::channel();
+        let leader = {
+            let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+            thread::spawn(move || {
+                test_sync::adopt_exclusive();
+                with_scripted_sec_clock(&n, |clock| {
+                    let deadline = deadline_after(clock, Duration::from_secs(20));
+                    t.checkout_with(clock, &s, deadline, 4, &|sp, _, _, _| {
+                        entered.send(()).unwrap();
+                        gate.wait_release(Duration::from_secs(5)).unwrap();
+                        Ok((
+                            make_policy_session(&sp.host, 40, 2, None),
+                            KePhaseTimings::default(),
+                        ))
+                    })
+                })
+            })
+        };
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (parking, parked) = std::sync::mpsc::channel();
+        let waiter = {
+            let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+            thread::spawn(move || {
+                test_sync::adopt_exclusive();
+                let mut reads = 0;
+                with_raw_override(
+                    move || {
+                        let sec = n.load(Ordering::SeqCst);
+                        // Deadline anchor, cache lookup, then wait_until reads
+                        // under the slot mutex, which it releases when parking.
+                        reads += 1;
+                        if reads == 3 {
+                            parking.send(()).unwrap();
+                        }
+                        Ok(RawSample::Linux { sec, nsec: 0 })
+                    },
+                    || {
+                        let clock = SequentialReader::bind();
+                        let deadline = test_deadline_5s(&clock);
+                        t.checkout_with(&clock, &s, deadline, 4, &|sp, retry_deadline, _, _| {
+                            assert_eq!(retry_deadline, deadline);
+                            assert_eq!(
+                                clock.remaining_until(retry_deadline).unwrap(),
+                                Duration::from_secs(1)
+                            );
+                            Ok((
+                                make_policy_session(&sp.host, 41, 2, None),
+                                KePhaseTimings::default(),
+                            ))
+                        })
+                    },
+                )
+            })
+        };
+        parked.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let inflight = lock_recover(&table.inflight);
+            let slot = &inflight[&default_sf_key(&key)];
+            assert_eq!(Arc::strong_count(slot), 3); // Registry, leader, waiter.
+            assert!(lock_recover(&slot.result).is_none());
+        }
+        if clear {
+            table.clear();
+        } else {
+            assert!(!table.invalidate(&spec));
+        }
+        now.store(1_004, Ordering::SeqCst);
+        release.release();
+        assert_eq!(leader.join().unwrap().unwrap().0.session_generation, 40);
+        assert_eq!(waiter.join().unwrap().unwrap().0.session_generation, 41);
+        assert_eq!(
+            lock_recover(&table.map)[&default_sf_key(&key)].generation,
+            41
+        );
+        assert!(lock_recover(&table.inflight).is_empty());
+    }
+}
+
+#[test]
+fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: "warm-retire.test".into(),
+        port: 4460,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let release = BoundedRelease::new();
+    let gate = release.handle();
+    let t = table.clone();
+    let s = spec.clone();
+    let warm = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        t.warm_cookies_with(&clock, &s, test_deadline_5s(&clock), 4, &|sp, _, _, _| {
+            tx.send(()).unwrap();
+            gate.wait_release(Duration::from_secs(5)).unwrap();
+            Ok((
+                make_policy_session(&sp.host, 40, 2, None),
+                KePhaseTimings::default(),
+            ))
+        })
+        .unwrap()
+        .fresh_cookies
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // No cached entry, but this must still retire the active handshake.
+    assert!(!table.invalidate(&spec));
+    table.install(&spec, make_policy_session(&spec.host, 41, 3, None));
+    release.release();
+    assert_eq!(warm.join().unwrap(), 2);
+    assert_eq!(
+        lock_recover(&table.map)[&SessionKey::unpinned(&session_key(&spec))].generation,
+        41
+    );
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+/// A detached leader that panics must still wake its own waiters with the
+/// abort error, and must leave the replacement slot a later caller elected
+/// for the same key registered, so callers keep joining it.
+#[test]
+fn panicking_detached_leader_aborts_old_waiters_and_spares_the_replacement() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    for clear in [false, true] {
+        check_detached_leader_panic(clear);
+    }
+}
+
+type HandshakeBody =
+    Box<dyn Fn(&NtsServerSpec) -> Result<(Session, KePhaseTimings), NtsError> + Send>;
+
+fn check_detached_leader_panic(clear: bool) {
+    let table = Arc::new(SessionTable::new());
+    let spec = NtsServerSpec {
+        host: if clear {
+            "retire-panic-clear.test"
+        } else {
+            "retire-panic.test"
+        }
+        .into(),
+        port: 4460,
+    };
+    let key = session_key(&spec);
+    let (old_gate, new_gate) = (BoundedRelease::new(), BoundedRelease::new());
+    let (old_entered, old_started) = std::sync::mpsc::channel();
+    let (new_entered, new_started) = std::sync::mpsc::channel();
+    let spawn_caller = |hs: HandshakeBody| {
+        let (t, s) = (Arc::clone(&table), spec.clone());
+        thread::spawn(move || {
+            let _shared = crate::nts::boottime::test_sync::shared();
+            let clock = SequentialReader::bind();
+            t.checkout_with(&clock, &s, test_deadline_5s(&clock), 4, &|sp, _, _, _| {
+                hs(sp)
+            })
+        })
+    };
+
+    let gate = old_gate.handle();
+    let old_leader = spawn_caller(Box::new(move |_| {
+        old_entered.send(()).unwrap();
+        gate.wait_release(Duration::from_secs(5)).unwrap();
+        panic!("detached handshake panics");
+    }));
+    old_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let old_waiter = spawn_caller(Box::new(|_| panic!("old waiter must not handshake")));
+    // Registry entry + leader guard + parked waiter.
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 3)
+    });
+
+    if clear {
+        table.clear();
+    } else {
+        assert!(!table.invalidate(&spec));
+    }
+    assert!(lock_recover(&table.inflight).is_empty());
+
+    let gate = new_gate.handle();
+    let replacement = spawn_caller(Box::new(move |sp| {
+        new_entered.send(()).unwrap();
+        gate.wait_release(Duration::from_secs(5)).unwrap();
+        Ok((
+            make_test_session_with_cookies(&sp.host, 123, 41, 4),
+            KePhaseTimings::default(),
+        ))
+    }));
+    new_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let replacement_slot = Arc::as_ptr(
+        lock_recover(&table.inflight)
+            .get(&default_sf_key(&key))
+            .expect("replacement leader registers its own slot"),
+    );
+    let late_joiner = spawn_caller(Box::new(|_| {
+        panic!("late caller must join the replacement")
+    }));
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
+        slot.is_some_and(|s| Arc::strong_count(s) == 3)
+    });
+
+    old_gate.release();
+    assert!(
+        old_leader.join().is_err(),
+        "old handshake must have panicked"
+    );
+    match old_waiter.join().expect("old waiter").err() {
+        Some(NtsError::Internal(msg)) => assert!(msg.contains("aborted"), "{msg}"),
+        other => panic!("old waiter must receive the abort error, got {other:?}"),
+    }
+    {
+        let inflight = lock_recover(&table.inflight);
+        let survivor = inflight
+            .get(&default_sf_key(&key))
+            .expect("old leader's unwind removed the replacement slot");
+        assert!(std::ptr::eq(Arc::as_ptr(survivor), replacement_slot));
+        assert_eq!(Arc::strong_count(survivor), 3, "late caller left the slot");
+    }
+
+    new_gate.release();
+    assert_eq!(
+        replacement.join().unwrap().unwrap().0.session_generation,
+        41
+    );
+    assert_eq!(
+        late_joiner.join().unwrap().unwrap().0.session_generation,
+        41
+    );
+    assert_eq!(
+        lock_recover(&table.map)[&default_sf_key(&key)].generation,
+        41
+    );
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+/// `invalidate(spec)` detaches only that endpoint's in-flight handshake. The
+/// handshake of another port on the same host, and of another host, stays
+/// registered, is joined by a later caller and still installs its session.
+#[test]
+fn targeted_invalidation_leaves_other_endpoints_in_flight_handshakes_alone() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let table = Arc::new(SessionTable::new());
+    let target = NtsServerSpec {
+        host: "invalidate-target.test".into(),
+        port: 4460,
+    };
+    let same_host = NtsServerSpec {
+        host: target.host.clone(),
+        port: 4461,
+    };
+    let other_host = NtsServerSpec {
+        host: "invalidate-other.test".into(),
+        port: 4460,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = BoundedRelease::new();
+    let leaders: Vec<_> = [(&target, 40), (&same_host, 41), (&other_host, 42)]
+        .into_iter()
+        .map(|(spec, generation)| {
+            let entered = Arc::new(BoundedRelease::new());
+            let leader = spawn_blocking_policy_leader(
+                &table, spec, None, generation, &calls, &entered, &release,
+            );
+            entered
+                .handle()
+                .wait_release(Duration::from_secs(3))
+                .expect("leader enters its handshake");
+            leader
+        })
+        .collect();
+    assert_eq!(lock_recover(&table.inflight).len(), 3);
+
+    assert!(!table.invalidate(&target));
+
+    {
+        let inflight = lock_recover(&table.inflight);
+        assert!(!inflight.contains_key(&default_sf_key(&session_key(&target))));
+        for survivor in [&same_host, &other_host] {
+            let slot = inflight
+                .get(&default_sf_key(&session_key(survivor)))
+                .expect("an unrelated endpoint's slot stays registered");
+            assert!(!slot.retired.load(Ordering::Acquire));
+        }
+    }
+    // A later caller for a surviving endpoint joins its handshake.
+    let (t, s) = (Arc::clone(&table), same_host.clone());
+    let joiner = thread::spawn(move || {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        t.checkout_with(&clock, &s, test_deadline_5s(&clock), 4, &|_, _, _, _| {
+            panic!("a caller for a surviving endpoint must join its handshake")
+        })
+    });
+    await_singleflight_state(
+        &table,
+        &session_key(&same_host),
+        Duration::from_secs(5),
+        |slot| slot.is_some_and(|s| Arc::strong_count(s) == 3),
+    );
+
+    release.release();
+    for leader in leaders {
+        leader.join().unwrap().unwrap();
+    }
+    assert_eq!(joiner.join().unwrap().unwrap().0.session_generation, 41);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the joiner ran no handshake"
+    );
+    let map = lock_recover(&table.map);
+    assert!(!map.contains_key(&default_sf_key(&session_key(&target))));
+    assert_eq!(
+        map[&default_sf_key(&session_key(&same_host))].generation,
+        41
+    );
+    assert_eq!(
+        map[&default_sf_key(&session_key(&other_host))].generation,
+        42
+    );
+    drop(map);
+    assert!(lock_recover(&table.inflight).is_empty());
+}
+
+#[test]
+fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    with_scripted_sec_clock(&now, |clock| {
+        let table = SessionTable::new();
+        let spec = NtsServerSpec {
+            host: "policy-cap.test".into(),
+            port: 4460,
+        };
+        let key = SessionKey::unpinned(&session_key(&spec));
+        let mut original = make_policy_session(&spec.host, 1, 2, None);
+        original.atime = clock.instant().unwrap();
+        lock_recover(&table.map).insert(key.clone(), original);
+        for i in 1..=64 {
+            now.fetch_add(1, Ordering::SeqCst);
+            let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+                Duration::from_secs(i),
+            )));
+            table
+                .warm_cookies_with_policy_and_android_init(
+                    clock,
+                    &spec,
+                    test_deadline_5s(clock),
+                    4,
+                    floor,
+                    &|sp, _, _, _| {
+                        Ok((
+                            make_policy_session(&sp.host, i + 1, 2, floor),
+                            KePhaseTimings::default(),
+                        ))
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            let map = lock_recover(&table.map);
+            assert_eq!(map.contains_key(&key), i < 64);
+            assert!(map.contains_key(&SessionKey::new(session_key(&spec), floor)));
+        }
+        assert_eq!(lock_recover(&table.map).len(), 64);
+    });
+}
+
 /// Phase A retirement on `checkout` drops a cached entry stamped under a
 /// retired clock generation (`ClockFault::GenerationChanged`) instead of
 /// serving it, and falls through to a fresh handshake.
