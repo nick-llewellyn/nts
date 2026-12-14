@@ -156,11 +156,18 @@ pub enum TimeoutPhase {
     Tls,
     /// Read of the NTS-KE response records exceeded the remaining
     /// budget — the server completed TLS but is now drip-feeding (or
-    /// has stalled completely on) the record exchange.
+    /// has stalled completely on) the record exchange. Also reported to
+    /// a caller whose own handshake finished at or after its deadline:
+    /// a late success is a timeout for that caller only, and callers
+    /// sharing the handshake keep their own deadlines. New in 13.0;
+    /// earlier releases could return such a late success.
     KeRecordIo,
     /// AEAD-NTPv4 UDP `send` / `recv` exceeded the remaining budget.
     /// Either the destination is unreachable or the wire round-trip
-    /// time was too long for the configured budget.
+    /// time was too long for the configured budget. Also reported for
+    /// a reply received at or after the deadline: a late reply is a
+    /// timeout, not a sample. New in 13.0; earlier releases could
+    /// return such a late sample.
     Ntp,
     /// The shared bridge worker queue consumed the call's budget before admission.
     BridgeSaturation,
@@ -4188,7 +4195,7 @@ impl SessionTable {
                             // so waiters fail-fast on the same
                             // error) rather than panicking with
                             // `expect`.
-                            let cookie_opt = {
+                            let (installed_at, cookie_opt) = {
                                 let mut g = lock_recover(&self.map);
                                 // The install stamp is read under the
                                 // `map` lock through the operation's
@@ -4229,33 +4236,37 @@ impl SessionTable {
                                 g.insert(cache_key.clone(), session);
                                 let s =
                                     g.get_mut(&cache_key).expect("just inserted under this key");
-                                s.jar
-                                    .take()
-                                    .map(|cookie| (build_query_context(s, cookie), ()))
+                                // A late leader cannot use a cookie. Leave it
+                                // available to waiters with longer budgets.
+                                let ctx = if now.micros() < deadline.micros() {
+                                    s.jar.take().map(|cookie| build_query_context(s, cookie))
+                                } else {
+                                    None
+                                };
+                                (now, ctx)
                             };
-                            match cookie_opt {
-                                Some((ctx, ())) => {
-                                    guard.complete(Ok(HandshakeSlotOk {
-                                        fresh_cookies: harvested_cookies,
-                                        trust_backend: session_backend,
-                                        ke_warnings: session_warnings,
-                                        tls_key_exchange_group: session_tls_kx,
-                                        tls_cipher_suite: session_tls_cipher,
-                                        retire_on_android_platform_init: session_retire,
-                                    }));
-                                    return Ok((ctx, ke_timings));
-                                }
-                                None => {
-                                    let err = NtsError::NoCookies {
-                                        trust_backend: Some(session_backend),
-                                    };
-                                    guard.complete(Err(HandshakeSlotErr::non_retriable(
-                                        err.clone(),
-                                    )
+                            if installed_at.micros() < deadline.micros() && cookie_opt.is_none() {
+                                let err = NtsError::NoCookies {
+                                    trust_backend: Some(session_backend),
+                                };
+                                guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())
                                     .with_pre_android_init(session_retire)));
-                                    return Err(err);
-                                }
+                                return Err(err);
                             }
+                            guard.complete(Ok(HandshakeSlotOk {
+                                fresh_cookies: harvested_cookies,
+                                trust_backend: session_backend,
+                                ke_warnings: session_warnings,
+                                tls_key_exchange_group: session_tls_kx,
+                                tls_cipher_suite: session_tls_cipher,
+                                retire_on_android_platform_init: session_retire,
+                            }));
+                            return cookie_opt.map(|ctx| (ctx, ke_timings)).ok_or(
+                                NtsError::Timeout {
+                                    phase: TimeoutPhase::KeRecordIo,
+                                    trust_backend: Some(session_backend),
+                                },
+                            );
                         }
                         Err(slot_err) => {
                             let err = slot_err.error.clone();
@@ -4576,7 +4587,7 @@ impl SessionTable {
                             let session_tls_kx = session.tls_key_exchange_group;
                             let session_tls_cipher = session.tls_cipher_suite;
                             let session_retire = session.retire_on_android_platform_init;
-                            {
+                            let installed_at = {
                                 let mut g = lock_recover(&self.map);
                                 // Same install discipline as the
                                 // `checkout_with` leader path: one strict
@@ -4609,7 +4620,8 @@ impl SessionTable {
                                 let mut session = session;
                                 session.atime = now;
                                 g.insert(cache_key.clone(), session);
-                            }
+                                now
+                            };
                             // Publish the leader's harvested count
                             // and trust-backend on the singleflight
                             // slot so warm-cookies waiters can return
@@ -4627,6 +4639,14 @@ impl SessionTable {
                                 retire_on_android_platform_init: session_retire,
                             };
                             guard.complete(Ok(payload.clone()));
+                            // Only the leader owns this deadline. Waiters
+                            // validate their own budgets before accepting.
+                            if installed_at.micros() >= deadline.micros() {
+                                return Err(NtsError::Timeout {
+                                    phase: TimeoutPhase::KeRecordIo,
+                                    trust_backend: Some(session_backend),
+                                });
+                            }
                             return Ok(WarmCookiesResult::from_slot_ok(payload, ke_timings));
                         }
                         Err(slot_err) => {
@@ -5645,6 +5665,14 @@ where
         .read()
         .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
         .map_err(attribute_post_handshake)?;
+    // Socket timeout rounding and wake-up delays can deliver a packet
+    // after expiry. Use the same generation-bound stamp, not a new read.
+    if receipt.micros >= deadline.micros() {
+        return Err(NtsError::Timeout {
+            phase: TimeoutPhase::Ntp,
+            trust_backend: Some(ctx.trust_backend),
+        });
+    }
     let recv_boottime_micros = receipt.micros;
     let rtt_micros = i64::try_from(rtt.as_micros()).unwrap_or(i64::MAX);
     // Both readings came from `clock` in program order, so the

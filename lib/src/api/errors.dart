@@ -92,12 +92,18 @@ enum TimeoutPhase {
 
   /// Read of the NTS-KE response records exceeded the remaining budget
   /// -- the server completed TLS but is now drip-feeding (or has
-  /// stalled completely on) the record exchange.
+  /// stalled completely on) the record exchange. Also reported to a
+  /// caller whose own handshake finished at or after its deadline: a
+  /// late success is a timeout for that caller only, and callers
+  /// sharing the handshake keep their own deadlines. New in 13.0;
+  /// earlier releases could return such a late success.
   keRecordIo,
 
   /// AEAD-NTPv4 UDP send / recv exceeded the remaining budget. Either
   /// the destination is unreachable or the wire round-trip time was too
-  /// long for the configured budget.
+  /// long for the configured budget. Also reported for a reply received
+  /// at or after the deadline: a late reply is a timeout, not a sample.
+  /// New in 13.0; earlier releases could return such a late sample.
   ntp,
 }
 

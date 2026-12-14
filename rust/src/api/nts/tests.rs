@@ -3622,9 +3622,9 @@ fn checkout_waiter_returns_timeout_when_leader_outlasts_deadline() {
         // Advance the leader to the TLS milestone before parking. A
         // waiter that times out while we hold here must read `Tls` from
         // the slot's `PhaseReporter` rather than the old blanket
-        // `KeRecordIo` (NTS-43). Because the waiter only observes a
-        // timeout when this thread is still parked in `wait_release`,
-        // this `enter` is guaranteed to have run first.
+        // `KeRecordIo` (NTS-43). Delay publication past the waiter's
+        // entire budget to exercise the distinction from registration.
+        thread::sleep(Duration::from_millis(150));
         if let Some(r) = reporter {
             r.enter(KeTimeoutPhase::Tls);
         }
@@ -3655,15 +3655,11 @@ fn checkout_waiter_returns_timeout_when_leader_outlasts_deadline() {
         })
     };
 
-    // Wait until the leader has actually registered an inflight
-    // slot before spawning the waiter. Without this gate the
-    // waiter could enter checkout *first*, become the leader
-    // itself, and run a handshake — which would fail the test
-    // (waiter expected to see Timeout, would instead see Ok or
-    // a leader-failure shape). Replaces the original
-    // `thread::sleep(50ms)` with a deterministic state signal.
+    // Registration precedes the callback. Wait for the actual phase.
     let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| slot.is_some());
+    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+        slot.is_some_and(|s| matches!(s.waiter_timeout_phase(), TimeoutPhase::Tls))
+    });
 
     // Waiter has a tight 100ms call budget; leader is parked, so
     // the waiter must surface a Timeout once 100ms elapse.
@@ -4812,6 +4808,7 @@ fn warm_cookies_waiter_returns_timeout_when_leader_outlasts_deadline() {
                              reporter: Option<&PhaseReporter>| {
         // Advance the leader to the TLS milestone before parking; see
         // the mirror test for the no-race rationale (NTS-43).
+        thread::sleep(Duration::from_millis(150));
         if let Some(r) = reporter {
             r.enter(KeTimeoutPhase::Tls);
         }
@@ -4840,11 +4837,11 @@ fn warm_cookies_waiter_returns_timeout_when_leader_outlasts_deadline() {
         })
     };
 
-    // Wait until the leader has registered an inflight slot
-    // before spawning the waiter, otherwise the waiter could
-    // become the leader itself and run a handshake.
+    // Registration precedes the callback. Wait for the actual phase.
     let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| slot.is_some());
+    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+        slot.is_some_and(|s| matches!(s.waiter_timeout_phase(), TimeoutPhase::Tls))
+    });
 
     let clock = SequentialReader::bind();
     let waiter_started = Instant::now();
@@ -8170,6 +8167,200 @@ fn run_sf_op_with_dl(
         table
             .checkout_with_android_init(clock, spec, dl, 4, hs, is_ready)
             .map(|(q, _)| q.trust_backend)
+    }
+}
+
+#[test]
+fn handshake_completion_deadline_is_per_caller() {
+    use crate::nts::boottime::test_sync;
+    let _exclusive = test_sync::exclusive();
+    for warm in [false, true] {
+        for finish in [1_009, 1_010, 1_011] {
+            let table = Arc::new(SessionTable::new());
+            let spec = NtsServerSpec {
+                host: "completion.test".into(),
+                port: 4460,
+            };
+            let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+            let release = BoundedRelease::new();
+            let gate = release.handle();
+            let leader = {
+                let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+                thread::spawn(move || {
+                    test_sync::adopt_exclusive();
+                    with_scripted_sec_clock(&n, |clock| {
+                        run_sf_op_with_dl(
+                            &t,
+                            clock,
+                            &s,
+                            deadline_after(clock, Duration::from_secs(10)),
+                            warm,
+                            &|_, _, _, reporter| {
+                                reporter.unwrap().enter(KeTimeoutPhase::KeRecordIo);
+                                gate.wait_release(Duration::from_secs(5)).unwrap();
+                                let session = make_test_session_with_cookies(&s.host, 123, 40, 2);
+                                n.store(finish, Ordering::SeqCst);
+                                Ok((session, KePhaseTimings::default()))
+                            },
+                            &|| true,
+                        )
+                    })
+                })
+            };
+            let key = session_key(&spec);
+            await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| slot.is_some());
+            let waiter = {
+                let (t, s, n) = (table.clone(), spec.clone(), now.clone());
+                thread::spawn(move || {
+                    test_sync::adopt_exclusive();
+                    with_scripted_sec_clock(&n, |clock| {
+                        run_sf_op_with_dl(
+                            &t,
+                            clock,
+                            &s,
+                            deadline_after(clock, Duration::from_secs(20)),
+                            warm,
+                            &|_, _, _, _| panic!("must share the handshake"),
+                            &|| true,
+                        )
+                    })
+                })
+            };
+            await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+                slot.is_some_and(|s| Arc::strong_count(s) == 3)
+            });
+            release.release();
+            let result = leader.join().unwrap();
+            assert!(matches!(waiter.join().unwrap(), Ok(TrustBackend::Platform)));
+            // Warm-ups never draw a cookie. A checkout leader draws one only
+            // if it finished in time, and the waiter then draws one of its
+            // own, so a late leader must leave its cookie to the waiter.
+            let expected_cookies = if warm {
+                2
+            } else {
+                usize::from(finish >= 1_010)
+            };
+            assert_eq!(
+                lock_recover(&table.map)[&default_sf_key(&key)].cookies_remaining(),
+                expected_cookies,
+                "warm={warm} finish={finish}"
+            );
+            if finish < 1_010 {
+                assert!(matches!(result, Ok(TrustBackend::Platform)));
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(NtsError::Timeout {
+                            phase: TimeoutPhase::KeRecordIo,
+                            trust_backend: Some(TrustBackend::Platform)
+                        })
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// One cached-session UDP exchange against a loopback echo. The echoed request
+/// is a client-mode packet, so a receipt the guard accepts fails parsing with
+/// `NtpProtocol`. The strict clock is a pure function of its read index: it
+/// stays at the anchor until the `expire_from`-th read, then reads
+/// `receipt_us` past it. The echo handler never touches the clock, so it
+/// cannot expire the budget before the socket re-arms. Returns the outcome and
+/// how many strict reads the call made.
+fn udp_receipt_probe(
+    receipt_us: i64,
+    expire_from: usize,
+) -> (Result<NtsTimeSample, NtsError>, usize) {
+    use crate::nts::boottime::{with_raw_override, RawSample};
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let spec = NtsServerSpec {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+    };
+    let table = SessionTable::new();
+    let mut session = make_test_session_with_cookies(&spec.host, spec.port, 42, 1);
+    let handler = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        if let Ok((len, src)) = server.recv_from(&mut buf) {
+            server.send_to(&buf[..len], src).unwrap();
+        }
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let result = with_raw_override(
+        move || {
+            let us = if counted.fetch_add(1, Ordering::SeqCst) + 1 >= expire_from {
+                receipt_us
+            } else {
+                0
+            };
+            Ok(RawSample::Linux {
+                sec: 1_000,
+                nsec: us * 1_000,
+            })
+        },
+        || {
+            session.atime = SequentialReader::bind().instant().unwrap();
+            lock_recover(&table.map).insert(SessionKey::unpinned(&session_key(&spec)), session);
+            nts_query_inner_using(
+                &table,
+                spec,
+                50,
+                64,
+                HandshakePolicy::standard(KeTrustMode::BundledOnly),
+                false,
+                None,
+                move |_, _| Ok(vec![addr]),
+            )
+        },
+    );
+    handler.join().unwrap();
+    (result, reads.load(Ordering::SeqCst))
+}
+
+#[test]
+fn udp_completion_deadline_precedes_response_parsing() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    // Calibrate on a clock that never advances: the receipt stamp is then the
+    // last strict read before the parser rejects the echo, and the budget is
+    // still open when the socket re-arms.
+    let (calm, receipt_read) = udp_receipt_probe(0, usize::MAX);
+    assert!(
+        matches!(calm, Err(NtsError::NtpProtocol { .. })),
+        "{calm:?}"
+    );
+    // The 50 ms budget is also the suspend-in-flight tolerance, so the last
+    // on-time receipt (1 us short) is still accepted.
+    for (receipt_us, late) in [(49_999, false), (50_000, true), (50_001, true)] {
+        let (result, reads) = udp_receipt_probe(receipt_us, receipt_read);
+        assert_eq!(
+            reads, receipt_read,
+            "{receipt_us} us: the receipt read must be the one that moved the clock"
+        );
+        if late {
+            assert!(
+                matches!(
+                    result,
+                    Err(NtsError::Timeout {
+                        phase: TimeoutPhase::Ntp,
+                        trust_backend: Some(TrustBackend::Platform)
+                    })
+                ),
+                "{receipt_us} us: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(NtsError::NtpProtocol { .. })),
+                "{receipt_us} us: {result:?}"
+            );
+        }
     }
 }
 

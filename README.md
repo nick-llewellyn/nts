@@ -1065,9 +1065,12 @@ constant's dartdoc.
   time spent queued, in the Dart gate or for a shared native worker,
   counts against the same budget.
   Exhaustion at any phase surfaces as `NtsError.timeout` carrying
-  the `TimeoutPhase` that ran out; use a `switch` expression on
-  `NtsError` for exhaustive failure handling. The FFI boundary is
-  millisecond-resolution: a sub-millisecond `timeout` component is
+  the `TimeoutPhase` that ran out, and a result that arrives at or
+  after the deadline counts as exhaustion too: a handshake that
+  completes then reports `keRecordIo`, a UDP reply `ntp`, never a late
+  success (new in 13.0; earlier releases could accept a late
+  completion). Use a `switch` expression on `NtsError` for exhaustive
+  failure handling. The FFI boundary is millisecond-resolution: a sub-millisecond `timeout` component is
   rounded up to the next whole millisecond, `VerificationTime.exact`
   truncates sub-second precision (to whole milliseconds at FFI dispatch
   and whole seconds at the TLS verifier), and `VerificationTime.atLeast`

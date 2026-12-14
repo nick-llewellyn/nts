@@ -119,6 +119,12 @@ tarball.
     reuse a warmed session.
   ([#470](https://github.com/nick-llewellyn/nts/pull/470))
 
+- **Native results must arrive before the deadline.** A handshake that
+  finishes at or after the caller's deadline now returns a record-I/O
+  timeout to that caller. Other callers sharing it keep their own deadlines.
+  A late UDP reply now returns an NTP timeout instead of a time sample.
+  ([#483](https://github.com/nick-llewellyn/nts/pull/483))
+
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
   not `NtsError.keProtocol`.** A host the TLS layer cannot use as a server
   name (whitespace, a URL, `host:port`, a bracketed IPv6 literal such as
