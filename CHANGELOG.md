@@ -161,6 +161,13 @@ tarball.
     hosts that are unreachable, refuse the connection, or do not resolve.
   ([#468](https://github.com/nick-llewellyn/nts/pull/468))
 
+- **Concurrent cold queries avoid a redundant handshake.** If a matching
+  session becomes available between a cache miss and the decision to
+  start a handshake, a query now uses its cookies and reports cache-hit
+  timings. Forced warm-ups still require a handshake, and warm-ups that
+  queued behind such a query share one refresh.
+  ([#495](https://github.com/nick-llewellyn/nts/pull/495))
+
 - **The error messages for an unusable custom-roots buffer are reworded.** A
   truncated PEM no longer prints its missing label as a byte vector
   (`[67, 69, 82, …]`) and now names the missing `-----END CERTIFICATE-----`

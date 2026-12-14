@@ -2173,7 +2173,7 @@ fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// leader is mid-handshake, so concurrent `checkout` calls against the
 /// same key park on the slot rather than each running their own
 /// duplicate KE handshake. The leader publishes a
-/// `Result<HandshakeSlotOk, NtsError>` when it finishes; waiters
+/// `Result<SlotSuccess, HandshakeSlotErr>` when it finishes; waiters
 /// receive a `Clone` of that result. Errors propagate to every waiter
 /// so a leader's KE failure does not silently retry — followers see
 /// the same error semantics they would have observed had they run the
@@ -2195,7 +2195,7 @@ struct HandshakeSlot {
     /// `None` while the leader is mid-handshake; `Some(...)` once the
     /// leader publishes a result. Waiters block on `cv` until this is
     /// non-empty or their per-call deadline elapses.
-    result: Mutex<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>>,
+    result: Mutex<Option<Result<SlotSuccess, HandshakeSlotErr>>>,
     cv: Condvar,
     /// Advisory live-phase the leader is currently inside, shared with
     /// the leader's handshake via a [`PhaseReporter`] clone. A waiter
@@ -2218,7 +2218,12 @@ struct HandshakeSlot {
     /// [`Self::can_join_as_successor`]) — so delayed post-bootstrap siblings
     /// share one outcome without inheriting pre-bootstrap outcomes, expired
     /// no-attempt timeouts, or (in a never-ready process) a shorter-deadline
-    /// sibling's completed error.
+    /// sibling's completed error. A slot that completed as a non-retirable
+    /// cache-only success ran no handshake, so the forced-refresh successor
+    /// linked on it is shared by every sibling parked on it and its completed
+    /// outcome is reused regardless of readiness (the same exclusions apply,
+    /// and a completed `Timeout` or `ClockFault` is not shared without
+    /// readiness, so a sibling with budget left runs its own handshake).
     post_init_successor: Mutex<Option<Arc<HandshakeSlot>>>,
     /// Whether this slot was minted as a retry successor (from a
     /// `retry_origin` in `SessionTable::elect_or_join`). Preserving this
@@ -2227,6 +2232,30 @@ struct HandshakeSlot {
     /// retry origin if the retry leader hits `no_attempt_deadline`, without
     /// broadening retry eligibility to unrelated non-retry slots.
     retry_successor: bool,
+}
+
+#[derive(Clone, Debug)]
+enum SlotSuccess {
+    Fresh(HandshakeSlotOk),
+    /// The newly elected query leader found a usable session. Queries
+    /// may draw from it; forced warm-ups still need a real handshake.
+    /// The session's retirement flag travels with the outcome so a
+    /// retirable pre-bootstrap session keeps the Android retry origin
+    /// that a `Fresh` retirable outcome would have kept.
+    CacheHit {
+        retire_on_android_platform_init: bool,
+    },
+}
+
+impl SlotSuccess {
+    fn retire_on_android_platform_init(&self) -> bool {
+        match self {
+            Self::Fresh(ok) => ok.retire_on_android_platform_init,
+            Self::CacheHit {
+                retire_on_android_platform_init,
+            } => *retire_on_android_platform_init,
+        }
+    }
 }
 
 impl HandshakeSlot {
@@ -2271,7 +2300,7 @@ impl HandshakeSlot {
         &self,
         clock: &SequentialReader,
         deadline: BootInstant,
-    ) -> Result<Option<Result<HandshakeSlotOk, HandshakeSlotErr>>, ClockFault> {
+    ) -> Result<Option<Result<SlotSuccess, HandshakeSlotErr>>, ClockFault> {
         let mut g = lock_recover(&self.result);
         loop {
             // Sleep-aware remaining: a waiter parked across device
@@ -2300,7 +2329,7 @@ impl HandshakeSlot {
     /// a second `complete` is silently ignored so the LeaderGuard's Drop
     /// path can fire after a normal explicit completion without
     /// clobbering the published value.
-    fn complete(&self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
+    fn complete(&self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.result);
         if g.is_none() {
             *g = Some(result);
@@ -2322,11 +2351,48 @@ impl HandshakeSlot {
             let g = lock_recover(&self.result);
             match g.as_ref() {
                 None => return true,
-                Some(Ok(ok)) => !ok.retire_on_android_platform_init,
+                Some(Ok(SlotSuccess::Fresh(ok))) => !ok.retire_on_android_platform_init,
+                Some(Ok(SlotSuccess::CacheHit { .. })) => false,
                 Some(Err(err)) => !err.no_attempt_deadline && !err.pre_android_init,
             }
         };
         completed_post_init && can_reuse_completed()
+    }
+
+    /// Whether this slot completed by serving an already-installed session
+    /// that is not retirable on Android JNI bootstrap. No handshake ran on
+    /// it, so a retry successor linked here is a forced refresh that every
+    /// sibling parked on this slot may share, whether or not Android
+    /// bootstrap has completed (see [`Self::can_join_as_successor`] for the
+    /// outcomes a completed successor still never shares, and
+    /// [`Self::completed_outcome_is_caller_independent`] for the further
+    /// condition on the readiness bypass).
+    fn completed_cache_only(&self) -> bool {
+        matches!(
+            lock_recover(&self.result).as_ref(),
+            Some(Ok(SlotSuccess::CacheHit {
+                retire_on_android_platform_init: false
+            }))
+        )
+    }
+
+    /// Whether this slot's completed result says nothing about the leader's
+    /// own time budget or clock reader: a success, or a failure other than
+    /// `Timeout` and `ClockFault`. A `Timeout` reflects the leader's deadline
+    /// (a longer-budget sibling still has time to run its own handshake) and
+    /// a `ClockFault` reflects the leader's reader, so neither is handed to a
+    /// sibling that only resumes after the leader has finished. Server-side
+    /// failures are, since a retry moments later would most likely repeat
+    /// them. An in-flight slot has no outcome yet and reports `false`.
+    fn completed_outcome_is_caller_independent(&self) -> bool {
+        match lock_recover(&self.result).as_ref() {
+            None => false,
+            Some(Ok(_)) => true,
+            Some(Err(err)) => !matches!(
+                err.error,
+                NtsError::Timeout { .. } | NtsError::ClockFault { .. }
+            ),
+        }
     }
 
     /// The phase the leader was most recently observed in, mapped onto
@@ -2388,6 +2454,10 @@ impl<'a> LeaderGuard<'a> {
     /// ordering and there is no deadlock risk against the waiter
     /// path (which releases `inflight` before parking on the slot).
     fn complete(&mut self, result: Result<HandshakeSlotOk, HandshakeSlotErr>) {
+        self.publish(result.map(SlotSuccess::Fresh));
+    }
+
+    fn publish(&mut self, result: Result<SlotSuccess, HandshakeSlotErr>) {
         let mut g = lock_recover(&self.table.inflight);
         self.slot.complete(result);
         g.remove(&self.key);
@@ -3788,7 +3858,14 @@ impl SessionTable {
     ///   Android JNI bootstrap is ready — flattens every visited node onto
     ///   that slot and joins it directly, so delayed waiters from earlier
     ///   pre-bootstrap rounds (`S0 → S1 → S2`) still share `S2` instead of
-    ///   launching duplicate handshakes.
+    ///   launching duplicate handshakes. A successor linked directly on a
+    ///   non-retirable cache-only origin ([`HandshakeSlot::completed_cache_only`])
+    ///   is joinable under the same outcome exclusions without waiting for
+    ///   Android readiness, so a sibling delayed past a completed forced
+    ///   refresh shares it instead of starting another handshake. A completed
+    ///   `Timeout` or `ClockFault` is the exception: it reflects the
+    ///   leader's own budget or reader, so it still needs Android readiness
+    ///   to be shared and a delayed sibling otherwise runs its own handshake.
     /// - Otherwise (no joinable successor along the chain), adopts an
     ///   already-active `inflight[key]` slot if present or mints a fresh slot
     ///   as `Role::Leader` in `inflight[key]`, and flattens every visited node
@@ -3815,8 +3892,16 @@ impl SessionTable {
                 let Some(successor) = next else {
                     break;
                 };
+                // A cache-only origin ran no handshake, so a successor linked
+                // directly on it is a forced refresh shared by every sibling
+                // parked on the origin; its completed outcome does not wait
+                // for Android readiness, unless it is a timeout or clock fault
+                // that only the leader's own budget or reader explains. Those,
+                // and later hops, keep the readiness rule.
+                let cache_only_origin = cursor.completed_cache_only();
                 if successor.can_join_as_successor(|| {
-                    *init_ready.get_or_insert_with(&mut can_reuse_completed)
+                    (cache_only_origin && successor.completed_outcome_is_caller_independent())
+                        || *init_ready.get_or_insert_with(&mut can_reuse_completed)
                 }) {
                     reusable = Some(successor);
                     break;
@@ -3869,9 +3954,14 @@ impl SessionTable {
     /// handshake without holding any lock, and publishes the result;
     /// concurrent callers park on the slot bounded by their own
     /// per-call `deadline`, then re-enter the cookie-take phase against
-    /// the freshly installed session. Concurrent callers against
-    /// *different* `host:port` keys or *different* `verification_time`
-    /// policies remain fully parallel and isolated.
+    /// the freshly installed session. A newly elected leader first
+    /// rechecks the cache for its own resolved key, because another
+    /// leader may have installed a session between the caller's cache
+    /// miss and its election; if a usable session is there the leader
+    /// serves it (reporting cache-hit timings) and publishes a
+    /// cache-only outcome instead of handshaking. Concurrent callers
+    /// against *different* `host:port` keys or *different*
+    /// `verification_time` policies remain fully parallel and isolated.
     fn checkout(
         &self,
         clock: &SequentialReader,
@@ -4016,7 +4106,7 @@ impl SessionTable {
             // and drop the `map` lock before any singleflight work so a slow
             // leader cannot serialize unrelated cache hits behind itself.
             let android_init_ready = is_android_init_ready();
-            {
+            let take_cached = |android_init_ready: bool| {
                 let mut g = lock_recover(&self.map);
                 // One strict reading under the lock serves both the
                 // TTL check and the access-time refresh below, so a
@@ -4070,7 +4160,7 @@ impl SessionTable {
                                 // ages out under the idle TTL.
                                 s.atime = now;
                                 let ctx = build_query_context(s, cookie);
-                                return Ok((ctx, KePhaseTimings::default()));
+                                return Ok(Some((ctx, s.retire_on_android_platform_init)));
                             }
                             // Cache hit but the jar is unexpectedly empty —
                             // the cached session had completed a handshake,
@@ -4083,7 +4173,18 @@ impl SessionTable {
                         }
                     }
                 }
+                Ok(None)
+            };
+            if let Some((ctx, _)) = take_cached(android_init_ready)? {
+                return Ok((ctx, KePhaseTimings::default()));
             }
+
+            #[cfg(test)]
+            tests::BEFORE_QUERY_ELECTION.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run();
+                }
+            });
 
             // Phase B: leader-or-waiter election. Holding only the
             // `inflight` lock; never the `map` lock at the same time.
@@ -4100,6 +4201,27 @@ impl SessionTable {
                 Role::Leader(slot) => {
                     drop(retry_origin);
                     let mut guard = LeaderGuard::new(self, cache_key.clone(), slot);
+                    // A leader can install and retire between our miss and
+                    // election. Probe only this resolved key, and release
+                    // the map before sampling readiness or publishing.
+                    let candidate = lock_recover(&self.map)
+                        .get(&cache_key)
+                        .is_some_and(|s| s.cookies_remaining() > 0);
+                    if candidate {
+                        match take_cached(android_init_ready || is_android_init_ready()) {
+                            Ok(Some((ctx, retire_on_android_platform_init))) => {
+                                guard.publish(Ok(SlotSuccess::CacheHit {
+                                    retire_on_android_platform_init,
+                                }));
+                                return Ok((ctx, KePhaseTimings::default()));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                guard.complete(Err(HandshakeSlotErr::non_retriable(err.clone())));
+                                return Err(err);
+                            }
+                        }
+                    }
                     // Check the caller's wall-clock budget before this
                     // handshake attempt. Re-leader cases — a thread that
                     // wakes as a waiter, finds the cookie pool drained,
@@ -4306,18 +4428,21 @@ impl SessionTable {
                     // waiter alone as `ClockFault { Session }`; the
                     // leader and the other waiters are unaffected.
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                        // Leader installed a session; loop back to phase
-                        // A and pop a cookie. If the slot was marked
-                        // `retire_on_android_platform_init`, preserve it as
-                        // `retry_from_slot` unconditionally: a Phase A cache
-                        // hit returns immediately and drops it, whereas any
-                        // Phase A cache miss (whether from post-bootstrap
-                        // retirement or a drained pre-bootstrap cookie jar)
-                        // links the next handshake onto `slot`'s shared
-                        // `post_init_successor` even if JNI initialization
-                        // completes after Phase A.
-                        Some(Ok(payload)) => {
-                            if payload.retire_on_android_platform_init {
+                        // Leader installed a session, or served one a
+                        // concurrent leader had installed (`CacheHit`); loop
+                        // back to phase A and pop a cookie. If the slot was
+                        // marked `retire_on_android_platform_init` (either
+                        // way, so a cache-only leader that reused a retirable
+                        // pre-bootstrap session keeps the same origin),
+                        // preserve it as `retry_from_slot` unconditionally: a
+                        // Phase A cache hit returns immediately and drops it,
+                        // whereas any Phase A cache miss (whether from
+                        // post-bootstrap retirement or a drained
+                        // pre-bootstrap cookie jar) links the next handshake
+                        // onto `slot`'s shared `post_init_successor` even if
+                        // JNI initialization completes after Phase A.
+                        Some(Ok(success)) => {
+                            if success.retire_on_android_platform_init() {
                                 retry_from_slot = Some(slot);
                             }
                         }
@@ -4409,6 +4534,13 @@ impl SessionTable {
     /// leader's install and the warm waiter's wake cannot reduce the
     /// "delivered with the KE response" count surfaced as
     /// [`NtsWarmCookiesOutcome::fresh_cookies`].
+    ///
+    /// The exception is a `nts_query` leader that only served a session
+    /// another leader had installed (`SlotSuccess::CacheHit`): no
+    /// handshake ran, so a warm waiter parked on that slot has nothing
+    /// to return and retries through the slot's `post_init_successor`.
+    /// The first such waiter leads one forced refresh and its siblings
+    /// share it, even one that completed before they resumed.
     ///
     /// The fourth tuple element is the KE response's warning codes as
     /// raw `u16`, surfaced as [`NtsWarmCookiesOutcome::ke_warnings`].
@@ -4519,13 +4651,23 @@ impl SessionTable {
             // receive the leader's harvested cookie count and
             // trust-backend via the singleflight slot's `Ok` payload
             // (`HandshakeSlotOk`), so they never re-acquire the session
-            // map. The loop executes more than once only when a
+            // map. A warm waiter retries through the slot's shared
+            // `post_init_successor` when the elected query only reused the
+            // cache (siblings then share one refresh, even a completed one,
+            // whether or not Android bootstrap has completed), or when a
             // post-bootstrap Android waiter wakes from a retirable
-            // pre-bootstrap outcome and links onto the slot's shared
-            // `post_init_successor` (or replaces a `no_attempt_deadline`
+            // pre-bootstrap outcome (or replaces a `no_attempt_deadline`
             // successor, including when a caller joined a retry successor
             // directly via `inflight[cache_key]`).
             let retry_origin = retry_from_slot.take();
+            #[cfg(test)]
+            if retry_origin.is_some() {
+                tests::BEFORE_RETRY_ELECTION.with(|hook| {
+                    if let Some(run) = hook.take() {
+                        run();
+                    }
+                });
+            }
             let role = self.elect_or_join(&cache_key, retry_origin.as_ref(), || {
                 observed_android_init_ready || is_android_init_ready()
             });
@@ -4670,7 +4812,15 @@ impl SessionTable {
                 }
                 Role::Waiter(slot) => {
                     match slot.wait_until(clock, deadline).map_err(&session_fault)? {
-                        Some(Ok(payload)) => {
+                        // The elected query only served a session, so no
+                        // refresh has run for this caller. Retry through the
+                        // cache-only slot's shared successor so siblings
+                        // parked on it collapse onto one forced refresh,
+                        // including one that completes before they resume.
+                        Some(Ok(SlotSuccess::CacheHit { .. })) => {
+                            retry_from_slot = Some(slot);
+                        }
+                        Some(Ok(SlotSuccess::Fresh(payload))) => {
                             if payload.retire_on_android_platform_init && is_android_init_ready() {
                                 observed_android_init_ready = true;
                                 retry_from_slot = Some(slot);
