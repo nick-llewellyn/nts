@@ -840,8 +840,8 @@ class _CodecProbe extends NtsRustLibApiImpl {
   }
 }
 
-// The deadline timer runs under the widget test's virtual clock. The
-// native queue and actual dispatch completion advance independently.
+// Script worker admission separately from dispatch completion. Timer tests
+// drive the polling intervals with the widget test's virtual clock.
 class _ParkedBudget implements ffi.NtsWorkerBudget {
   _ParkedBudget(this.reads);
   final List<Object?> reads;
@@ -859,6 +859,17 @@ class _ParkedBudget implements ffi.NtsWorkerBudget {
   @override
   Future<ffi.NtsTimeSample> query({
     required ffi.NtsClient client,
+    required ffi.NtsServerSpec spec,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) => queryDefault(
+    spec: spec,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+
+  @override
+  Future<ffi.NtsTimeSample> queryDefault({
     required ffi.NtsServerSpec spec,
     required int dnsConcurrencyCap,
     ffi.VerificationTime? verificationTime,
@@ -1097,12 +1108,9 @@ class _ScriptedNativeApi extends NtsRustLibApiImpl {
   int crateApiNtsNtsClockInvalidate() => ++generation;
 }
 
-// A scripted native implementation that also answers the legacy
-// boottime read and the query endpoint, so a test can park a call in the
-// bridge gate on a context whose provenance is `native`. The boottime
-// read delegates to [boottime] so the isolate-wide `MonotonicClock`
-// stays on the shared mock's timeline, and the gate in [queryGate] holds
-// the dispatched call open. Nothing crosses the boundary.
+// Keep the native clock provenance and the shared mock's boottime. Only
+// the holder reaches the worker; the strict waiter stays in the Dart gate.
+// Stub the budget factory so neither call crosses the native boundary.
 class _GatedNativeApi extends _ScriptedNativeApi {
   _GatedNativeApi({
     required super.handler,
@@ -1113,21 +1121,14 @@ class _GatedNativeApi extends _ScriptedNativeApi {
   });
 
   final int Function() boottime;
-  Future<void> Function()? queryGate;
+  final holderBudget = _ParkedBudget([null]);
 
   @override
   int crateApiNtsNtsBoottimeMicros() => boottime();
 
   @override
-  Future<ffi.NtsTimeSample> crateApiNtsNtsQuery({
-    required ffi.NtsServerSpec spec,
-    required int timeoutMs,
-    required int dnsConcurrencyCap,
-    ffi.VerificationTime? verificationTime,
-  }) async {
-    await queryGate?.call();
-    return _ffiSample();
-  }
+  ffi.NtsWorkerBudget crateApiNtsNtsWorkerBudgetNew({required int timeoutMs}) =>
+      holderBudget;
 }
 
 // Scripted `BootScopeProvider`: `current()` answers with the next
@@ -7108,8 +7109,7 @@ void main() {
         NtsRustLib.initMock(api: nativeApi);
         final ctx = StrictClockContext.resolve();
         expect(ctx.provenance, StrictClockProvenance.native);
-        final gate = Completer<void>();
-        nativeApi.queryGate = () => gate.future;
+        final gate = nativeApi.holderBudget.release;
         final holder = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
         final waiter = expectLater(
           ntsQuery(spec: spec, bridgeConcurrencyCap: 1, context: ctx),
@@ -7138,6 +7138,7 @@ void main() {
           if (!gate.isCompleted) gate.complete();
           await holder;
         }
+        expect(nativeApi.holderBudget.disposals, 1);
         expect(ctx.isValid, isTrue);
       } finally {
         NtsRustLib.instance.resetState();
