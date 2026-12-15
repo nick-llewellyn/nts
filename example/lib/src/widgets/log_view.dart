@@ -4,9 +4,11 @@
 //   * Auto-scrolls to the newest entry on every append, but only if
 //     the user hasn't manually scrolled away from the bottom — that
 //     way they can pause and read without the view yanking them
-//     forward. The scroll is driven by a signals `effect()` so the
-//     listener fires exactly when `entries.value` changes rather than
-//     piggy-backing on widget builds.
+//     forward. Any input counts, not just a drag: the wheel, a page
+//     action, a scrollbar thumb or track. Returning to the bottom
+//     resumes following. The scroll is driven by a signal subscription
+//     so the listener fires exactly when `entries.value` changes
+//     rather than piggy-backing on widget builds.
 //   * Renders the buffer as one long monospaced `SelectableText` so
 //     the user can select arbitrary substrings (e.g. a single error
 //     line) and copy with the standard system gesture, satisfying the
@@ -15,19 +17,23 @@
 //     buffer as plain text. The system sheet routes to Mail / Drive /
 //     AirDrop / Files / etc. without any further plumbing.
 
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:signals/signals.dart' show effect;
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
 import '../state/log_entry.dart';
 import '../theme/nts_colors.dart';
 
+Future<ShareResult> _share(ShareParams params) =>
+    SharePlus.instance.share(params);
+
 class LogView extends StatefulWidget {
-  const LogView({super.key, required this.state});
+  const LogView({super.key, required this.state, this.share = _share});
 
   final AppState state;
+  final Future<ShareResult> Function(ShareParams) share;
 
   @override
   State<LogView> createState() => _LogViewState();
@@ -36,10 +42,15 @@ class LogView extends StatefulWidget {
 class _LogViewState extends State<LogView> {
   final ScrollController _scroll = ScrollController();
 
-  /// Cleanup function returned by `signals.effect()`. Disposed in
-  /// [dispose] so the listener does not outlive the widget when the
-  /// home page is rebuilt (e.g. on hot reload or theme switch).
-  void Function()? _disposeAutoScroll;
+  late void Function() _unsubscribe;
+  bool _following = true;
+  bool _scheduled = false;
+
+  /// Where our in-flight follow animation is heading, or null when it
+  /// isn't running. It tells our own end-of-scroll notification from
+  /// someone else's.
+  double? _followTarget;
+  int _followRuns = 0;
 
   /// "Stickiness" tolerance, in pixels: any scroll position closer to
   /// `maxScrollExtent` than this counts as "at the bottom" and will
@@ -50,61 +61,121 @@ class _LogViewState extends State<LogView> {
   @override
   void initState() {
     super.initState();
-    // Register a signals `effect` so we re-evaluate exactly when the
-    // log buffer mutates, instead of running side-effects from the
-    // `SignalBuilder` builder. Reading `entries.value` once is enough to bind
-    // the dependency; we don't actually need the snapshot here.
-    _disposeAutoScroll = effect(() {
-      // ignore: unused_local_variable
-      final _ = widget.state.log.entries.value;
+    _bindLog();
+  }
+
+  @override
+  void didUpdateWidget(LogView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state.log == widget.state.log) return;
+    _unsubscribe();
+    _bindLog();
+  }
+
+  // Nothing the reader set in motion on the previous log carries over to
+  // this one: the end of a page animation or fling would otherwise read as
+  // them stopping short of the bottom of the new log. Stop whatever is
+  // still running, and orphan our own follow animation's completion, so the
+  // new log follows from wherever the view is now.
+  void _discardScrollIntent() {
+    _followRuns++;
+    _followTarget = null;
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if (pos.isScrollingNotifier.value) pos.jumpTo(pos.pixels);
+  }
+
+  void _bindLog() {
+    _discardScrollIntent();
+    _following = true;
+    _unsubscribe = widget.state.log.entries.subscribe((entries) {
+      if (entries.isEmpty) {
+        // Cleared: a log starting over follows, whatever scrolling is still
+        // in flight over the entries it just lost, even if it is refilled
+        // before a frame shows it empty.
+        _discardScrollIntent();
+        _following = true;
+      }
       _scheduleAutoScroll();
     });
   }
 
   @override
   void dispose() {
-    _disposeAutoScroll?.call();
+    _unsubscribe();
     _scroll.dispose();
     super.dispose();
   }
 
-  /// Scroll the viewport to the newest entry on the next frame, but
-  /// only when the user is already pinned within [_stickyThresholdPx]
-  /// of the bottom — readers who scrolled up to inspect an older line
-  /// are deliberately *not* yanked forward.
-  ///
-  /// The stickiness decision is made *synchronously* against the
-  /// current (pre-append) layout, before `SignalBuilder` has rebuilt and the
-  /// viewport has remeasured. Deferring it into the post-frame
-  /// callback would compare the user's unchanged `pos.pixels` against
-  /// the post-append (larger) `maxScrollExtent`, so any burst of
-  /// appends taller than [_stickyThresholdPx] would mis-classify a
-  /// reader who *was* at the bottom as "scrolled up" and skip the
-  /// follow-scroll. The animation target is still resolved inside the
-  /// post-frame callback so it reads the freshly grown extent.
-  void _scheduleAutoScroll() {
-    final bool followToBottom;
-    if (_scroll.hasClients) {
-      final pos = _scroll.position;
-      followToBottom = pos.pixels >= pos.maxScrollExtent - _stickyThresholdPx;
-    } else {
-      // First frame: nothing has been laid out yet, so the user
-      // cannot have scrolled away. Treat that as "follow".
-      followToBottom = true;
+  // Only user input changes intent. During our animation the viewport
+  // can be far behind the newest entry, especially across frames, so
+  // the end of that animation must not be read as the user stopping
+  // short of the bottom.
+  //
+  // A drag or wheel reports a user scroll direction. Page actions and
+  // scrollbar track clicks animate with `moveTo` and thumb drags jump,
+  // and neither reports one, so they are read from the scroll itself:
+  // we only ever scroll down, so a move up is the user's, and a scroll
+  // that ends anywhere but where we were heading is the user's too.
+  bool _onScroll(ScrollNotification event) {
+    if (event.depth != 0) return false;
+    final metrics = event.metrics;
+    if (event is UserScrollNotification) {
+      _following =
+          event.direction == ScrollDirection.idle &&
+          metrics.extentAfter <= _stickyThresholdPx;
+    } else if (event is ScrollUpdateNotification) {
+      if ((event.scrollDelta ?? 0) < 0) _following = false;
+    } else if (event is ScrollEndNotification) {
+      final target = _followTarget;
+      final ours = target != null && (metrics.pixels - target).abs() <= 1;
+      if (!ours) _following = metrics.extentAfter <= _stickyThresholdPx;
     }
-    if (!followToBottom) return;
+    return false;
+  }
+
+  // The follow animation completes when it reaches its target and also
+  // when something replaces it. A page action or scrollbar track click
+  // that replaces it while the viewport is still far behind scrolls
+  // down too, so neither the direction nor its own end gives it away
+  // before an append could start a new follow animation and cancel it.
+  // Stopping short of the target, with the bottom still out of reach, is
+  // the reader taking over: hand the log to them now.
+  void _followEnded(int run, double target) {
+    // A later follow animation owns the target now.
+    if (run != _followRuns) return;
+    _followTarget = null;
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if ((pos.pixels - target).abs() > 1 &&
+        pos.extentAfter > _stickyThresholdPx) {
+      _following = false;
+    }
+  }
+
+  void _scheduleAutoScroll() {
+    if (!_following || _scheduled) return;
+    _scheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      _scheduled = false;
+      if (!mounted || !_following || !_scroll.hasClients) return;
       final pos = _scroll.position;
-      // animateTo is preferred here so a burst of appends (e.g. a
-      // probe-all run) reads as a smooth follow rather than a series
-      // of teleports. The 120 ms ease-out lands well below the next
-      // frame budget on a 60Hz display while still being perceptible.
-      _scroll.animateTo(
-        pos.maxScrollExtent,
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
-      );
+      if (pos.extentAfter == 0) return;
+      // Something other than our own animation is already moving the log,
+      // and began since the append queued this callback: a page action or
+      // track click has not yet moved it or reported a direction when the
+      // frame ends. Let it run rather than cancel it.
+      if (pos.isScrollingNotifier.value && _followTarget == null) return;
+      final target = pos.maxScrollExtent;
+      final run = ++_followRuns;
+      _followTarget = target;
+      _scroll
+          .animateTo(
+            target,
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+          )
+          .whenComplete(() => _followEnded(run, target));
     });
   }
 
@@ -118,42 +189,45 @@ class _LogViewState extends State<LogView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _LogHeader(state: widget.state),
+          _LogHeader(state: widget.state, share: widget.share),
           const Divider(height: 1),
           Expanded(
-            child: SignalBuilder(
-              builder: (context) {
-                final entries = widget.state.log.entries.value;
-                if (entries.isEmpty) {
-                  return Center(
-                    child: Text(
-                      'Log is empty — run an NTS query to populate it.',
-                      style: theme.textTheme.bodySmall,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
+              child: SignalBuilder(
+                builder: (context) {
+                  final entries = widget.state.log.entries.value;
+                  if (entries.isEmpty) {
+                    return Center(
+                      child: Text(
+                        'Log is empty — run an NTS query to populate it.',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    );
+                  }
+                  return Scrollbar(
+                    controller: _scroll,
+                    child: SingleChildScrollView(
+                      controller: _scroll,
+                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                      child: SelectableText.rich(
+                        TextSpan(
+                          children: [
+                            for (var i = 0; i < entries.length; i++) ...[
+                              if (i > 0) const TextSpan(text: '\n'),
+                              ...buildLogEntrySpans(theme, colors, entries[i]),
+                            ],
+                          ],
+                        ),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          height: 1.35,
+                        ),
+                      ),
                     ),
                   );
-                }
-                return Scrollbar(
-                  controller: _scroll,
-                  child: SingleChildScrollView(
-                    controller: _scroll,
-                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                    child: SelectableText.rich(
-                      TextSpan(
-                        children: [
-                          for (var i = 0; i < entries.length; i++) ...[
-                            if (i > 0) const TextSpan(text: '\n'),
-                            ...buildLogEntrySpans(theme, colors, entries[i]),
-                          ],
-                        ],
-                      ),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                        height: 1.35,
-                      ),
-                    ),
-                  ),
-                );
-              },
+                },
+              ),
             ),
           ),
         ],
@@ -228,9 +302,10 @@ List<InlineSpan> buildLogEntrySpans(
 }
 
 class _LogHeader extends StatelessWidget {
-  const _LogHeader({required this.state});
+  const _LogHeader({required this.state, required this.share});
 
   final AppState state;
+  final Future<ShareResult> Function(ShareParams) share;
 
   @override
   Widget build(BuildContext context) {
@@ -251,7 +326,7 @@ class _LogHeader extends StatelessWidget {
                   IconButton(
                     tooltip: 'Share log',
                     icon: const Icon(Icons.share),
-                    onPressed: empty ? null : () => _shareLog(context, state),
+                    onPressed: empty ? null : _shareLog,
                   ),
                   IconButton(
                     tooltip: 'Clear log',
@@ -267,13 +342,21 @@ class _LogHeader extends StatelessWidget {
     );
   }
 
-  static Future<void> _shareLog(BuildContext context, AppState state) async {
+  Future<void> _shareLog() async {
     final text = state.log.exportAsText();
     if (text.isEmpty) return;
     final params = ShareParams(
       text: text,
       subject: 'nts log (${state.bridgeMode})',
     );
-    await SharePlus.instance.share(params);
+    try {
+      // Dismissal and platforms without result reporting are not errors.
+      await share(params);
+    } catch (_) {
+      state.log.warn(
+        'share',
+        'Could not share the log. Try copying it instead.',
+      );
+    }
   }
 }

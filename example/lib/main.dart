@@ -247,7 +247,15 @@ class NtsExampleApp extends StatefulWidget {
 }
 
 class _NtsExampleAppState extends State<NtsExampleApp> {
-  late final NtsController _controller = NtsController(widget.state);
+  late NtsController _controller = NtsController(widget.state);
+
+  @override
+  void didUpdateWidget(NtsExampleApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state == widget.state) return;
+    _controller.dispose();
+    _controller = NtsController(widget.state);
+  }
 
   @override
   void dispose() {
@@ -271,7 +279,11 @@ class _NtsExampleAppState extends State<NtsExampleApp> {
       home: _Shell(
         loadError: widget.state.bridgeLoadError,
         mockFallback: widget.state.mockFallback,
-        child: HomePage(state: widget.state, controller: _controller),
+        child: HomePage(
+          key: ObjectKey(widget.state),
+          state: widget.state,
+          controller: _controller,
+        ),
       ),
     );
   }
