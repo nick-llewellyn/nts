@@ -1206,7 +1206,7 @@ void main() {
     test('error_type does not collide with any NtsError tag', () {
       final variantTags = {for (final err in _allNtsErrors) errorTypeName(err)};
       // Not a sealed-type variant: the CLI's own synthetic tag for a
-      // throwable that is not an NtsError (`_Ctx.unhandled` in
+      // throwable that is not an NtsError (`CliOutput.unhandled` in
       // bin/nts_cli.dart), so it has no switch arm to derive from.
       const syntheticTags = {'Unhandled'};
       // Kept in a separate set deliberately. Folding the synthetic tag

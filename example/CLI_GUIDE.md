@@ -52,7 +52,7 @@ failure should fail the run.
 | `--trust-mode <mode>`      | Which root certificates the TLS handshake is allowed to trust: `platform-with-fallback`, `platform-only`, `bundled-only`, or `custom`. See [Trust modes](#trust-modes).                                                                                                          | platform-with-fallback |
 | `--custom-roots <path>`    | A PEM certificate bundle or a single DER-encoded certificate to trust. Required by `--trust-mode=custom`, and rejected with every other mode.                        | —       |
 | `--crypto-policy <policy>` | Cryptographic policy for every handshake: `standard` (hybrid PQ preferred with classical fallback) or `strict-post-quantum` (ML-KEM key exchange, 256-bit TLS 1.3 cipher suites, and 256-bit NTS AEADs `[17, 31]` only). See [Crypto policy](#crypto-policy).                        | standard |
-| `--require-trust-backend <b>` | Assert that each handshake actually authenticated through this backend: `platform`, `platform-with-hybrid-fallback`, `webpki-roots`, or `custom`. A host that used a different one is reported as a failure instead of a success.                                              | —       |
+| `--require-trust-backend <b>` | Assert that calls resolve this backend (not proof of authentication): `platform`, `platform-with-hybrid-fallback`, `webpki-roots`, or `custom`. A host that used a different one is reported as a failure instead of a success.                                              | —       |
 | `--clock-mode <mode>`      | Run the package's time calls instead of a raw query: `legacy` (`getTime`), `strict` (`getTimeStrict` on one resolved strict clock) or `compare` (both, plus a comparison line). Cannot be combined with `--warm`, `--timeout` or `--dns-cap`. See [Clock modes](#clock-modes). | off (raw query) |
 | `--verification-time <t>`  | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) to pin certificate validation to instead of the device clock (`VerificationTime.exact`). Applies to every mode. Cannot be combined with `--min-verification-time`. See [Verification time](#verification-time). | device clock |
 | `--min-verification-time <t>` | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) enforcing a lower bound `max(device_clock, floor)` during certificate validation (`VerificationTime.atLeast`). Applies to every mode. Cannot be combined with `--verification-time`. See [Verification time](#verification-time). | device clock |
@@ -148,7 +148,7 @@ neither verification-time flag supplied) per-chain for a few
 known-awkward certificate shapes. That is the most
 permissive setting, and it is what every run does when `--trust-mode`
 is omitted. Both paths are silent, which is what makes
-`--require-trust-backend` worth passing: the negotiated backend is the
+`--require-trust-backend` worth passing: the resolved backend is the
 only way to tell from the outside which one was taken.
 
 | Mode | Trusts |
@@ -172,7 +172,7 @@ modes:
   passed). That case reports `TrustBackendUnavailable`.
 
 `--require-trust-backend` is a separate question: not "what may this
-run trust?" but "what did it actually end up trusting?". It is worth
+run trust?" but "which backend did the call resolve?". It is worth
 pairing with `platform-with-fallback`, which is the one mode that can
 resolve several different ways, so you can detect a silent fallback
 rather than assuming it didn't happen.
@@ -182,10 +182,9 @@ Contradictory combinations are allowed on purpose — asking for
 reasonable way to prove to yourself that it cannot succeed, and the
 resulting message says exactly what happened.
 
-Both flags work with `--mock`, so a script can be exercised without
-network access. The simulator honours the mode you select but does not
-read the certificates in `--custom-roots`, so `custom` reports success
-against any file that passes the check described below.
+Both flags work with `--mock` for offline scripts. The CLI still checks
+the roots file as described below, but the simulated backend never
+verifies a server certificate.
 
 ### The roots file
 
@@ -375,9 +374,10 @@ did not survive.
 
 ## Verification time
 
-Two mutually exclusive flags control the timestamp the engine uses to
-judge certificate validity; both affect only certificate validation (the
-time the server reports is unaffected) and apply to every mode:
+Two mutually exclusive flags control the timestamp the native engine
+uses to judge certificate validity in every mode. Neither changes the
+time the server reports. Under `--mock` they record requests only; the
+simulated run does not check certificates.
 
 - **`--verification-time <t>`** (`VerificationTime.exact`) replaces the
   device clock unconditionally with `<t>`. Use it when the device clock
@@ -529,20 +529,19 @@ Common variants:
 
 ### Trust backend mismatch
 
-If `--require-trust-backend` was passed and a host authenticated
-through a different backend, that host reports a mismatch instead of
-its usual success line:
+If a call resolves a backend different from `--require-trust-backend`,
+the mismatch replaces the usual success or an attributed failure:
 
 ```text
 2026-04-26T11:05:02.091473Z ERROR nts_query [nts.netnod.se]  FAIL  trust backend mismatch: required=platform  actual=webpki-fallback
 ```
 
-The handshake itself worked — this is your own assertion failing, not
-the server misbehaving. The host still gets its usual `Starting query`
-line first; what changes is the terminal result, of which there is
-exactly one: the mismatch replaces the success line rather than
-following it, so a per-host count over the terminal results stays
-accurate. The mismatch counts as a failure for `--exit-on-error`.
+This is a failed local assertion, not proof the handshake worked. The
+initial backend can be resolved before DNS, TCP or TLS. Even an unreachable
+host can mismatch. A failure with no attributed backend keeps its original
+error. On Android the native hybrid fallback is reported only after the
+fallback verifier accepts a chain; that still does not prove a completed
+NTS exchange. A mismatch counts as a failure for `--exit-on-error`.
 
 `actual=` uses the same short labels as the `trust=` field on a success
 line, so `platform-with-hybrid-fallback` appears as `webpki-fallback`
@@ -566,21 +565,26 @@ can disagree about how results are laid out, and every host then fails
 with an `Unhandled: RangeError` that looks like a protocol fault. Run
 `cargo build --release` from the crate directory the warning names
 (`rust/` unless you passed `--library`) and try again. The run is not
-blocked, because the mismatch is possible rather than certain.
+blocked, because the mismatch is possible rather than certain. Under
+`--json` this is one `bridge_warning` event on stderr (`level: WARN`,
+`source: nts_bridge`, `host: -`, `message` with escaped newlines). The
+check runs before the library loads, so the warning can precede a plain
+text setup error if the library then fails to load.
 
 ## JSON output
 
 Pass `--json` to swap the human format for newline-delimited JSON
-(NDJSON). Every line is a self-contained JSON object with a stable
-envelope:
+(NDJSON). For a run that starts successfully, every line on either
+stream is a self-contained JSON object with a stable envelope. Help,
+usage errors and fatal setup diagnostics (exits 64 and 70) remain text.
 
 | Field    | Type   | Meaning                                              |
 | -------- | ------ | ---------------------------------------------------- |
 | `ts`     | string | UTC ISO-8601 timestamp the event was emitted        |
 | `level`  | string | `INFO`, `WARN`, or `ERROR`                          |
-| `source` | string | `nts_query`, `nts_warm_cookies`, `nts_dns_pool`, or under `--clock-mode` `nts_get_time`, `nts_get_time_strict`, `nts_compare_clocks`, `strict_clock` |
+| `source` | string | `nts_query`, `nts_warm_cookies`, `nts_dns_pool`, `nts_bridge`, or under `--clock-mode` `nts_get_time`, `nts_get_time_strict`, `nts_compare_clocks`, `strict_clock` |
 | `host`   | string | The hostname this event relates to (`-` when none)  |
-| `event`  | string | `start`, `success`, `error`, `dns_pool_stats`, or under `--clock-mode` `resolved`, `context_state`, `incomplete` |
+| `event`  | string | `start`, `success`, `error`, `dns_pool_stats`, `bridge_warning`, or under `--clock-mode` `resolved`, `context_state`, `incomplete` |
 
 `success` events for `nts_query` carry the parsed sample (`utc`,
 `utc_unix_micros`, `rtt_micros`, `stratum`, `aead_id`, `aead_label`,
@@ -593,18 +597,22 @@ events add `error_type` (the variant tag —
 human-readable description text mode prints), and `severity` (`warn`
 or `error`).
 
-Five envelope fields are conditional, because they describe the
-invocation rather than any one handshake: `trust_mode` appears only
+Run options add fields to **every** event, including pool statistics,
+starts, warnings and errors. `trust_mode` appears only
 when `--trust-mode` was passed, `crypto_policy` only when
 `--crypto-policy` was passed, `required_trust_backend` only when
 `--require-trust-backend` was, `clock_mode` only when `--clock-mode`
 was, `verification_time` only when `--verification-time` was, and
-`min_verification_time` only when `--min-verification-time` was. A run
-using none of those flags produces exactly the records it always has. When present they ride every record
-in the stream, including the trailing `dns_pool_stats` one, so a
-consumer can read the policy off whichever line it happens to hold.
+`min_verification_time` only when `--min-verification-time` was. The two
+time fields are mutually exclusive and record the **requested** instant
+or floor, not the time a verifier actually used.
 
-Under `--clock-mode`, `success` events carry a different payload:
+`--mock` adds `"simulated": true` to every JSON record on both streams.
+No TLS or certificate check occurred, even if the event reports a backend,
+a success or the same strict-policy refusal message as the native engine.
+Native records omit `simulated`; older simulated logs lack the marker too.
+
+Under `--clock-mode`, successes omit `ke_warnings` and carry a different payload:
 
 - `nts_get_time` and `nts_get_time_strict`: `clock` (`legacy` or
   `strict`), `utc` and `utc_unix_micros` (the *projected current*
@@ -630,7 +638,7 @@ Under `--clock-mode`, `success` events carry a different payload:
   time; `missing` lists which (`legacy`, `strict`).
 
 A `--require-trust-backend` mismatch arrives as an `error` event with
-`error_type` set to `TrustBackendMismatch`, alongside the negotiated
+`error_type` set to `TrustBackendMismatch`, alongside the resolved
 `trust_backend`. The tag sits in the same namespace as the protocol
 error tags and does not collide with any of them, so `jq` can tell a
 policy assertion failure from a server-side one:
@@ -653,9 +661,19 @@ process.
 {"ts":"…","level":"INFO","source":"nts_dns_pool","host":"-","event":"dns_pool_stats","refused":0,"spawn_failed":0,"recovered":2,"in_flight":0,"high_water_mark":2}
 ```
 
-Successes still go to stdout, failures still go to stderr — the same
-stream split as text mode — so `jq` over stdout sees only the working
-hosts and stderr captures the diagnostic stream cleanly.
+Stdout includes `start` even for failed hosts, plus pool statistics and
+other informational events. Select `success` explicitly. For example,
+this mixed simulated run prints only `time.xargs.org`:
+
+```bash
+fvm dart run bin/nts_cli.dart --mock --warm --json \
+  --crypto-policy=strict-post-quantum time.xargs.org time.cloudflare.com 2>&1 \
+  | jq -r 'select(.event == "success" and .source == "nts_warm_cookies") | .host'
+```
+
+For legacy clock results, select `.event == "success" and .source == "nts_get_time"`.
+In compare mode filter by source to avoid counting the two halves and their
+comparison as three hosts.
 
 ## Streams and exit codes
 
@@ -675,5 +693,6 @@ mode.
 By default, a run where every host produced a `WARN` still exits `0`
 provided the engine itself initialised — the CLI treats per-host
 failures as information, not as an overall command failure. Pass
-`--exit-on-error` to opt into the stricter "any failure is a failure"
-semantics commonly expected by CI runners.
+`--exit-on-error` to fail the run on a host failure. A `bridge_warning`
+alone never changes the exit code, so use the exit code rather than the
+presence of stderr output in CI.

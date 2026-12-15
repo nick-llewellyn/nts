@@ -353,9 +353,26 @@ Future<void> main(List<String> argv) async {
     exit(64);
   }
 
+  final simulated = args['mock'] as bool;
+  final ctx = CliOutput(
+    json: args['json'] as bool,
+    runFields: {
+      if (simulated) 'simulated': true,
+      if (trustModeRaw != null) 'trust_mode': trustMode.name,
+      if (cryptoPolicyRaw != null) 'crypto_policy': cryptoPolicy.name,
+      if (requiredBackend != null)
+        'required_trust_backend': requiredBackend.name,
+      if (clockMode != null) 'clock_mode': clockMode.name,
+      if (verificationTime case VerificationTimeExact(:final instant))
+        'verification_time': instant.toIso8601String(),
+      if (verificationTime case VerificationTimeAtLeast(:final floor))
+        'min_verification_time': floor.toIso8601String(),
+    },
+  );
   await initBridge(
-    useMock: args['mock'] as bool,
+    useMock: simulated,
     libraryPath: args['library'] as String?,
+    onWarning: ctx.bridgeWarning,
   );
 
   // Default policy keeps routing through the top-level functions and
@@ -398,21 +415,6 @@ Future<void> main(List<String> argv) async {
       exit(64);
     }
   }
-
-  final ctx = _Ctx(
-    json: args['json'] as bool,
-    runFields: {
-      if (trustModeRaw != null) 'trust_mode': trustMode.name,
-      if (cryptoPolicyRaw != null) 'crypto_policy': cryptoPolicy.name,
-      if (requiredBackend != null)
-        'required_trust_backend': requiredBackend.name,
-      if (clockMode != null) 'clock_mode': clockMode.name,
-      if (verificationTime case VerificationTimeExact(:final instant))
-        'verification_time': instant.toIso8601String(),
-      if (verificationTime case VerificationTimeAtLeast(:final floor))
-        'min_verification_time': floor.toIso8601String(),
-    },
-  );
 
   // A strict clock is resolved once, before any host is contacted. If
   // there is none, say why and stop: substituting the legacy clock would
@@ -571,7 +573,7 @@ Future<void> _runClockHost(
 Future<void> _runQuery(
   NtsServerSpec spec,
   Duration timeout,
-  _Ctx ctx, {
+  CliOutput ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
   required VerificationTime? verificationTime,
@@ -632,7 +634,7 @@ Future<void> _runQuery(
 Future<void> _runWarm(
   NtsServerSpec spec,
   Duration timeout,
-  _Ctx ctx, {
+  CliOutput ctx, {
   required NtsClient? client,
   required TrustBackend? requiredBackend,
   required VerificationTime? verificationTime,
@@ -694,15 +696,20 @@ Future<void> _runWarm(
 /// helpers don't have to thread it through every emit, and tracks
 /// whether any host produced a warn / error result so `--exit-on-error`
 /// can resolve to the right exit code after `Future.wait` completes.
-class _Ctx implements ClockRunReporter {
-  _Ctx({required this.json, this.runFields = const {}});
+///
+/// Public only so `test/bridge_loader_test.dart` can pin that the
+/// failure accounting ignores [bridgeWarning]; nothing else imports this
+/// entrypoint.
+class CliOutput implements ClockRunReporter {
+  CliOutput({required this.json, this.runFields = const {}});
 
   final bool json;
 
   /// Run-scoped provenance merged into every `--json` record:
   /// `trust_mode` when `--trust-mode` was passed,
   /// `required_trust_backend` when `--require-trust-backend` was,
-  /// `crypto_policy`, `clock_mode` and `verification_time` likewise.
+  /// `crypto_policy`, `clock_mode` and either `verification_time` or
+  /// `min_verification_time` likewise. Only `--mock` adds `simulated`.
   /// Empty when none appeared, which keeps a flagless run's records
   /// byte-identical to the pre-flag tool's. This belongs to the CLI
   /// rather than to the shared `json…` formatters, whose payloads
@@ -710,6 +717,18 @@ class _Ctx implements ClockRunReporter {
   final Map<String, Object?> runFields;
 
   bool anyFailed = false;
+
+  /// A stale library is advisory, not a host failure for --exit-on-error.
+  void bridgeWarning(String message) {
+    if (json) {
+      _writeJson(stderr, {
+        ..._envelope('WARN', 'nts_bridge', '-', 'bridge_warning'),
+        'message': message,
+      });
+    } else {
+      stderr.writeln(message);
+    }
+  }
 
   @override
   void start(String source, String host, String message) {
@@ -793,10 +812,10 @@ class _Ctx implements ClockRunReporter {
     }
   }
 
-  /// A `--require-trust-backend` assertion failure: the handshake
-  /// completed, but under a different backend than the run demanded.
+  /// The call resolved a different backend than required. Resolution
+  /// need not imply a completed handshake.
   ///
-  /// Emitted *instead of* the host's success record, so exactly one
+  /// Emitted *instead of* the host's success or error record, so one
   /// terminal record per host survives, and always at `ERROR` — the
   /// assertion is the operator's own policy, so there is no
   /// warn-severity variant to classify against.

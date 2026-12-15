@@ -558,29 +558,30 @@ runners.
 ### JSON output
 
 `--json` swaps the human log format for newline-delimited JSON
-(NDJSON). Every line is a self-contained object with a stable envelope
+(NDJSON). Once the run starts, each line is an object with a stable envelope
 (`ts`, `level`, `source`, `host`, `event`) plus event-specific
 fields. `success` events for `nts_query` carry the parsed sample;
 `error` events carry the `error_type` variant tag (`Network`,
 `Timeout`, `Authentication`, …), the human `message`, and the
-`severity`. The same stdout / stderr split as text mode applies, so
-`jq` over stdout still sees only the working hosts.
+`severity`. Stdout also contains starts for failed hosts and pool
+statistics. Filter with `jq -r 'select(.event == "success") | .host'`;
+filter `source` too when comparing clocks. A stale but usable library
+produces one `bridge_warning` event on stderr, not a failed host. Usage
+and fatal setup errors remain text.
 
-`success` events also carry `ke_warnings`, the raw NTS-KE warning
-codes (RFC 8915 §4.1.4) the handshake produced. The key is always
-present — an empty list for every server observed in practice, since
-the IANA registry has no assignments — so a consumer can index it
-without a presence check. The text renderings instead omit the
-`ke-warnings=[…]` segment entirely when there are no codes, keeping
-the common-case log line quiet.
+Only `nts_query` and `nts_warm_cookies` successes include `ke_warnings`,
+the raw NTS-KE warning codes (RFC 8915 §4.1.4), empty if none. Clock-mode
+successes omit that field. See [event schemas](CLI_GUIDE.md#json-output).
 
-Three envelope keys are conditional, because they describe the
-invocation rather than a single handshake: `trust_mode` appears only
-when `--trust-mode` was passed, `crypto_policy` only when
-`--crypto-policy` was passed, and `required_trust_backend` only when
-`--require-trust-backend` was, so a run using none of those flags emits
-the records it always has. When present they ride every record in the
-stream, `dns_pool_stats` included. A `--require-trust-backend`
+The corresponding flags add `trust_mode`, `crypto_policy`,
+`required_trust_backend`, `clock_mode`, `verification_time` or
+`min_verification_time` to every record, including `dns_pool_stats`.
+The last two are mutually exclusive requested inputs, not evidence of
+verification. `--mock` marks every JSON event on both streams with
+`"simulated": true`; simulated results involve no TLS or certificate
+checks. Native events omit that key.
+
+A `--require-trust-backend`
 mismatch arrives as an `error` event whose `error_type` is
 `TrustBackendMismatch` — distinct from every `NtsError` tag — carrying
 the resolved `trust_backend` alongside the demanded
@@ -589,7 +590,7 @@ the resolved `trust_backend` alongside the demanded
 surfaced as, since the attribution rides on the error too. The initial
 backend is resolved before any DNS, connect, or TLS I/O, so this
 asserts which anchor set the call was configured with, not that a chain
-was verified against it — an unreachable host can mismatch. Android's
+was verified against it — an unreachable host can mismatch. On native Android,
 `platform-with-hybrid-fallback` is the one value resolved later, when
 the fallback verifier accepts a chain during TLS, so that one does
 evidence a verified chain.
