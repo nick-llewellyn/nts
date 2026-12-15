@@ -202,7 +202,13 @@ void main() {
           timeoutMs: 5000,
           dnsConcurrencyCap: 4,
         ),
-        throwsA(isA<NtsError_Authentication>()),
+        throwsA(
+          isA<NtsError_Authentication>().having(
+            (error) => error.trustBackend,
+            'backend',
+            TrustBackend.platform,
+          ),
+        ),
       );
 
       final after = api.crateApiNtsNtsTrustStatus();

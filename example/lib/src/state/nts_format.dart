@@ -35,6 +35,7 @@ import 'package:nts/nts.dart'
         StrictClockUninitialized,
         StrictClockUnsupported,
         StrictSyncedTime,
+        TimeoutPhase,
         TrustBackend,
         TrustMode;
 
@@ -1199,6 +1200,10 @@ String describeError(NtsError err) => switch (err) {
   NtsErrorKeProtocol(:final message) => 'KeProtocol: $message',
   NtsErrorNtpProtocol(:final message) => 'NtpProtocol: $message',
   NtsErrorAuthentication(:final message) => 'Authentication: $message',
+  NtsErrorTimeout(phase: TimeoutPhase.dnsSaturation) =>
+    'Timeout (dnsSaturation: local DNS worker limit reached; lookup refused)',
+  NtsErrorTimeout(phase: TimeoutPhase.dnsSpawnFailed) =>
+    'Timeout (dnsSpawnFailed: local DNS worker could not start)',
   NtsErrorTimeout(:final phase) =>
     'Timeout (deadline expired in phase ${phase.name})',
   NtsErrorNoCookies() =>

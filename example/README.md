@@ -523,8 +523,9 @@ counters are process-global and belong to the run, not to any one host.
 
 `refused` and `spawn-failed` are the pair worth reading. Both collapse
 onto `NtsError.timeout` on the error channel (as
-`TimeoutPhase.dnsSaturation` and `TimeoutPhase.dnsSpawnFailed`), so
-without the counters a run of timeouts gives no way to tell them apart:
+`TimeoutPhase.dnsSaturation` and `TimeoutPhase.dnsSpawnFailed`). The
+error text names the phase and calls it a local refusal rather than a
+missed deadline; the counters say how often each happened:
 
 | Counter climbing | Meaning                                           | Action                        |
 | ---------------- | ------------------------------------------------- | ----------------------------- |

@@ -27,17 +27,6 @@ import 'package:nts/nts.dart'
         CryptoPolicy,
         NtsClient,
         NtsError,
-        NtsErrorAbiMismatch,
-        NtsErrorAuthentication,
-        NtsErrorClockFault,
-        NtsErrorInternal,
-        NtsErrorInvalidSpec,
-        NtsErrorKeProtocol,
-        NtsErrorNetwork,
-        NtsErrorNoCookies,
-        NtsErrorNtpProtocol,
-        NtsErrorTimeout,
-        NtsErrorTrustBackendUnavailable,
         NtsSyncedTime,
         StrictClockBootScopeUnavailable,
         StrictClockContext,
@@ -150,6 +139,10 @@ class NtsController {
   /// post a log warning when it is `null`.
   NtsClient? _client;
 
+  // Remember the first change that retired each in-flight client's handle
+  // without keeping it alive or confusing it with a subsequent change.
+  final _replacementReason = Expando<String>();
+
   /// Trust mode the active [_client] was constructed with. Tracked
   /// independently of [AppState.trustMode] so the subscription
   /// callback can short-circuit redundant reconstructions when the
@@ -199,10 +192,13 @@ class NtsController {
   /// native side complete against the state they started with; the
   /// [_isCurrent] stale checks in the action methods keep their results
   /// out of `AppState`.
-  void _replaceClient() {
+  void _replaceClient(String reason) {
     final previous = _client;
     _client = _mintClient();
-    previous?.dispose();
+    if (previous != null) {
+      _replacementReason[previous] = reason;
+      previous.dispose();
+    }
   }
 
   /// Whether a call started against `client` may still write to
@@ -225,7 +221,7 @@ class NtsController {
     final next = state.trustMode.value;
     if (next == _activeMode) return;
     _activeMode = next;
-    _replaceClient();
+    _replaceClient('trust mode');
     _setLastHandshakeBackend(
       host: null,
       backend: null,
@@ -252,7 +248,7 @@ class NtsController {
     final next = state.cryptoPolicy.value;
     if (next == _activeCryptoPolicy) return;
     _activeCryptoPolicy = next;
-    _replaceClient();
+    _replaceClient('crypto policy');
     _setLastHandshakeBackend(
       host: null,
       backend: null,
@@ -282,7 +278,7 @@ class NtsController {
     // which re-mints via _onTrustModeChanged.
     if (_disposed) return;
     if (state.trustMode.value != TrustMode.custom) return;
-    _replaceClient();
+    _replaceClient('custom roots');
     _setLastHandshakeBackend(
       host: null,
       backend: null,
@@ -358,7 +354,7 @@ class NtsController {
       _recordObservedPostQuantum(host, true);
       return;
     }
-    // Under `standard`, promote to verified PQ only when every required
+    // Under `standard`, record a PQ observation only when every required
     // dimension is explicitly reported and meets strict-PQ strength.
     // Missing telemetry (null cipher/KX/AEAD) or a weaker `standard`
     // negotiation (e.g. a server preferring AES-128 under Standard that
@@ -476,7 +472,7 @@ class NtsController {
         );
       }
     } on NtsError catch (err) {
-      _logError('nts_query', err, entry.hostname);
+      _logError('nts_query', err, entry.hostname, clientAtStart);
     } on FrbException catch (err, stack) {
       _logSupersededClient(
         'nts_query',
@@ -539,7 +535,7 @@ class NtsController {
         );
       }
     } on NtsError catch (err) {
-      _logError('nts_warm_cookies', err, entry.hostname);
+      _logError('nts_warm_cookies', err, entry.hostname, clientAtStart);
     } on FrbException catch (err, stack) {
       _logSupersededClient(
         'nts_warm_cookies',
@@ -610,7 +606,7 @@ class NtsController {
       }
       return synced;
     } on NtsError catch (err) {
-      _logError('nts_get_time', err, entry.hostname);
+      _logError('nts_get_time', err, entry.hostname, clientAtStart);
     } on FrbException catch (err, stack) {
       _logSupersededClient(
         'nts_get_time',
@@ -700,15 +696,18 @@ class NtsController {
   }
 
   /// Whether a [compareClocks] run started on `clientAtStart` may go
-  /// on. Logs why it stops when a trust-mode or custom-roots change
+  /// on. Logs why it stops when a policy or custom-roots change
   /// replaced the client; stops silently once the controller is
   /// disposed.
   bool _comparisonCurrent(NtsClient? clientAtStart, String host) {
     if (_disposed) return false;
     if (identical(clientAtStart, _client)) return true;
+    final reason = clientAtStart == null
+        ? 'client availability'
+        : _replacementReason[clientAtStart] ?? 'client';
     state.log.warn(
       'nts_compare_clocks',
-      'Comparison abandoned — the trust mode or custom roots changed '
+      'Comparison abandoned — the $reason changed '
           'mid-run, so the two paths would not share a client; see the lines '
           'above',
       host: host,
@@ -871,7 +870,7 @@ class NtsController {
       }
       return (time: synced, context: context);
     } on NtsError catch (err) {
-      _logError(source, err, entry.hostname);
+      _logError(source, err, entry.hostname, clientAtStart);
     } on StrictClockError catch (err) {
       state.log.error(
         source,
@@ -931,27 +930,10 @@ class NtsController {
     return 'strict clock: $clock';
   }
 
-  void _logError(String source, NtsError err, String host) {
-    final message = describeError(err);
-    // Variants whose precondition is "TLS handshake reached config-
-    // build time" carry the per-handshake trust-backend; thread it
-    // into the log entry so the on-screen log can attribute the
-    // failure to the same backend the success path would have shown.
-    // Variants that pre-date config construction have a `null`
-    // backend; the LogEntry just leaves the field unset.
-    final backend = switch (err) {
-      NtsErrorNetwork(:final trustBackend) => trustBackend,
-      NtsErrorKeProtocol(:final trustBackend) => trustBackend,
-      NtsErrorNtpProtocol(:final trustBackend) => trustBackend,
-      NtsErrorAuthentication(:final trustBackend) => trustBackend,
-      NtsErrorTimeout(:final trustBackend) => trustBackend,
-      NtsErrorNoCookies(:final trustBackend) => trustBackend,
-      NtsErrorClockFault(:final trustBackend) => trustBackend,
-      NtsErrorInvalidSpec() ||
-      NtsErrorTrustBackendUnavailable() ||
-      NtsErrorInternal() ||
-      NtsErrorAbiMismatch() => null,
-    };
+  void _logError(String source, NtsError err, String host, NtsClient client) {
+    final message =
+        '${describeError(err)}${_isCurrent(client) ? '' : _staleNote}';
+    final backend = errorTrustBackend(err);
     if (isErrorSeverity(err)) {
       state.log.error(source, message, host: host, trustBackend: backend);
     } else {

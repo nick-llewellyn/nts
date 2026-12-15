@@ -493,9 +493,12 @@ shared across the whole run — so the bracketed field reads `-`.
     └─ recovered=2  in-flight=0  high-water=2 (process lifetime)
 ```
 
-The two numbers on the headline answer a question the timeout messages
-cannot. A lookup that never got to run reports the same timeout either
-way, but the cause differs:
+A lookup that never got to run is reported as a `Timeout` that names
+the phase and says the refusal was local, not a server that missed its
+deadline: `dnsSaturation: local DNS worker limit reached; lookup refused`
+or `dnsSpawnFailed: local DNS worker could not start`. The two numbers on
+the headline add how many of each the run hit, which is what points at
+the remedy:
 
 - **`refused` above zero** — the run hit its own `--dns-cap` ceiling.
   Raise it.
@@ -519,7 +522,9 @@ If something goes wrong, the line carries `WARN` or `ERROR` instead of
 Common variants:
 
 - `Network` / `Timeout` (warn) — the handshake or time leg didn't
-  complete in time, or the network refused the connection.
+  complete in time, or the network refused the connection. A `Timeout`
+  that names `dnsSaturation` or `dnsSpawnFailed` is a local DNS refusal,
+  not the server (see [DNS pool line](#dns-pool-line-nts_dns_pool)).
 - `NoCookies` (warn) — the server reported no available cookies for the
   request, often after a cold start.
 - `Authentication` / `KeProtocol` / `NtpProtocol` (error) — the server

@@ -1804,6 +1804,21 @@ void main() {
     });
   });
 
+  test('immediate local DNS refusals are not deadline expiries', () {
+    expect(
+      describeError(const NtsError.timeout(phase: TimeoutPhase.dnsSaturation)),
+      'Timeout (dnsSaturation: local DNS worker limit reached; lookup refused)',
+    );
+    expect(
+      describeError(const NtsError.timeout(phase: TimeoutPhase.dnsSpawnFailed)),
+      'Timeout (dnsSpawnFailed: local DNS worker could not start)',
+    );
+    expect(
+      describeError(const NtsError.timeout(phase: TimeoutPhase.dnsTimeout)),
+      'Timeout (deadline expired in phase dnsTimeout)',
+    );
+  });
+
   group('timeoutPhaseName', () {
     test('returns the phase name for every Timeout phase', () {
       for (final phase in TimeoutPhase.values) {

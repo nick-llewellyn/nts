@@ -335,6 +335,23 @@ tarball.
   the CLI shares it.
   ([#466](https://github.com/nick-llewellyn/nts/pull/466))
 
+- **The example app labels simulated post-quantum results and attributes
+  late failures.** On the mock bridge, chosen or reached by fallback, the PQ
+  filter's tooltip and each badge's tooltip and accessibility label now call
+  post-quantum observations simulated instead of verified live; only the
+  native bridge reports live verification. A `WARN` or `ERROR` log entry
+  names the trust backend its call was configured with when one is known
+  (`[backend=…]`, which does not mean a certificate was verified). A failure
+  that arrives after a trust-mode, crypto-policy or custom-roots change
+  replaced its client is marked superseded, as a success already was, and an
+  abandoned Compare clocks run says which change stopped it. A local DNS
+  refusal (`dnsSaturation`, `dnsSpawnFailed`) is worded as a refusal, not a
+  missed deadline, in the app and in `nts_cli` text and JSON `message`
+  fields. `example/GUI_GUIDE.md`, `example/CLI_GUIDE.md` and
+  `example/README.md` describe it. The package and the Rust crate are
+  unchanged.
+  ([#493](https://github.com/nick-llewellyn/nts/pull/493))
+
 ### Fixed
 
 - **The example CLIs reject oversized timeouts and concurrency caps.**
