@@ -371,8 +371,14 @@ tarball.
   from missing or non-boolean metadata.
   ([#488](https://github.com/nick-llewellyn/nts/pull/488))
 
+- **Simulated queries and warm-ups reject malformed TLS host names.**
+  The example mock reports `InvalidSpec` for inputs such as `a..b` and
+  `[::1]` before selecting a backend or simulating negotiation. Use bare
+  IPv6 addresses such as `::1`.
+  ([#498](https://github.com/nick-llewellyn/nts/pull/498))
+
 - **The example mock refuses strict-policy hosts with the engine's wording.**
-  Under `--mock --crypto-policy strict-post-quantum`, a host outside the
+  Under `--mock --crypto-policy strict-post-quantum`, a valid host outside the
   known post-quantum set was refused with `mock: peer <host> does not support
   strict post-quantum ML-KEM / 256-bit policy`, so mock demos and tests did
   not show what a real server produces, and a script matching on `support the

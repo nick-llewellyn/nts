@@ -11,6 +11,7 @@ import 'package:nts/src/ffi/api/nts.dart'
     show
         CryptoPolicy,
         NtsError_Authentication,
+        NtsError_InvalidSpec,
         NtsError_Network,
         NtsServerSpec,
         TrustBackend,
@@ -53,6 +54,136 @@ String _readSharedAlertRefusal() {
 }
 
 void main() {
+  group('TLS server names', () {
+    for (final policy in [
+      null,
+      CryptoPolicy.standard,
+      CryptoPolicy.strictPostQuantum,
+    ]) {
+      test(
+        '$policy validates before backend selection or peer refusal',
+        () async {
+          final api = MockNtsApi(random: _FixedZeroRandom());
+          final client = policy == null
+              ? null
+              : api.crateApiNtsNtsClientWithPolicy(
+                  trustMode: const TrustMode.platformOnly(),
+                  cryptoPolicy: policy,
+                );
+          for (final host in [
+            'a..b',
+            '[::1]',
+            '::1%lo',
+            '::1\x00bad',
+            '-bad',
+            'bad-',
+            'a.123',
+            'a.0xFF',
+            '127.0.0.01',
+            '127.0.0.1.',
+            '127.1',
+            '256.0.0.1',
+            'a b',
+            'café.example',
+            '${'a' * 64}.test',
+            '${'a.' * 126}aa',
+          ]) {
+            final spec = NtsServerSpec(host: host, port: 4460);
+            final invalid = throwsA(
+              isA<NtsError_InvalidSpec>().having(
+                (e) => e.field0,
+                'diagnostic',
+                startsWith('host is not a valid TLS server name'),
+              ),
+            );
+            await expectLater(
+              client == null
+                  ? api.crateApiNtsNtsQuery(
+                      spec: spec,
+                      timeoutMs: 5000,
+                      dnsConcurrencyCap: 4,
+                    )
+                  : api.crateApiNtsNtsClientQuery(
+                      that: client,
+                      spec: spec,
+                      timeoutMs: 5000,
+                      dnsConcurrencyCap: 4,
+                    ),
+              invalid,
+              reason: host,
+            );
+            await expectLater(
+              client == null
+                  ? api.crateApiNtsNtsWarmCookies(
+                      spec: spec,
+                      timeoutMs: 5000,
+                      dnsConcurrencyCap: 4,
+                    )
+                  : api.crateApiNtsNtsClientWarmCookies(
+                      that: client,
+                      spec: spec,
+                      timeoutMs: 5000,
+                      dnsConcurrencyCap: 4,
+                    ),
+              invalid,
+              reason: host,
+            );
+          }
+          final status = api.crateApiNtsNtsTrustStatus();
+          expect(status.defaultClientBackend, isNull);
+          expect(status.defaultBackendPlatformCount.toInt(), 0);
+        },
+      );
+    }
+
+    test(
+      'valid DNS and bare IP addresses reach simulated operations',
+      () async {
+        final api = MockNtsApi(random: _FixedZeroRandom());
+        final client = api.crateApiNtsNtsClientWithPolicy(
+          trustMode: const TrustMode.bundledOnly(),
+          cryptoPolicy: CryptoPolicy.standard,
+        );
+        for (final host in [
+          'clock.example.',
+          '_clock.example',
+          'localhost',
+          '127.0.0.1',
+          '::1',
+          '2001:db8::42',
+        ]) {
+          final spec = NtsServerSpec(host: host, port: 4460);
+          await api.crateApiNtsNtsWarmCookies(
+            spec: spec,
+            timeoutMs: 5000,
+            dnsConcurrencyCap: 4,
+          );
+          // The zero draw reaches the synthetic failure only after validation.
+          await expectLater(
+            api.crateApiNtsNtsQuery(
+              spec: spec,
+              timeoutMs: 5000,
+              dnsConcurrencyCap: 4,
+            ),
+            throwsA(isA<NtsError_Authentication>()),
+          );
+          await api.crateApiNtsNtsClientQuery(
+            that: client,
+            spec: spec,
+            timeoutMs: 5000,
+            dnsConcurrencyCap: 4,
+          );
+          await api.crateApiNtsNtsClientWarmCookies(
+            that: client,
+            spec: spec,
+            timeoutMs: 5000,
+            dnsConcurrencyCap: 4,
+          );
+        }
+      },
+    );
+  });
+
   group('MockNtsApi singleton trust status', () {
     test('records platform backend and increments platform counter before '
         'synthetic AEAD authentication error', () async {

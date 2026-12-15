@@ -7,7 +7,15 @@
 // (which record, from which source, with what payload) rather than on
 // formatted text, with a few text checks where the wording is the point.
 
+// Record the generated bridge inputs, not just the public policy or JSON.
+// ignore_for_file: implementation_imports, invalid_use_of_internal_member
+
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' show Random;
+
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show PlatformInt64Util;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart'
@@ -26,6 +34,7 @@ import 'package:nts/nts.dart'
         TrustBackend,
         VerificationTime,
         VerificationTimeExact;
+import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts_example/src/cli/clock_run.dart';
 import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/clock_mode.dart';
@@ -42,6 +51,80 @@ class _NeverZero implements Random {
 
   @override
   bool nextBool() => false;
+}
+
+class _PolicyBridge extends MockNtsApi {
+  _PolicyBridge() : super(random: _NeverZero());
+
+  final calls = <(String, ffi.VerificationTime?)>[];
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> crateApiNtsNtsWarmCookies({
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) {
+    calls.add(('singleton warm', verificationTime));
+    return super.crateApiNtsNtsWarmCookies(
+      spec: spec,
+      timeoutMs: timeoutMs,
+      dnsConcurrencyCap: dnsConcurrencyCap,
+      verificationTime: verificationTime,
+    );
+  }
+
+  @override
+  Future<ffi.NtsTimeSample> crateApiNtsNtsQuery({
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) {
+    calls.add(('singleton query', verificationTime));
+    return super.crateApiNtsNtsQuery(
+      spec: spec,
+      timeoutMs: timeoutMs,
+      dnsConcurrencyCap: dnsConcurrencyCap,
+      verificationTime: verificationTime,
+    );
+  }
+
+  @override
+  Future<ffi.NtsWarmCookiesOutcome> crateApiNtsNtsClientWarmCookies({
+    required ffi.NtsClient that,
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) {
+    calls.add(('client warm', verificationTime));
+    return super.crateApiNtsNtsClientWarmCookies(
+      that: that,
+      spec: spec,
+      timeoutMs: timeoutMs,
+      dnsConcurrencyCap: dnsConcurrencyCap,
+      verificationTime: verificationTime,
+    );
+  }
+
+  @override
+  Future<ffi.NtsTimeSample> crateApiNtsNtsClientQuery({
+    required ffi.NtsClient that,
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) {
+    calls.add(('client query', verificationTime));
+    return super.crateApiNtsNtsClientQuery(
+      that: that,
+      spec: spec,
+      timeoutMs: timeoutMs,
+      dnsConcurrencyCap: dnsConcurrencyCap,
+      verificationTime: verificationTime,
+    );
+  }
 }
 
 /// Records every call a runner makes, in order.
@@ -142,10 +225,10 @@ class _Recorder implements ClockRunReporter {
 }
 
 void main() {
-  late MockNtsApi mockApi;
+  late _PolicyBridge mockApi;
 
   setUpAll(() {
-    mockApi = MockNtsApi(random: _NeverZero());
+    mockApi = _PolicyBridge();
     NtsRustLib.initMock(api: mockApi);
   });
 
@@ -536,6 +619,101 @@ void main() {
         throwsA(isA<StateError>()),
       );
     });
+  });
+
+  group('verification forwarding', () {
+    final instant = DateTime.utc(2026, 6, 1, 0, 0, 0, 123, 456);
+    final ms = instant.millisecondsSinceEpoch;
+    for (final (policy, expected, key, other) in [
+      (
+        VerificationTime.exact(instant),
+        ffi.VerificationTime.exact(PlatformInt64Util.from(ms)),
+        'verification_time',
+        'min_verification_time',
+      ),
+      (
+        VerificationTime.atLeast(instant),
+        ffi.VerificationTime.atLeast(PlatformInt64Util.from(ms + 1)),
+        'min_verification_time',
+        'verification_time',
+      ),
+    ]) {
+      for (final route in ['singleton', 'client']) {
+        for (final mode in ClockMode.values) {
+          test('$key $route ${mode.name}: every warm and burst call', () async {
+            final out = _Recorder();
+            final client = route == 'client' ? NtsClient() : null;
+            if (client != null) addTearDown(client.dispose);
+            mockApi.calls.clear();
+            switch (mode) {
+              case ClockMode.legacy:
+                await runLegacyHost(
+                  pqHost,
+                  out,
+                  client: client,
+                  requiredBackend: null,
+                  verificationTime: policy,
+                );
+              case ClockMode.strict:
+                await runStrictHost(
+                  pqHost,
+                  out,
+                  client: client,
+                  context: StrictClockContext.resolveForTesting(),
+                  requiredBackend: null,
+                  verificationTime: policy,
+                );
+              case ClockMode.compare:
+                await runCompareHost(
+                  pqHost,
+                  out,
+                  client: client,
+                  context: StrictClockContext.resolveForTesting(),
+                  requiredBackend: null,
+                  verificationTime: policy,
+                );
+            }
+            expect(out.successes, hasLength(mode == ClockMode.compare ? 3 : 1));
+            final burst = [
+              ('$route warm', expected),
+              for (var i = 0; i < 8; i++) ('$route query', expected),
+            ];
+            expect(mockApi.calls, [
+              ...burst,
+              if (mode == ClockMode.compare) ...burst,
+            ]);
+          });
+        }
+      }
+
+      test('$key alone appears in the CLI clock records', () async {
+        final iso = instant.toIso8601String();
+        final result = await Process.run('dart', [
+          'bin/nts_cli.dart',
+          '--mock',
+          '--json',
+          '--clock-mode=legacy',
+          '--trust-mode=bundled-only',
+          '--${key.replaceAll('_', '-')}=$iso',
+          pqHost.host,
+        ]);
+        expect(result.exitCode, 0, reason: result.stderr as String);
+        final records = const LineSplitter()
+            .convert(result.stdout as String)
+            .map(jsonDecode)
+            .cast<Map>()
+            .toList();
+        expect(records.map((r) => r['event']), [
+          'start',
+          'success',
+          'dns_pool_stats',
+        ]);
+        for (final record in records) {
+          expect(record[key], iso);
+          expect(record, isNot(contains(other)));
+        }
+      });
+    }
   });
 
   group('runLegacyHost', () {
