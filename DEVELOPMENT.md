@@ -178,14 +178,10 @@ round-trips run from the example app (`example/`) and from the
 opt-in Dart suite under `test/live/` (see [Live Dart integration
 suite](#live-dart-integration-suite-testlive) below); the underlying
 Rust crate ships live integration probes against `time.cloudflare.com`
-that
-run as part of `cargo test --lib` (un-gated from `#[ignore]` by
-`nts-dbg` once GHA runners proved to have stable outbound
-TCP/4460 + UDP/123 to Cloudflare). Network flake on those probes
-is absorbed by `retry_on_transient` in
-`rust/src/api/nts/tests.rs`, which retries up to three times with
-500 / 1000 ms back-off. The helper signals on two channels: each
-transient attempt emits a per-attempt stderr notice
+that run as part of `cargo test --lib`. The `retry_on_transient`
+helper in `rust/src/api/nts/tests.rs` makes at most three attempts
+with 500 / 1000 ms back-off. Before each retry it prints a notice
+to stderr
 (`<label>: transient failure on attempt N/3: <error>; retrying`),
 and exhaustion after three transient failures panics with the full
 transient-error trail (every transient error observed across the
@@ -196,10 +192,10 @@ under exhaustion (a failing test) or when the developer passes
 invocation does not pass `--nocapture`, so on a green run the
 notices stay captured. The exhaustion panic itself always surfaces
 because the test harness reports the panic message regardless of
-capture, which is what lets a sustained outage's three matching
-errors versus a single bad sample followed by recovery flicker be
-told apart from the failure message alone without re-running
-locally. The `nts_query_live_ipv6_ptb` probe remains `#[ignore]`d
+capture. Compare the three errors when investigating a failure;
+matching errors alone do not establish an outage.
+
+The `nts_query_live_ipv6_ptb` probe remains `#[ignore]`d
 (also `nts::ke::tests::live_integration::ke_live_cloudflare`);
 from `rust/`, a broad `cargo test -- --ignored` runs both
 (`--ignored` is a libtest flag, not a cargo flag, so the `--`
@@ -212,6 +208,48 @@ cd rust && cargo test -p nts_rust nts_query_live_ipv6_ptb -- --ignored --nocaptu
 
 GHA Linux runners have inconsistent IPv6 connectivity by Azure
 region, which is the reason the IPv6 probe stays gated.
+
+### Triage a live Rust probe failure in required CI
+
+Keep live interoperability in the required `Rust build + tests +
+coverage` check. When the job runs, both `cargo test --lib --locked`
+and `cargo tarpaulin --lib` exercise four Cloudflare probes: query
+and cookie warm-up, each through the default and per-client APIs.
+Both operations need DNS and TCP/4460; queries also need UDP/123.
+The weekly cross-platform workflow is advisory, not a replacement.
+
+1. Record the PR run link, commit, failing step, test name and the
+   error classes and phases in attempt order. Only `Network` and
+   `Timeout` retry. Exhaustion can indicate a connectivity or
+   provider problem. Investigate assertion failures,
+   non-transient errors and failures outside these probes as potential
+   regressions rather than rerunning until green.
+2. Isolate the rest of the suite locally from `rust/` at the same SHA:
+
+   ```bash
+   cargo test --lib --locked -- --skip nts_query_live_cloudflare --skip nts_warm_cookies_live_cloudflare
+   ```
+
+   The two filters should exclude exactly four tests, retaining parser,
+   loopback and session checks. Investigate any remaining failures
+   independently. A pass does **not** clear the live paths or satisfy CI.
+3. Compare the failure with runs on unchanged code at the same time and
+   check runner connectivity and provider status. If the evidence points
+   to a transient outage, rerun the failed job at the same SHA after
+   recovery and record the result. Persistent failure warrants a bug
+   report, not a flake tally. Keep the PR blocked until the required
+   check passes, including the live probes.
+
+NTS-15 owns any fallback decision. Count a flake only when the same
+probe fails a PR run for reasons other than a protocol regression and
+passes on retry. Two or more such runs for **one probe** in a rolling
+30 days trigger consideration of a multi-server quorum first (A).
+Do not count individual attempts or multiple steps of one run. Escalate
+to a local `ntpd-rs` daemon if the broader pool still flakes without an
+obvious upstream resolution in about two weeks. Go directly to that
+daemon only for a publishing or consumer requirement for zero external
+network dependencies (B), or a specific protocol path Cloudflare cannot
+exercise (C). This procedure does not enable either fallback.
 
 ### Live Dart integration suite (`test/live/`)
 
