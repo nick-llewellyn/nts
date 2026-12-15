@@ -45,6 +45,7 @@ jobs:
           cache: true
 
       - name: Resolve example dependencies
+        id: dependencies
         run: flutter pub get
 
       - name: Verify the NTFS fixture, junction and open destination
@@ -52,4 +53,6 @@ jobs:
         run: ../tool/test_windows_manifest.ps1
 
       - name: Run catalog and manifest tests (mock bridge)
+        # Report both results even if the PowerShell probe failed.
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: flutter test --no-pub --reporter expanded test/catalog_tool_args_test.dart test/manifest_builder_test.dart

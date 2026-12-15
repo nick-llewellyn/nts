@@ -22,11 +22,19 @@ try {
     $cli = @('bin/nts_manifest.dart', '--mock', '--trust-mode=bundled-only', '--samples=1')
 
     $junction = New-Item -ItemType Junction -Path (Join-Path $dir.FullName 'alias') -Target $source.FullName
-    $alias = Join-Path $junction.FullName 'catalog.yml'
-    $message = (& dart.exe @cli -o $alias $catalog 2>&1 | Out-String)
-    Write-Host "Junction to catalog: exit=$LASTEXITCODE"
-    if ($LASTEXITCODE -ne 64 -or !$message.Contains('--output must not name the input catalog') -or $message.Contains('[1/1]')) {
-        throw "Expected rejection before probing: $message"
+    try {
+        $alias = Join-Path $junction.FullName 'catalog.yml'
+        $message = (& dart.exe @cli -o $alias $catalog 2>&1 | Out-String)
+        Write-Host "Junction to catalog: exit=$LASTEXITCODE"
+        if ($LASTEXITCODE -ne 64 -or !$message.Contains('--output must not name the input catalog') -or $message.Contains('[1/1]')) {
+            throw "Expected rejection before probing: $message"
+        }
+    } finally {
+        # Unlink the junction itself before recursive cleanup of its target.
+        [IO.Directory]::Delete($junction.FullName)
+    }
+    if ((Get-FileHash -LiteralPath $catalog).Hash -ne $catalogHash) {
+        throw 'Catalog changed during junction rejection'
     }
 
     $output = Join-Path $dir.FullName 'out.json'
