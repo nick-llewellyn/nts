@@ -32,11 +32,11 @@
 //
 // ## Accepted format
 //
-// The matrix is a deliberately narrow Markdown subset, read one line at
-// a time. What a line says never changes how a later line is read, so no
-// construct can hide a row or a section, and a line outside the subset is
-// rejected with `evidence_matrix.md:<line>: <reason>` rather than
-// interpreted. Every line is one of:
+// The matrix is a UTF-8 file written in a deliberately narrow Markdown
+// subset. Each line is read independently so no construct can hide a
+// later row or section. Malformed UTF-8 and lines outside the subset are
+// reported as `tool/clock_evidence/evidence_matrix.md:<line>: <reason>`.
+// Every line is one of:
 //
 //   * blank: empty, or spaces only;
 //   * `# <title>`, before the first platform section;
@@ -55,12 +55,12 @@
 //
 // Text is plain text and code spans. A code span is a run of backticks
 // closed by a run of the same length on the same line; what is inside is
-// literal. Outside a code span, `<` `>` `[` `]` `\` `&` `*` `_` `~` and
-// `|` are rejected, which leaves no HTML (comments included), link,
-// image, emphasis or escape syntax. A pipe splits a table cell wherever
-// it appears, as in GFM, so it cannot sit inside a code span. A line may
-// not be indented or start with `-`, `+`, `=`, a list number or three
-// backticks. A line holds printable ASCII and the symbols
+// literal. Outside a code span, `<` `>` `[` `]` `\` `&` `*` `_` `~` `$`
+// and `|` are rejected in text, which leaves no HTML (comments included),
+// link, image, emphasis, math or escape syntax. In this subset every pipe
+// in a table separates cells, even after a backslash or inside a code
+// span. A line may not be indented or start with `-`, `+`, `=`, a list
+// number or three backticks. A line holds printable ASCII and the symbols
 // `µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only: every other character, a
 // tab and the invisible or look-alike space characters included, is
 // rejected wherever it appears, in a code span too, so a cell cannot look
@@ -74,6 +74,7 @@
 // outside backticks, is reported by line; wrap the offending text in a
 // code span.
 
+import 'dart:convert';
 import 'dart:io';
 
 const _matrixPath = 'tool/clock_evidence/evidence_matrix.md';
@@ -173,8 +174,13 @@ void main(List<String> args) {
     exit(1);
   }
 
+  // Preserve line numbers on decoding errors. Each malformed sequence
+  // becomes U+FFFD, which the reader rejects even inside a code span.
+  final lines = file.readAsLinesSync(
+    encoding: const Utf8Codec(allowMalformed: true),
+  );
   final problems = <String>[];
-  final rows = parseEvidenceRows(file.readAsLinesSync(), problems);
+  final rows = parseEvidenceRows(lines, problems);
   checkEvidenceCoverage(rows, problems);
 
   if (problems.isNotEmpty) {
@@ -250,6 +256,7 @@ const _unsupportedInline = {
   '*': 'emphasis',
   '_': 'emphasis',
   '~': 'strikethrough',
+  r'$': 'math',
   '|': 'table syntax',
 };
 
@@ -398,8 +405,10 @@ class _MatrixReader {
     if (forbidden != null) {
       reject(
         index,
-        'unsupported character ${_codePoint(forbidden)}; a line may hold '
-        'printable ASCII and ${_allowedSymbols.split('').join(' ')} only',
+        forbidden == '\uFFFD'
+            ? 'unsupported character U+FFFD (check for malformed UTF-8)'
+            : 'unsupported character ${_codePoint(forbidden)}; a line may hold '
+                  'printable ASCII and ${_allowedSymbols.split('').join(' ')} only',
       );
       _rejected(line);
     } else if (line.trim().isEmpty) {

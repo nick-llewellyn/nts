@@ -277,12 +277,12 @@ and audited.
 | `check_evidence_matrix.dart` | Structural validator over that file. Fails on a missing platform or dimension, a duplicated row, an unknown status, a `pass` with no evidence, an outstanding row with no next action, or any line outside the narrow format described below. |
 | `native_lifecycle_probe_test.dart` | Opt-in probes over a real native bridge. Settles `native-runtime-read`; narrows `descriptor-compatibility` and `bridge-teardown`, which also need a relaunch and a second engine respectively. |
 
-`evidence_matrix.md` is written in a deliberately narrow Markdown
-subset, and the validator reads it one line at a time. Nothing a line
-contains can change how a later line is read, so no construct can hide a
-row or a section; a line outside the subset is rejected with
-`evidence_matrix.md:<line>: <reason>` instead of being interpreted. The
-file holds blank lines; before the first section, a `# title`, prose and
+`evidence_matrix.md` is a UTF-8 file written in a deliberately narrow
+Markdown subset. The validator reads one line at a time so no construct
+can hide a later row or section. It reports malformed UTF-8 and lines
+outside the subset as `tool/clock_evidence/evidence_matrix.md:<line>: <reason>`.
+
+The file holds blank lines; before the first section, a `# title`, prose and
 tables of any width; and then `## android`, `## ios`, `## macos`,
 `## linux` and `## windows`, each exactly once and followed by its one
 table: the header `| dimension | status | method | evidence | next-action |`,
@@ -290,20 +290,15 @@ a `|---|` delimiter row, and rows of exactly five cells. A second heading
 for a platform, a section with no table and a table with no delimiter row
 are each rejected on their own line. Text is plain text and
 code spans (a run of backticks closed by an equal run on the same line).
-Outside a code span, `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~` and `|`
-are rejected, which leaves no HTML (comments included), links, images,
-emphasis or escapes. Indentation, list markers, quotes and fences are
-rejected as well, and a pipe splits a cell wherever it appears, so a cell
-cannot contain one. A line holds printable ASCII and the symbols
-`µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only; any other character (tabs,
+Outside a code span, `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~`, `$` and
+`|` are rejected in text, which leaves no HTML (comments included), links,
+images, emphasis, math or escapes. Indentation, list markers, quotes and
+fences are rejected as well. In a table, every pipe separates cells, even
+inside backticks or after a backslash. A line holds printable ASCII and
+the symbols `µ ° ± × · – — − … ‘ ’ “ ” ← → ≈ ≤ ≥` only; any other character (tabs,
 invisible characters and non-ASCII spaces included) is rejected, in a
 code span too, so a cell cannot look filled in while showing nothing. The
 header of `check_evidence_matrix.dart` is the full specification.
-
-Raw probe output does not always paste as it is: the `evidence:` lines
-the probes print are free of `|`, but not of the other characters above.
-When the validator names a line after a paste, wrap the offending text in
-backticks (or reword it) before flipping the row.
 
 ```bash
 dart run tool/clock_evidence/check_evidence_matrix.dart
@@ -343,11 +338,14 @@ is persisted and its history printed again on the next one, so the
 row's physical step (suspend, lock, time change, kill, reboot) can
 happen with no tool attached.
 
-Both print `evidence:` lines naming the host they ran on, free of `|`
-so they paste straight into a table cell; paste one into the matching
-cell and flip that row to `pass`. The host test's four phases are one
-sequential test rather than four, because the context taken in the
-first phase has to survive until the teardown phase: that phase
+Both probes print `evidence:` lines naming the host they ran on. Before
+marking a row `pass`, wrap text such as `ntsClockInvalidate -> 2` or a
+Linux host string containing `_` or `~` in backticks in the evidence
+cell. Reword any text containing a pipe: backticks do not protect it.
+Run the validator after pasting to check the row.
+
+The host test runs all four phases in sequence because the context from
+the first phase has to survive until teardown. The teardown phase
 disposes the bridge, which retires the process-wide generation, checks
 that the retired context stays retired after
 `NtsBridge.ensureInitialized()` and that a fresh one resolves, then

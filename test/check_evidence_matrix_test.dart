@@ -23,6 +23,7 @@
 @TestOn('vm')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -373,7 +374,7 @@ void main() {
       expect(_problemsFor(lines), isEmpty);
     });
 
-    test('evidence lines the probes print paste into a cell', () {
+    test('plain probe output pastes into a cell', () {
       // The formats of `native_lifecycle_probe_test.dart` and
       // `clock_probe_main.dart`, with the descriptor's own toString.
       const lines = [
@@ -397,6 +398,23 @@ void main() {
         );
         expect(problems, isEmpty, reason: line);
         expect(rows.single.evidence, line);
+      }
+    });
+
+    test('Linux host strings and probe arrows need backticks', () {
+      List<String> matrix(String evidence) => _table('linux', [
+        '| native-runtime-read | pass | host | $evidence | |',
+      ]);
+
+      for (final line in [
+        'linux 6.8.0~generic x86_64 :: backend=linuxBoottime',
+        'ntsClockInvalidate -> 2',
+      ]) {
+        expect(_parseProblems(matrix(line)), [contains('in column 4')]);
+        final problems = <String>[];
+        final rows = parseEvidenceRows(matrix('`$line`'), problems);
+        expect(problems, isEmpty, reason: line);
+        expect(rows.single.evidence, '`$line`');
       }
     });
   });
@@ -444,6 +462,7 @@ void main() {
       'backslash escape': r'a \* b',
       'entity': 'a &amp; b',
       'numeric entity': 'a &#60; b',
+      'literal dollar outside backticks': r'cost $5',
       'pipe in prose': 'a | b',
       'sub heading': '### Sub',
       'hashtag': '#tag',
@@ -1066,6 +1085,7 @@ void main() {
         ('| source-contract | pass | host | `unclosed | |', 'in column 4'),
         ('| source-contract | pass | host | `a | b` | |', 'expected 5 columns'),
         (r'| source-contract | pass | host | a \| b | |', 'a pipe always'),
+        (r'| source-contract | pass | host | `a\|b` | |', 'a pipe always'),
         ('| source-contract | pass | host | a &amp; b | |', 'in column 4'),
       ]) {
         final problems = <String>[];
@@ -1077,6 +1097,24 @@ void main() {
         expect(problems, hasLength(1), reason: '$cell: $problems');
         expect(problems.single, contains(':5: '), reason: cell);
         expect(problems.single, contains(why), reason: cell);
+      }
+    });
+
+    test('empty math cannot fill a required cell unless quoted literally', () {
+      for (final (row, column) in [
+        (r'| source-contract | pass | ${}$ | observed | |', 3),
+        (r'| source-contract | pass | host | ${}$ | |', 4),
+        (r'| source-contract | pending | host | | ${}$ |', 5),
+      ]) {
+        final problems = <String>[];
+        final rows = parseEvidenceRows(_table('android', [row]), problems);
+        expect(rows, isEmpty, reason: row);
+        expect(problems.single, contains(':5: in column $column'));
+        expect(problems.single, contains(r'"$" is not supported'));
+
+        final literal = row.replaceFirst(r'${}$', r'`${}$`');
+        final complete = _completeRows()..[0] = literal;
+        expect(_problemsFor(_allPlatforms(androidRows: complete)), isEmpty);
       }
     });
 
@@ -1126,13 +1164,9 @@ void main() {
       Directory('${dir.path}/tool/clock_evidence').createSync(recursive: true);
     });
 
-    /// Run the command in a scratch directory whose matrix holds [lines].
-    Future<ProcessResult> run(
-      List<String> lines, [
-      List<String> args = const [],
-    ]) {
+    Future<ProcessResult> runBytes(List<int> bytes, List<String> args) {
       File('${dir.path}/tool/clock_evidence/evidence_matrix.md')
-          .writeAsStringSync('${lines.join('\n')}\n');
+          .writeAsBytesSync(bytes);
       final script = File('tool/clock_evidence/check_evidence_matrix.dart')
           .absolute
           .path;
@@ -1142,6 +1176,11 @@ void main() {
         ...args,
       ], workingDirectory: dir.path);
     }
+
+    Future<ProcessResult> run(
+      List<String> lines, [
+      List<String> args = const [],
+    ]) => runBytes(utf8.encode('${lines.join('\n')}\n'), args);
 
     List<String> outstanding() => _allPlatforms(
       androidRows: [
@@ -1172,6 +1211,27 @@ void main() {
       final gated = await run(lines, ['--require-complete']);
       expect(gated.exitCode, 1);
       expect(gated.stderr, contains('1 android/ios row(s) still outstanding'));
+    });
+
+    test('malformed UTF-8 in a code span fails on its own line', () async {
+      final bytes = [
+        ...utf8.encode('# Title\r\n\r\n`'),
+        0xff,
+        ...utf8.encode('`\r\n\r\n${_allPlatforms().join('\r\n')}\r\n'),
+      ];
+      for (final args in [
+        <String>[],
+        ['--require-complete'],
+      ]) {
+        final result = await runBytes(bytes, args);
+        expect(result.exitCode, 1, reason: '$args ${result.stderr}');
+        expect(
+          result.stderr,
+          contains('tool/clock_evidence/evidence_matrix.md:3: '),
+        );
+        expect(result.stderr, contains('malformed UTF-8'));
+        expect(result.stdout, isEmpty);
+      }
     });
 
     test('rejected syntax fails with a line number in both modes', () async {

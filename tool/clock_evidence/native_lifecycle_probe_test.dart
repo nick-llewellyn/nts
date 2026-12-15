@@ -41,13 +41,11 @@ library;
 // this test runner, and the two packaging paths do not currently
 // meet. See `DEVELOPMENT.md`'s evidence-harness section.
 //
-// Each phase prints an `evidence:` line, free of `|` so it does not split
-// a Markdown table cell. Paste it into the matching `evidence` cell of
-// `evidence_matrix.md` and flip that row to `pass`, naming the host or
-// device it ran on. The matrix takes plain text and code spans only (see
-// the header of `check_evidence_matrix.dart`), so a line holding `<`, `>`,
-// `[`, `]`, `\`, `&`, `*`, `_` or `~` needs that text in backticks first;
-// the validator names the line if one is missed.
+// Each phase prints an `evidence:` line naming the host. Before marking
+// the matching row in `evidence_matrix.md` as `pass`, wrap text containing
+// `<`, `>`, `[`, `]`, `\`, `&`, `*`, `_`, `~` or `$` in backticks. Reword
+// any text containing `|`: it always separates cells, even in backticks.
+// See the header of `check_evidence_matrix.dart` for the full format.
 //
 // ## One test, four phases
 //
@@ -72,9 +70,8 @@ String get _host =>
     '${Platform.operatingSystem} '
     '${Platform.operatingSystemVersion}';
 
-/// Emit one matrix-ready line. No `|`: the line is meant to be pasted
-/// into a Markdown table cell, and a pipe there would split it into
-/// extra columns and be rejected by the validator.
+/// Emit one evidence line. Keep pipes out of [detail] so the text fits
+/// in a single matrix cell.
 void _record(String dimension, String detail) {
   stdout.writeln('evidence: $dimension :: $_host :: $detail');
 }
