@@ -276,9 +276,11 @@ instead of 15. The parenthesised number is the IANA registry id.
 
 ### Copying and sharing
 
-The log is rendered as selectable text, so you can drag-select any
-substring (a single error line, the cryptographic detail of a successful
-query, the whole buffer) and copy with the standard system shortcut. A
+The log keeps the most recent 500 entries and drops the oldest first, so
+what you copy or share is what is still there. It is rendered as
+selectable text, so you can drag-select any substring (a single error
+line, the cryptographic detail of a successful query, the whole buffer)
+and copy with the standard system shortcut. A
 share button is available in the log header for handing the entire
 buffer off to Mail, Files, AirDrop, or whatever sharing destinations
 your platform exposes. Dismissing the sheet is harmless. If sharing fails,
@@ -303,4 +305,7 @@ results as authoritative:
   to the title also reflects the active mode (`real bridge`, `mock`, or
   `mock (load failed)`).
 
-In normal operation, neither banner is visible.
+In normal operation, neither banner is visible. If a diagnostic is too
+long to fit, scroll the banner independently of the tabs. If the bridge
+was only partially initialized, the app cannot safely switch to the mock;
+the **Bridge unavailable** screen shows the full, scrollable error instead.

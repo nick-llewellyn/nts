@@ -240,12 +240,13 @@ depends on how far it got:
 * **Failed before installing anything** — the library failed to load
   or its codegen version did not match. The app falls back to the mock
   so the rest of the UI stays usable: a banner reports the load error
-  and the header label switches to `mock (load failed)`.
+  and the header label switches to `mock (load failed)`. A long error
+  scrolls inside the banner, which takes at most a third of the height.
 * **Failed after installing** — a Rust-side initializer threw once FRB
   had already taken the entrypoint. That state cannot be replaced in
   the process and no mock can stand in for it, so the app renders a
-  `Bridge unavailable` screen carrying the error rather than a UI whose
-  every action would throw.
+  scrollable `Bridge unavailable` screen carrying the error rather than a
+  UI whose every action would throw.
 
 Passing `--dart-define=NTS_BRIDGE=mock` selects the mock up front
 instead — no banner, plain `mock` label.

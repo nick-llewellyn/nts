@@ -476,6 +476,16 @@ tarball.
   the most frequent value go to the first one seen.
   ([#491](https://github.com/nick-llewellyn/nts/pull/491))
 
+- **The example app's startup error banner and `Bridge unavailable` screen
+  scroll instead of overflowing.** A long bridge or catalog diagnostic could
+  crowd the tabs out of the window or overflow the `Bridge unavailable`
+  screen on a small display. The banner now takes at most a third of the
+  height and scrolls on its own, and the `Bridge unavailable` screen scrolls,
+  so the whole error stays readable. `example/GUI_GUIDE.md` and
+  `example/README.md` describe it, and the guide now states the log's
+  500-entry limit. The package and the Rust crate are unchanged.
+  ([#503](https://github.com/nick-llewellyn/nts/pull/503))
+
 ## 12.0.0
 
 ### Breaking
