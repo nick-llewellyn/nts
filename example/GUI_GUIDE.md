@@ -94,7 +94,10 @@ Tap the star icon on the left of a row to pin a server. Pinned servers:
 - Can be the only servers shown by toggling the **Favourites** chip
   next to the region dropdown.
 
-To unpin, tap the gold star a second time.
+To unpin, tap the gold star a second time. If local preferences cannot
+be read, the app starts with an empty, session-only set of favourites.
+A failed save leaves the current pins usable but they may not survive a
+restart. Check **Log** for a `favourites` warning in either case.
 
 ### Selecting a server
 
@@ -145,6 +148,13 @@ All actions are **re-entrant**: tap them as many times as you like, with
 or without changing the selected server in between, and every request
 runs concurrently. Results land in the log in the order they complete,
 which usually reflects each server's response time.
+
+### Custom roots
+
+Choose **Custom roots** to paste PEM and tap **Apply**, or use **Load
+file…** for a PEM or DER file. Editing the paste field, applying, clearing,
+starting another file selection or switching trust mode cancels any
+pending file result, including a late error.
 
 ### Crypto policy
 
