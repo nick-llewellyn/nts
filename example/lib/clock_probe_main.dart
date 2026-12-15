@@ -55,7 +55,63 @@ const _historyCap = 400;
 
 /// Whether the host app serves `_channel` (second engine, and on iOS the
 /// background task) in this build.
-bool get _probeHosted => Platform.isIOS ? kProfileMode : kDebugMode;
+bool probeHosted(String os, {required bool debug, required bool profile}) =>
+    (os == 'android' && debug) || (os == 'ios' && profile);
+
+bool get _probeHosted => probeHosted(
+  Platform.operatingSystem,
+  debug: kDebugMode,
+  profile: kProfileMode,
+);
+
+// The host starts the second engine at most once. Reserve its unsolicited
+// startup reply a separate slot; every subsequent command gets a fresh ID.
+const _startupId = 0;
+
+/// Correlates replies across the two asynchronous host channel relays.
+class ProbeRequests {
+  ProbeRequests(this._dispatch);
+
+  final Future<void> Function(String, Object?) _dispatch;
+  final _pending = <int, Completer<String>>{};
+  int _nextId = _startupId;
+
+  Future<String> start() => _request(
+    _startupId,
+    'startSecondEngine',
+    null,
+    const Duration(seconds: 20),
+  );
+
+  Future<String> ask(String command) =>
+      _request(++_nextId, 'toSecond', command, const Duration(seconds: 5));
+
+  Future<String> _request(
+    int id,
+    String method,
+    String? command,
+    Duration timeout,
+  ) async {
+    final reply = _pending[id] = Completer<String>();
+    try {
+      // A reply may beat the dispatch acknowledgement. Give both operations
+      // one deadline, and cancel it immediately on a dispatch error.
+      await Future.wait<void>([
+        _dispatch(method, command == null ? null : [id, command]),
+        reply.future,
+      ], eagerError: true).timeout(timeout);
+      return await reply.future;
+    } finally {
+      _pending.remove(id);
+    }
+  }
+
+  void receive(Object? message) {
+    if (message case [int id, String line]) {
+      _pending.remove(id)?.complete(line);
+    }
+  }
+}
 
 String get _host =>
     '${Platform.operatingSystem} ${Platform.operatingSystemVersion} pid=$pid';
@@ -102,8 +158,8 @@ Future<void> main() async {
 Future<void> clockProbeSecondEngine() async {
   WidgetsFlutterBinding.ensureInitialized();
   StrictClockContext? ctx;
-  Future<void> send(String line) =>
-      _channel.invokeMethod<void>('toPrimary', line);
+  Future<void> send(int id, String line) =>
+      _channel.invokeMethod<void>('toPrimary', [id, line]);
 
   String describe(StrictClockContext c) =>
       'provenance=${c.provenance.name} descriptor=${c.descriptor} '
@@ -111,18 +167,22 @@ Future<void> clockProbeSecondEngine() async {
 
   _channel.setMethodCallHandler((call) async {
     if (call.method != 'command') return;
-    switch (call.arguments as String) {
+    final [id as int, command as String] = call.arguments as List<Object?>;
+    switch (command) {
       case 'resolve':
         ctx = StrictClockContext.resolve();
-        await send('resolved ${describe(ctx!)}');
+        await send(id, 'resolved ${describe(ctx!)}');
       case 'read':
         try {
           final r = ctx!.now();
-          await send('read ok micros=${r.micros} generation=${r.generation}');
+          await send(
+            id,
+            'read ok micros=${r.micros} generation=${r.generation}',
+          );
         } on StrictClockInvalidated catch (e) {
-          await send('read invalidated reason=${e.reason.name}');
+          await send(id, 'read invalidated reason=${e.reason.name}');
         } on StrictClockError catch (e) {
-          await send('read failed $e');
+          await send(id, 'read failed $e');
         }
     }
   });
@@ -130,9 +190,12 @@ Future<void> clockProbeSecondEngine() async {
   try {
     await NtsBridge.ensureInitialized();
     ctx = StrictClockContext.resolve();
-    await send('ready bridge=${NtsBridge.state.name} ${describe(ctx!)}');
+    await send(
+      _startupId,
+      'ready bridge=${NtsBridge.state.name} ${describe(ctx!)}',
+    );
   } catch (e) {
-    await send('failed $e');
+    await send(_startupId, 'failed $e');
   }
 }
 
@@ -141,7 +204,7 @@ class _Probe extends ChangeNotifier {
 
   final SharedPreferences _prefs;
   final List<String> lines = [];
-  final _fromSecond = StreamController<String>.broadcast();
+  final _requests = ProbeRequests(_channel.invokeMethod<void>);
   StrictClockContext? _ctx;
   StrictReading? _lastMark;
   DateTime? _lastMarkWall;
@@ -195,9 +258,8 @@ class _Probe extends ChangeNotifier {
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'fromSecond':
-          final line = call.arguments as String;
-          log('engine2: $line');
-          _fromSecond.add(line);
+          // Only the matching step records a reply, never a stale event.
+          _requests.receive(call.arguments);
         case 'backgroundTaskExpired':
           log('periodic: background task expired');
       }
@@ -350,11 +412,7 @@ class _Probe extends ChangeNotifier {
     return 'UNEXPECTED bind accepted';
   }
 
-  Future<String> _ask(String command) async {
-    final reply = _fromSecond.stream.first.timeout(const Duration(seconds: 5));
-    await _channel.invokeMethod<void>('toSecond', command);
-    return reply;
-  }
+  Future<String> _ask(String command) => _requests.ask(command);
 
   /// Starts the second engine once; completes on its `ready` line and
   /// fails, now and on every later call, on any other first line. The
@@ -362,12 +420,11 @@ class _Probe extends ChangeNotifier {
   Future<void> _ensureSecond() => _second ??= _startSecond();
 
   Future<void> _startSecond() async {
-    final first = _fromSecond.stream.first.timeout(const Duration(seconds: 20));
-    await _channel.invokeMethod<void>('startSecondEngine');
-    final line = await first;
+    final line = await _requests.start();
     if (!line.startsWith('ready ')) {
       throw StateError('second engine not ready: $line');
     }
+    log('engine2: $line');
   }
 
   /// `multi-engine`: a process-wide generation advance made on this
