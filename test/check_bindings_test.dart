@@ -1,4 +1,4 @@
-// Unit tests for the Rust-intra-doc-link rewriter in
+// Unit tests for the version preflight and Rust-intra-doc-link rewriter in
 // `tool/check_bindings.dart`. FRB copies `rust/src/api/nts.rs` doc comments
 // verbatim into `lib/src/ffi/api/nts.dart`, so the Dart mirror documents
 // Dart APIs using Rust paths -- `[`NtsDnsPoolStats::spawn_failed`]` names
@@ -54,6 +54,46 @@ sealed class TrustMode with _\$TrustMode {
 
 void main() {
   final table = buildDartSymbolTable(const <String>[_generated]);
+
+  group('FRB version preflight', () {
+    for (final version in ['2.13.0', '2.14.0-rc.1', '2.14.0-dev.2+build.7']) {
+      test('preserves the complete pin $version on all three sides', () {
+        final dart = dartFrbPin(
+          'dependencies:\n  flutter_rust_bridge: $version\n',
+        );
+        final rust = cargoFrbPin('flutter_rust_bridge = "=$version" # pinned');
+        final tool = codegenVersion('flutter_rust_bridge_codegen $version\n');
+        expect(dart, version);
+        expect(rust, dart);
+        expect(tool, dart);
+      });
+    }
+
+    test('rejects compatible Cargo requirements and partial pins', () {
+      for (final requirement in [
+        '2.13.0',
+        '^2.13.0',
+        '~2.13.0',
+        '>=2.13.0',
+        '=2.13',
+        '=2.13.0, <3',
+      ]) {
+        expect(
+          cargoFrbPin('flutter_rust_bridge = "$requirement"'),
+          isNull,
+          reason: requirement,
+        );
+      }
+      expect(dartFrbPin('  flutter_rust_bridge: ^2.13.0'), isNull);
+    });
+
+    test('a prerelease generator cannot pass as stable or another RC', () {
+      final rc = codegenVersion('flutter_rust_bridge_codegen 2.13.0-rc.1');
+      expect(rc, isNot('2.13.0'));
+      expect(rc, isNot('2.13.0-rc.2'));
+      expect(codegenVersion('unexpected 2.13.0 output'), isNull);
+    });
+  });
 
   group('buildDartSymbolTable', () {
     test('maps a snake_case struct field to its camelCase Dart field', () {

@@ -131,6 +131,90 @@ fn main() {}
     });
   });
 
+  group('prepareSnippet', () {
+    const declarations = [
+      'final class FinalExample {}',
+      'sealed class SealedExample {}',
+      'abstract interface class InterfaceExample {}',
+      'abstract base class BaseExample {}',
+      'base mixin ExampleMixin {}',
+    ];
+    const fragment = "final message = 'sealed class';\nprint(message);";
+
+    // Statement fragments whose strings or comments contain text that looks
+    // like a declaration or `main`. Each is valid as a `main` body, so each
+    // must keep the generated harness.
+    const literalFragments = {
+      'multiline string':
+          "final message = '''\nsealed class Example {}\n''';\nprint(message);",
+      'double-quoted multiline string':
+          'final message = """\nabstract base class Example {}\n""";\n'
+          'print(message);',
+      'raw multiline string': "final message = r'''\nmixin Example {}\n\\\$x\n''';\nprint(message);",
+      'multiline string holding main':
+          "final text = '''\nvoid main() {}\n''';\nprint(text);",
+      'interpolated multiline string':
+          "final inner = 'x';\n"
+          "final text = '''\n\${inner + '''y'''}\nenum E { a }\n''';\n"
+          'print(text);',
+      'string after a url':
+          "final url = 'https://example.com';\n"
+          "final text = '''\nextension on int {}\n''';\n"
+          'print(url + text);',
+      'block comment':
+          "/*\nclass Old {}\n/* nested */\nenum Gone { a }\n*/\nprint('x');",
+      'line comment with a quote':
+          "// don't '''\nprint('x');\n"
+          "final text = '''\ntypedef T = int;\n''';",
+    };
+
+    test('leaves modified declarations at top level', () {
+      for (final declaration in declarations) {
+        final source = prepareSnippet('  $declaration');
+        expect(source, contains(declaration));
+        expect(source, isNot(contains('main()')), reason: declaration);
+      }
+    });
+
+    test('still wraps a final local and statements in main', () {
+      expect(prepareSnippet(fragment), contains('main() async {'));
+      expect(prepareSnippet(fragment), contains('$fragment\n}'));
+    });
+
+    test('ignores declarations inside strings and comments', () {
+      for (final MapEntry(:key, :value) in literalFragments.entries) {
+        final source = prepareSnippet(value);
+        expect(source, contains('main() async {'), reason: key);
+        expect(source, contains('$value\n}'), reason: key);
+      }
+    });
+
+    test('still finds a declaration that follows a string or comment', () {
+      for (final snippet in [
+        "final text = '''\nclass Fake {}\n''';\n\nclass Real {}",
+        '/* class Fake {} */\nenum Real { a }',
+        "final url = 'https://example.com';\nmixin Real {}",
+        '// enum Fake { a }\nsealed class Real {}',
+        "final text = '''\nvoid main() {}\n''';\nvoid main() {}",
+      ]) {
+        final source = prepareSnippet(snippet);
+        expect(source, isNot(contains('main() async')), reason: snippet);
+      }
+    });
+
+    test('generated declarations and fragments pass dart analyze', () async {
+      final dir = await Directory.current.createTemp('snippet_test_');
+      addTearDown(() => dir.delete(recursive: true));
+      final snippets = [...declarations, fragment, ...literalFragments.values];
+      for (final (index, snippet) in snippets.indexed) {
+        await File('${dir.path}/sample_$index.dart')
+            .writeAsString(prepareSnippet(snippet));
+      }
+      final result = await Process.run('dart', ['analyze', dir.path]);
+      expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+    });
+  });
+
   // NTS-23: the failure path can opt back into echoing wrapped snippet
   // bodies, but only after a best-effort redaction of obvious secret-shaped
   // tokens. These pin that redaction down without exercising the full

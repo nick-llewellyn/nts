@@ -156,7 +156,7 @@ Future<void> main(List<String> args) async {
         );
         snippetFile.parent.createSync(recursive: true);
 
-        final wrappedContent = _prepareSnippet(snippet);
+        final wrappedContent = prepareSnippet(snippet);
         snippetFile.writeAsStringSync(wrappedContent);
         snippetMeta[snippetFile.path] = (
           fileName: fileName,
@@ -600,7 +600,7 @@ void _assertSnippetDirSafe(Directory dir) {
 /// CRLF line endings are normalised so Windows checkouts behave identically
 /// to POSIX ones. The captured body is returned verbatim, including any
 /// leading indentation -- Dart is whitespace-insensitive at the statement
-/// level, so the downstream wrapper in [_prepareSnippet] does not need a
+/// level, so the downstream wrapper in [prepareSnippet] does not need a
 /// dedent pass.
 List<String> extractDartSnippets(String content) {
   final normalized = content.replaceAll('\r\n', '\n');
@@ -636,7 +636,8 @@ bool _isHistoricalSnippet(String snippet) {
   return historicalMarkers.any((marker) => snippet.contains(marker));
 }
 
-String _prepareSnippet(String snippet) {
+/// Builds an analyzable Dart file, wrapping statement fragments in `main`.
+String prepareSnippet(String snippet) {
   // Extract imports using a regex that handles multi-line imports.
   // Matches from 'import ' at the start of a (possibly indented) line until
   // the next ';'.  The leading `\s*` is required because fenced code blocks
@@ -674,6 +675,11 @@ String _prepareSnippet(String snippet) {
     }
   }
 
+  // Declarations are looked for in [code], the snippet with the text of
+  // comments and string literals blanked out, so declaration-looking lines
+  // inside a multiline string or a block comment do not count.
+  final code = _blankLiteralsAndComments(snippet);
+
   // Detect a top-level `main` declaration without matching call-sites like
   // `foo.main()` or the literal text `main()` inside a `// ...` comment.
   // The regex anchors on (optionally indented) start-of-line and accepts
@@ -683,15 +689,16 @@ String _prepareSnippet(String snippet) {
     r'^\s*(?:void\s+|Future\s*<[^>]*>\s+|FutureOr\s*<[^>]*>\s+)?main\s*\(',
     multiLine: true,
   );
-  final hasMain = mainPattern.hasMatch(snippet);
+  final hasMain = mainPattern.hasMatch(code);
 
-  // Detect other top-level declarations that cannot be wrapped in a main()
-  // function body (class, enum, extension, mixin, typedef).
+  // A modifier alone (notably `final` on a local) is not a declaration
+  // that requires top-level placement. Match through the class keyword.
   final topLevelPattern = RegExp(
-    r'^\s*(?:class|enum|extension|mixin|typedef)\s+',
+    r'^\s*(?:(?:abstract\s+)?(?:(?:base|final|interface|sealed)\s+)?'
+    r'(?:mixin\s+)?class|(?:base\s+)?mixin|enum|extension|typedef)\s+',
     multiLine: true,
   );
-  final hasTopLevel = topLevelPattern.hasMatch(snippet);
+  final hasTopLevel = topLevelPattern.hasMatch(code);
   final needsHarness = !hasMain && !hasTopLevel;
 
   final sb = StringBuffer();
@@ -738,6 +745,122 @@ String _prepareSnippet(String snippet) {
   }
 
   return sb.toString();
+}
+
+/// Returns [source] with the text of comments and string literals replaced
+/// by spaces, keeping every line break so line-anchored patterns still see
+/// the same lines.
+///
+/// This is a scanner, not a Dart parser: it knows line and nested block
+/// comments, single- and triple-quoted strings, raw strings, escapes, and
+/// `${...}` interpolation (whose own strings and comments nest). That is
+/// enough to keep a `//` inside `'https://example.com'` from starting a
+/// comment, and a quote inside a comment from starting a string. An
+/// unterminated single-line string ends at the line break, since doc
+/// snippets are fragments and may be malformed.
+String _blankLiteralsAndComments(String source) {
+  final units = source.codeUnits.toList();
+  _scanCode(units, 0, inInterpolation: false);
+  return String.fromCharCodes(units);
+}
+
+const _newline = 0x0A;
+const _carriageReturn = 0x0D;
+
+void _blank(List<int> units, int from, int to) {
+  for (var i = from; i < to && i < units.length; i++) {
+    if (units[i] != _newline && units[i] != _carriageReturn) units[i] = 0x20;
+  }
+}
+
+bool _isIdentifierUnit(int unit) =>
+    (unit >= 0x30 && unit <= 0x39) ||
+    (unit >= 0x41 && unit <= 0x5A) ||
+    (unit >= 0x61 && unit <= 0x7A) ||
+    unit == 0x5F ||
+    unit == 0x24;
+
+/// Blank comments and strings in [units] from [start]. With
+/// [inInterpolation] the scan stops at the `}` that closes the enclosing
+/// `${` and returns its index; otherwise it runs to the end.
+int _scanCode(List<int> units, int start, {required bool inInterpolation}) {
+  const slash = 0x2F, star = 0x2A, openBrace = 0x7B, closeBrace = 0x7D;
+  int at(int i) => i < units.length ? units[i] : -1;
+  var braces = 0;
+  var i = start;
+  while (i < units.length) {
+    final unit = units[i];
+    if (unit == slash && at(i + 1) == slash) {
+      var end = i;
+      while (end < units.length && units[end] != _newline) {
+        end++;
+      }
+      _blank(units, i, end);
+      i = end;
+    } else if (unit == slash && at(i + 1) == star) {
+      var end = i + 2;
+      var depth = 1;
+      while (end < units.length && depth > 0) {
+        if (units[end] == slash && at(end + 1) == star) {
+          depth++;
+          end += 2;
+        } else if (units[end] == star && at(end + 1) == slash) {
+          depth--;
+          end += 2;
+        } else {
+          end++;
+        }
+      }
+      _blank(units, i, end);
+      i = end;
+    } else if (unit == 0x27 || unit == 0x22) {
+      final raw =
+          i > 0 &&
+          units[i - 1] == 0x72 &&
+          (i < 2 || !_isIdentifierUnit(units[i - 2]));
+      i = _scanString(units, i, raw: raw);
+    } else if (inInterpolation && unit == openBrace) {
+      braces++;
+      i++;
+    } else if (inInterpolation && unit == closeBrace) {
+      if (braces == 0) return i;
+      braces--;
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return i;
+}
+
+/// Blank the string literal opening at [start] (a quote) and return the
+/// index just past it.
+int _scanString(List<int> units, int start, {required bool raw}) {
+  const backslash = 0x5C, dollar = 0x24, openBrace = 0x7B;
+  int at(int i) => i < units.length ? units[i] : -1;
+  final quote = units[start];
+  final triple = at(start + 1) == quote && at(start + 2) == quote;
+  final contentStart = start + (triple ? 3 : 1);
+  var i = contentStart;
+  while (i < units.length) {
+    final unit = units[i];
+    if (!raw && unit == backslash) {
+      i += 2;
+    } else if (!raw && unit == dollar && at(i + 1) == openBrace) {
+      i = _scanCode(units, i + 2, inInterpolation: true) + 1;
+    } else if (unit == quote &&
+        (!triple || (at(i + 1) == quote && at(i + 2) == quote))) {
+      _blank(units, contentStart, i);
+      return i + (triple ? 3 : 1);
+    } else if (!triple && unit == _newline) {
+      _blank(units, contentStart, i);
+      return i;
+    } else {
+      i++;
+    }
+  }
+  _blank(units, contentStart, units.length);
+  return units.length;
 }
 
 /// Best-effort redaction of obvious secret-shaped substrings in [body] before
