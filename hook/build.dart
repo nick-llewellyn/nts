@@ -86,7 +86,25 @@ import 'package:native_toolchain_rust/native_toolchain_rust.dart';
 @visibleForTesting
 const minimumAndroidNdkMajor = 28;
 
-Future<void> main(List<String> args) async {
+Future<void> main(List<String> args) => runBuildHook(
+  args,
+  runBuilder: (builder, input, output) =>
+      builder.run(input: input, output: output),
+);
+
+/// Run the hook with the final Cargo invocation supplied by the caller.
+/// Tests inspect the configured builder without installing target toolchains.
+@visibleForTesting
+Future<void> runBuildHook(
+  List<String> args, {
+  required Future<void> Function(
+    RustBuilder builder,
+    BuildInput input,
+    BuildOutputBuilder output,
+  )
+  runBuilder,
+  Map<String, String>? environment,
+}) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
     if (input.config.code.targetOS == OS.android) {
@@ -117,9 +135,10 @@ Future<void> main(List<String> args) async {
       enableDefaultFeatures: !verboseLogs,
       extraCargoEnvironmentVariables: appleDeploymentTargetEnv(
         input.config.code,
+        environment: environment,
       ),
     );
-    await builder.run(input: input, output: output);
+    await runBuilder(builder, input, output);
   });
 }
 
