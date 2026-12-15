@@ -28,10 +28,82 @@
 # has materialised it, or `gradle` on PATH.
 #
 # Run locally:  sh tool/test_android_kgp_gate.sh
+# JVM startup regression only (JDK, kotlinc and cc, no Gradle or SDK):
+#   sh tool/test_android_kgp_gate.sh --test-startup
 set -eu
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
 EXAMPLE_ANDROID="$REPO_ROOT/example/android"
+WORK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t ntsgate)
+trap 'rm -rf "$WORK_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "${1:-}" = --test-startup ]; then
+  # Exercise the actual registration and JNI call, not a copy of the latch.
+  # Load an empty dylib first; only the second one exports nativeInit.
+  case $(uname -s) in
+    Darwin) os=darwin; suffix=dylib; link=-dynamiclib ;;
+    Linux) os=linux; suffix=so; link=-shared ;;
+    *) echo 'startup fixture requires Linux or macOS' >&2; exit 1 ;;
+  esac
+  cd "$WORK_DIR"
+  cc -fPIC "$link" -x c /dev/null -o "libnts_rust.$suffix"
+  cc -fPIC "$link" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/$os" \
+    -x c - -o "liblinked.$suffix" <<'EOF'
+#include <jni.h>
+JNIEXPORT jboolean JNICALL Java_com_nllewellyn_nts_PlatformInit_nativeInit(
+    JNIEnv *env, jclass cls, jobject context) {
+    return JNI_TRUE;
+}
+EOF
+  cat > Context.kt <<'EOF'
+package android.content
+class Context {
+    var reads = 0
+    val applicationContext: Context get() { reads++; return this }
+}
+EOF
+  cat > Log.kt <<'EOF'
+package android.util
+object Log {
+    var errors = 0
+    fun e(tag: String, message: String, cause: Throwable) {
+        check(cause is UnsatisfiedLinkError && "nativeInit" in cause.message.orEmpty())
+        errors++
+    }
+    fun w(tag: String, message: String): Nothing = error(message)
+}
+EOF
+  cat > Registration.kt <<'EOF'
+package io.flutter.embedding.engine.plugins
+import android.content.Context
+import android.util.Log
+import com.nllewellyn.nts.NtsPlugin
+interface FlutterPlugin {
+    class FlutterPluginBinding(val applicationContext: Context)
+    fun onAttachedToEngine(binding: FlutterPluginBinding)
+    fun onDetachedFromEngine(binding: FlutterPluginBinding)
+}
+fun main() {
+    val context = Context()
+    val binding = FlutterPlugin.FlutterPluginBinding(context)
+    NtsPlugin().onAttachedToEngine(binding)
+    check(Log.errors == 1 && context.reads == 1)
+    System.loadLibrary("linked")
+    NtsPlugin().onAttachedToEngine(binding)
+    check(Log.errors == 1 && context.reads == 2)
+    NtsPlugin().onAttachedToEngine(binding)
+    check(Log.errors == 1 && context.reads == 2)
+    println("PASS: missing JNI symbol, successful retry, duplicate registration")
+}
+EOF
+  src="$REPO_ROOT/android/src/main/kotlin/com/nllewellyn/nts"
+  kotlinc Context.kt Log.kt Registration.kt "$src/NtsPlugin.kt" "$src/PlatformInit.kt" \
+    -include-runtime -d registration.jar
+  java -Djava.library.path=. -jar registration.jar
+  exit 0
+fi
 
 SDK_DIR=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 if [ -z "$SDK_DIR" ]; then
@@ -83,12 +155,11 @@ else
 fi
 echo "using $GRADLE"
 
-WORK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t ntsgate)
-cleanup() {
-  "$GRADLE" -p "$WORK_DIR" --stop >/dev/null 2>&1 || true
-  rm -rf "$WORK_DIR"
+# A project directory does not isolate the version-wide daemon registry.
+# Use only single-use builds, never stop processes from other builds.
+run_gradle() {
+  "$GRADLE" --no-daemon -p "$WORK_DIR" "$@" --console=plain
 }
-trap cleanup EXIT INT TERM
 
 printf 'sdk.dir=%s\n' "$SDK_DIR" > "$WORK_DIR/local.properties"
 
@@ -141,7 +212,7 @@ android.builtInKotlin=$built_in
 EOF
   out="$WORK_DIR/out.txt"
   set +e
-  "$GRADLE" -p "$WORK_DIR" :nts:tasks --console=plain >"$out" 2>&1
+  run_gradle :nts:tasks >"$out" 2>&1
   rc=$?
   set -e
 
@@ -195,7 +266,7 @@ EOF
 out="$WORK_DIR/out.txt"
 expected="rustls-platform-verifier-$VERIFIER_VERSION.aar"
 set +e
-"$GRADLE" -p "$WORK_DIR" :nts:ntsProbeVerifierAar --console=plain >"$out" 2>&1
+run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
 rc=$?
 set -e
 if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out"; then
@@ -226,7 +297,7 @@ dependencyResolutionManagement {
 }
 EOF
 set +e
-"$GRADLE" -p "$WORK_DIR" :nts:ntsProbeVerifierAar --console=plain >"$out" 2>&1
+run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
 rc=$?
 set -e
 if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out" \

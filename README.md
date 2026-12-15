@@ -272,6 +272,14 @@ what your host code needs to do.
    can call `com.nllewellyn.nts.PlatformInit.init(context)` from
    Kotlin directly; see the KDoc on that class.
 
+   If the library loads but the JNI method `nativeInit` cannot link,
+   the plugin logs the error and lets registration continue. A later
+   engine attachment or explicit `PlatformInit.init(context)` call can
+   retry. Until bootstrap succeeds, `TrustMode.platformWithFallback`
+   uses bundled roots and `TrustMode.platformOnly` reports
+   `NtsError.trustBackendUnavailable` at handshake time. This does not
+   remove the need for a working native library in step 2.
+
 2. **Dart/FRB initialization** (`await NtsBridge.ensureInitialized()`,
    every platform, manual). This loads the bundled Rust dylib through
    the Native Assets pipeline and wires the

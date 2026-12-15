@@ -95,12 +95,8 @@ jobs:
             android:
               - 'android/**'
               - 'example/android/**'
+              - 'example/pubspec.yaml'
               - 'tool/test_android_kgp_gate.sh'
-              # `android/build.gradle.kts` reads the AAR version from
-              # `rust/Cargo.lock`, so a lockfile-only bump (a Dependabot
-              # Cargo PR) changes what the Android build resolves.
-              - 'rust/Cargo.lock'
-              - 'rust/Cargo.toml'
 
       # Exercise the same matcher and rules on a local diff, not the PR's
       # files. base: HEAD selects staged/unstaged changes even on a PR.
@@ -996,16 +992,18 @@ jobs:
     # makes the matrix testable ahead of that upstream work. See
     # NTS-162.
     #
-    # Configuration only (`:nts:tasks`) -- compiling would need the
-    # Flutter embedding, which the host app provides. One further check
-    # resolves the module's runtime classpath, downloading the
-    # rustls-platform-verifier AAR at the version in `rust/Cargo.lock`
-    # from the repository the module injects.
+    # Keep the standalone matrix and AAR resolution checks. Then compile
+    # the supported example configuration with the real Flutter embedding
+    # and check what the consuming APK actually packages. Apple target
+    # coverage is tracked separately in NTS-191.
+    # Use the full Rust filter: cargo check alone doesn't link the Android
+    # library, and Cargo.lock also selects the verifier AAR version.
     name: Android KGP gate matrix
     runs-on: ubuntu-latest
     needs: changes
     if: >-
       needs.changes.outputs.android == 'true'
+      || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch'
     steps:
@@ -1041,5 +1039,40 @@ jobs:
         with:
           gradle-version: ${{ steps.gradle-version.outputs.version }}
 
+      - name: Exercise plugin registration after a missing JNI symbol
+        run: sh tool/test_android_kgp_gate.sh --test-startup
+
       - name: Run KGP gate matrix
         run: sh tool/test_android_kgp_gate.sh
+
+      - name: Setup Flutter for the consuming app
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Build and inspect the example Android APK
+        working-directory: example
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false
+        run: |
+          set -euo pipefail
+          # Flutter Native Assets uses ANDROID_NDK_HOME before SDK discovery,
+          # independently of Gradle's ndkVersion. The runner default can be
+          # r27, below the build hook's r28 floor for 16 KB page alignment.
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?Missing latest Android NDK}"
+          flutter pub get
+          flutter build apk --debug --no-pub --target-platform android-arm64
+          apk=build/app/outputs/flutter-apk/app-debug.apk
+          unzip -t "$apk" lib/arm64-v8a/libnts_rust.so
+          # Check defined classes rather than strings or classpath references.
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" dex packages \
+            --defined-only "$apk" > "$RUNNER_TEMP/nts-apk-classes.txt"
+          for cls in com.nllewellyn.nts.NtsPlugin com.nllewellyn.nts.PlatformInit \
+                     org.rustls.platformverifier.CertificateVerifier; do
+            awk -v cls="$cls" '$NF == cls { found=1 } END { exit !found }' \
+              "$RUNNER_TEMP/nts-apk-classes.txt" || {
+                echo "Missing class in $apk: $cls" >&2
+                exit 1
+              }
+          done
