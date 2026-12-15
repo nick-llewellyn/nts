@@ -53,6 +53,46 @@ ServerHealth _healthy(String host, {required int rtt, int offset = 0}) => _h(
 );
 
 void main() {
+  test('reports keep frequency and the severe reason for the verdict', () {
+    const timeout = ProbeFailure(
+      errorType: 'Timeout',
+      phase: 'ntp',
+      errorSeverity: false,
+    );
+    const protocol = ProbeFailure(
+      errorType: 'KeProtocol',
+      errorSeverity: true,
+      stage: ProbeStage.ke,
+    );
+    for (final last in [protocol, timeout]) {
+      final mixed = last == protocol;
+      final h = summarizeServer(
+        hostname: 'test.example',
+        results: [timeout, timeout, last],
+      );
+      final verdict = mixed ? 'nonConforming' : 'notReplying';
+      final json = jsonReport([h]).single;
+      expect(json['verdict'], verdict);
+      expect(json['error_type'], 'Timeout(ntp)');
+      final csv = csvReport([h]).split('\n')[1].split(',');
+      expect(csv[1], verdict);
+      expect(csv[8], 'Timeout(ntp)');
+      for (final detail in [
+        renderTextReport([h]),
+        csv[9],
+        (json['reasons'] as List).join('|'),
+      ]) {
+        expect(detail, contains('Timeout(ntp)'));
+        expect(
+          detail,
+          mixed
+              ? contains('decisive: ke:KeProtocol')
+              : isNot(contains('decisive:')),
+        );
+      }
+    }
+  });
+
   group('dropList', () {
     test('only drop candidates, sorted; healthy + dnsExhausted excluded', () {
       final all = [
@@ -272,7 +312,7 @@ void main() {
       expect(out, contains('Non-conforming (1):'));
       expect(
         out,
-        contains('DNS-exhausted (local cap; not a server fault) (1):'),
+        contains('DNS-exhausted (local resolver; not a server fault) (1):'),
       );
     });
 
