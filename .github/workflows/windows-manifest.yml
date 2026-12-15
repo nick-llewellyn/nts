@@ -1,0 +1,58 @@
+name: Windows manifest
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-manifest.yml'
+      - 'tool/test_windows_manifest.ps1'
+      - 'example/bin/nts_manifest.dart'
+      - 'example/lib/src/cli/**'
+      - 'example/lib/src/manifest/**'
+      - 'example/test/catalog_tool_args_test.dart'
+      - 'example/test/manifest*.dart'
+      - 'example/pubspec.yaml'
+      - 'pubspec.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  manifest:
+    name: Manifest replacement on NTFS
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: example
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same prerequisite as cross-platform.yml on a Flutter cache miss.
+      - name: Ensure unzip is available
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+          fi
+          unzip -v >/dev/null
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Resolve example dependencies
+        id: dependencies
+        run: flutter pub get
+
+      - name: Verify the NTFS fixture, junction and open destination
+        shell: pwsh
+        run: ../tool/test_windows_manifest.ps1
+
+      - name: Run catalog and manifest tests (mock bridge)
+        # Report both results even if the PowerShell probe failed.
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: flutter test --no-pub --reporter expanded test/catalog_tool_args_test.dart test/manifest_builder_test.dart

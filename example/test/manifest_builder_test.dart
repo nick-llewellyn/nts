@@ -18,6 +18,8 @@ import 'package:nts_example/src/health/server_health.dart';
 import 'package:nts_example/src/manifest/manifest_builder.dart';
 import 'package:nts_example/src/manifest/region.dart';
 
+import 'manifest_links.dart';
+
 NtsServerEntry _entry(
   String host, {
   required String location,
@@ -133,29 +135,68 @@ void main() {
       input.path,
     ]);
 
+    Future<void> expectRejectedAlias(String path) async {
+      final result = await run(['-o', path]);
+      expect(input.readAsBytesSync(), utf8.encode(yaml));
+      expect(result.exitCode, 64, reason: '$path: ${result.stderr}');
+      expect(
+        result.stderr,
+        contains('--output must not name the input catalog'),
+      );
+      expect(result.stderr, isNot(contains('[1/2]')));
+      expect(File(path).readAsBytesSync(), utf8.encode(yaml));
+    }
+
     test('refuses identical and equivalent outputs before probing', () async {
       Directory('${dir.path}/sub').createSync();
-      for (final path in [input.path, '${dir.path}/sub/../catalog.yml']) {
-        final result = await run(['-o', path]);
+      await expectRejectedAlias(input.path);
+      await expectRejectedAlias('${dir.path}/sub/../catalog.yml');
+    });
+
+    test('checks a case variant against the actual catalog entry', () async {
+      final variant = File('${dir.path}/CATALOG.YML');
+      if (variant.existsSync()) {
+        await expectRejectedAlias(variant.path);
+      } else {
+        // On a case-sensitive volume this is an independent output.
+        final result = await run(['-o', variant.path]);
+        expect(result.exitCode, 0, reason: result.stderr as String);
+        expect(
+          (jsonDecode(variant.readAsStringSync()) as Map)['regions'],
+          isMap,
+        );
         expect(input.readAsBytesSync(), utf8.encode(yaml));
-        expect(result.exitCode, 64);
-        expect(result.stderr, contains('input catalog'));
-        expect(result.stderr, isNot(contains('[1/2]')));
       }
     });
 
-    test('refuses symbolic and hard links to the catalog', () async {
-      final link = Link('${dir.path}/alias')..createSync(input.path);
+    test('refuses a hard link to the catalog before probing', () async {
       final hard = '${dir.path}/hard';
-      expect((await Process.run('ln', [input.path, hard])).exitCode, 0);
-      for (final path in [link.path, hard]) {
-        final result = await run(['-o', path]);
-        expect(input.readAsBytesSync(), utf8.encode(yaml));
-        expect(result.exitCode, 64);
-        expect(result.stderr, contains('input catalog'));
-        expect(result.stderr, isNot(contains('[1/2]')));
-      }
-    }, skip: Platform.isWindows);
+      createHardLink(input.path, hard);
+      await expectRejectedAlias(hard);
+    });
+
+    test('refuses a symlink to the catalog before probing', () async {
+      final link = Link('${dir.path}/alias')..createSync(input.path);
+      await expectRejectedAlias(link.path);
+      expect(FileSystemEntity.isLinkSync(link.path), isTrue);
+    }, skip: skipSymlinks);
+
+    test('replaces an output symlink without changing its target', () async {
+      final other = File('${dir.path}/other')..writeAsStringSync('unrelated');
+      final link = Link('${dir.path}/out.json')..createSync(other.path);
+      final result = await run(['-o', link.path]);
+      expect(result.exitCode, 0, reason: result.stderr as String);
+      expect(FileSystemEntity.isLinkSync(link.path), isFalse);
+      final json = jsonDecode(File(link.path).readAsStringSync()) as Map;
+      expect(json['regions'], hasLength(2));
+      expect(other.readAsStringSync(), 'unrelated');
+      expect(input.readAsBytesSync(), utf8.encode(yaml));
+      expect(dir.listSync().map((e) => e.uri).toSet(), {
+        input.uri,
+        other.uri,
+        link.uri,
+      });
+    }, skip: skipSymlinks);
 
     test('refuses an alias created while probing and writes nothing', () async {
       // Aliases made after the first probe result, i.e. after the check
@@ -202,7 +243,7 @@ void main() {
         if (kind == 'symlink') {
           Link(alias).createSync(input.path);
         } else {
-          expect((await Process.run('ln', [input.path, alias])).exitCode, 0);
+          createHardLink(input.path, alias);
         }
         // The exit code can arrive before the last stderr events do.
         final exitCode = await process.exitCode;
@@ -218,12 +259,12 @@ void main() {
           reason: kind,
         );
       }
-      expect(dir.listSync().map((e) => e.path).toSet(), {
-        input.path,
-        '${dir.path}/late-symlink',
-        '${dir.path}/late-hard',
+      expect(dir.listSync().map((e) => e.uri).toSet(), {
+        input.uri,
+        File('${dir.path}/late-symlink').uri,
+        File('${dir.path}/late-hard').uri,
       });
-    }, skip: Platform.isWindows);
+    }, skip: skipSymlinks);
 
     test(
       'exports the probed port in every region on stdout and disk',
@@ -261,10 +302,8 @@ void main() {
       final result = await run(['-o', output.path]);
       expect(result.exitCode, 0, reason: result.stderr as String);
       expect((jsonDecode(output.readAsStringSync()) as Map)['regions'], isMap);
-      expect(dir.listSync().map((e) => e.path).toSet(), {
-        input.path,
-        output.path,
-      });
+      expect(input.readAsBytesSync(), utf8.encode(yaml));
+      expect(dir.listSync().map((e) => e.uri).toSet(), {input.uri, output.uri});
 
       // A destination that cannot be replaced keeps its contents and
       // leaves no staging directory next to it.
@@ -274,10 +313,10 @@ void main() {
       expect(failed.exitCode, 1);
       expect(failed.stderr, contains('cannot write manifest'));
       expect(File('${taken.path}/keep').readAsStringSync(), 'keep');
-      expect(dir.listSync().map((e) => e.path).toSet(), {
-        input.path,
-        output.path,
-        taken.path,
+      expect(dir.listSync().map((e) => e.uri).toSet(), {
+        input.uri,
+        output.uri,
+        taken.uri,
       });
     });
   });

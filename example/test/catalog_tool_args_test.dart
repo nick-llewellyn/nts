@@ -36,6 +36,8 @@ import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/nts_format.dart'
     show registerCustomRootsForWipe, wipeRegisteredCustomRoots;
 
+import 'manifest_links.dart';
+
 /// [MockNtsApi] that records which of the two dispatch paths a run took
 /// and, for the per-client one, the mode the client was minted with.
 class _CountingApi extends MockNtsApi {
@@ -464,7 +466,7 @@ void main() {
       expect(FileSystemEntity.isLinkSync(link.path), isFalse);
       expect(File(link.path).readAsStringSync(), manifest);
       expect(names(), ['alias', 'catalog.yml']);
-    }, skip: Platform.isWindows);
+    }, skip: skipSymlinks);
 
     test('replaces a dangling symlink without creating its target', () {
       final target = '${dir.path}/never-created.json';
@@ -472,16 +474,16 @@ void main() {
       replaceFileAtomically(link.path, manifest);
       expect(File(target).existsSync(), isFalse);
       expect(File(link.path).readAsStringSync(), manifest);
-    }, skip: Platform.isWindows);
+    }, skip: skipSymlinks);
 
-    test('replaces a hard link without writing through it', () async {
+    test('replaces a hard link without writing through it', () {
       final hard = '${dir.path}/hard';
-      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      createHardLink(catalog.path, hard);
       replaceFileAtomically(hard, manifest, protectedPath: catalog.path);
       expect(catalog.readAsStringSync(), catalogText);
       expect(File(hard).readAsStringSync(), manifest);
       expect(names(), ['catalog.yml', 'hard']);
-    }, skip: Platform.isWindows);
+    });
 
     test('refuses the protected file reached through a directory link', () {
       final sub = Directory('${dir.path}/sub')..createSync();
@@ -503,16 +505,16 @@ void main() {
       }
       expect(catalog.readAsStringSync(), catalogText);
       expect(names(), ['catalog.yml', 'sub', 'through']);
-    }, skip: Platform.isWindows);
+    }, skip: skipSymlinks);
 
-    test('replaces a hard link entry in another directory', () async {
+    test('replaces a hard link entry in another directory', () {
       final sub = Directory('${dir.path}/sub')..createSync();
       final hard = '${sub.path}/catalog.yml';
-      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      createHardLink(catalog.path, hard);
       replaceFileAtomically(hard, manifest, protectedPath: catalog.path);
       expect(catalog.readAsStringSync(), catalogText);
       expect(File(hard).readAsStringSync(), manifest);
-    }, skip: Platform.isWindows);
+    });
 
     test('decides a differently cased spelling by the filesystem', () {
       // `CATALOG.YML` is the catalog's own entry where the filesystem
@@ -559,17 +561,20 @@ void main() {
         );
       }
       expect(FileSystemEntity.isLinkSync(input.path), isTrue);
-      expect(input.targetSync(), catalog.path);
+      expect(
+        input.resolveSymbolicLinksSync(),
+        catalog.resolveSymbolicLinksSync(),
+      );
       expect(catalog.readAsStringSync(), catalogText);
-      expect(sub.listSync().map((e) => e.path), [input.path]);
-    }, skip: Platform.isWindows);
+      expect(sub.listSync().map((e) => e.uri), [input.uri]);
+    }, skip: skipSymlinks);
 
-    test('names one entry across spellings of one directory', () async {
+    test('names one entry across spellings of one directory', () {
       final sub = Directory('${dir.path}/sub')..createSync();
       final hard = '${dir.path}/hard';
-      expect((await Process.run('ln', [catalog.path, hard])).exitCode, 0);
+      createHardLink(catalog.path, hard);
       final inOther = '${sub.path}/catalog.yml';
-      expect((await Process.run('ln', [catalog.path, inOther])).exitCode, 0);
+      createHardLink(catalog.path, inOther);
       DirectoryEntry entry(String d, String n) => (dir: d, name: n);
       final plain = entry(dir.path, 'catalog.yml');
 
@@ -591,14 +596,14 @@ void main() {
       );
       // A name that does not exist cannot be an existing entry.
       expect(isSameDirectoryEntry(entry(dir.path, 'absent'), plain), isFalse);
-    }, skip: Platform.isWindows);
+    });
 
     test('keeps a backslash in a POSIX file name', () {
       final out = '${dir.path}/back\\slash.json';
       replaceFileAtomically(out, manifest);
       expect(File(out).readAsStringSync(), manifest);
       expect(names(), ['back\\slash.json', 'catalog.yml']);
-    }, skip: Platform.isWindows);
+    }, skip: Platform.isWindows ? 'Backslash is a Windows separator' : null);
 
     test('a failed replacement keeps the destination and cleans up', () {
       final asDir = Directory('${dir.path}/taken')..createSync();

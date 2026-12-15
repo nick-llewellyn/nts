@@ -413,6 +413,21 @@ teardown is not a process death. Per the `nts-flr8` delivery policy an unavailab
 `pending` or `blocked` with a next action; it is never promoted to
 `pass` on the strength of a substitute.
 
+### Windows manifest replacement
+
+`.github/workflows/windows-manifest.yml` runs on relevant PRs and manual
+dispatches, independently of the live probes. It uses `windows-2025`,
+NTFS and disposable `--mock` catalogs. A directory junction must not
+bypass the catalog check. A destination opened without delete sharing
+must survive a failed write, then accept the same command after close.
+
+To reproduce on Windows, run `flutter pub get` from `example/`, then
+`../tool/test_windows_manifest.ps1` in PowerShell 7.3 or later and
+`flutter test --no-pub test/catalog_tool_args_test.dart test/manifest_builder_test.dart`.
+For local symlink coverage, enable Developer Mode or run elevated and set
+`$env:NTS_TEST_WINDOWS_LINKS = '1'`. GitHub Actions requires symlinks;
+only the POSIX backslash filename test is inapplicable on the runner.
+
 ### Cross-platform live probes (weekly, advisory)
 
 `.github/workflows/cross-platform.yml` runs both live suites — the Rust
