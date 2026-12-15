@@ -309,11 +309,19 @@ and the worst-case error bound in place of the stratum:
     └─ error≤±10.08ms (root distance)  trust=platform
 ```
 
+The bound is an upper limit, so it is rounded up to the displayed
+precision rather than to nearest: 17,825 µs prints as `17.83ms`, never
+`17.82ms`. Round-trip times are still rounded to nearest, and the JSON
+fields carry the exact microseconds.
+
 `strict` adds the clock the result is bound to and the two readings the
 projection is anchored on (`clock=native appleContinuous gen=1
 reference=…µs anchor=…µs (+14.14ms)`). `compare` prints both results,
 then `Δ(strict−legacy)=+346µs ±38µs at one instant` with each path's UTC,
-round trip, offset θ and clock below it. If either half fails, the other
+round trip, offset θ and clock below it. The `±` is rounded up like the
+error bound. The Δ prints in milliseconds or seconds only when that is
+exact and in whole microseconds otherwise, so rounding it cannot move an
+end of the interval outside the real one. If either half fails, the other
 is still reported and the comparison is flagged `Comparison incomplete`.
 
 **What changes compared with a raw query.** `getTime` and `getTimeStrict`

@@ -961,6 +961,11 @@ lib/src/state/nts_format.dart
   └─ describeError(NtsError)   → human-readable error rendering
 ```
 
+Upper limits, the worst-case error bound and the `±` of a clock
+comparison, go through a private helper that rounds up to the displayed
+precision instead of to nearest, so a shown bound is never below the
+real one. `formatRtt` keeps rounding measured durations to nearest.
+
 `NtsController` (in the GUI) and `bin/nts_cli.dart` both consume these
 helpers, which is why a query result rendered into the on-screen
 `LogView` is byte-for-byte identical to the same query rendered to
