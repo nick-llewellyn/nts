@@ -279,8 +279,7 @@ abstract final class NtsBridge {
   /// **New in `nts` 13.0, and separate from the 9.3 change above:**
   /// disposal settles every call still awaiting bridge admission, and
   /// none of them dispatches. A legacy call (no `context`) fails with a
-  /// [StateError], an exception to the `NtsError`-only contract that
-  /// `ntsQuery` and the other gated entry points document; a strict call
+  /// [StateError] rather than an `NtsError`; a strict call
   /// fails with `NtsError.clockFault` at `ClockFaultStage.admission`. In
   /// 12.x and earlier disposal left such a waiter parked, so it could
   /// hang. Calls already dispatched keep their slots until they return;

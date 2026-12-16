@@ -35,7 +35,7 @@ This package gives Dart and Flutter apps a single async call
 (`ntsGetTime`) that returns an authenticated, sleep-aware
 monotonic-anchored UTC clock, with the protocol details delegated to a bundled native
 implementation. Lower-level primitives remain available for callers
-who need manual control. See [ARCHITECTURE.md](ARCHITECTURE.md) for
+who need manual control. See [ARCHITECTURE.md][architecture] for
 the underlying RFC 8915 layering and cryptographic specifics.
 
 ## Post-quantum ready by default
@@ -304,15 +304,20 @@ what your host code needs to do.
    `NtsBridge.ensureInitialized()` unless you specifically need the
    raw entrypoint.
 
-A complete, runnable version with exhaustive `NtsError` handling
-lives in [`example/main.dart`](example/main.dart). For valid hostnames
+For a runnable example using the lower-level primitives and an exhaustive
+`NtsError` switch, see [`example/main.dart`][minimal]. For valid hostnames
 to plug into `NtsServerSpec`, see the community-maintained
 [NTS server list](https://github.com/jauderho/nts-servers).
 
 ### Upgrading
 
-Migration notes for breaking releases live in
-[CHANGELOG.md](CHANGELOG.md) under the relevant version header.
+Upgrading from 12.x? Wrap a `DateTime` override in
+`VerificationTime.exact(instant)` or use `VerificationTime.atLeast(floor)`
+for a lower bound. Use the same policy when warming and querying to
+reuse the session. Check [Android trust selection](#trust-anchor-selection)
+before using either policy with private roots.
+
+See [CHANGELOG.md][changelog] for migration notes by release.
 Releases up to and including `5.2.4` — among them the `5.0.0`
 `RustLib` → `NtsRustLib` rename and the `1.4.0` Android bootstrap
 rework (JNI symbol rename plus auto-init plugin) — are in
@@ -420,7 +425,7 @@ design: the right filter (lowest-delay, median, Marzullo across
 multiple servers, weighted by stratum), the right resampling cadence,
 and the right way to project the offset onto `DateTime.now()` are all
 workload specific. The
-[`example/main.dart`](example/main.dart) snippet shows the minimum
+[`example/main.dart`][minimal] snippet shows the minimum
 burst-filter-compensate flow described above built from the
 primitives.
 
@@ -450,7 +455,9 @@ monotonic sources:
   an awake-only clock. On Windows, this uses unbiased interrupt time
   starting in 13.0. A late reply times out. For an on-time reply, if the
   sleep-aware interval exceeds the round trip by more than 50 ms, the
-  client rejects the sample as `SuspendedInFlight`; retry the query.
+  query fails with `NtsErrorClockFault` at `ClockFaultStage.receipt`.
+  Its `fault` is `StrictClockSuspendedInFlight`. Retry the query; this
+  verdict does not invalidate a strict context.
   The RTT sets the ceiling for peer delay. When the peer delay falls
   outside that bound, `ntsGetTime` uses the RTT instead for burst
   selection and `delay / 2` compensation.
@@ -459,7 +466,7 @@ monotonic sources:
 For the platform syscall mappings, epoch semantics, the
 bridge-initialization requirement, and how to synchronize your own
 protocol-level timeouts with the package's clock, see
-[doc/MONOTONIC_TIME.md](doc/MONOTONIC_TIME.md).
+[doc/MONOTONIC_TIME.md](https://github.com/nick-llewellyn/nts/blob/main/doc/MONOTONIC_TIME.md).
 
 `MonotonicClock` is best effort. Callers that need every reading to
 be attributable to the native clock, or to fail, should use the
@@ -489,7 +496,7 @@ The legacy entry points are not untouched in 10.0: the native core
 now runs its own deadline, session and receipt clock reads strictly
 for every caller, so `ntsGetTime`, `ntsQuery` and `ntsWarmCookies`
 can also fail with `NtsError.clockFault`. See the `## 10.0.0` entry in
-[CHANGELOG.md](CHANGELOG.md).
+[CHANGELOG.md][changelog].
 
 ### Resolve, read and sync
 
@@ -692,7 +699,7 @@ controls include:
 
 - **Allowlist** — pin the set of acceptable hosts at the
   application layer (e.g. against a curated catalog like the one
-  the [Flutter showcase](example/lib/src/data/) ships). Most
+  the [Flutter showcase](https://github.com/nick-llewellyn/nts/blob/main/example/assets/nts-sources.yml) ships). Most
   consumer-facing apps that need authenticated time can ship with a
   fixed allowlist and never resolve attacker-controlled hostnames
   at all.
@@ -840,11 +847,16 @@ Future<void> main() async {
 
 ### Trust-anchor selection
 
-The default `TrustMode.platformWithFallback` consults the platform
-trust store, which is the right choice for the broadest
-connectivity: it honours corporate CAs, MDM-installed roots, and
-user-added certificates, so the client works out of the box on
-managed devices and private networks.
+The default `TrustMode.platformWithFallback` uses the platform trust
+store when available. It can therefore honour corporate or MDM-installed
+roots trusted by the OS. The bundled public roots used for fallback
+cannot replace a private CA.
+
+On Android, a non-null `VerificationTime` bypasses the platform store:
+`platformWithFallback` uses bundled public roots and `platformOnly`
+fails with `NtsError.trustBackendUnavailable`. To trust a private CA
+with a time override, use `TrustMode.custom` and pass its certificate
+in `customRoots`.
 
 The security trade-off is that platform-managed stores on corporate
 or MDM-managed devices often include an inspection CA installed by
@@ -880,7 +892,7 @@ private or enterprise CAs, so it is unsuitable for NTS servers
 that present private-CA-issued certificates. For those deployments,
 use `TrustMode.custom` with the relevant root bundle supplied via
 `customRoots`. See the `TrustMode` API documentation and
-[ARCHITECTURE.md](ARCHITECTURE.md#trust-anchor-diagnostics) for the
+[ARCHITECTURE.md](https://github.com/nick-llewellyn/nts/blob/main/ARCHITECTURE.md#trust-anchor-diagnostics) for the
 full decision matrix.
 
 ### Reaching multiple trust domains
@@ -960,7 +972,7 @@ bridge initialization looks for it:
 | `dart run` | Yes | No |
 
 Pure Dart environments — a `dart run` CLI such as the bundled
-[`example/bin/nts_cli.dart`](example/bin/nts_cli.dart), a
+[`example/bin/nts_cli.dart`](https://github.com/nick-llewellyn/nts/blob/main/example/bin/nts_cli.dart), a
 server-side script, an integration-test harness — therefore get the
 crate compiled but no load path for it: the hook's output stays in
 the build cache under `.dart_tool/`, which the FRB-generated default
@@ -1059,7 +1071,7 @@ a second call site guarding on it maps its library anyway.
 | `kDefaultTimeout` | Package default for `timeout` (`Duration(milliseconds: 5000)`). |
 | `kDefaultDnsConcurrencyCap` | Package default for `dnsConcurrencyCap` (`4`, sized for mobile pthread-stack budgets — see the constant's dartdoc). |
 | `kDefaultBridgeConcurrencyCap` | Package default for `bridgeConcurrencyCap` (`4`, sized to the smallest common mobile FRB worker pool — see the constant's dartdoc). |
-| `NtsServerSpec(host, port)` | NTS-KE endpoint (port 4460 by default). |
+| `NtsServerSpec({required host, required port})` | NTS-KE endpoint. Pass `port: 4460` for the standard NTS-KE port. |
 | `NtsSyncedTime` | Synchronized clock returned by `getTime`: `utcUnixMicros` (compensated best sample at the anchor; since 13.0 `getTime` anchors on the very reading that compensated the sample, so a process pause before the call returns is not lost from `utcNow`, whereas 12.x and earlier anchored at construction, after that reading, and a directly constructed instance still does), `roundTripMicros` (winning sample), `samplesUsed`, `trustBackend`, `tlsKeyExchangeGroup`, `tlsCipherSuite`, `aeadId`, `offsetMicros` (winning sample's RFC 5905 θ), `jitterMicros` (burst RMS jitter ψ), `errorBoundMicros` (worst-case error at the anchor, root-distance recipe), `utcNow` (sleep-aware monotonic projection immune to system clock changes and device suspend), `elapsedSinceSync`. Identity semantics — a live clock, not a value-type DTO. |
 | `StrictSyncedTime` | Synchronized clock returned by `getTimeStrict`, bound to the `StrictClockContext` the call ran on. Same sample statistics and session details as `NtsSyncedTime` (`utcUnixMicros`, `roundTripMicros`, `samplesUsed`, `trustBackend`, `tlsKeyExchangeGroup`, `tlsCipherSuite`, `aeadId`, `offsetMicros`, `jitterMicros`, `errorBoundMicros`) plus the anchor's coordinate: `descriptor`, `generation`, `anchorMicros`. `utcNow()` / `elapsedSinceSync()` re-read the bound context and throw the `StrictClockError` that read raises — `StrictClockInvalidated` once the context has been retired — instead of falling back. `isValid` reports only invalidations already observed, as on `StrictClockContext`. |
 | `MonotonicClock` | General-purpose sleep-aware monotonic time source: readings keep advancing across device deep sleep, unlike `Stopwatch` (`CLOCK_BOOTTIME` on Android/Linux, `mach_continuous_time` on iOS/macOS, `QueryInterruptTimePrecise` on Windows). The shared `MonotonicClock.instance` singleton is the same timeline the package uses internally; constructing an instance (or first accessing `MonotonicClock.instance`) while `NtsBridge.state` is `NtsBridgeState.uninitialized` throws a `StateError`. `nowMicros()`, `elapsedSince(startMicros)`. |
@@ -1068,7 +1080,7 @@ a second call site guarding on it maps its library anyway.
 | `ClockSourceDescriptor` | The coordinate a `StrictClockContext` is bound to: `backend` (`ClockBackend.linuxBoottime` / `appleContinuous` / `windowsInterruptTime`), `semanticsVersion`, `conversionVersion`. Two descriptors are compatible when all three match, independent of package version. |
 | `NtsTimeSample` | `utcUnixMicros`, `roundTripMicros`, `serverStratum`, `aeadId`, `freshCookies`, `phaseTimings`, `trustBackend`, `recvBoottimeMicros` (sleep-aware wire-level receipt stamp, taken as a strict read immediately after the UDP recv in the native worker; per-boot epoch, never persist), `recvClockGeneration` and `recvClockBackend` (the strict-clock generation and backend that read took — a stamp is attributed by comparing them with a `StrictClockContext`'s own, not by its numeric plausibility and not by assuming it shares `MonotonicClock`'s coordinate, since the best-effort clock can latch its `Instant` fallback while strict receipts stay on the native clock; `0` / `null` mark a fixture with no strict receipt), plus the RFC 5905 statistics `offsetMicros` (θ), `peerDelayMicros` (δ), `rootDelayMicros`, `rootDispersionMicros`, `serverPrecision`, plus `keWarnings` (non-fatal NTS-KE warning codes from the establishing handshake, RFC 8915 §4.1.4 record type 3, as raw `int` values — empty for every server observed in practice, since the IANA registry has no assignments as of RFC 8915), plus `tlsKeyExchangeGroup` and `tlsCipherSuite` (raw IANA TLS 1.3 code points negotiated during NTS-KE — e.g. `0x11ec` for `X25519MLKEM768`, `0x001d` for `X25519`, `0x1302` for `TLS_AES_256_GCM_SHA384` — or `null` in fixtures/mocks). `roundTripMicros` is the UDP-phase wall-clock cost; the four pre-NTP phases live on `phaseTimings`; `trustBackend` records which trust-anchor backend the post-handshake TLS verification chose. `keWarnings`, `tlsKeyExchangeGroup`, and `tlsCipherSuite` describe the handshake rather than the call, so like `trustBackend` — and unlike `phaseTimings` — they follow the session across cached-session queries instead of resetting. |
 | `NtsWarmCookiesOutcome` | `freshCookies`, `phaseTimings`, `trustBackend`, `keWarnings`, `tlsKeyExchangeGroup`, `tlsCipherSuite`. The UDP phase does not run on this path, so only KE-pipeline timings are populated; `trustBackend`, `keWarnings`, `tlsKeyExchangeGroup`, and `tlsCipherSuite` carry the same per-handshake attribution as on `NtsTimeSample` (singleflight waiters inherit the leader's handshake values). |
-| `PhaseTimings` | `dnsMicros`, `connectMicros`, `tlsHandshakeMicros`, `keRecordIoMicros`. Microsecond-resolution wall-clock breakdown of the four pre-NTP phases of an `ntsQuery` / `ntsWarmCookies` call. Phases that did not run report `0`. See ARCHITECTURE.md's "Phase attribution and timings" section. |
+| `PhaseTimings` | `dnsMicros`, `connectMicros`, `tlsHandshakeMicros`, `keRecordIoMicros`. Microsecond-resolution wall-clock breakdown of the four pre-NTP phases of an `ntsQuery` / `ntsWarmCookies` call. Phases this call did not run report `0`. Even with `roundTripMicros`, the sum excludes queueing and waiting for another call's handshake. Measure around the call for end-to-end latency. |
 | `TimeoutPhase` | `bridgeSaturation`, `dnsSaturation`, `dnsSpawnFailed`, `dnsTimeout`, `connect`, `tls`, `keRecordIo`, `ntp`. Carried as the payload of `NtsError.timeout` so callers can attribute a budget exhaustion to a specific phase without parsing diagnostic strings. `bridgeSaturation` means the budget elapsed in the Dart gate or shared native worker queue before network work began and always carries a `null` `trustBackend`. |
 | `NtsDnsPoolStats` | `inFlight`, `highWaterMark`, `recovered`, `refused`, `spawnFailed`. Process-wide pool counters; relaxed-atomic snapshot. `refused` counts admissions refused at the cap (`TimeoutPhase.dnsSaturation`); `spawnFailed` counts admitted lookups the OS then refused a worker thread for (`TimeoutPhase.dnsSpawnFailed`). |
 | `NtsTrustStatus` | `defaultClientBackend`, `defaultBackendPlatformCount`, `defaultBackendHybridCount`, `defaultBackendWebpkiCount`, `defaultBackendCustomCount`, `androidPlatformInitSucceeded`, `androidHybridFallbackCount`. Returned by `ntsTrustStatus()`; the four `defaultBackend*Count` fields partition recorded default-singleton backend events (completed session checkouts before NTP, including cache hits, plus warm-cookies results, including waiters; failed KE attempts do not increment them, while queries failing after checkout still do, and default-singleton `ntsGetTime` / `ntsGetTimeStrict` can contribute multiple events). Per-counter monotonic across consecutive snapshots. |
@@ -1076,7 +1088,7 @@ a second call site guarding on it maps its library anyway.
 | `CryptoPolicy` | `standard` (default; offers hybrid `X25519MLKEM768` first with classical fallbacks, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`), `strictPostQuantum` (fail-closed ML-KEM-only key exchange `X25519MLKEM768` / `SECP256R1MLKEM768` / `MLKEM1024` / `MLKEM768`, 256-bit-only TLS 1.3 cipher suites `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`, and 256-bit-only NTS AEADs `[17, 31]`; TLS 1.3 `CertificateVerify` and `rustls-webpki` chain validation still admit classical WebPKI + `ML-DSA-{44,65,87}`, while Android/Apple/Windows platform modes remain OS-dependent). Caller-selected at `NtsClient` construction (or per-call on `ntsGetTime` / `ntsGetTimeStrict`); immutable for the life of an `NtsClient`. |
 | `VerificationTime` | Sealed policy (`VerificationTime.exact(DateTime)` / `VerificationTime.atLeast(DateTime)`, new in 13.0.0) controlling the timestamp used for TLS certificate validity-window checks (`null` uses the live system clock). `exact` replaces `now` unconditionally (cold-start clock-skew rescue; sub-second precision truncated); `atLeast` clamps `max(system_now, floor)` inside `verify_server_cert` (RTC-rollback defence; sub-second precision rounded up to whole seconds so `effective_now >= floor` holds). Pre-1970 system clocks are handled without panicking inside rustls's time provider (with `null`, pre-epoch readings fail cleanly as `NtsError.network`). Strictly honoured on leaf and intermediate certificates by `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux platform — note that `rustls-webpki` does not check trust-anchor validity windows, including for `customRoots`), and forwarded to full-chain OS verifiers on Apple (`SecTrustSetVerifyDate`, where upstream `rustls-platform-verifier` rejects effective times before `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` / `NtsError.network` in both platform modes without construction-time fallback — use `bundledOnly` or `custom` for earlier dates) and Windows (`FILETIME`, failing closed past `2185-07-21T23:34:33Z` to guard against upstream `u64` overflow — use `bundledOnly` or `custom` for later dates), where OS-level revocation/OCSP caching remains OS-dependent. On Android (new in 13.0.0), because `X509TrustManagerExtensions.checkServerTrusted` ties intermediate/root checks to the device clock, a non-null `VerificationTime` routes `platformWithFallback` to `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails closed on `platformOnly` with `NtsError.trustBackendUnavailable`. Both the session cache and singleflight require exact `(host:port, verificationTime)` matching over the resolved whole-second policy after rounding, so distinct resolved policies never satisfy, fail, or overwrite each other (while sub-second inputs that round to the same whole-second policy share a slot/entry). |
 | `TrustBackend` | `platform` (OS trust store via `rustls-platform-verifier`), `platformWithHybridFallback` (Android-only — platform verifier's view was overridden by the `webpki-roots` fallback for a curated platform-failure shape such as Let's Encrypt R12 missing-OCSP-AIA chains), `webpkiRoots` (`bundledOnly`, or `platformWithFallback` fallback on verifier construction failure, missing Android JNI bootstrap since 12.0.0, or non-null `VerificationTime` on Android since 13.0.0; loses visibility into MDM / user-installed roots), `custom` (caller-supplied custom root certificates authenticated the chain). Carried per-handshake on `NtsTimeSample.trustBackend` / `NtsWarmCookiesOutcome.trustBackend`, also exposed process-globally via `NtsTrustStatus.defaultClientBackend`. |
-| `NtsError` | Sealed class: `invalidSpec`, `network`, `keProtocol`, `ntpProtocol`, `authentication`, `timeout(TimeoutPhase)`, `noCookies`, `trustBackendUnavailable`, `internal`, `abiMismatch`, `clockFault(stage: ClockFaultStage, fault: StrictClockError, generation, trustBackend?)`. `trustBackend` is the backend most recently resolved by the call's warm-up or a query, including one that failed (a failed warm-up's since 13.0; a failed query's since 10.0). `clockFault` means the clock the call was bound to could not vouch for the result; every entry point can raise it, with or without a `context`, because the native core runs its own clock reads strictly for every caller. |
+| `NtsError` | Sealed class: `invalidSpec`, `network`, `keProtocol`, `ntpProtocol`, `authentication`, `timeout(TimeoutPhase)`, `noCookies`, `trustBackendUnavailable`, `internal`, `abiMismatch`, `clockFault(stage: ClockFaultStage, fault: StrictClockError, generation, trustBackend?)`. For `clockFault`, `trustBackend` identifies the backend attributed to the fault, when available. An admission fault can lack it even after a successful warm-up. `clockFault` means the clock the call was bound to could not vouch for the result; every entry point can raise it, with or without a `context`, because the native core runs its own clock reads strictly for every caller. |
 | `ClockFaultStage` | `admission`, `handshake`, `session`, `udp`, `receipt`, `awaitResult`, `attribution`, `projection`. Carried on `NtsError.clockFault` to name where in the call the read that faulted served. The first five are native stages any call can report; the last three are Dart-authored and fire only on the strict surfaces (`ntsGetTimeStrict`, `NtsClient.getTimeStrict`, or `ntsQuery` / `ntsWarmCookies` given `context`). |
 
 `ntsGetTime`, `ntsQuery`, and `ntsWarmCookies` ship as a hand-written
@@ -1084,11 +1096,11 @@ wrapper around the bundled FFI surface; consumers can omit `timeout`,
 `dnsConcurrencyCap`, `bridgeConcurrencyCap`, and `verificationTime`
 to inherit the package defaults, and future internal-only Rust
 signature changes do not propagate as breaking call-site edits. See
-[ARCHITECTURE.md](ARCHITECTURE.md)'s "Public API
+[ARCHITECTURE.md][architecture]'s "Public API
 stability layer" section for the contract.
 
 Three tuning parameters deserve a short orientation here; the full
-mechanics live in [ARCHITECTURE.md](ARCHITECTURE.md) ("Timeout
+mechanics live in [ARCHITECTURE.md][architecture] ("Timeout
 budget and bounded DNS", "Bridge admission gate") and in each
 constant's dartdoc.
 
@@ -1104,9 +1116,12 @@ constant's dartdoc.
   after the deadline counts as exhaustion too: a handshake that
   completes then reports `keRecordIo`, a UDP reply `ntp`, never a late
   success (new in 13.0; earlier releases could accept a late
-  completion). Use a `switch` expression on `NtsError` for exhaustive
-  failure handling. The FFI boundary is millisecond-resolution: a sub-millisecond `timeout` component is
-  rounded up to the next whole millisecond, `VerificationTime.exact`
+  completion). A timeout does not roll back a successful handshake:
+  the session can still be cached for later calls and shared with
+  callers whose deadlines have not expired.
+  Timeouts below 1 ms are rejected. For valid timeouts, the FFI boundary
+  rounds a fractional millisecond up to the next whole millisecond.
+  `VerificationTime.exact`
   truncates sub-second precision (to whole milliseconds at FFI dispatch
   and whole seconds at the TLS verifier), and `VerificationTime.atLeast`
   rounds sub-second precision **up** (to whole milliseconds at FFI
@@ -1129,12 +1144,13 @@ constant's dartdoc.
   work. A timed-out native request still occupies its gate slot until
   a worker drains it. Same validation range as the DNS cap;
   the gate is isolate-local, while the DNS counter is process-wide.
-  `NtsBridge.dispose()` also settles the queue (new in 13.0): a legacy
-  call fails with a `StateError`, the one exception to the `NtsError`-only
-  contract of `ntsQuery`, `ntsWarmCookies` and their `NtsClient`
-  counterparts, and a strict call with an admission `NtsError.clockFault`.
-  So does a failing scheduling clock, and a call already dispatched keeps
-  its slot until it returns.
+  Since 13.0, `NtsBridge.dispose()` fails queued legacy calls with a
+  `StateError`. If the clock that schedules queue checks fails, legacy
+  waiters receive the original error (`NtsError.abiMismatch` for a
+  recognised decoder failure). Catching only `NtsError` will not cover
+  every legacy failure. In either case strict waiters receive
+  `NtsError.clockFault` at `ClockFaultStage.admission`. Already dispatched
+  calls keep their slots until they return.
 
 The two caps compose rather than conflict: with the bridge cap at or
 below the DNS cap (the defaults are both **4**), live calls alone
@@ -1146,12 +1162,11 @@ admission semantics and the skewed-cap trade-offs.
 
 Everything above covers integrating `nts` as a library dependency in
 your own app. The repository additionally ships runnable reference
-surfaces under [`example/`](example/), in increasing order of
-complexity:
+surfaces under [`example/`](https://github.com/nick-llewellyn/nts/tree/main/example):
 
-- **[`example/main.dart`](example/main.dart)** — the minimal
-  single-file usage snippet: one authenticated NTPv4 query plus an
-  exhaustive `NtsError` switch. Start here.
+- **[`example/main.dart`][minimal]** — warms the session, runs a burst
+  of authenticated queries and compensates the lowest-RTT sample.
+  Includes an exhaustive `NtsError` switch.
 - **Flutter GUI** (`example/lib/`) — visual showcase with a server
   catalog, favourites, region and post-quantum (`PQ`) filtering,
   `CryptoPolicy` and trust-mode selectors, negotiated handshake crypto
@@ -1165,19 +1180,19 @@ complexity:
   The GUI drives the real Rust bridge by default and falls back to
   an in-memory mock (with an explanatory banner) if the dylib cannot
   be loaded; pass `--dart-define=NTS_BRIDGE=mock` to opt into the
-  mock explicitly. See the [GUI User Manual](example/GUI_GUIDE.md)
+  mock explicitly. See the [GUI User Manual](https://github.com/nick-llewellyn/nts/blob/main/example/GUI_GUIDE.md)
   for navigation, the **NTS Query** / **Warm Cookies** / **Get Time**
   actions, the crypto-policy and legacy / strict / compare clock modes,
   and how to read the status banners.
 - **Dart CLI** (`example/bin/nts_cli.dart`) — scriptable companion
   for batched probing, cron jobs, and CI smoke checks. See the
-  [CLI User Manual](example/CLI_GUIDE.md) for the positional host
+  [CLI User Manual](https://github.com/nick-llewellyn/nts/blob/main/example/CLI_GUIDE.md) for the positional host
   arguments and the `--port` / `--timeout` / `--crypto-policy` /
   `--trust-mode` / `--warm` / `--mock` / `--json` / `--exit-on-error`
   flags.
 
-All surfaces share the same Rust-backed bridge and the same
-formatting helpers; see the [example README](example/README.md) for
+The GUI and CLI share formatting helpers as well as the Rust-backed
+bridge; see the [example README](https://github.com/nick-llewellyn/nts/blob/main/example/README.md) for
 the internal wiring.
 
 ## Version compatibility
@@ -1224,13 +1239,13 @@ errors).
 
 For internals, contribution workflow, and operational tuning:
 
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — prerequisites, the branch
+- **[CONTRIBUTING.md](https://github.com/nick-llewellyn/nts/blob/main/CONTRIBUTING.md)** — prerequisites, the branch
   and pull request loop, the quality gates a change must clear, and
   the code conventions this repository enforces.
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Dart ↔ FRB ↔ Rust layering,
+- **[ARCHITECTURE.md][architecture]** — Dart ↔ FRB ↔ Rust layering,
   module-by-module breakdown of the Rust crate, and the repository
   layout.
-- **[DEVELOPMENT.md](DEVELOPMENT.md)** — Rust toolchain, regenerating
+- **[DEVELOPMENT.md](https://github.com/nick-llewellyn/nts/blob/main/DEVELOPMENT.md)** — Rust toolchain, regenerating
   FRB bindings via `check_bindings.dart` (which also serves as the
   drift gate), running Rust / Dart tests, and the `verbose_logs`
   Native Assets user-define for enabling `rustls` trace output.
@@ -1242,8 +1257,12 @@ For internals, contribution workflow, and operational tuning:
 Maintainer: Nicholas Llewellyn — `nllewelln@gmail.com`. For bugs and
 feature requests, prefer
 [GitHub issues](https://github.com/nick-llewellyn/nts/issues); for
-private security reports, see [`SECURITY.md`](SECURITY.md).
+private security reports, see [`SECURITY.md`](https://github.com/nick-llewellyn/nts/blob/main/SECURITY.md).
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MIT. See [`LICENSE`](https://github.com/nick-llewellyn/nts/blob/main/LICENSE).
+
+[architecture]: https://github.com/nick-llewellyn/nts/blob/main/ARCHITECTURE.md
+[changelog]: https://github.com/nick-llewellyn/nts/blob/main/CHANGELOG.md
+[minimal]: https://github.com/nick-llewellyn/nts/blob/main/example/main.dart

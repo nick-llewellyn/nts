@@ -64,11 +64,11 @@ class NtsServerSpec {
 /// `Instant` does — use [MonotonicClock] or the `getTime` budget
 /// exhaustion signal for that.
 ///
-/// The four fields cover the KE-pipeline phases. The UDP send/recv
-/// phase has no field of its own; `roundTripMicros` on [NtsTimeSample]
-/// already covers it. Callers who want a "preNtp" elapsed view can
-/// sum the four fields here; the per-call total elapsed time is that
-/// sum plus `roundTripMicros`.
+/// Sum the fields for time spent in the measured network phases before
+/// UDP send/receive. [NtsTimeSample.roundTripMicros] measures the UDP
+/// exchange separately. Neither includes time queued for bridge admission
+/// or a worker, or time waiting for another caller's handshake. Measure
+/// around the whole call with [MonotonicClock] for end-to-end latency.
 ///
 /// Phases that did not run are reported as `0` rather than absent --
 /// e.g. on a cache-hit query (no KE handshake), [connectMicros],
@@ -190,9 +190,9 @@ class NtsTimeSample {
   /// Number of fresh cookies recovered from the encrypted reply.
   final int freshCookies;
 
-  /// Microsecond-resolution wall-clock breakdown of the pre-NTP
-  /// phases of this call. Combined with [roundTripMicros] it accounts
-  /// for the entire wall-clock cost of `ntsQuery`.
+  /// Network phases measured before the UDP exchange. Even combined
+  /// with [roundTripMicros], these exclude queue and shared-handshake
+  /// waits. See [PhaseTimings].
   final PhaseTimings phaseTimings;
 
   /// Trust-anchor backend that authenticated this query's TLS chain.
@@ -524,6 +524,7 @@ class NtsWarmCookiesOutcome {
   /// Microsecond-resolution wall-clock breakdown of the handshake that
   /// produced the cookies. The UDP NTP exchange is not part of this
   /// call, so [PhaseTimings.dnsMicros] reflects only the KE-host lookup.
+  /// A caller that waited for another caller's handshake reports zeros.
   final PhaseTimings phaseTimings;
 
   /// Trust-anchor backend that authenticated this handshake's TLS
@@ -936,8 +937,10 @@ enum CryptoPolicy {
 /// clamp to Unix epoch `0` so [VerificationTime.exact] /
 /// [VerificationTime.atLeast] still run; with `null`, pre-epoch readings
 /// fail cleanly with a TLS time error (surfaced as [NtsError.network])
-/// instead of panicking. Chain-of-trust, hostname, and signature checks
-/// are unaffected by either variant.
+/// instead of panicking. Neither policy disables certificate, hostname
+/// or signature checks. On Android, the verifier and trusted roots can
+/// change as described above; use [TrustMode.custom] with the private CA
+/// if a time override must work with a private chain.
 ///
 /// **Session-cache and singleflight isolation:** cached sessions and
 /// in-flight singleflight handshakes are partitioned by exact

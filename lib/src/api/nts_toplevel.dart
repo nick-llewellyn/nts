@@ -21,7 +21,9 @@ part of 'nts.dart';
 ///
 /// Starting in 13.0, a handshake that finishes or a UDP reply that arrives
 /// at or after the caller's deadline is reported as a timeout. Earlier
-/// releases could accept these late results.
+/// releases could accept these late results. A successful handshake can
+/// still populate the session cache and serve callers with longer budgets,
+/// even if the caller that started it receives a timeout.
 ///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
 /// DNS resolver: if the global in-flight counter has already reached
@@ -70,12 +72,11 @@ part of 'nts.dart';
 /// documented for `dnsConcurrencyCap` above — with one FIFO
 /// refinement: a queued call is only overtaken by a later call whose
 /// larger cap admits it while the queued call's own cap does not.
-/// Concurrent calls against the *same* `host:port` are less of a
-/// concern even at the cap: a per-key singleflight on the Rust side
-/// collapses them onto one NTS-KE handshake, so their combined
-/// wall-clock is bounded by a single exchange (each admitted call
-/// still holds its own worker thread while parked, but only until the
-/// shared handshake resolves). The gate is independent of
+/// Concurrent calls on one client can share a handshake only for the
+/// same `host:port` and resolved [VerificationTime] policy. Different
+/// policies can start separate handshakes even for one host. Each
+/// waiter still occupies a worker and has its own deadline.
+/// The gate is independent of
 /// `dnsConcurrencyCap`, which bounds DNS resolver threads, not bridge
 /// workers — and the two caps compose rather than conflict. With the
 /// bridge cap at or below the DNS cap (the defaults are both 4), the
@@ -87,8 +88,8 @@ part of 'nts.dart';
 /// distinct-host calls that overlap in their DNS phase beyond the
 /// DNS cap are refused immediately with
 /// [TimeoutPhase.dnsSaturation] rather than queueing. That skew
-/// suits same-host-heavy workloads (singleflight collapses their
-/// lookups); for high distinct-host fan-out, raise both caps
+/// suits repeated calls sharing a host and policy; for high
+/// distinct-host fan-out, raise both caps
 /// together. The inverse skew — bridge cap below DNS cap — is always
 /// safe: the extra DNS headroom simply goes unused.
 ///
@@ -160,15 +161,15 @@ part of 'nts.dart';
 /// to its context, which is what [ntsGetTimeStrict] does for the
 /// whole burst. New in 10.0.
 ///
-/// Throws an [NtsError] on every failure path, with one legacy
-/// exception introduced in 13.0: a call that passed no `context` and is
-/// still awaiting bridge admission when `NtsBridge.dispose()` runs
-/// completes with a [StateError] and never dispatches. A call with a
-/// `context` fails with [NtsError.clockFault] at
-/// [ClockFaultStage.admission] instead. In 12.x and earlier disposal
-/// did not settle such a waiter, so it could hang. A call already
-/// dispatched keeps its slot until it returns; disposal does not
-/// cancel it.
+/// Protocol and timeout failures throw [NtsError]. Since 13.0, a call
+/// still waiting for bridge admission also fails if [NtsBridge.dispose]
+/// runs or the clock scheduling queue checks fails. Without `context`,
+/// disposal throws [StateError] and a scheduling failure propagates the
+/// original error ([NtsError.abiMismatch] for a recognised decode failure).
+/// With `context`, both produce [NtsError.clockFault] at
+/// [ClockFaultStage.admission]. Neither dispatches the waiting call.
+/// Before 13.0 disposal could leave a waiter hanging. A call already
+/// dispatched keeps its slot until it returns; disposal does not cancel it.
 Future<NtsTimeSample> ntsQuery({
   required NtsServerSpec spec,
   Duration timeout = kDefaultTimeout,
@@ -258,10 +259,9 @@ Future<NtsTimeSample> ntsQuery({
 /// trace, since the handshake that would replace the cached session
 /// for `spec` never runs.
 ///
-/// Error posture is best-effort across the burst: individual burst
-/// query failures are tolerated, and the call succeeds if **at least
+/// The burst tolerates individual [NtsError] failures if **at least
 /// one** sample lands ([NtsSyncedTime.samplesUsed] reports how many
-/// did). The call throws only when no sample can be produced:
+/// did). When no sample can be produced:
 ///
 /// - the warming handshake fails — its [NtsError] propagates as-is;
 /// - every burst query fails — the **last** query's [NtsError]
@@ -280,11 +280,9 @@ Future<NtsTimeSample> ntsQuery({
 ///   both cases; [NtsError.timeout] carries no `trustBackend` in the
 ///   pre-handshake case, since no handshake ran to attribute one.
 ///
-/// One legacy exception, introduced in 13.0, is not an [NtsError] and
-/// is not tolerated as a burst failure: if `NtsBridge.dispose()` runs
-/// while the handshake or a burst query is awaiting bridge admission,
-/// that call's [StateError] (see [ntsQuery]) propagates out of the
-/// whole call.
+/// Errors outside [NtsError] abort the whole call, even after a good
+/// sample. These include [StateError] on disposal while queued and
+/// unconverted queue scheduling errors (see [ntsQuery]).
 ///
 /// `trustMode` selects the trust-anchor policy applied to the warming
 /// handshake and defaults to [TrustMode.platformWithFallback] — the
@@ -460,6 +458,8 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// Force a fresh NTS-KE handshake against `spec` and return the cookie
 /// count along with the per-phase wall-clock breakdown of the handshake.
 /// Directly replaces only the matching `(spec, verificationTime)` session.
+/// A successful handshake can replace it even if this caller times out
+/// before accepting the result. A timeout does not restore the old session.
 /// All policies share the table's 64-entry limit with least-recently-used
 /// eviction, 24-hour idle expiry and retirement on clock-generation changes.
 ///
@@ -499,12 +499,10 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
 /// fault while queued fails the call with [NtsError.clockFault] at
 /// [ClockFaultStage.admission]. New in 10.0.
 ///
-/// Throws an [NtsError] on every failure path, with the same legacy
-/// exception as [ntsQuery], introduced in 13.0: a call without a
-/// `context` that is still awaiting bridge admission when
-/// `NtsBridge.dispose()` runs completes with a [StateError] and never
-/// dispatches, while a call with a `context` fails with
-/// [NtsError.clockFault] at [ClockFaultStage.admission].
+/// Throws [NtsError] for protocol and timeout failures. As on [ntsQuery],
+/// disposal or a scheduling clock failure while queued can propagate a
+/// [StateError] or the original error without `context`. With `context`,
+/// both fail with [NtsError.clockFault] at [ClockFaultStage.admission].
 Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   required NtsServerSpec spec,
   Duration timeout = kDefaultTimeout,

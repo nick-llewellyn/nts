@@ -193,12 +193,12 @@ class NtsClient {
   /// `context` carries the strict bridge-gate metering described on
   /// [ntsQuery]. New in 10.0.
   ///
-  /// Throws an [NtsError] on every failure path, with the same legacy
-  /// exception as [ntsQuery], introduced in 13.0: a call without a
-  /// `context` that is still awaiting bridge admission when
-  /// `NtsBridge.dispose()` runs completes with a [StateError] and never
-  /// dispatches, while a call with a `context` fails with
-  /// [NtsError.clockFault] at [ClockFaultStage.admission].
+  /// Failure handling matches [ntsQuery]. Protocol and timeout failures
+  /// throw [NtsError]. Without `context`, disposal while queued throws
+  /// [StateError] and the queue clock's original error can propagate.
+  /// With `context`, both failures produce [NtsError.clockFault] at
+  /// [ClockFaultStage.admission]. A timed-out call can still leave a
+  /// successfully established session in the cache.
   Future<NtsTimeSample> query({
     required NtsServerSpec spec,
     Duration timeout = kDefaultTimeout,
@@ -252,12 +252,10 @@ class NtsClient {
   /// `context` carries the strict bridge-gate metering described on
   /// [ntsQuery]. New in 10.0.
   ///
-  /// Throws an [NtsError] on every failure path, with the same legacy
-  /// exception as [ntsQuery], introduced in 13.0: a call without a
-  /// `context` that is still awaiting bridge admission when
-  /// `NtsBridge.dispose()` runs completes with a [StateError] and never
-  /// dispatches, while a call with a `context` fails with
-  /// [NtsError.clockFault] at [ClockFaultStage.admission].
+  /// Failure handling matches [query], including the exceptions for
+  /// legacy calls awaiting bridge admission. As on [ntsWarmCookies], a
+  /// successful handshake can replace the matching session even when
+  /// this caller times out.
   Future<NtsWarmCookiesOutcome> warmCookies({
     required NtsServerSpec spec,
     Duration timeout = kDefaultTimeout,

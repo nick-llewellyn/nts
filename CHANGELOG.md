@@ -16,9 +16,10 @@ tarball.
   pauses between compensation and construction. Direct `NtsSyncedTime`
   construction is unchanged. Strict acquisition now rejects a receipt later
   than the first reading on return, even if a subsequent reading would
-  have caught up. This raises `StrictClockRegression` at `attribution` and
-  invalidates the context; resolve a new context before retrying. A clock
-  fault after a failed warm-up also retains any resolved `trustBackend`.
+  have caught up. This raises `NtsErrorClockFault` at `attribution` with
+  a `StrictClockRegression` fault and invalidates the context; resolve a
+  new context before retrying. A clock fault after a failed warm-up also
+  retains any resolved `trustBackend`.
   ([#478](https://github.com/nick-llewellyn/nts/pull/478))
 
 - **Sealed `VerificationTime` policy replaces `DateTime? verificationTime` and adds `VerificationTime.atLeast` floor-clamping.**
@@ -126,15 +127,17 @@ tarball.
 
 - **Native results must arrive before the deadline.** A handshake that
   finishes at or after the caller's deadline now returns a record-I/O
-  timeout to that caller. Other callers sharing it keep their own deadlines.
+  timeout to that caller. A successful handshake can still install or
+  replace the cached session. Other callers sharing it keep their own deadlines.
   A late UDP reply now returns an NTP timeout instead of a time sample.
   ([#483](https://github.com/nick-llewellyn/nts/pull/483))
 
 - **Windows queries can now reject samples spanning sleep.** The UDP
   round trip uses unbiased interrupt time, which excludes sleep. For
   replies received before the deadline, a sleep-aware span more than
-  50 ms longer than the round trip raises `SuspendedInFlight`; retry
-  the query. Sleep still counts against the timeout.
+  50 ms longer than the round trip raises `NtsErrorClockFault` at
+  `receipt` with a `StrictClockSuspendedInFlight` fault. Retry the query
+  without replacing the context. Sleep still counts against the timeout.
   ([#506](https://github.com/nick-llewellyn/nts/pull/506))
 
 - **A host that is not a valid TLS server name is now `NtsError.invalidSpec`,
@@ -519,6 +522,13 @@ tarball.
   Gradle Plugin. The example's tool versions are not new requirements
   for consumers.
   ([#513](https://github.com/nick-llewellyn/nts/pull/513))
+
+### Documentation
+
+- Clarified Android trust selection, shared handshake deadlines, queue
+  errors and phase timings. Fixed links from the generated API reference
+  and guarded the manual timeout example against sub-millisecond budgets.
+  ([#515](https://github.com/nick-llewellyn/nts/pull/515))
 
 ## 12.0.0
 
