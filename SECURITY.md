@@ -4,12 +4,12 @@
 
 Security fixes ship in a new release of the latest major version.
 Earlier major versions do not receive backports, so upgrade to the
-latest 12.x release to get them.
+latest 13.x release to get them.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 12.x    | :white_check_mark: |
-| < 12.0  | :x:                |
+| 13.x    | :white_check_mark: |
+| < 13.0  | :x:                |
 
 ## Reporting a Vulnerability
 
