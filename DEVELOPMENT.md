@@ -65,7 +65,7 @@ Six tools, distinct roles.
 | Tool | Purpose | When to run |
 |------|---------|-------------|
 | `cargo` (in `rust/`) | Manage Rust deps, run unit tests | During Rust development |
-| `tool/check_bindings.dart` | Regenerate, patch, and verify the Dart bindings | Before pushing changes to `rust/src/api/**`, `lib/src/ffi/**` or the checker itself |
+| `tool/check_bindings.dart` | Regenerate, patch, and verify the Dart and Rust bindings | Before pushing changes to `rust/src/api/**`, `lib/src/ffi/**`, `rust/src/frb_generated.rs` or the checker itself |
 | `flutter_rust_bridge_codegen` | Underlying generator, invoked by the script above — not run directly | Never on its own; see [Regenerate bindings](#regenerate-bindings) |
 | `hook/build.dart` (Native Assets) | Compile the dylib; Flutter app builds also bundle it | Automatically on `flutter run`, `flutter build`, `flutter test` and `dart run` |
 | `tool/check_doc_snippets.dart` | Validate Dart code snippets in documentation | Before pushing changes that touch docs or public API |
@@ -74,10 +74,10 @@ Six tools, distinct roles.
 
 ### Regenerate bindings
 
-Run after changes to `rust/src/api/**`, `lib/src/ffi/**` or the checker
-itself. Install the [matching generator](CONTRIBUTING.md#prerequisites)
-even for verification: the script regenerates, patches and verifies in
-one pass.
+Run after changes to `rust/src/api/**`, `lib/src/ffi/**`,
+`rust/src/frb_generated.rs` or `tool/check_bindings.dart`. Install the
+[matching generator](CONTRIBUTING.md#prerequisites) even for verification:
+the script regenerates, patches and verifies both outputs in one pass.
 
 ```bash
 dart run tool/check_bindings.dart

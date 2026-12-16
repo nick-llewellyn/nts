@@ -27,10 +27,11 @@ page is the short path; where the two disagree, `DEVELOPMENT.md` wins.
 - **`cargo-audit`** (`cargo install cargo-audit --locked`), only if
   your change touches `Cargo.toml` or `Cargo.lock` under `rust/` or
   `rust/fuzz/`.
-- **`flutter_rust_bridge_codegen`** for the binding check below, including
-  changes under `rust/src/api/**` or `lib/src/ffi/**`. The check always
-  regenerates bindings, even when verifying existing output. The generator
-  must match the `flutter_rust_bridge` pin in `pubspec.yaml` exactly;
+- **`flutter_rust_bridge_codegen`** for changes to `rust/src/api/**`,
+  `lib/src/ffi/**`, `rust/src/frb_generated.rs` or `tool/check_bindings.dart`.
+  The check regenerates both Dart and Rust bindings, even when verifying
+  existing output. The generator must match the `flutter_rust_bridge`
+  pin in `pubspec.yaml` exactly;
   `tool/check_bindings.dart` refuses to run when the binary is missing
   or its version differs:
 
@@ -122,7 +123,8 @@ flutter test --coverage
 # Any change to rust/fuzz/Cargo.toml or rust/fuzz/Cargo.lock
 (cd rust/fuzz && cargo audit)
 
-# Changes to rust/src/api/**, lib/src/ffi/** or tool/check_bindings.dart
+# Changes to rust/src/api/**, lib/src/ffi/**, rust/src/frb_generated.rs
+# or tool/check_bindings.dart
 dart run tool/check_bindings.dart
 
 # Any change to a Markdown file
