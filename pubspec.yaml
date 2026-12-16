@@ -97,7 +97,7 @@ dev_dependencies:
   # bridging Rust enums-with-data to Dart sealed classes.
   freezed: ^4.0.3
   # Required by `freezed`'s build pipeline.
-  build_runner: ^2.17.1
+  build_runner: ^2.17.2
   # No `ffigen`: `flutter_rust_bridge_codegen generate` runs it only when
   # `full_dep: true` is set, and `flutter_rust_bridge.yaml` does not set it.
 
