@@ -307,9 +307,9 @@ sealed class NtsError implements Exception {
   /// `stage` names the read that failed; `fault` is the underlying
   /// [StrictClockError]; `generation` is the live generation the
   /// stage was operating under (`0` when the failure pre-dated the
-  /// first strict read of the call). `trustBackend` follows the
-  /// [NtsError.network] convention: the backend resolved before the
-  /// failure, or `null` when no handshake had run.
+  /// first strict read of the call). `trustBackend` identifies the backend
+  /// attributed to this fault when available. See
+  /// [NtsErrorClockFault.trustBackend].
   ///
   /// Native source faults and regressions also advance the
   /// process-wide generation, so every `StrictClockContext` resolved
@@ -682,13 +682,14 @@ final class NtsErrorClockFault extends NtsError {
   /// failure pre-dated the call's first strict read.
   final int generation;
 
-  /// Most recent trust-anchor backend resolved before the clock fault,
-  /// or `null` if none was known.
+  /// Trust-anchor backend attributed to this fault, if available.
+  /// A fault raised while waiting for bridge admission can carry `null`
+  /// even when an earlier warm-up resolved a backend: the burst propagates
+  /// that query's fault without adding the warm-up's backend.
   ///
-  /// A failed query has contributed its backend since 10.0. A failed
-  /// warm-up contributes its backend only since 13.0: in 10.0 through
-  /// 12.x a clock fault that followed a failed warm-up reported `null`
-  /// here even when that warm-up had resolved a backend.
+  /// A clock read after a failed query can report that query's backend
+  /// since 10.0. Since 13.0, a read after a failed warm-up can likewise
+  /// report its backend; in 10.0 through 12.x it reported `null`.
   final TrustBackend? trustBackend;
 
   /// Construct a `ClockFault` variant.

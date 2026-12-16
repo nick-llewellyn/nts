@@ -148,12 +148,12 @@ that silently overshoots its budget by the length of the nap.
 
 ### The bridge admission gate
 
-Calls queued behind the bridge concurrency cap have their queue wait
-charged against their own `timeout` using the same clock, so the
-budget forwarded to the Rust pipeline is the honest remainder — and a
-budget that expires while queued fails with
-`TimeoutPhase.bridgeSaturation` without ever crossing the FFI
-boundary.
+Each call pays for its own queue wait out of `timeout`. Legacy calls
+use `MonotonicClock`; calls with a `StrictClockContext` use that
+context to check expiry and calculate the remaining budget. A strict
+read failure produces `NtsError.clockFault` at `ClockFaultStage.admission`.
+A budget that expires in this queue fails with
+`TimeoutPhase.bridgeSaturation` before network dispatch.
 
 A call the gate has admitted can still wait for a shared native worker,
 and that wait is charged to the same budget. Before the call is
@@ -167,9 +167,9 @@ Readings taken for one budget by the timer and by the worker form a
 single sequence, so a clock that steps backwards between them is a
 clock fault rather than extra time.
 
-Cancellation of a still-queued waiter reads the same clock. Deadlines
-are held as absolute boot-clock readings and swept by a single
-queue-wide timer, capped at 250 ms per arming. A plain `Timer` armed
+`MonotonicClock` schedules a single queue-wide timer, capped at 250 ms
+per arming. It tells the gate when to check, not whether a strict
+waiter's budget has expired. A plain `Timer` armed
 for the whole budget would not do: it runs on the event loop's
 suspend-frozen clock, so a device that slept through a waiter's budget
 would resume with the timer still owing its full remaining slice. The
@@ -192,10 +192,12 @@ QPC with `QueryInterruptTimePrecise` and could miss sleep because both
 include it. Other supported platforms still use `Instant`.
 
 A reply received at or after the deadline times out. For a reply received
-before the deadline, the query rejects the sample as `SuspendedInFlight`
-if the sleep-aware interval exceeds the awake round trip by more than
-50 ms. The test is a heuristic: scheduling pauses between
-paired reads can also widen the gap.
+before the deadline, the query rejects the sample if the sleep-aware
+interval exceeds the awake round trip by more than 50 ms. Dart reports
+`NtsErrorClockFault` at `ClockFaultStage.receipt` with a
+`StrictClockSuspendedInFlight` fault. Retry the query on the same
+context; only the sample was rejected. The test is a heuristic:
+scheduling pauses between paired reads can also widen the gap.
 
 A monotonic measurement cannot be corrupted by an NTP slew or
 clock step landing mid-round-trip — which matters doubly here,
@@ -254,7 +256,9 @@ wait ends (new in 13.0; earlier releases could accept a late
 completion). A handshake that completes at or after its caller's deadline
 is a `keRecordIo` timeout for that caller, never a late success; other
 callers sharing the handshake judge it against their own deadlines, so a
-caller with a longer budget still receives it. A UDP reply whose strict
+caller with a longer budget can still use it. A successful handshake
+can install or replace the matching cached session even when the
+initiating caller times out. A UDP reply whose strict
 receipt stamp is at or after the deadline is an `ntp` timeout, and is
 rejected before it is parsed.
 
@@ -262,9 +266,8 @@ rejected before it is parsed.
 
 ```
 Dart caller
-  └─ MonotonicClock.instance          (CLOCK_BOOTTIME family, via FFI;
-     meters getTime budget + queue     StateError pre-init)
-     wait, anchors NtsSyncedTime
+  └─ Dart budget, queue wait and synchronized time anchor:
+     MonotonicClock.instance (legacy) or StrictClockContext (strict)
         └─ FFI: the remaining budget in milliseconds initializes
            NtsWorkerBudget before the call enters the native queue
              └─ Rust: Deadline / UdpDeadline (BootInstant)
@@ -302,7 +305,8 @@ final start = clock.nowMicros();
 await ntsWarmCookies(spec: server, timeout: budget);
 
 final remaining = budget - clock.elapsedSince(start);
-if (remaining > Duration.zero) {
+// The public primitives reject timeouts shorter than 1 ms.
+if (remaining >= const Duration(milliseconds: 1)) {
   final result = await ntsQuery(spec: server, timeout: remaining);
   // result.roundTripMicros was measured monotonically in Rust.
 }
@@ -310,7 +314,7 @@ if (remaining > Duration.zero) {
 
 Because `MonotonicClock.instance` is the same instance the package
 reads internally (for `NtsSyncedTime.utcNow`, the `getTime` budget,
-and bridge-gate queue accounting), measurements taken this way are
+and legacy bridge-gate queue accounting), measurements taken this way are
 directly comparable with the package's own timing behaviour — no
 cross-clock skew.
 
