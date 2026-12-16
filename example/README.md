@@ -3,8 +3,9 @@
 The [`nts`](../) RFC 8915 example app and command-line tools share the
 same Rust-backed bridge:
 
-- `example/main.dart` — the minimal single-file usage snippet: one
-  authenticated NTPv4 query plus an exhaustive `NtsError` switch.
+- `example/main.dart` — warms a session, runs a serial burst of
+  authenticated queries and compensates the lowest-RTT sample.
+  Includes an exhaustive `NtsError` switch.
 - a Flutter GUI (`lib/`) — the visual showcase, with a server catalog,
   favourites, region and post-quantum (`PQ`) filtering, `CryptoPolicy`
   and trust-mode selectors, and a unified terminal-style live log;
@@ -60,7 +61,7 @@ lib/
                       clock_mode.dart is the shared (pure-Dart) clock enum
     mock_api.dart   — shared:    in-memory bridge (GUI + all three CLIs)
     theme/  widgets/  home_page.dart  — GUI-only
-main.dart           — top-level minimal single-call sample (example.md)
+main.dart           — top-level warm-then-burst sample (example.md)
 ```
 
 `bin/nts_health.dart` and `bin/nts_manifest.dart` both call
@@ -210,8 +211,7 @@ Default boot is the **real bridge** — `NtsBridge.ensureInitialized()`
 resolves `libnts_rust` through the bundled native asset and the
 buttons drive the actual RFC 8915 client against the chosen NTS-KE
 server. Pass `-t lib/main.dart` so Flutter targets the GUI entry point
-rather than the top-level `main.dart` (the latter is the minimal
-single-call usage sample):
+rather than the top-level `main.dart` (the warm-then-burst example):
 
 ```bash
 fvm flutter run -d macos -t lib/main.dart
@@ -319,11 +319,12 @@ entirely (the build hook still runs).
 ```text
 Usage: nts_cli [options] <host> [<host>...]
 -p, --port                    TCP port for NTS-KE on every host (default: 4460).
+                              (defaults to "4460")
 -t, --timeout                 Per-request timeout in milliseconds. Single global
                               wall-clock budget that spans DNS, NTS-KE (TCP
                               connect, TLS handshake, record I/O) and the
                               AEAD-NTPv4 UDP exchange as one shrinking deadline.
-                              (default: 5000)
+                              (defaults to "5000")
 -l, --library                 Path to a prebuilt nts_rust dylib. If
                               omitted, falls back to rust/target/release/.
     --dns-cap                 Ceiling on the package's process-wide pool of
@@ -417,7 +418,8 @@ order (typically reflecting RTT):
 fvm dart run bin/nts_cli.dart nts.netnod.se time.cloudflare.com ptbtime1.ptb.de
 ```
 
-Cookie-warming pass instead of a time query:
+Check NTS-KE and the number of fresh cookies without querying time.
+The session ends with the process; a later invocation cannot reuse it:
 
 ```bash
 fvm dart run bin/nts_cli.dart --warm nts.netnod.se
@@ -505,15 +507,14 @@ fvm dart run bin/nts_cli.dart --clock-mode compare time.cloudflare.com
 
 ### Sample output
 
+With `--mock time.cloudflare.com` (simulated, not a live handshake):
+
 ```text
-2026-04-26T11:05:01.626612Z INFO  nts_query [nts.netnod.se]  Starting query
-2026-04-26T11:05:01.632162Z INFO  nts_query [time.cloudflare.com]  Starting query
-2026-04-26T11:05:01.898646Z INFO  nts_query [time.cloudflare.com]  OK  rtt= 35.65ms  stratum=3  utc=2026-04-26T11:05:01.916207Z
-    └─ aead=AES-SIV-CMAC-256(15)  cookies=2
-2026-04-26T11:05:02.091473Z INFO  nts_query [nts.netnod.se]  OK  rtt= 68.57ms  stratum=1  utc=2026-04-26T11:05:02.094865Z
-    └─ aead=AES-SIV-CMAC-256(15)  cookies=2
-2026-04-26T11:05:02.091902Z INFO  nts_dns_pool [-]  DNS pool  refused=0  spawn-failed=0
-    └─ recovered=2  in-flight=0  high-water=2 (process lifetime)
+2026-12-16T09:21:29.893170Z INFO  nts_query [time.cloudflare.com]  Starting query
+2026-12-16T09:21:29.945278Z INFO  nts_query [time.cloudflare.com]  OK  rtt= 40.00ms  stratum=1  utc=2026-12-16T09:21:29.942947Z
+    └─ aead=AES-SIV-CMAC-256(15)  cookies=1  trust=platform  kx=X25519(0x001d)  cipher=TLS_AES_256_GCM_SHA384(0x1302)
+2026-12-16T09:21:29.945756Z INFO  nts_dns_pool [-]  DNS pool  refused=0  spawn-failed=0
+    └─ recovered=0  in-flight=0  high-water=0 (process lifetime)
 ```
 
 `INFO` lines go to stdout; `WARN` (network / timeout / spec / no-cookies
@@ -577,7 +578,10 @@ and fatal setup errors remain text.
 
 Only `nts_query` and `nts_warm_cookies` successes include `ke_warnings`,
 the raw NTS-KE warning codes (RFC 8915 §4.1.4), empty if none. Clock-mode
-successes omit that field. See [event schemas](CLI_GUIDE.md#json-output).
+JSON omits that field and the negotiated TLS and AEAD details, even
+though text mode can display the winning sample's `kx=`, `cipher=` and
+`aead=`. Use a raw `nts_query` for those fields in JSON. See
+[event schemas](CLI_GUIDE.md#json-output).
 
 The corresponding flags add `trust_mode`, `crypto_policy`,
 `required_trust_backend`, `clock_mode`, `verification_time` or

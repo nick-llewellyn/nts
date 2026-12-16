@@ -116,16 +116,15 @@ Three buttons sit between the server list and the log. Each runs against
 the selected server and only while that server is visible in the list
 (see [Selecting a server](#selecting-a-server)):
 
-- **NTS Query** — performs a full RFC 8915 exchange against the selected
-  server: a Network Time Security key-establishment handshake followed by
-  an authenticated NTP time request. The result is an authoritative time
-  sample with round-trip latency and stratum.
-- **Warm Cookies** — runs only the key-establishment leg and refreshes the
-  pool of single-use authentication cookies the client keeps for the
-  selected server. The pool size is set by the server's NTS-KE policy
-  (RFC 8915 §4) and is reported in the live log as the
-  `recovered N fresh cookie(s)` count. Use this if you plan to make a
-  burst of subsequent queries and want to amortise the handshake cost.
+- **NTS Query** — requests one authenticated time sample with round-trip
+  latency and stratum. The client reuses a matching session with usable
+  cookies when possible. Otherwise it first runs a key-establishment
+  handshake (NTS-KE).
+- **Warm Cookies** — runs NTS-KE without asking for time. The log's
+  `recovered N fresh cookie(s)` counts cookies returned by that handshake.
+  Use this before **NTS Query** to move the handshake out of the query
+  path. Changing client settings such as the crypto policy replaces the
+  client, so the new client cannot reuse the warmed session.
 - **Get Time** — runs the high-level `getTime` flow: a warming handshake
   followed by a serial burst of authenticated queries, keeping the
   lowest-delay sample as a synchronized clock — the RFC 5905 peer
@@ -170,8 +169,8 @@ negotiation:
   closed unless the server negotiates an ML-KEM key-exchange group
   (zero classical fallback), a 256-bit TLS 1.3 cipher suite, and a
   256-bit NTS AEAD (`[17, 31]`). Pair this with the **`PQ`** filter
-  chip in the server list to focus on servers that satisfy the strict
-  policy.
+  chip to find candidates. A badge is not proof of what the current
+  request negotiated.
 
 Because `CryptoPolicy` is fixed at `NtsClient` construction, changing
 the dropdown disposes the active client, mints a new one, and clears the
@@ -221,8 +220,9 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
   device sleep without telling you.
 - **Strict clock** — `NtsClient.getTimeStrict` on a
   `StrictClockContext`, resolved on first use. Every sample must carry
-  a receipt stamp from that context's clock, and a clock fault fails
-  the call instead of falling back. The log line adds a third row with
+  a receipt stamp from that context's clock. A suspend during a query
+  can discard that sample without ending the burst. A failure of the
+  clock itself fails the call; there is no fallback. The log adds a row with
   the context's provenance, clock source and generation, and the
   reference and anchor readings the projected UTC is computed from.
 - **Compare clocks** — runs both against the selected server, one after
@@ -265,12 +265,12 @@ Every action emits one or more log entries, prefixed with a UTC
 timestamp, a severity (`INFO`, `WARN`, `ERROR`), the operation name, and
 the host in square brackets. A `WARN` or `ERROR` entry whose handshake
 had resolved a trust backend adds `[backend=…]` after the host; a success
-carries it as `trust=` in the message instead. A successful query produces a two-line
-entry — a headline with the round-trip time and the server's reported
-UTC, and an indented continuation with the cryptographic detail
-(authenticated-encryption algorithm, remaining cookie count, and — when
-reported — the negotiated TLS 1.3 key-exchange group `kx=` and cipher
-suite `cipher=`). Get Time also logs `kx=`, `cipher=` and `aead=` for
+carries it as `trust=` in the message instead. A successful query shows
+round-trip time, stratum and server UTC, then an indented line with the
+authenticated-encryption algorithm, fresh cookies, trust backend and,
+when reported, TLS 1.3 key-exchange group `kx=` and cipher suite `cipher=`.
+`cookies=` counts fresh cookies in this response, not the number left in
+the client. Get Time also logs `kx=`, `cipher=` and `aead=` for
 the winning sample when available, including each leg of Compare clocks.
 
 The view follows the latest entries, including bursts. Scroll up to read

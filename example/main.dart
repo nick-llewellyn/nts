@@ -1,24 +1,22 @@
 // Minimal `package:nts` usage example — a warm-then-burst flow against
-// `time.cloudflare.com` over RFC 8915. Phase 1 fills the per-host cookie
-// jar with a fresh NTS-KE handshake; phase 2 spends every cookie the
-// server delivered on authenticated NTPv4 exchanges, picks the
+// `time.cloudflare.com` over RFC 8915. Phase 1 warms a session with
+// a fresh NTS-KE handshake. Phase 2 uses the fresh cookie count to
+// size a serial burst of authenticated NTPv4 queries, picks the
 // lowest-RTT reply, and applies the standard symmetric-path delay
 // correction to recover the server's clock at the moment the chosen
 // reply arrived.
 //
 // `ntsQuery` returns the raw protocol primitives — server transmit
 // timestamp plus measured round-trip time — not a finished synchronized
-// clock. The burst-and-pick pattern below is the minimum a production
-// caller needs on top to get a stable offset; the one-call `ntsGetTime`
-// convenience automates this recipe (selecting on the RFC 5905 peer
-// delay each sample also carries, which additionally excludes server
-// processing time). See `README.md`'s "Manual control (advanced
-// primitives)" section for the full rationale.
+// clock. For a synchronized clock, `ntsGetTime` runs a bounded burst
+// and prefers RFC 5905 peer delay when usable, excluding server
+// processing time. See the README's "Manual control (advanced
+// primitives)" section for the difference.
 //
-// Run from a Flutter target (`flutter run -t example/main.dart`)
-// so the Native Assets pipeline bundles the Rust dylib. Plain
-// `dart run` does not invoke build hooks; see `example/bin/nts_cli.dart`
-// for the explicit `ExternalLibrary.open` loader pattern needed there.
+// From `example/`, run `flutter run -t main.dart` so Flutter bundles
+// the native library for the bridge's default loader. `dart run` also
+// invokes the build hook, but the CLI explicitly opens a separately
+// built library. See `example/lib/src/cli/bridge_loader.dart`.
 
 // ignore_for_file: avoid_print
 
@@ -31,8 +29,7 @@ Future<void> main() async {
   // concurrent calls converge on the first rather than re-initializing.
   await NtsBridge.ensureInitialized();
 
-  // RFC 8915 NTS-KE endpoint. Port 4460 is the IANA-assigned default;
-  // any host listed at <https://github.com/jauderho/nts-servers> works.
+  // Port 4460 is the standard NTS-KE port. Both arguments are required.
   const spec = NtsServerSpec(host: 'time.cloudflare.com', port: 4460);
 
   try {
@@ -40,13 +37,10 @@ Future<void> main() async {
     // handshake against `spec`, ingests the delivered cookie pool, and
     // returns an `NtsWarmCookiesOutcome` whose `freshCookies` field
     // reports how many cookies the server handed out alongside a
-    // `phaseTimings` breakdown of the handshake's wall-clock cost.
-    // RFC 8915 §4 leaves that count to server policy, so the burst
-    // below is sized off this return value rather than any fixed
-    // constant. Replaces any cached session for that `spec`, so
-    // subsequent `ntsQuery` calls skip the KE leg until the jar
-    // drains. Useful at startup or whenever the NTS-KE cost should be
-    // amortized away from a time-critical path. `timeout` and
+    // `phaseTimings` breakdown of the measured network phases.
+    // Warming replaces only the session matching `spec` and the
+    // resolved `verificationTime` policy on this client. Here both
+    // calls use the default client and omit the override. `timeout` and
     // `dnsConcurrencyCap` are omitted here so the package's tuned
     // defaults (`kDefaultTimeout`, `kDefaultDnsConcurrencyCap`)
     // apply; `bridgeConcurrencyCap` is passed explicitly (at its
@@ -59,10 +53,9 @@ Future<void> main() async {
     );
     print('warmed   = ${warmed.freshCookies} cookies');
 
-    // Phase 2 — spend the warmed cookies on authenticated NTPv4
-    // exchanges. Each `ntsQuery` reuses the warmed AEAD keys, so the
-    // steady-state cost is one UDP round-trip per call. Collect every
-    // sample so we can score them against each other below.
+    // Phase 2 — query once per cookie reported by the warm-up. A
+    // matching, usable session avoids another handshake. A response's
+    // `freshCookies` counts new cookies, not the remaining supply.
     final samples = <NtsTimeSample>[];
     for (var i = 0; i < warmed.freshCookies; i++) {
       samples.add(
@@ -73,13 +66,8 @@ Future<void> main() async {
       );
     }
 
-    // Pick the sample with the smallest measured round-trip. NTP's
-    // symmetric-path assumption is most accurate when the path is
-    // shortest, so the lowest-RTT reply yields the smallest residual
-    // offset error after compensation. This is the basic statistical
-    // filter every production NTP/NTS client implements; more
-    // sophisticated callers can also weight by stratum or run Marzullo's
-    // algorithm across multiple servers.
+    // Pick the shortest round trip. This limits the delay we compensate
+    // for, but does not guarantee a symmetric path.
     final best = samples.reduce(
       (a, b) => a.roundTripMicros <= b.roundTripMicros ? a : b,
     );
@@ -107,8 +95,9 @@ Future<void> main() async {
   } on NtsError catch (err) {
     // `NtsError` is a Dart 3 sealed class — exhaustive switch
     // expressions catch new variants at compile time if the package
-    // ever grows them. Both `ntsWarmCookies` and `ntsQuery` surface
-    // failures through this same hierarchy.
+    // ever grows them. This handles protocol and timeout errors, not
+    // every exception (for example, disposal while queued can throw
+    // StateError on these legacy calls).
     final detail = switch (err) {
       NtsErrorInvalidSpec(:final message) => 'invalid spec: $message',
       NtsErrorNetwork(:final message) => 'network: $message',

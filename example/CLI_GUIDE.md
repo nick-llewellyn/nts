@@ -17,9 +17,10 @@ RFC 8915 server:
 fvm dart run bin/nts_cli.dart time.cloudflare.com
 ```
 
-You should see two lines: a `Starting query` notice followed by an `OK`
-result with the round-trip time, the server's stratum, and the UTC time
-the server reported.
+A successful single-host run prints five lines: `Starting query`, an
+`OK` line with round-trip time, stratum and server UTC, an indented
+line with session details, then a two-line DNS pool report. Add `--mock`
+to try the same output format without contacting a server.
 
 Pass several hostnames at once to probe them concurrently — results land
 in completion order, which usually mirrors response time:
@@ -56,7 +57,7 @@ failure should fail the run.
 | `--clock-mode <mode>`      | Run the package's time calls instead of a raw query: `legacy` (`getTime`), `strict` (`getTimeStrict` on one resolved strict clock) or `compare` (both, plus a comparison line). Cannot be combined with `--warm`, `--timeout` or `--dns-cap`. See [Clock modes](#clock-modes). | off (raw query) |
 | `--verification-time <t>`  | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) to pin certificate validation to instead of the device clock (`VerificationTime.exact`). Applies to every mode. Cannot be combined with `--min-verification-time`. See [Verification time](#verification-time). | device clock |
 | `--min-verification-time <t>` | An ISO-8601 instant that names its zone (for example `2026-06-01T00:00:00Z`) enforcing a lower bound `max(device_clock, floor)` during certificate validation (`VerificationTime.atLeast`). Applies to every mode. Cannot be combined with `--verification-time`. See [Verification time](#verification-time). | device clock |
-| `-w`, `--warm`             | Run the cookie-warming pass instead of a time query. Useful before a burst of subsequent calls so they skip the handshake.                                           | off     |
+| `-w`, `--warm`             | Run NTS-KE instead of a time query. The session does not survive process exit.                                           | off     |
 | `--mock`                   | Skip the real network and run against an in-memory simulator. Handy for trying the tool out, smoke-testing a script, or running where the engine isn't installed.    | off     |
 | `--json`                   | Emit one self-contained JSON object per line (NDJSON) instead of the human-readable log format. Successes go to stdout, failures to stderr, same as text mode.       | off     |
 | `--exit-on-error`          | Return exit code `1` if any host produced a warn or error result. Default exits `0` once every host has completed, regardless of per-host outcomes.                  | off     |
@@ -79,12 +80,15 @@ wait the default five seconds for an unresponsive host):
 fvm dart run bin/nts_cli.dart --timeout 2000 time.cloudflare.com
 ```
 
-Cookie warm-up against a single host (no time sample is printed; the
-result is just a count of cookies the engine successfully cached):
+Test the handshake alone. `--warm` reports fresh cookies, the trust
+backend and any TLS details and warnings, not a time sample. It cannot
+warm a later CLI invocation:
 
 ```bash
 fvm dart run bin/nts_cli.dart --warm nts.netnod.se
 ```
+
+For a warm-up and burst in one process, use `--clock-mode legacy` instead.
 
 A scripted smoke test that doesn't require network access:
 
@@ -161,11 +165,10 @@ only way to tell from the outside which one was taken.
 Two consequences worth knowing before you reach for the stricter
 modes:
 
-- `bundled-only` and `custom` will fail against a server whose
-  certificate comes from a private or corporate CA, because that CA is
-  by definition not in the set you asked for. The failure arrives as a
-  `KeProtocol` error naming an unknown issuer — the handshake got far
-  enough to check the certificate and rejected it.
+- `bundled-only` cannot verify a chain that requires a private CA absent
+  from the bundled roots. Use `--trust-mode custom --custom-roots <path>`
+  and include that CA in the file. These roots **replace** the OS and
+  bundled sets; the server certificate must still match the hostname.
 - `platform-only` can fail before any network traffic happens, on a
   platform where the OS verifier cannot be constructed at all (or on
   Android when `--verification-time` / `--min-verification-time` is
@@ -229,8 +232,12 @@ certificate passes here and fails at the first handshake as
 valid DER-encoded X.509 certificate (BadEncoding)`. `nts_health` and
 `nts_manifest` apply the same check to their `--custom-roots`.
 
-The check reads the bytes directly and never makes a text copy of them, so
-nothing of a confidential roots file outlives the buffer the tool wipes.
+The CLI checks bytes without making a text copy and wipes its input
+buffer after attempting to construct the client. That does not erase
+all copies: the native client keeps its own input until the last owner
+releases it, the PEM parser's temporary certificate buffers are not
+wiped, and parsed trust anchors live with the TLS configuration. Supply
+certificates only; a private key is neither required nor appropriate.
 
 ## Crypto policy
 
@@ -286,7 +293,7 @@ compare.
 
 Under `--mock`, host validation comes before the simulated policy check.
 For valid names, known PQ catalog hosts succeed with `X25519MLKEM768` and
-`AEAD_AES_SIV_CMAC_512(17)`, while other hosts fail with `Network`
+`AES-SIV-CMAC-512(17)`, while other hosts fail with `Network`
 under `strict-post-quantum`, using the same message the real engine
 gives for a server that rejects the handshake with an alert (so the
 substring above matches). The simulator reproduces only that first
@@ -310,7 +317,8 @@ A `legacy` result looks like the query's `OK` line, with the burst size
 and the worst-case error bound in place of the stratum. Both `legacy` and
 `strict` text results include the winning sample's `kx=`, `cipher=` and
 `aead=` when reported. Read `kx=` to distinguish hybrid `X25519MLKEM768`
-from classical `X25519`, not the requested crypto policy:
+from classical `X25519`, not the requested crypto policy. These fields
+appear in **text** output, not in [clock-mode JSON](#json-output):
 
 ```text
 … INFO  nts_get_time [time.cloudflare.com]  OK  rtt=  3.16ms  samples=8  utc=…
@@ -365,9 +373,10 @@ the clock untrustworthy invalidates it: a failed native read, a reading
 that goes backwards, a native generation change, or a bridge reset. That
 call fails with a `ClockFault`, and so does every later strict call in
 the run, because an invalid context is never repaired, only replaced by
-running again. Faults that concern a single sample leave it valid: the
-machine suspending during a sample (`suspendedInFlight`), or a sample
-with no usable receipt stamp, fails that call only.
+running again. A missing or foreign receipt stamp fails the current
+call but leaves the context valid. `StrictClockSuspendedInFlight`
+rejects only that sample: the burst can continue within its budget and
+succeed if another sample is usable.
 
 The run ends by reading the context once more, because the context only
 knows about failures it has already seen and a retirement that landed
@@ -437,20 +446,20 @@ seconds, which means "that many seconds before it became valid".
 
 ## Reading the output
 
-A successful query renders as two lines per host: a headline with the
-metrics you scan for, and an indented continuation with the
-cryptographic detail. Concurrent runs interleave by host, but each line
-carries the host in square brackets so they stay attributable.
+Each host gets a start notice. A successful result has a headline with
+`[host]` and an indented continuation for the same host. Results can
+arrive in any order. For example, with `--mock nts.netnod.se time.cloudflare.com`
+(the reported handshakes are simulated):
 
 ```text
-2026-04-26T11:05:01.626612Z INFO  nts_query [nts.netnod.se]  Starting query
-2026-04-26T11:05:01.632162Z INFO  nts_query [time.cloudflare.com]  Starting query
-2026-04-26T11:05:01.898646Z INFO  nts_query [time.cloudflare.com]  OK  rtt= 35.65ms  stratum=3  utc=2026-04-26T11:05:01.916207Z
-    └─ aead=AES-SIV-CMAC-256(15)  cookies=2
-2026-04-26T11:05:02.091473Z INFO  nts_query [nts.netnod.se]  OK  rtt= 68.57ms  stratum=1  utc=2026-04-26T11:05:02.094865Z
-    └─ aead=AES-SIV-CMAC-256(15)  cookies=2
-2026-04-26T11:05:02.091902Z INFO  nts_dns_pool [-]  DNS pool  refused=0  spawn-failed=0
-    └─ recovered=2  in-flight=0  high-water=2 (process lifetime)
+2026-12-16T09:21:51.997355Z INFO  nts_query [nts.netnod.se]  Starting query
+2026-12-16T09:21:52.005915Z INFO  nts_query [time.cloudflare.com]  Starting query
+2026-12-16T09:21:52.037095Z INFO  nts_query [nts.netnod.se]  OK  rtt= 26.00ms  stratum=1  utc=2026-12-16T09:21:52.034875Z
+    └─ aead=AES-SIV-CMAC-256(15)  cookies=1  trust=platform  kx=X25519(0x001d)  cipher=TLS_AES_256_GCM_SHA384(0x1302)
+2026-12-16T09:21:52.071347Z INFO  nts_query [time.cloudflare.com]  OK  rtt= 63.00ms  stratum=1  utc=2026-12-16T09:21:52.070596Z
+    └─ aead=AES-SIV-CMAC-256(15)  cookies=1  trust=platform  kx=X25519(0x001d)  cipher=TLS_AES_256_GCM_SHA384(0x1302)
+2026-12-16T09:21:52.071797Z INFO  nts_dns_pool [-]  DNS pool  refused=0  spawn-failed=0
+    └─ recovered=0  in-flight=0  high-water=0 (process lifetime)
 ```
 
 ### Round-trip time (`rtt=`)
@@ -461,7 +470,7 @@ The tool auto-selects units so the column stays compact and comparable:
 - `ms` — milliseconds, the normal range for a public internet probe.
 - `s` — seconds, only seen when something is genuinely slow.
 
-The right-padding keeps the column aligned across consecutive lines so
+Left padding aligns the round-trip times within the field so
 you can eyeball outliers at a glance.
 
 ### Stratum (`stratum=`)
@@ -478,12 +487,13 @@ The indented continuation reports the negotiated cryptographic and session detai
 - `aead=` — the authenticated-encryption algorithm the server negotiated
   during the handshake. `AES-SIV-CMAC-256(15)` is the RFC 8915 mandatory
   baseline; the parenthesised number is the algorithm's IANA id.
-- `cookies=` — how many fresh single-use authentication cookies the
-  server returned for use on subsequent queries.
+- `cookies=` — fresh cookies in this response, not the remaining pool size.
+- `trust=` — the resolved trust backend, not the requested trust mode.
 - `kx=` / `cipher=` — the IANA TLS 1.3 Supported Group (for example
   `X25519(0x001d)` or `X25519MLKEM768(0x11ec)`) and Cipher Suite (for
   example `TLS_AES_256_GCM_SHA384(0x1302)`) negotiated during NTS-KE
   (omitted when not reported).
+- `ke-warnings=` — NTS-KE warning codes, omitted when empty.
 
 ### DNS pool line (`nts_dns_pool`)
 
@@ -555,8 +565,10 @@ NTS exchange. A mismatch counts as a failure for `--exit-on-error`.
 line, so `platform-with-hybrid-fallback` appears as `webpki-fallback`
 there. The flag itself takes the longer spelling.
 
-One warning is emitted before any host is contacted and is not about a
-server at all:
+### Stale native library
+
+Before contacting any host, the CLI can warn that the native library
+is older than its sources:
 
 ```text
 warning: .../libnts_rust.<ext> is older than the Rust sources
@@ -566,18 +578,18 @@ warning: .../libnts_rust.<ext> is older than the Rust sources
 `<ext>` is whatever your platform uses — `.dylib` on macOS, `.so` on
 Linux, `.dll` on Windows (without the `lib` prefix).
 
-The CLI loads the native library straight from `rust/target/release/`,
-which only changes when you rebuild it. If you have edited anything
-under `rust/` since the last build, the library and the Dart bindings
-can disagree about how results are laid out, and every host then fails
-with an `Unhandled: RangeError` that looks like a protocol fault. Run
-`cargo build --release` from the crate directory the warning names
-(`rust/` unless you passed `--library`) and try again. The run is not
-blocked, because the mismatch is possible rather than certain. Under
-`--json` this is one `bridge_warning` event on stderr (`level: WARN`,
-`source: nts_bridge`, `host: -`, `message` with escaped newlines). The
-check runs before the library loads, so the warning can precede a plain
-text setup error if the library then fails to load.
+The warning alone does not stop the run. With `--json` it is one
+`bridge_warning` event on stderr. A library that no longer matches the
+Dart bindings can fail at two different points:
+
+- If the bridge cannot initialise, the CLI prints a plain-text setup
+  error, even under `--json`, and exits `70` before probing hosts.
+- If a query or warm-up dispatches but the bridge recognises a result
+  decoding failure, the host reports `AbiMismatch` (`error_type` in JSON).
+  Per-host errors affect the exit code only with `--exit-on-error`.
+
+Run `cargo build --release` in `rust/` and retry. If using `--library`,
+check that it points to the rebuilt library.
 
 ## JSON output
 
@@ -620,7 +632,10 @@ No TLS or certificate check occurred, even if the event reports a backend,
 a success or the same strict-policy refusal message as the native engine.
 Native records omit `simulated`; older simulated logs lack the marker too.
 
-Under `--clock-mode`, successes omit `ke_warnings` and carry a different payload:
+Under `--clock-mode`, JSON successes omit `ke_warnings` and the negotiated
+TLS and AEAD fields, even when the text formatter can show them. For
+machine-readable negotiation details use a raw query without `--clock-mode`.
+Clock-mode events carry these fields:
 
 - `nts_get_time` and `nts_get_time_strict`: `clock` (`legacy` or
   `strict`), `utc` and `utc_unix_micros` (the *projected current*
