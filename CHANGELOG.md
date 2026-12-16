@@ -517,6 +517,11 @@ tarball.
 
 ### Changed
 
+- **Example guides** now distinguish one-off CLI handshakes from reusable
+  GUI sessions, explain private CA trust and show where to read negotiated
+  crypto in text and JSON output.
+  ([#516](https://github.com/nick-llewellyn/nts/pull/516))
+
 - **The Android example uses Android Gradle Plugin 9.3.1 with built-in
   Kotlin.** Apps consuming `nts` can still use the standalone Kotlin
   Gradle Plugin. The example's tool versions are not new requirements
