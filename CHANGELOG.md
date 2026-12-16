@@ -526,6 +526,11 @@ tarball.
   crypto in text and JSON output.
   ([#516](https://github.com/nick-llewellyn/nts/pull/516))
 
+- Native builds now use `rustls` `0.23.49` and `aws-lc-rs` `1.20.0`.
+  The main and fuzz Cargo lockfiles use the same versions of all shared
+  dependencies. The minimum supported Rust version remains `1.89`.
+  ([#520](https://github.com/nick-llewellyn/nts/pull/520))
+
 - **The Android example uses Android Gradle Plugin 9.3.1 with built-in
   Kotlin.** Apps consuming `nts` can still use the standalone Kotlin
   Gradle Plugin. The example's tool versions are not new requirements
