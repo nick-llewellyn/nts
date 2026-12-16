@@ -537,6 +537,11 @@ tarball.
   for consumers.
   ([#513](https://github.com/nick-llewellyn/nts/pull/513))
 
+- Raised the example's minimum versions of `file_picker` to `13.6.3`
+  and `material_ui` to `1.14.0`, and the development dependency
+  `build_runner` to `2.17.2`. These changes do not affect apps using `nts`.
+  ([#521](https://github.com/nick-llewellyn/nts/pull/521))
+
 ### Documentation
 
 - Clarified Android trust selection, shared handshake deadlines, queue
