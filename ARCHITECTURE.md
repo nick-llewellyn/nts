@@ -246,7 +246,11 @@ the earlier `ring` provider:
   `conn.negotiated_cipher_suite()` after the TLS handshake completes
   and stores both raw IANA `u16` code points on `KeOutcome` and
   `Session`, surfacing them through FRB on `NtsTimeSample` and
-  `NtsWarmCookiesOutcome`.
+  `NtsWarmCookiesOutcome`. In Dart, `nts_get_time.dart` copies
+  `tlsKeyExchangeGroup`, `tlsCipherSuite` and `aeadId` from the
+  winning query sample into `NtsSyncedTime` and `StrictSyncedTime`.
+  These describe the session that produced the selected sample, not
+  necessarily the warm-up or the last handshake on the client.
 - **Opt-in strict post-quantum policy (`KeCryptoPolicy` /
   `CryptoPolicy`).** Every `NtsClient` binds a construction-time
   `KeCryptoPolicy` alongside its `TrustMode` (bundled as private
@@ -425,14 +429,13 @@ pool state, so global-pool saturation has no effect on its outcome.
 The DNS pool bounds resolver threads, but the *whole* blocking call —
 DNS wait, TCP connect, TLS handshake, KE record I/O, UDP exchange —
 runs on a `flutter_rust_bridge` worker thread from a separate fixed
-pool (one thread per logical CPU by default), and each in-flight call
-pins its worker for up to `timeout`. Concurrent calls against the
-same `host:port` are collapsed by the per-key singleflight (see
-"Singleflight: collapsing concurrent cold queries" below), but each *distinct* host needs its
-own handshake, so an unbounded distinct-host fan-out could occupy
-every worker and stall unrelated bridge calls behind it.
+pool (one thread per logical CPU by default). Each call occupies its
+worker until it returns. Cold calls on one client can share a handshake
+for the same `host:port` and resolved verification-time policy (see
+"Singleflight: collapsing concurrent cold queries" below). Each waiter
+still holds a worker, and distinct keys can start separate handshakes.
 
-The public wrapper (`lib/src/api/nts.dart`) closes that gap with a
+The public wrapper (`lib/src/api/nts_bridge_gate.dart`) uses a
 pure-Dart admission gate in front of all four async entry points.
 `bridgeConcurrencyCap` (default `kDefaultBridgeConcurrencyCap = 4`,
 per-call overridable like `dnsConcurrencyCap`) bounds how many of the
@@ -465,17 +468,22 @@ generation on its behalf, and the fault names the generation the call
 started under. Either failure retires the call, so the worker cannot
 revive it later.
 
-For the Dart queue, both metering and cancellation read the sleep-aware
-`MonotonicClock`. Deadlines are absolute boot-clock readings, swept by
-one queue-wide timer capped at 250 ms per arming rather than a
-full-length `Timer` per waiter: `Timer` runs on the event loop's
-suspend-frozen clock, so a device that slept through a queued budget
-would resume with the timer still owing its whole remaining slice. The
-cap bounds post-resume unpark latency to one slice and never delays a
-nearer deadline; the sweeper is only armed while the queue is
-non-empty. Expiry runs inside the same single-pass compaction as
-admission, so a mass-timeout burst stays O(n) and a freed slot goes to
-a waiter that can still use it.
+In the Dart queue, `MonotonicClock` schedules one timer for all waiters.
+The timer is armed only while the queue is non-empty, for at most 250 ms
+at a time, so resuming from sleep does not leave a full timeout still
+on the event loop's timer. Scheduling a sweep and deciding expiry are
+separate operations:
+
+- Legacy waiters compare their deadline with the sweep's shared
+  `MonotonicClock` reading.
+- Strict waiters measure from their enqueue reading on their own
+  `StrictClockContext`. A failed read is an admission clock fault,
+  not a timeout.
+
+The sweep checks expiry and admits waiters in one O(n) pass. After a
+slot is granted, the continuation deducts the wait on the same clock
+that determined expiry. Less than 1 ms remaining means
+`TimeoutPhase.bridgeSaturation`, not a dispatch.
 
 **Disposal and clock failures settle the queue (13.0).**
 `NtsBridge.dispose()` fails every parked waiter without dispatching it:
@@ -495,8 +503,8 @@ decode-shaped failure (`RangeError`, `UnimplementedError`) converted to
 `NtsError.abiMismatch` and a `StateError` passed through; a strict
 waiter always receives an admission clock fault, even when its own
 context still reads. In 12.x and earlier none of this settled the
-queue, so a waiter could hang. The legacy `StateError` is the one
-exception to the `NtsError`-only contract of the gated entry points.
+queue, so a waiter could hang. Catching only `NtsError` on a legacy
+call misses disposal and any unconverted scheduling error.
 
 Gate state is confined to the
 calling isolate and every mutation is synchronous between suspension
@@ -508,13 +516,11 @@ by the sum of each isolate's cap, not by one cap.
 The gate composes with, and does not replace, the DNS pool cap: the
 two bounds guard different resources with different lifetimes and
 failure modes (Dart-side queueing versus Rust-side fail-fast
-refusal). A bridge cap at or below the DNS cap means live calls
-alone cannot saturate the resolver pool, leaving the DNS cap to its
-real job — bounding detached lookups that outlive their calls. A
-bridge cap above the DNS cap is legitimate for same-host-heavy
-traffic (singleflight collapses the lookups) but re-exposes
-`dnsSaturation` refusals to synchronized distinct-host bursts, so
-high-fan-out callers should raise both caps together.
+refusal). Matching the caps limits demand from one isolate, but other
+isolates and detached lookups can still occupy resolver slots. Sharing
+a handshake reduces KE lookups for the same key, not the number of
+workers or necessarily the NTP-host lookups. For high fan-out, size
+both caps together.
 
 ## Sleep-aware monotonic clock
 
@@ -571,12 +577,10 @@ once, at the first native fault, and the raw readings carry no
 marker of which side of that switch they are on. A consumer that
 needs a source guaranteed not to change under it uses
 `StrictClockContext` (`lib/src/api/strict_clock.dart`), which fails
-closed instead of degrading. The shared `MonotonicClock.instance` singleton is the
-timeline used by `NtsSyncedTime` (anchor + projection), the `getTime`
-total budget, and the bridge admission gate's queue-wait metering and
-deadline sweep, so
-consumer code reading the same instance shares the package's exact
-timeline.
+closed instead of degrading. `MonotonicClock.instance` supplies the
+`NtsSyncedTime` anchor and projection, the legacy `getTime` budget,
+legacy queue metering and scheduling for the shared queue timer. It
+does not decide strict queue expiry or meter the strict burst.
 
 Trade-off: statics keyed on process lifetime (the Apple timebase
 cache, the resolved Dart singleton) mean a mock-mode process whose
@@ -636,8 +640,8 @@ success side, so a caller diagnosing a slow or refused query can
 distinguish DNS saturation from a slow record exchange without
 inspecting free-form diagnostic strings.
 
-`TimeoutPhase` is the failure-side surface. It tags the
-single-payload `NtsError::Timeout(TimeoutPhase)` with one of
+`NtsError::Timeout { phase, trust_backend }` carries an optional trust
+backend and a `TimeoutPhase` identifying one of
 `DnsSaturation`, `DnsSpawnFailed`, `DnsTimeout`, `Connect`, `Tls`,
 `KeRecordIo`, `Ntp`, or `BridgeSaturation`. `BridgeSaturation` is not a
 step of the pipeline: the budget ran out in the Dart admission gate or
@@ -695,15 +699,13 @@ e.g. on a cache-hit query (no KE handshake), `connect_micros`,
 `dns_micros` reflects only the UDP-path lookup, which is also zero
 when the session has no Server record.
 
-A caller who wants the same "preNtp" view earlier integrators
-constructed from a Dart-side `Stopwatch` can sum the four
-`PhaseTimings` fields; the per-call total wall-clock is that sum
-plus `round_trip_micros`. The breakdown does not need to add up
-exactly to the externally-observed wall-clock — `Instant::elapsed`
-boundaries are sampled inline with the phases they bracket and a
-few microseconds of inter-phase bookkeeping fall outside any
-field — but the discrepancy is bounded by call-site overhead, not
-by hidden I/O.
+The four fields sum to the measured network phases before UDP, not
+elapsed time before dispatching the packet. A warm-up waiter that uses
+another caller's handshake reports zero for all four fields. A query
+waiter can still incur its own NTP-host lookup. Neither the phase sum
+nor `round_trip_micros` includes waiting for Dart admission, a native
+worker or the shared handshake. For end-to-end latency, measure around
+the call on the caller's clock.
 
 ## RFC 5905 statistics: split between native worker and Dart
 
@@ -859,11 +861,11 @@ second check the TTL would not bind the case it exists for: a
 process that goes quiet past the TTL and then queries the same host
 performs no install, so it would draw from the stale session and
 refresh its `atime`, and the entry would never age out. On Android,
-the same cache-hit check also retires any `PlatformWithFallback`
-session that was established on `webpki-roots` before `PlatformInit.init`
-succeeded once the JNI bootstrap latch flips `true`, so cookie
-replenishment cannot keep an active pre-bootstrap session pinned to
-bundled roots indefinitely.
+the same check retires a session after JNI bootstrap only when
+`retire_on_android_platform_init` is set: `PlatformWithFallback` used
+bundled roots because JNI was not ready. A non-null `VerificationTime`
+selects bundled roots independently of JNI readiness and leaves this
+flag clear. Bootstrap does not retire those sessions.
 
 Eviction drops the `Session`, which releases its AEAD keys
 (`ZeroizeOnDrop`) and its cookie jar — so this is a
@@ -1009,28 +1011,20 @@ Three invariants make the loop converge:
   *and* propagates the same error to every waiter — never installs
   a useless session that would force the next round of leaders to
   loop on the same outcome.
-- **Per-call deadline.** Waiters anchor their deadline at
-  `started + timeout` where `started` is captured at the top of
-  the calling `checkout_with`; a leader that runs longer than a
-  given waiter's caller-budget cannot stretch that waiter's
-  wall-clock past its caller's contract. Such a waiter surfaces
-  `NtsError::Timeout(TimeoutPhase::KeRecordIo)` (the most accurate
-  single bucket for "stuck waiting on a KE handshake we did not
-  run ourselves") and returns immediately. The deadline also governs
-  when a result is *accepted* (new in 13.0; earlier releases could
-  accept a late completion): one that lands at or after the caller's
-  deadline is a timeout for that caller, never a late success, and the
-  test is per caller. A leader whose handshake finishes at or after its
-  own deadline still installs the session and publishes it, because each
-  waiter re-reads the clock on wake and judges the result against its
-  own, possibly longer, deadline; the leader itself returns
-  `NtsError::Timeout(TimeoutPhase::KeRecordIo)`. A late `checkout`
-  leader also draws no cookie, leaving it for a waiter, and a late warm-up
-  leader returns the timeout after publishing its count. The UDP leg
-  applies the same rule to the strict receipt stamp taken right after
-  `recv`: socket-timeout rounding or a wake-up delay can deliver a reply
-  after expiry, so a stamp at or after the call deadline returns
-  `NtsError::Timeout(TimeoutPhase::Ntp)` before the response is parsed.
+- **Per-call deadline.** `CallBudget::admit` preserves the start and
+  timeout recorded before worker dispatch for queued calls. Direct Rust
+  calls start at entry. Both query and warm-up pass an absolute deadline
+  into the session table; joining a handshake never restarts the budget.
+  `HandshakeSlot::wait_until` checks the waiter's remaining time on each
+  wake **before** accepting a published result. An expired waiter reports
+  the leader's last observed phase via `waiter_timeout_phase` (`DnsTimeout`,
+  `Connect`, `Tls` or `KeRecordIo`) with no trust backend.
+
+  Since 13.0, completion at or after the caller's deadline is too late.
+  A successful late handshake can still populate the cache and serve
+  waiters with longer budgets. Its leader reports `KeRecordIo` after
+  publishing the result; a late query leader takes no cookie. A UDP
+  receipt stamped at or after the deadline reports `Ntp` before parsing.
 
 Things explicitly *not* coalesced:
 
@@ -1090,14 +1084,15 @@ repopulate the table after the call.
 
 TLS chain validation runs against one of four anchor sources, and
 the resolution is reported on two axes: per-handshake on the public
-DTOs, and process-globally via a snapshot accessor.
+DTOs, and process-globally via a snapshot accessor. On failure, a
+reported backend identifies the verifier selected; it does not prove
+that the certificate was accepted.
 
 The four resolutions (`TrustBackend`):
 
 - **`platform`** — `rustls-platform-verifier` ran against the OS
-  trust store (system roots plus user / MDM-installed roots). The
-  source of truth for enterprise-managed devices and the only way
-  to honour pinned corporate CAs.
+  trust store, which can include enterprise roots. To trust a private
+  CA independently of OS configuration, use `TrustMode.custom`.
 - **`platformWithHybridFallback`** — Android-only. The platform
   verifier ran first and rejected the chain, but the rejection
   matched a curated platform-failure shape (e.g. missing-OCSP-AIA
@@ -1114,12 +1109,10 @@ The four resolutions (`TrustBackend`):
   succeeded (12.0.0), or a non-null `VerificationTime` was supplied on
   Android (13.0.0 — routed to `WebPkiServerVerifier` because Android's
   `checkServerTrusted` checks intermediates and trust anchors against
-  the device clock), so the static bundle authenticated the chain
-  end-to-end. Loses visibility into MDM / user-installed roots; works
-  against the major public NTS providers but not against corporate
-  TLS-inspection appliances.
-- **`custom`** — the chain was authenticated end-to-end against a
-  caller-supplied root bundle passed as `customRoots` on the
+  the device clock). This backend uses the static bundle, not roots
+  installed by the user or an MDM policy.
+- **`custom`** — the verifier uses a caller-supplied root bundle
+  passed as `customRoots` on the
   `NtsClient` constructor. The anchor set is fully caller-controlled;
   no platform-store or `webpki-roots` consultation occurs.
 
@@ -1154,12 +1147,11 @@ construction):
   underlying diagnostic text. Appropriate when
   a pinned corporate CA or MDM-installed root is the load-bearing
   trust anchor and a silent downgrade to the public-CA bundle
-  would defeat the deployment intent. The Android hybrid-fallback
-  path inside `HybridVerifier` is **not** affected by `TrustMode`:
-  it is a per-chain, per-failure-shape decision made after the
-  platform verifier returns, not a build-time fallback. Like
-  `platformWithFallback`, this mode consults the platform store
-  and is therefore exposed to TLS-inspection CAs.
+  would defeat the deployment intent. `platformOnly` also disables
+  Android's per-chain fallback: both retry branches in `HybridVerifier`
+  require `KeTrustMode::PlatformWithFallback`. A platform rejection
+  therefore stays a rejection. This mode still trusts TLS-inspection
+  CAs accepted by the platform.
 - **`bundledOnly`** — bypasses the platform store entirely. TLS
   chain validation runs exclusively against the `webpki-roots`
   static bundle compiled into the library. No platform-store
@@ -1299,8 +1291,8 @@ The wrapper has three jobs:
    preserving the non-decreasing sequence the snapshots promise. The
    clamp needs 2^63 events to reach and is unreachable in practice.
 3. **Errors** — `lib/src/api/errors.dart` hand-writes `NtsError` as a
-   Dart 3 `sealed class implements Exception` with ten final
-   variant subclasses (`NtsErrorInvalidSpec`, `NtsErrorNetwork`, …)
+   Dart 3 `sealed class implements Exception` with eleven final
+   variant subclasses (including `NtsErrorClockFault`)
    and the `TimeoutPhase` enum. The wrapper catches the FFI-side
    `NtsError` and rethrows the public twin via an exhaustive
    conversion `switch`, so the FFI's freezed-generated shape is

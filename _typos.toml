@@ -2,7 +2,7 @@
 #
 # Consumed by the advisory spell-check job in
 # .github/workflows/advisory.yml (NTS-74). Every entry below suppresses
-# a verified false positive from a full-repo run of typos v1.48.0;
+# a verified false positive from a full-repo run of typos;
 # nothing here hides a real misspelling.
 
 [files]
@@ -25,6 +25,14 @@ extend-ignore-re = [
     # `PNGs` (plural of the file format) tokenizes as `PN` + `Gs` and
     # the `PN` half hits the dictionary.
     "PNGs",
+    # Escaped café fixtures in the evidence matrix parser tests.
+    '\b[Cc]af\\u00e9\b',
+    # Mixed-case boolean input in the Native Assets hook tests.
+    "'TrUe'",
+    # Ordinal suffix switch in the example's PEM diagnostics.
+    "2 => 'nd'",
+    # Active leader's spec binding and borrow in the singleflight test.
+    '(?:\bat, |&)aspec,',
 ]
 
 [default.extend-words]

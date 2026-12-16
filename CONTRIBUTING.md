@@ -27,10 +27,12 @@ page is the short path; where the two disagree, `DEVELOPMENT.md` wins.
 - **`cargo-audit`** (`cargo install cargo-audit --locked`), only if
   your change touches `Cargo.toml` or `Cargo.lock` under `rust/` or
   `rust/fuzz/`.
-- **`flutter_rust_bridge_codegen`**, only if your change touches
-  `rust/src/api/**`. It must match the exact `flutter_rust_bridge`
-  pin in `pubspec.yaml` — `tool/check_bindings.dart` refuses to run
-  when the binary is missing or its version differs:
+- **`flutter_rust_bridge_codegen`** for the binding check below, including
+  changes under `rust/src/api/**` or `lib/src/ffi/**`. The check always
+  regenerates bindings, even when verifying existing output. The generator
+  must match the `flutter_rust_bridge` pin in `pubspec.yaml` exactly;
+  `tool/check_bindings.dart` refuses to run when the binary is missing
+  or its version differs:
 
   ```bash
   cargo install flutter_rust_bridge_codegen --version "=2.13.0" --locked
@@ -120,7 +122,7 @@ flutter test --coverage
 # Any change to rust/fuzz/Cargo.toml or rust/fuzz/Cargo.lock
 (cd rust/fuzz && cargo audit)
 
-# Any change to rust/src/api/** or lib/src/ffi/**
+# Changes to rust/src/api/**, lib/src/ffi/** or tool/check_bindings.dart
 dart run tool/check_bindings.dart
 
 # Any change to a Markdown file
@@ -140,8 +142,9 @@ Eight status checks gate the merge: `Detect changed paths`,
 `Dart tests gate`, `Verify FRB bindings are in sync`, `Rust build +
 tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour
 check`, `Android KGP gate matrix`, and `Dependency review`.
-Doc-only diffs still run the workflow, but the heavy jobs skip and
-report as passing.
+A root README edit still runs the workflow, but the heavy jobs skip
+and count as passing. Markdown under `example/` also triggers the Dart
+matrix. See [path filters](DEVELOPMENT.md#filter-driven-gating).
 
 Approvals are not required — green CI is the gate. Two further
 conditions apply before the merge button unblocks, and both are on the
