@@ -141,6 +141,21 @@ void main() {
       },
     );
 
+    test('a missing or unfamiliar group is not a classical fallback', () {
+      for (final group in [null, 0xaaaa]) {
+        expect(KeyExchange.fromGroup(group), KeyExchange.unknown);
+        final text = formatHandshakeCrypto(
+          tlsKeyExchangeGroup: group,
+          tlsCipherSuite: 0x1302,
+          aeadId: 17,
+        );
+        expect(text, isNot(contains('Classical')));
+        expect(text, isNot(contains('PQ')));
+        expect(text, contains(group == null ? 'unavailable' : '0xaaaa'));
+        expect(text, contains('AES-SIV-CMAC-512(17)'));
+      }
+    });
+
     test('formats PQ, classical, warm-only, and absent telemetry', () {
       expect(
         formatHandshakeCrypto(

@@ -47,11 +47,13 @@ class NtsLogBuffer {
     String? host,
     TrustBackend? trustBackend,
     TrustMode? trustMode,
+    List<HandshakeCryptoSummary> handshakes = const [],
   }) {
     append(
       NtsLogEntry(
         timestamp: DateTime.now().toUtc(),
         level: NtsLogLevel.info,
+        handshakes: handshakes,
         source: source,
         message: message,
         host: host,

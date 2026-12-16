@@ -12,13 +12,10 @@ import 'package:nts_example/src/state/nts_controller.dart';
 import 'package:nts_example/src/widgets/server_list_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// The Client tab outside custom roots chooses between a roomy layout
-// (`Expanded` server list, no scrolling) and a compact one (a
-// `SingleChildScrollView` around a fixed-height server list). The tab's
-// scroller is the only `SingleChildScrollView` under `HomePage`, so its
-// presence tells the two apart.
-final _tabScroller = find.descendant(
-  of: find.byType(HomePage),
+// Only the compact layout puts the catalog inside the tab scroller.
+// In the roomy layout the panels below the catalog can scroll separately.
+final _tabScroller = find.ancestor(
+  of: find.byType(ServerListView),
   matching: find.byType(SingleChildScrollView),
 );
 

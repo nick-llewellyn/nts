@@ -1315,6 +1315,20 @@ class NtsSyncedTime {
   /// [NtsTimeSample.trustBackend].
   final TrustBackend trustBackend;
 
+  /// IANA TLS key-exchange group from the winning sample's session, not
+  /// the warm-up or the requested policy. For example, `0x11ec` is hybrid
+  /// X25519MLKEM768 and `0x001d` is classical X25519. `null` means not
+  /// reported, not classical fallback. New in 13.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS cipher suite from the winning sample's session, or `null`
+  /// when not reported. New in 13.0.
+  final int? tlsCipherSuite;
+
+  /// IANA NTS AEAD identifier from the winning sample. Always populated
+  /// by `getTime`; defaults to `null` for direct construction. New in 13.0.
+  final int? aeadId;
+
   final int _anchorMicros;
 
   /// Construct a synchronized clock anchored at the current instant.
@@ -1346,6 +1360,9 @@ class NtsSyncedTime {
     required this.roundTripMicros,
     required this.samplesUsed,
     required this.trustBackend,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
+    this.aeadId,
     this.offsetMicros = 0,
     this.jitterMicros = 0,
     int? errorBoundMicros,
@@ -1358,6 +1375,9 @@ class NtsSyncedTime {
     required this.roundTripMicros,
     required this.samplesUsed,
     required this.trustBackend,
+    required this.tlsKeyExchangeGroup,
+    required this.tlsCipherSuite,
+    required this.aeadId,
     required this.offsetMicros,
     required this.jitterMicros,
     required this.errorBoundMicros,

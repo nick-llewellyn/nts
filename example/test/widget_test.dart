@@ -34,6 +34,7 @@ import 'package:nts_example/src/state/favorites_store.dart';
 import 'package:nts_example/src/state/log_buffer.dart';
 import 'package:nts_example/src/state/log_entry.dart';
 import 'package:nts_example/src/state/nts_controller.dart';
+import 'package:nts_example/src/widgets/server_list_view.dart';
 
 const _testCatalog = <NtsServerEntry>[
   NtsServerEntry(
@@ -322,6 +323,14 @@ void main() {
     expect(ok.message, contains('utc='));
     expect(ok.message, contains('(root distance)'));
     expect(ok.message, contains('trust='));
+    expect(ok.message, contains('kx=X25519(0x001d)'));
+    expect(ok.formatForExport(), contains('aead=AES-SIV-CMAC-256(15)'));
+    expect(
+      find.textContaining('Classical fallback (simulated)'),
+      findsOneWidget,
+    );
+    expect(find.text('Key exchange: X25519(0x001d)'), findsOneWidget);
+    expect(find.text('NTS encryption: AES-SIV-CMAC-256(15)'), findsOneWidget);
     expect(ok.host, 'time.cloudflare.com');
     expect(ok.trustBackend, isNotNull);
     // Legacy is the default clock mode and never touches the strict
@@ -519,6 +528,8 @@ void main() {
     // must stay at its post-toggle sentinel `null`.
     expect(h.state.trustMode.value, TrustMode.platformOnly);
     expect(h.state.lastHandshakeBackend.value, isNull);
+    expect(h.state.lastHandshakeCrypto.value, isNull);
+    expect(find.textContaining('Classical fallback'), findsNothing);
 
     // The success line still rides into the log (the protocol
     // event happened, the user wants to see it) but is annotated
@@ -824,8 +835,8 @@ void main() {
     // a text field holds focus. 1400 of the 1800-high test surface
     // leaves a body well under the ~400dp floor.
     const keyboardInset = FakeViewPadding(bottom: 1400);
-    final compactBranch = find.descendant(
-      of: find.byType(TabBarView),
+    final compactBranch = find.ancestor(
+      of: find.byType(ServerListView),
       matching: find.byType(SingleChildScrollView),
     );
 
@@ -928,8 +939,8 @@ void main() {
 
     testWidgets('strict and compare modes raise the compact-layout floor so '
         'the strict clock panel fits', (tester) async {
-      final compactBranch = find.descendant(
-        of: find.byType(TabBarView),
+      final compactBranch = find.ancestor(
+        of: find.byType(ServerListView),
         matching: find.byType(SingleChildScrollView),
       );
       final body = find.byType(TabBarView);
@@ -1033,6 +1044,11 @@ void main() {
       final ok = lines.firstWhere((m) => m.startsWith('OK '));
       expect(ok, contains('utc='));
       expect(ok, contains('clock=testInjected appleContinuous gen=1'));
+      expect(ok, contains('kx=X25519(0x001d)'));
+      expect(ok, contains('cipher=TLS_AES_256_GCM_SHA384(0x1302)'));
+      expect(ok, contains('aead=AES-SIV-CMAC-256(15)'));
+      expect(h.state.lastHandshakeCrypto.value!.tlsKeyExchangeGroup, 0x001d);
+      expect(find.textContaining('Classical fallback'), findsOneWidget);
       expect(ok, contains('reference='));
       expect(ok, contains('anchor='));
       // The legacy path did not run.
@@ -1140,6 +1156,8 @@ void main() {
       expect(lines[2], contains('strict  utc='));
       expect(lines[2], contains('clock=testInjected appleContinuous gen=1'));
       expect(lines[2], contains('(fail-closed'));
+      expect(find.textContaining('Legacy: Classical fallback'), findsOneWidget);
+      expect(find.textContaining('Strict: Classical fallback'), findsOneWidget);
     });
 
     testWidgets('an invalidated context fails closed until Re-resolve binds '
@@ -1472,6 +1490,143 @@ void main() {
       expect(find.text('time.xargs.org'), findsNothing);
     });
 
+    testWidgets('Standard shows the actual result independently of the PQ '
+        'badge and clears the verdict on a non-result', (tester) async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+      h.state.selected.value = pqCatalog.last;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: h.state, controller: h.controller),
+        ),
+      );
+      await tester.tap(find.text('Get Time'));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(h.state.cryptoPolicy.value, CryptoPolicy.standard);
+      expect(find.textContaining('Post-quantum negotiated'), findsOneWidget);
+      expect(find.text('Key exchange: X25519MLKEM768(0x11ec)'), findsOneWidget);
+      expect(
+        find.text('TLS cipher: TLS_AES_256_GCM_SHA384(0x1302)'),
+        findsOneWidget,
+      );
+      expect(
+        h.state.observedPostQuantum.value[pqCatalog.last.hostname],
+        isTrue,
+      );
+
+      // Selecting another server cannot rewrite a completed result.
+      h.state.selected.value = pqCatalog.first;
+      h.state.observedPostQuantum.value = {pqCatalog.first.hostname: true};
+      await tester.pump();
+      expect(find.textContaining('Post-quantum negotiated'), findsOneWidget);
+      await tester.tap(find.text('Warm Cookies'));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(find.textContaining('Classical fallback'), findsOneWidget);
+      expect(find.textContaining('NTS encryption:'), findsNothing);
+      expect(h.state.isPostQuantumServer(pqCatalog.first.hostname), isTrue);
+      h.state.log.error('nts_query', 'Failed');
+      await tester.pump();
+      expect(find.textContaining('Classical fallback'), findsNothing);
+    });
+
+    testWidgets('the summary does not borrow a prior group when details are '
+        'missing or unknown', (tester) async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+      final host = pqCatalog.last.hostname;
+      h.state.lastHandshakeCrypto.value = HandshakeCryptoSummary(
+        host: host,
+        tlsKeyExchangeGroup: 0x11ec,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: h.state, controller: h.controller),
+        ),
+      );
+      h.state.log.info(
+        'nts_warm_cookies',
+        'OK',
+        host: host,
+        handshakes: [HandshakeCryptoSummary(host: host)],
+      );
+      await tester.pump();
+      expect(
+        find.textContaining('Cryptographic details unavailable'),
+        findsOneWidget,
+      );
+      h.state.log.info(
+        'nts_get_time',
+        'OK',
+        host: host,
+        handshakes: [
+          HandshakeCryptoSummary(
+            host: host,
+            tlsKeyExchangeGroup: 0xaaaa,
+            aeadId: 17,
+          ),
+        ],
+      );
+      await tester.pump();
+      expect(find.textContaining('Key exchange unavailable'), findsOneWidget);
+      expect(find.text('Key exchange: unknown(0xaaaa)'), findsOneWidget);
+      expect(find.textContaining('Classical fallback'), findsNothing);
+      expect(find.textContaining('Post-quantum negotiated'), findsNothing);
+    });
+
+    testWidgets('comparison keeps both outcomes readable on short and narrow '
+        'screens', (tester) async {
+      final h = await bootPqHarness();
+      addTearDown(h.controller.dispose);
+      h.state.clockMode.value = ClockMode.compare;
+      final host = pqCatalog.last.hostname;
+      final legacy = HandshakeCryptoSummary(
+        host: host,
+        tlsKeyExchangeGroup: 0x11ec,
+        tlsCipherSuite: 0x1302,
+        aeadId: 17,
+      );
+      final strict = HandshakeCryptoSummary(
+        host: host,
+        tlsKeyExchangeGroup: 0x001d,
+        tlsCipherSuite: 0x1301,
+        aeadId: 15,
+      );
+      h.state.lastHandshakeCrypto.value = strict;
+      h.state.log.info(
+        'nts_compare_clocks',
+        'comparison\nlegacy\nstrict',
+        host: host,
+        handshakes: [legacy, strict],
+      );
+      final view = tester.view;
+      final previousSize = view.physicalSize;
+      addTearDown(() => view.physicalSize = previousSize);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePage(state: h.state, controller: h.controller),
+        ),
+      );
+      for (final size in [
+        const Size(600, 1000),
+        const Size(600, 710),
+        const Size(320, 600),
+      ]) {
+        view.physicalSize = size;
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$size');
+        final verdict = find.textContaining('Strict: Classical fallback');
+        expect(
+          find.textContaining('Legacy: Post-quantum negotiated'),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(verdict);
+        await tester.pumpAndSettle();
+        expect(verdict.hitTestable(), findsOneWidget);
+      }
+    });
+
     testWidgets('CryptoPolicy dropdown toggles standard vs strictPostQuantum, '
         'resets handshake status, and enforces strict PQ in mock mode', (
       tester,
@@ -1550,19 +1705,15 @@ void main() {
       );
       expect(h.state.observedPostQuantum.value['time.xargs.org'], isTrue);
 
-      // 5. Running Get Time populates last-handshake-backend while showing
-      // neutral crypto wording (never "no per-client handshake yet").
+      // 5. Get Time reports the winning sample, not just the backend.
       await tester.tap(find.text('Get Time'));
       await tester.pump(const Duration(milliseconds: 2000));
       await tester.pump();
       expect(h.state.lastHandshakeBackend.value, isNotNull);
-      expect(h.state.lastHandshakeCrypto.value, isNull);
-      expect(
-        find.textContaining(
-          'last-handshake-crypto: (not reported for last handshake)',
-        ),
-        findsOneWidget,
-      );
+      expect(h.state.lastHandshakeCrypto.value!.tlsKeyExchangeGroup, 0x11ec);
+      expect(find.textContaining('Post-quantum negotiated'), findsOneWidget);
+      expect(find.text('Key exchange: X25519MLKEM768(0x11ec)'), findsOneWidget);
+      expect(find.text('NTS encryption: AES-SIV-CMAC-512(17)'), findsOneWidget);
     });
 
     testWidgets('narrow 320dp phone viewport renders filter bar without '
@@ -1622,6 +1773,7 @@ void main() {
       for (final (source, run, aead) in [
         ('nts_query', h.controller.runQuery, 15),
         ('nts_warm_cookies', h.controller.warmCookies, null),
+        ('nts_get_time', h.controller.getTime, 15),
       ]) {
         final before = h.state.log.entries.value.length;
         h.state.lastHandshakeCrypto.value = null;

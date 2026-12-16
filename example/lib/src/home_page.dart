@@ -107,7 +107,8 @@ class HomePage extends StatelessWidget {
 /// * **Roomy** (≥ 440dp tall, or ≥ 600dp in strict and compare modes,
 ///   where the strict clock panel also shows) —
 ///   `Expanded(ServerListView)` plus the intrinsic-height panels in a
-///   `Column`. This is the normal phone-portrait and tablet path.
+///   `Column`. The panels scroll independently if wrapped results would
+///   otherwise crowd out the catalog.
 /// * **Compact** (below that floor, with enlarged text, or while editing
 ///   custom roots) — a `SingleChildScrollView` with an independently
 ///   scrollable server list on top and the panels below. The list never
@@ -141,11 +142,7 @@ class _ClientTab extends StatefulWidget {
 }
 
 class _ClientTabState extends State<_ClientTab> {
-  /// Body-height threshold below which the layout switches to
-  /// scrollable-compact mode. Sits comfortably above realistic
-  /// phone-portrait and tablet-landscape body heights (each
-  /// ~450dp+ after AppBar + TabBar + SafeArea), and well above the
-  /// 255dp surface the original overflow report measured.
+  /// Minimum roomy body height before accounting for optional panels.
   static const double _tightHeightFloorDp = 440.0;
 
   /// Extra body height the roomy layout needs in strict and compare
@@ -281,7 +278,14 @@ class _ClientTabState extends State<_ClientTab> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(child: serverList()),
-            bottomPanels,
+            // A comparison can wrap two sets of algorithm names. Cap the
+            // panels by the space actually available, not a line estimate.
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: constraints.maxHeight - _minServerListHeightDp,
+              ),
+              child: SingleChildScrollView(primary: false, child: bottomPanels),
+            ),
           ],
         );
       },

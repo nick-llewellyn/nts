@@ -307,11 +307,14 @@ same three the app's Get Time button offers.
 | `compare` | Both against each host, then one line comparing the two projections taken at the same instant | Both. |
 
 A `legacy` result looks like the query's `OK` line, with the burst size
-and the worst-case error bound in place of the stratum:
+and the worst-case error bound in place of the stratum. Both `legacy` and
+`strict` text results include the winning sample's `kx=`, `cipher=` and
+`aead=` when reported. Read `kx=` to distinguish hybrid `X25519MLKEM768`
+from classical `X25519`, not the requested crypto policy:
 
 ```text
 … INFO  nts_get_time [time.cloudflare.com]  OK  rtt=  3.16ms  samples=8  utc=…
-    └─ error≤±10.08ms (root distance)  trust=platform
+    └─ error≤±10.08ms (root distance)  trust=platform  kx=X25519(0x001d)  cipher=TLS_AES_256_GCM_SHA384(0x1302)  aead=AES-SIV-CMAC-256(15)
 ```
 
 The bound is an upper limit, so it is rounded up to the displayed

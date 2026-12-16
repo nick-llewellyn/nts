@@ -1,12 +1,9 @@
 // Trust-anchor diagnostics panel. Sits above the live log and shows
 // the per-instance handshake attribution: the trust backend the
 // controller's `NtsClient` resolved to on its most-recent successful
-// query / warm. Driven by [AppState.lastHandshakeBackend], which
-// [NtsController] populates from `NtsTimeSample.trustBackend` /
-// `NtsWarmCookiesOutcome.trustBackend` in-band on every success.
-// Always populated after the first successful action button press,
-// regardless of trust mode; reset to `null` on every TrustMode flip
-// because the new client's session table has no recorded backend yet.
+// query, warm or Get Time. [NtsController] takes the backend and crypto
+// from the same result (the winning sample for Get Time) and clears
+// both whenever a settings change replaces the client.
 //
 // Acts as a high-level summary of the most recent handshake row in
 // the live log below: the same `TrustBackend` value the log entry's

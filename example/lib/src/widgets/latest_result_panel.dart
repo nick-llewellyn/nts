@@ -7,10 +7,8 @@
 // summary line on the Client tab against its sibling row on the
 // Log tab without noticing any difference in formatting.
 //
-// Bounded to four visible lines via the `maxLines` parameter on
-// `SelectableText.rich` so a long success payload doesn't push the
-// surrounding panels off-screen on shorter viewports; the user can
-// flip to the Log tab for the full rendering.
+// Keep the negotiated outcome outside the four-line log preview so
+// wrapping on a phone cannot hide it. The Log tab retains the full row.
 //
 // Empty-state copy reuses the verb from the action button so a new
 // user is told exactly where to tap next.
@@ -19,6 +17,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:signals/signals_flutter.dart' show SignalBuilder;
 
 import '../state/app_state.dart';
+import '../state/log_entry.dart' show HandshakeCryptoSummary;
+import '../state/nts_format.dart';
 import '../theme/nts_colors.dart';
 import 'log_view.dart' show buildLogEntrySpans;
 
@@ -56,7 +56,7 @@ class LatestResultPanel extends StatelessWidget {
                     style: theme.textTheme.bodySmall,
                   );
                 }
-                return SelectableText.rich(
+                final preview = SelectableText.rich(
                   TextSpan(children: buildLogEntrySpans(theme, colors, latest)),
                   style: theme.textTheme.bodySmall?.copyWith(
                     fontFamily: 'monospace',
@@ -64,10 +64,74 @@ class LatestResultPanel extends StatelessWidget {
                   ),
                   maxLines: 4,
                 );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (latest.handshakes case [final result])
+                      _cryptoRow(theme, colors, result),
+                    if (latest.handshakes case [
+                      final legacy,
+                      final strict,
+                    ]) ...[
+                      _cryptoRow(theme, colors, legacy, prefix: 'Legacy: '),
+                      _cryptoRow(theme, colors, strict, prefix: 'Strict: '),
+                    ],
+                    preview,
+                  ],
+                );
               },
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _cryptoRow(
+    ThemeData theme,
+    NtsColors colors,
+    HandshakeCryptoSummary crypto, {
+    String prefix = '',
+  }) {
+    final details = [
+      if (crypto.tlsKeyExchangeGroup case final group?)
+        'Key exchange: ${tlsKeyExchangeGroupLabel(group)}',
+      if (crypto.tlsCipherSuite case final cipher?)
+        'TLS cipher: ${tlsCipherSuiteLabel(cipher)}',
+      if (crypto.aeadId case final aead?) 'NTS encryption: ${aeadLabel(aead)}',
+    ];
+    final outcome = details.isEmpty
+        ? 'Cryptographic details unavailable'
+        : crypto.keyExchange.label;
+    final color = switch (crypto.keyExchange) {
+      KeyExchange.postQuantum => colors.ntsSuccess,
+      KeyExchange.classical => colors.ntsWarning,
+      KeyExchange.unknown => theme.colorScheme.onSurfaceVariant,
+    };
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Wrap(
+        spacing: 12,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: '● ',
+                  style: TextStyle(color: color),
+                ),
+                TextSpan(
+                  text:
+                      '$prefix$outcome${state.simulated ? ' (simulated)' : ''}',
+                ),
+              ],
+            ),
+            style: theme.textTheme.labelLarge,
+          ),
+          for (final detail in details)
+            Text(detail, style: theme.textTheme.bodySmall),
+        ],
       ),
     );
   }

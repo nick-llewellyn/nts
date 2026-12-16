@@ -10,7 +10,45 @@
 // useful even when the Rust-side `verbose_logs` toggle is off and the
 // underlying binary has been stripped down to `warn!`/`error!`.
 
-import 'package:nts/nts.dart' show TrustBackend, TrustMode;
+import 'package:nts/nts.dart'
+    show NtsSyncedTime, StrictSyncedTime, TrustBackend, TrustMode;
+
+import 'nts_format.dart' show KeyExchange;
+
+/// One successful operation's negotiated parameters. Keep these with the
+/// result, independent of the currently selected host and the PQ badge.
+final class HandshakeCryptoSummary {
+  const HandshakeCryptoSummary({
+    required this.host,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
+    this.aeadId,
+  });
+
+  factory HandshakeCryptoSummary.legacy(String host, NtsSyncedTime time) =>
+      HandshakeCryptoSummary(
+        host: host,
+        tlsKeyExchangeGroup: time.tlsKeyExchangeGroup,
+        tlsCipherSuite: time.tlsCipherSuite,
+        aeadId: time.aeadId,
+      );
+
+  factory HandshakeCryptoSummary.strict(String host, StrictSyncedTime time) =>
+      HandshakeCryptoSummary(
+        host: host,
+        tlsKeyExchangeGroup: time.tlsKeyExchangeGroup,
+        tlsCipherSuite: time.tlsCipherSuite,
+        aeadId: time.aeadId,
+      );
+
+  final String host;
+  final int? tlsKeyExchangeGroup;
+  final int? tlsCipherSuite;
+  final int? aeadId;
+
+  KeyExchange get keyExchange => KeyExchange.fromGroup(tlsKeyExchangeGroup);
+  bool get isPostQuantum => keyExchange == KeyExchange.postQuantum;
+}
 
 /// Severity tier for a log line. Mirrors the levels the underlying
 /// Rust crate would emit; used by the UI to colour-code entries and
@@ -27,7 +65,14 @@ class NtsLogEntry {
     this.host,
     this.trustBackend,
     this.trustMode,
-  });
+    List<HandshakeCryptoSummary> handshakes = const [],
+  }) : handshakes = handshakes.isEmpty
+           ? const []
+           : List.unmodifiable(handshakes);
+
+  /// The result shown above the bounded log preview. A clock comparison
+  /// carries both legs in order (legacy, strict); non-results carry none.
+  final List<HandshakeCryptoSummary> handshakes;
 
   /// Wall-clock UTC at the moment the entry was appended. Stored
   /// rather than computed at render time so the buffer stays a
