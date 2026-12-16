@@ -354,6 +354,12 @@ tarball.
 
 ### Fixed
 
+- **The iOS and macOS example builds use Swift Package Manager alone.**
+  The example enables SwiftPM locally and no longer links CocoaPods
+  frameworks alongside the Flutter plugin package. This does not change
+  how `nts` bundles its Rust library in your app.
+  ([#512](https://github.com/nick-llewellyn/nts/pull/512))
+
 - **The example CLIs reject oversized timeouts and concurrency caps.**
   `nts_cli`, `nts_health` and `nts_manifest` check `--timeout` in milliseconds
   and `--dns-cap` against `1..4294967295`. Both catalog tools also check

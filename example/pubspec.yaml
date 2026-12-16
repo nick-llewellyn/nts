@@ -47,6 +47,8 @@ flutter:
   # codegen step is involved.
   assets:
     - assets/nts-sources.yml
+  config:
+    enable-swift-package-manager: true
 
 # Launcher-icon generation (`fvm flutter pub run flutter_launcher_icons`).
 #
