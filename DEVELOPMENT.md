@@ -65,7 +65,7 @@ Six tools, distinct roles.
 | Tool | Purpose | When to run |
 |------|---------|-------------|
 | `cargo` (in `rust/`) | Manage Rust deps, run unit tests | During Rust development |
-| `tool/check_bindings.dart` | Regenerate, patch, and verify the Dart bindings | After any change to `rust/src/api/*.rs`, and before pushing it |
+| `tool/check_bindings.dart` | Regenerate, patch, and verify the Dart and Rust bindings | Before pushing changes to `rust/src/api/**`, `lib/src/ffi/**`, `rust/src/frb_generated.rs` or the checker itself |
 | `flutter_rust_bridge_codegen` | Underlying generator, invoked by the script above — not run directly | Never on its own; see [Regenerate bindings](#regenerate-bindings) |
 | `hook/build.dart` (Native Assets) | Compile the dylib; Flutter app builds also bundle it | Automatically on `flutter run`, `flutter build`, `flutter test` and `dart run` |
 | `tool/check_doc_snippets.dart` | Validate Dart code snippets in documentation | Before pushing changes that touch docs or public API |
@@ -74,9 +74,10 @@ Six tools, distinct roles.
 
 ### Regenerate bindings
 
-Required after any change to `rust/src/api/*.rs`. This is the same
-command as the drift gate — the script regenerates, patches, and
-verifies in one pass:
+Run after changes to `rust/src/api/**`, `lib/src/ffi/**`,
+`rust/src/frb_generated.rs` or `tool/check_bindings.dart`. Install the
+[matching generator](CONTRIBUTING.md#prerequisites) even for verification:
+the script regenerates, patches and verifies both outputs in one pass.
 
 ```bash
 dart run tool/check_bindings.dart
@@ -258,16 +259,16 @@ exercise (C). This procedure does not enable either fallback.
 `ntsWarmCookies`, and the per-instance `NtsClient`) against three real
 public NTS-KE endpoints — `time.cloudflare.com`, `nts.netnod.se`, and
 `ptbtime1.ptb.de`. The happy-path probe tolerates one endpoint being
-down (passes when ≥ 2 of 3 succeed); the remaining sub-tests
-(`ntsWarmCookies`, a fresh-instance round-trip, the
-`TrustMode.platformOnly` backend assertion, cached-session reuse, and
-an unreachable-host error-path check) are Cloudflare-only and must
-pass. Transient `NtsErrorNetwork` / `NtsErrorTimeout` failures are
-absorbed by the file's `_queryWithRetry` helper (3 attempts, 500/1000
-ms back-off), mirroring the Rust `retry_on_transient`. One test needs no
-public server: it stalls a loopback listener to pin that disposing a real
-native bridge settles queued calls and that the running native call still
-returns its slot after reinitialization.
+down (passes when ≥ 2 of 3 succeed). The other public-server checks use
+Cloudflare for warm-up, a fresh client, `TrustMode.platformOnly`,
+cached-session reuse and `VerificationTime` policies. `_queryWithRetry`
+retries transient `NtsErrorNetwork` and `NtsErrorTimeout` failures
+(3 attempts, 500/1000 ms back-off).
+
+The suite also checks bridge initialisation and the strict post-quantum
+policy round-trip without querying a server. The unreachable-host case
+uses `127.0.0.1:1`, not a public endpoint. Two more tests use local
+listeners to exercise queueing with real native workers.
 
 The suite is **opt-in** and never runs in the required `flutter test`
 gate. Every test carries the `live` tag (via the file's
@@ -291,14 +292,16 @@ flutter test --run-skipped test/live/
 directory without it still skips, because the tag-skip config applies
 regardless of the path selector.
 
-One test needs no public server. `shared worker queue expires calls
-without late loopback I/O` stalls every shared native worker on
-loopback listeners that accept and stay silent, then checks that
-expired calls on all four wrappers, and one from a second isolate,
-fail as `TimeoutPhase.bridgeSaturation` without ever connecting to a
-second listener, and that a fresh call is dispatched once the queue
-drains. Run it alone, against the matching native build, with
-`--plain-name "shared worker queue"`.
+To run just the listener tests against that build, append one of these
+filters to the `flutter test` command above:
+
+- `--plain-name "shared worker queue"` stalls all shared workers. Calls
+  on all four wrappers and one from a second isolate must expire with
+  `TimeoutPhase.bridgeSaturation` without connecting to a second listener.
+  A fresh call must dispatch once the queue drains.
+- `--plain-name "disposal settles queued calls"` stalls a native call
+  while the bridge is disposed. Queued calls must settle and the running
+  call must release its slot after reinitialisation.
 
 ### Strict clock evidence harness (`tool/clock_evidence/`)
 
@@ -608,11 +611,11 @@ site.
 `.github/workflows/ci.yml` defines eleven jobs total. `changes` runs
 on every PR to `main` and every non-filtered push to `main`.
 `build`, `rust`, `rust-bridge-sync`, `cargo-deny`, and
-`android-kgp-gate` are job-gated and skip on
-doc-only diffs (skipped jobs count as passing for branch
-protection). `doc-snippets` is the inverse — it is the only job a
-doc-only diff turns *on*. `build-gate` is an always-on aggregator that
-collapses the `build` matrix into a single status-check name so
+`android-kgp-gate` skip when only the `docs` filter matches (skips
+count as passing for branch protection). `doc-snippets` runs for
+Markdown, including files under `example/` that also trigger `build`.
+`build-gate` is an always-on aggregator that collapses the `build`
+matrix into a single status-check name so
 branch protection can require it cleanly even when matrix expansion
 is suppressed by a skip. `hooks-syntax` and `hooks-behaviour` are
 both gated on changes under `tool/hooks/` or `.github/workflows/`
@@ -626,11 +629,11 @@ that push events don't have:
 | Job | Cost | Purpose |
 |-----|------|---------|
 | `changes` | ~5 s | Classifies the diff via `dorny/paths-filter`; outputs `rust`, `bindings`, `dart`, `ci`, `docs`, `hooks`, and `android` flags consumed by the gates below (`docs` gates `doc-snippets`; `hooks` gates the two git-hook jobs; `android` and `rust` both trigger the KGP gate matrix). Always runs. |
-| `build` | ~3–5 min × 2 | Dart format / analyze / `flutter test --coverage` on the floor SDK line (3.47.9 — latest patch of `>=3.47.0`; see the comment on the `build` job) and the latest `stable` channel (matches `.fvmrc`). Also resolves, analyzes, and tests the example app, then smoke-runs the three `example/bin/` CLI scripts under `dart run` with `--mock` — those are the package's only non-Flutter consumers, so running them through `dart` rather than `flutter` is what catches a `dart:ui` import leaking back into the library surface, and the step also pins `nts_cli`'s no-host exit code at 64 so that invocation cannot become a silent success. It does not reach the native-reuse latch path, which needs a real dylib and a failing initialization. Gated on `dart`/`rust`/`bindings`/`ci` (skips on doc-only diffs). Stable-leg uploads `coverage/lcov.info` as a workflow artifact and to Codecov via OIDC. |
+| `build` | ~3–5 min × 2 | Dart format / analyze / `flutter test --coverage` on the floor SDK line (3.47.9 — latest patch of `>=3.47.0`; see the comment on the `build` job) and the latest `stable` channel (matches `.fvmrc`). Also resolves, analyzes, and tests the example app, then smoke-runs the three `example/bin/` CLI scripts under `dart run` with `--mock` — those are the package's only non-Flutter consumers, so running them through `dart` rather than `flutter` is what catches a `dart:ui` import leaking back into the library surface, and the step also pins `nts_cli`'s no-host exit code at 64 so that invocation cannot become a silent success. It does not reach the native-reuse latch path, which needs a real dylib and a failing initialization. Gated on `dart`/`rust`/`bindings`/`ci` or manual dispatch. The stable leg uploads `coverage/lcov.info` as a workflow artifact and to Codecov via OIDC for `dart`, `ci` or manual runs. |
 | `build-gate` | ~5 s | Single-name aggregator (`Dart tests gate`) over the `build` matrix. `needs: [changes, build]` + `if: always()` so it runs whether the matrix executed, was skipped, or failed. Passes when `needs.changes.result == 'success'` AND `needs.build.result` is `success` or `skipped`; fails otherwise. The `changes`-success precondition discriminates a legitimate doc-only matrix skip from a `changes`-failure cascade-skip — without it, a transient paths-filter failure would silently green-light branch protection. Required-status-check entry on `main` for the Dart side. |
 | `rust` | ~7–10 min | `cargo build --locked` + `cargo test --lib --locked` + `cargo tarpaulin --lib` on Linux. Uploads `rust/coverage/lcov.info` as a workflow artifact and to Codecov via OIDC. Gated on `rust`/`ci`. |
 | `rust-bridge-sync` | ~5–10 min | Runs `tool/check_bindings.dart` to assert the committed bindings match what the generator produces. Gated on `rust`/`bindings`/`ci`. |
-| `doc-snippets` | ~1–2 min | Runs `tool/check_doc_snippets.dart`, which extracts fenced `dart` blocks from the Markdown docs, wraps fragments in a harness, and runs `dart analyze` over them. Deliberately light: it needs Flutter only to resolve package imports, so a doc-only diff is validated without the Rust toolchain + FRB codegen pipeline `rust-bridge-sync` requires. Gated on `docs`/`ci`/`workflow_dispatch`. Not a required status check on `main`. |
+| `doc-snippets` | ~1–2 min | Runs `tool/check_doc_snippets.dart`, which extracts fenced `dart` blocks from the Markdown docs, wraps fragments in a harness, and runs `dart analyze` over them. It needs Flutter to resolve package imports, but does not require the Rust toolchain or FRB code generator. Gated on `docs`/`ci`/`workflow_dispatch`. Not a required status check on `main`. |
 | `cargo-deny` | ~1 min | Rust supply-chain policy gate (NTS-72): the `bans`, `licenses`, and `sources` checks from `rust/deny.toml` against the full dependency tree. `advisories` is deliberately excluded — RustSec coverage comes from the daily `cargo-audit` job in `audit.yml`, and running both would mean two independently-drifting ignore lists for the same advisories. `[licenses].allow` is kept in lockstep with the `dependency-review` SPDX allow-list. Gated on `rust`/`ci`/`workflow_dispatch`. Not a required status check on `main` — advisory until it has demonstrated stability; promote deliberately via the branch-protection table above. |
 | `dependency-review` | ~10 s | PR-only supply-chain gate via `actions/dependency-review-action`; fails on `moderate`-or-higher advisories across pubspec + Cargo.toml. Also enforces the NTS-72 SPDX `allow-licenses` list, kept in lockstep with `[licenses].allow` in `rust/deny.toml`. That list is a *distribution* policy — what may be linked into the published package or the `nts_rust` cdylib. Because this action also walks the workflow dependency graph (`pkg:githubactions/...`), which `cargo-deny` never sees, build-time actions are exempted individually via `allow-dependencies-licenses` rather than by widening `allow-licenses`: an action runs on an ephemeral runner and is never conveyed to a user, so its licence imposes no obligation on anything shipped. Currently two such entries: `Swatinem/rust-cache` (LGPL-3.0) and `SonarSource/sonarqube-scan-action` (LGPL-3.0, added for the `github-actions` group bump in Dependabot PR #362). The list carries pub.dev entries too (`flutter_rust_bridge`, `code_assets`, `file_picker`, `cupertino_icons`, `hooks`, `material_ui`, `meta`, `native_toolchain_rust`, `share_plus`, `shared_preferences`, and `yaml`) for a different reason than the action entries: none needs a licence exception, since all are MIT or BSD-3-Clause and already allowed, but pub.dev publishes the field as a lowercase non-SPDX string (`mit`, `bsd-3-clause`) or omits it from GitHub's dependency graph, which the action cannot validate and so fails closed on. Each entry is hand-verified against the published `LICENSE` file on every bump. Note that `allow-dependencies-licenses` is package-scoped, not error-scoped: a listed package is dropped from licence evaluation entirely, so any licence a future release declares would pass unexamined — re-verify by hand on each exact-pin bump. Adding to that carve-out is not a reason to touch `allow-licenses` or `deny.toml`. Required-status-check entry on `main`: it runs on every PR, doc-only included, and judges only the dependency versions the PR introduces, so an advisory published later against an existing dependency does not block unrelated PRs (that case belongs to `audit.yml`; see [Dependency audit](#dependency-audit-audityml)). |
 | `hooks-syntax` | ~5 s | POSIX-shell syntax (`sh -n`), presence, and exec-bit check for the repo-tracked git hooks under `tool/hooks/` (`pre-commit`, `pre-merge-commit`, `pre-push`). The validation step enumerates the required hooks explicitly rather than globbing — git treats missing or non-executable hook files as no-ops, so a glob would silently pass on a PR that deletes, renames, or chmod-strips a hook, and the explicit list fails closed for that shape. A second drift check then loops over `tool/hooks/*`, skips `test_hooks.sh`, and fails CI if any file matching a recognised git client-hook name (per `git help hooks`) is missing from `required_hooks`, so the list cannot silently fall behind when a new hook is added to the directory. Gated on `hooks`/`ci`/`workflow_dispatch`. Required-status-check entry on `main`. |
@@ -640,7 +643,7 @@ that push events don't have:
 The workflow declares a top-level `permissions: contents: read` token
 baseline and grants `id-token: write` only to `build` and `rust` (the
 two jobs that mint a Codecov OIDC JWT). Codecov uses tokenless OIDC
-authentication (`use_oidc: true`, `codecov-action@v6`), so no shared
+authentication (`use_oidc: true`, `codecov-action` v7.1.1), so no shared
 secret is required and uploads work on PRs from forks. A
 `concurrency:` block cancels superseded PR runs while letting
 post-merge runs on `main` always complete.
@@ -784,24 +787,22 @@ skipped unless the diff actually requires them. Filters and gates:
 
 `pubspec.yaml` lives in the `rust` filter because the
 `flutter_rust_bridge: 2.13.0` exact pin sits there; bumping it must
-trigger a full Rust + drift run. The `dart` filter additionally gates
-the Codecov / artifact upload step inside `build`, on top of gating
-whether the matrix runs at all — so a `rust`-only or `bindings`-only
-diff still runs the Dart matrix (to catch FFI-surface drift visible
-to Dart tests) but skips the upload (no Dart-relevant coverage delta
-to publish). The `docs` filter is the one gate whose job is cheaper
-than the ones it replaces: `doc-snippets` needs Flutter only to
-resolve package imports, so a doc-only diff is validated without the
-Rust toolchain + FRB codegen pipeline `rust-bridge-sync` requires.
-`workflow_dispatch` (manual reruns from the Actions UI)
-bypasses every gate so a forced run executes the full pipeline.
+trigger a full Rust + drift run. Filters overlap. Both `bindings`
+patterns also match `dart` (`lib/**` or `tool/**/*.dart`), so either
+runs the Dart matrix **and** the binding check. The stable build uploads
+Dart coverage as an artifact and to Codecov for `dart` or `ci` matches
+and manual runs. A `rust`-only change runs the matrix without those Dart
+uploads. A change matching only `docs` runs `doc-snippets` without the
+Rust toolchain or FRB code generator.
+Starting a new run with `workflow_dispatch` bypasses the path filters.
+`dependency-review` still requires a pull request.
 
 GitHub treats skipped jobs as passing for branch-protection purposes,
 so the eight required checks (`Detect changed paths`, `Dart tests
 gate`, `Verify FRB bindings are in sync`, `Rust build + tests +
 coverage`, `Hooks shell-syntax check`, `Hooks behaviour check`,
 `Android KGP gate matrix`, `Dependency review`) resolve green on
-doc-only diffs even though `build`, `rust`, `rust-bridge-sync`,
+diffs matching only `docs` even though `build`, `rust`, `rust-bridge-sync`,
 `hooks-syntax`, `hooks-behaviour`, and `android-kgp-gate` all skip.
 
 ### Trigger-level skips
@@ -820,11 +821,13 @@ tool paths. This tests job selection, not GitHub's event delivery.
 
 | Change | Behaviour |
 |--------|-----------|
-| Doc-only edit (`README.md`, `ARCHITECTURE.md`, …) | Workflow runs; `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, and `cargo-deny` skip via `if:`. `doc-snippets` runs — it is the one job a doc-only diff gates *on*. Required checks report skipped → passing. Codecov inherits the parent's report via `.codecov.yml` carryforward flags. |
+| Markdown matching only `docs` (`README.md`, `ARCHITECTURE.md`, …) | `doc-snippets` runs; runtime, hook and Android jobs skip. Codecov inherits the parent's report via `.codecov.yml` carryforward flags. |
+| `example/README.md` or `example/CLI_GUIDE.md` | `docs` and `dart` both match: `doc-snippets` and `build` run. |
 | Only `LICENSE`, `.gitignore`, `.beads/**` or `screenshots/**` | PR: `changes`, `build-gate` and `dependency-review` run; other jobs skip unless another filter matches. Push: workflow skipped. |
-| Pure Dart edit outside `lib/src/ffi/` | `build` runs; `rust`, `rust-bridge-sync`, and `cargo-deny` skip. |
-| Rust source change (`rust/src/**`) | All three runtime jobs run, plus `cargo-deny` and `android-kgp-gate` (including APK linking). |
-| Hand-edit of generated bindings | `build` and `rust-bridge-sync` run; `rust-bridge-sync` will fail with a drift error (regenerate via `dart run tool/check_bindings.dart` instead). |
+| Dart change matching only `dart` (e.g. `lib/src/api/**`) | `build` runs; `rust`, `rust-bridge-sync`, and `cargo-deny` skip. |
+| `hook/**`, `rust/**` or `flutter_rust_bridge.yaml` | `build`, `rust`, `rust-bridge-sync`, `cargo-deny` and `android-kgp-gate` run. The Native Assets hook is not a git hook. |
+| `lib/src/ffi/**` or `tool/check_bindings.dart` | `build` and `rust-bridge-sync` run. Regenerate bindings with `dart run tool/check_bindings.dart` rather than hand-editing. |
+| `tool/check_doc_snippets.dart` | `build` and `doc-snippets` run. |
 | `pubspec.yaml` edit | All three runtime jobs run, plus `cargo-deny` and `android-kgp-gate` (FRB pin sits there, in the `rust` filter). |
 | Workflow file edit | All three runtime jobs plus `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, and `cargo-deny` run (validates the change end-to-end and re-asserts the hook-enforcement layer still parses *and* still enforces, since every gate trips on `ci`). |
 | Hook script change (`tool/hooks/**`) | `hooks-syntax` and `hooks-behaviour` run; the runtime jobs skip. |

@@ -362,6 +362,11 @@ tarball.
 
 ### Fixed
 
+- **Architecture and contributor guides** now explain Android trust
+  fallback, queue timing and shared handshake deadlines, and document
+  how to run the native loopback tests and binding checks.
+  ([#517](https://github.com/nick-llewellyn/nts/pull/517))
+
 - **The iOS and macOS example builds use Swift Package Manager alone.**
   The example enables SwiftPM locally and no longer links CocoaPods
   frameworks alongside the Flutter plugin package. This does not change
