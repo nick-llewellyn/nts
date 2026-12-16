@@ -517,6 +517,10 @@ tarball.
 
 ### Changed
 
+- The Native Assets build now uses Rust `1.100.1` instead of `1.100.0`.
+  The crate's minimum supported Rust version remains `1.89`.
+  ([#519](https://github.com/nick-llewellyn/nts/pull/519))
+
 - **Example guides** now distinguish one-off CLI handshakes from reusable
   GUI sessions, explain private CA trust and show where to read negotiated
   crypto in text and JSON output.
