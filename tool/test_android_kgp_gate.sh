@@ -123,8 +123,7 @@ VERIFIER_MAVEN_URL=$(awk 'f { gsub(/[ "]/, ""); print; exit }
   exit 1
 }
 
-# Versions are read off the example app rather than duplicated, so the
-# probe cannot drift from the toolchain the repo actually builds with.
+# Match the example's AGP, Kotlin classpath pin and Gradle wrapper.
 AGP_VERSION=$(sed -n 's/.*id("com.android.application") version "\([^"]*\)".*/\1/p' \
   "$EXAMPLE_ANDROID/settings.gradle.kts")
 KGP_VERSION=$(sed -n 's/.*id("org.jetbrains.kotlin.android") version "\([^"]*\)".*/\1/p' \
@@ -163,7 +162,14 @@ run_gradle() {
 
 printf 'sdk.dir=%s\n' "$SDK_DIR" > "$WORK_DIR/local.properties"
 
-cat > "$WORK_DIR/settings.gradle.kts" <<EOF
+# The example declares KGP on the classpath without applying it. Also
+# cover built-in hosts that rely only on the Kotlin version in AGP.
+write_settings() {
+  kgp_declaration=''
+  if [ "$1" = pinned ]; then
+    kgp_declaration="    id(\"org.jetbrains.kotlin.android\") version \"$KGP_VERSION\" apply false"
+  fi
+  cat > "$WORK_DIR/settings.gradle.kts" <<EOF
 pluginManagement {
     repositories {
         google()
@@ -174,9 +180,7 @@ pluginManagement {
 
 plugins {
     id("com.android.library") version "$AGP_VERSION" apply false
-    // Classpath only: the module applies it conditionally, exactly as a
-    // host Flutter app's settings script makes it resolvable.
-    id("org.jetbrains.kotlin.android") version "$KGP_VERSION" apply false
+$kgp_declaration
 }
 
 include(":nts")
@@ -197,6 +201,7 @@ gradle.projectsEvaluated {
     }
 }
 EOF
+}
 
 pass=0
 fail=0
@@ -250,7 +255,12 @@ EOF
   esac
 }
 
-echo "=== :nts module configuration matrix ==="
+echo "=== :nts built-in Kotlin without a classpath pin ==="
+write_settings unpinned
+probe false true  ok     false
+
+echo "=== :nts module configuration matrix with the example's pin ==="
+write_settings pinned
 probe true  true  ok     false
 probe true  false reject -
 probe false false ok     true

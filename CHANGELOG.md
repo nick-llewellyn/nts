@@ -499,6 +499,14 @@ tarball.
   and `TrustMode.platformOnly` reports `NtsError.trustBackendUnavailable`.
   ([#507](https://github.com/nick-llewellyn/nts/pull/507))
 
+### Changed
+
+- **The Android example uses Android Gradle Plugin 9.3.1 with built-in
+  Kotlin.** Apps consuming `nts` can still use the standalone Kotlin
+  Gradle Plugin. The example's tool versions are not new requirements
+  for consumers.
+  ([#513](https://github.com/nick-llewellyn/nts/pull/513))
+
 ## 12.0.0
 
 ### Breaking

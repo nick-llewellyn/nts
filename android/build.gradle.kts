@@ -38,13 +38,9 @@ plugins {
 // there but actively incompatible with AGP 9's built-in Kotlin, so it must
 // only be applied when built-in Kotlin is not in effect. Gating on the AGP
 // major version alone is not sufficient: AGP 9 still supports
-// `android.builtInKotlin=false` (Flutter 3.44's migrators force exactly
-// that into `gradle.properties` regardless of AGP version -- see this
-// repo's own `example/android/gradle.properties`), and Flutter 3.38 (this
-// package's floor) has no fallback that applies KGP for us on that
-// compatibility path. So the effective property is checked as well as the
-// AGP major version. Other published Flutter plugins facing the same AGP 9
-// migration use this same gate (e.g. `cunning_document_scanner`).
+// `android.builtInKotlin=false`. Unlike the example app, a consuming
+// Flutter project can still opt out or use AGP 8. Check the host's
+// effective property as well as the AGP major version.
 //
 // `android.builtInKotlin` is not a free variable once `android.newDsl=true`,
 // though: under the new DSL AGP does not register the legacy

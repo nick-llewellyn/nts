@@ -1,42 +1,8 @@
 import com.android.build.api.dsl.ApplicationExtension
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
 
 plugins {
     id("com.android.application")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
-}
-
-// AGP 9.0 ships built-in Kotlin support and applies it automatically; the
-// standalone `kotlin-android` plugin is incompatible with AGP 9's
-// built-in Kotlin, so it is only applied when built-in Kotlin is not in
-// effect. Gating on the AGP major version alone is not sufficient: this
-// app's `gradle.properties` sets `android.builtInKotlin=false` (forced
-// there by Flutter 3.44's migrators regardless of AGP version), and
-// Flutter 3.38 (this package's floor) has no fallback that applies KGP
-// for us on that compatibility path -- so the effective property is
-// checked as well as the AGP major version. See NTS-161 (the same gate
-// on the `nts` plugin's own `android/build.gradle.kts`).
-//
-// `android.newDsl=true` rules out the standalone plugin entirely: KGP
-// casts the `android` extension to the legacy `BaseExtension`, which AGP
-// does not register under the new DSL. That combination is rejected up
-// front rather than left to surface as a `ClassCastException`, mirroring
-// the plugin module. See NTS-162.
-val agpMajor = com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.substringBefore('.').toInt()
-val newDslProperty = providers.gradleProperty("android.newDsl").orNull
-val newDslEnabled = agpMajor >= 9 && (newDslProperty?.toBoolean() ?: true)
-val builtInKotlinProperty = providers.gradleProperty("android.builtInKotlin").orNull
-val builtInKotlinEnabled = agpMajor >= 9 && (builtInKotlinProperty?.toBoolean() ?: true)
-require(!(newDslEnabled && !builtInKotlinEnabled)) {
-    "android.newDsl=true requires android.builtInKotlin=true. The " +
-        "standalone Kotlin Gradle Plugin casts the android extension to " +
-        "the legacy com.android.build.gradle.BaseExtension, which AGP does " +
-        "not register under the new DSL."
-}
-if (!builtInKotlinEnabled) {
-    pluginManager.apply("kotlin-android")
 }
 
 // The `org.rustls:rustls-platform-verifier` AAR Maven repo, the AAR
@@ -54,6 +20,7 @@ configure<ApplicationExtension> {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
+    // AGP's built-in Kotlin takes its JVM target from targetCompatibility.
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -89,19 +56,6 @@ configure<ApplicationExtension> {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-        }
-    }
-}
-
-// `android.kotlinOptions { jvmTarget = ... }` had its deprecation level
-// raised to ERROR in Kotlin 2.2.0. `kotlin.compilerOptions` is the
-// replacement, but only applies when the standalone Kotlin plugin is
-// present -- on AGP 9's built-in Kotlin, `jvmTarget` already defaults
-// from `compileOptions.targetCompatibility` above. See NTS-161.
-plugins.withId("kotlin-android") {
-    configure<KotlinAndroidProjectExtension> {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_17)
         }
     }
 }
