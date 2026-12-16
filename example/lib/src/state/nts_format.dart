@@ -74,12 +74,26 @@ String tlsCipherSuiteLabel(int id) => switch (id) {
   _ => 'unknown(0x${id.toRadixString(16).padLeft(4, '0')})',
 };
 
-/// Whether [id] is a post-quantum (ML-KEM or hybrid ML-KEM) IANA TLS 1.3
-/// key-exchange group code point.
-bool isPostQuantumKeyExchangeGroup(int? id) => switch (id) {
-  0x0200 || 0x0201 || 0x0202 || 0x11eb || 0x11ec || 0x11ed => true,
-  _ => false,
-};
+/// Classify only groups we recognise. A future group is not evidence of
+/// classical fallback, and neither the cipher nor the AEAD identifies it.
+enum KeyExchange {
+  postQuantum('Post-quantum negotiated'),
+  classical('Classical fallback'),
+  unknown('Key exchange unavailable');
+
+  const KeyExchange(this.label);
+  final String label;
+
+  static KeyExchange fromGroup(int? id) => switch (id) {
+    0x0200 || 0x0201 || 0x0202 || 0x11eb || 0x11ec || 0x11ed => postQuantum,
+    0x0017 || 0x0018 || 0x0019 || 0x001d || 0x001e => classical,
+    _ => unknown,
+  };
+}
+
+/// Whether [id] is a recognised ML-KEM or hybrid ML-KEM group.
+bool isPostQuantumKeyExchangeGroup(int? id) =>
+    KeyExchange.fromGroup(id) == KeyExchange.postQuantum;
 
 /// Whether [id] is a 256-bit IANA TLS 1.3 cipher suite code point admitted by
 /// [CryptoPolicy.strictPostQuantum].
@@ -105,10 +119,14 @@ String formatHandshakeCrypto({
 }) {
   final parts = <String>[];
   if (tlsKeyExchangeGroup != null) {
-    final posture = isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup)
-        ? 'PQ'
-        : 'Classical';
+    final posture = switch (KeyExchange.fromGroup(tlsKeyExchangeGroup)) {
+      KeyExchange.postQuantum => 'PQ',
+      KeyExchange.classical => 'Classical',
+      KeyExchange.unknown => 'Unknown',
+    };
     parts.add('$posture · ${tlsKeyExchangeGroupLabel(tlsKeyExchangeGroup)}');
+  } else if (tlsCipherSuite != null || aeadId != null) {
+    parts.add(KeyExchange.unknown.label);
   }
   if (tlsCipherSuite != null) {
     parts.add(tlsCipherSuiteLabel(tlsCipherSuite));
@@ -981,6 +999,10 @@ String formatWarmSuccess(NtsWarmCookiesOutcome outcome) =>
     '${tlsTelemetrySegment(outcome.tlsKeyExchangeGroup, outcome.tlsCipherSuite)}'
     '${keWarningsSegment(outcome.keWarnings)}';
 
+String _timeCrypto(int? group, int? cipher, int? aead) =>
+    '${tlsTelemetrySegment(group, cipher)}'
+    '${aead == null ? '' : '  aead=${aeadLabel(aead)}'}';
+
 /// Two-line success rendering of a `getTime` result.
 ///
 /// Mirrors the [formatQuerySuccess] headline / continuation shape so
@@ -1002,7 +1024,8 @@ String formatGetTimeSuccess(NtsSyncedTime time) {
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
       'utc=${time.utcNow.toIso8601String()}\n'
       '    \u2514\u2500 error\u2264\u00b1$bound (root distance)  '
-      'trust=${formatTrustBackend(time.trustBackend)}';
+      'trust=${formatTrustBackend(time.trustBackend)}'
+      '${_timeCrypto(time.tlsKeyExchangeGroup, time.tlsCipherSuite, time.aeadId)}';
 }
 
 /// Signed duration in microseconds with [formatRtt]'s unit selection,
@@ -1037,7 +1060,8 @@ String formatGetTimeStrictSuccess(
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
       'utc=${utcNow.toIso8601String()}\n'
       '    \u2514\u2500 error\u2264\u00b1$bound (root distance)  '
-      'trust=${formatTrustBackend(time.trustBackend)}\n'
+      'trust=${formatTrustBackend(time.trustBackend)}'
+      '${_timeCrypto(time.tlsKeyExchangeGroup, time.tlsCipherSuite, time.aeadId)}\n'
       '    \u2514\u2500 clock=${provenance.name} '
       '${time.descriptor.backend.name} gen=${time.generation}  '
       'reference=${time.referenceMicros}\u00b5s  '

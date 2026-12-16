@@ -39,6 +39,7 @@ import 'package:nts/nts.dart'
 
 import '../data/server_entry.dart';
 import 'app_state.dart';
+import 'log_entry.dart' show HandshakeCryptoSummary;
 import 'nts_format.dart';
 
 /// `dart:developer.log` channel name used for every host-tagged
@@ -335,22 +336,30 @@ class NtsController {
     state.observedPostQuantum.value = {...current, host: supported};
   }
 
-  void _recordHandshakeCrypto({
-    required String host,
-    required int? tlsKeyExchangeGroup,
-    required int? tlsCipherSuite,
-    int? aeadId,
-    required CryptoPolicy clientPolicy,
+  /// Attach the outcome to its own log row, not the selected server or a
+  /// previous handshake. A replaced client may log but not update status.
+  void _logSuccess({
+    required NtsClient client,
+    required String source,
+    required String message,
+    required TrustBackend backend,
+    required HandshakeCryptoSummary crypto,
   }) {
-    state.lastHandshakeCrypto.value = HandshakeCryptoSummary(
+    final stale = !_isCurrent(client);
+    final host = crypto.host;
+    state.log.info(
+      source,
+      stale ? '$message$_staleNote' : message,
       host: host,
-      tlsKeyExchangeGroup: tlsKeyExchangeGroup,
-      tlsCipherSuite: tlsCipherSuite,
-      aeadId: aeadId,
+      trustBackend: backend,
+      handshakes: stale ? const [] : [crypto],
     );
+    if (stale) return;
+    _setLastHandshakeBackend(host: host, backend: backend, source: source);
+    state.lastHandshakeCrypto.value = crypto;
     // A successful `strictPostQuantum` handshake guarantees ML-KEM key
     // exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD.
-    if (clientPolicy == CryptoPolicy.strictPostQuantum) {
+    if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
       _recordObservedPostQuantum(host, true);
       return;
     }
@@ -360,12 +369,9 @@ class NtsController {
     // negotiation (e.g. a server preferring AES-128 under Standard that
     // still accepts AES-256 under Strict PQ) must not revoke previously
     // proven capability.
-    if (tlsKeyExchangeGroup != null &&
-        tlsCipherSuite != null &&
-        aeadId != null &&
-        isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup) &&
-        is256BitTlsCipherSuite(tlsCipherSuite) &&
-        is256BitAead(aeadId)) {
+    if (crypto.isPostQuantum &&
+        is256BitTlsCipherSuite(crypto.tlsCipherSuite) &&
+        is256BitAead(crypto.aeadId)) {
       _recordObservedPostQuantum(host, true);
     }
   }
@@ -443,34 +449,18 @@ class NtsController {
         // pool is full fail fast as TimeoutPhase.dnsSaturation.
         dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
       );
-      final stale = !_isCurrent(clientAtStart);
-      state.log.info(
-        'nts_query',
-        stale
-            ? '${formatQuerySuccess(sample)}$_staleNote'
-            : formatQuerySuccess(sample),
-        host: entry.hostname,
-        trustBackend: sample.trustBackend,
-      );
-      // Per-handshake backend goes straight onto AppState so the
-      // trust-status panel's "last handshake" row reflects what the
-      // currently-active caller-minted client used. Stale completions
-      // skip the write so a dropped client cannot overwrite the
-      // active client's attribution.
-      if (!stale) {
-        _setLastHandshakeBackend(
-          host: entry.hostname,
-          backend: sample.trustBackend,
-          source: 'nts_query',
-        );
-        _recordHandshakeCrypto(
+      _logSuccess(
+        client: clientAtStart,
+        source: 'nts_query',
+        message: formatQuerySuccess(sample),
+        backend: sample.trustBackend,
+        crypto: HandshakeCryptoSummary(
           host: entry.hostname,
           tlsKeyExchangeGroup: sample.tlsKeyExchangeGroup,
           tlsCipherSuite: sample.tlsCipherSuite,
           aeadId: sample.aeadId,
-          clientPolicy: _activeCryptoPolicy,
-        );
-      }
+        ),
+      );
     } on NtsError catch (err) {
       _logError('nts_query', err, entry.hostname, clientAtStart);
     } on FrbException catch (err, stack) {
@@ -512,28 +502,17 @@ class NtsController {
         // Same bounded-DNS demonstration as `runQuery` above.
         dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
       );
-      final stale = !_isCurrent(clientAtStart);
-      state.log.info(
-        'nts_warm_cookies',
-        stale
-            ? '${formatWarmSuccess(outcome)}$_staleNote'
-            : formatWarmSuccess(outcome),
-        host: entry.hostname,
-        trustBackend: outcome.trustBackend,
-      );
-      if (!stale) {
-        _setLastHandshakeBackend(
-          host: entry.hostname,
-          backend: outcome.trustBackend,
-          source: 'nts_warm_cookies',
-        );
-        _recordHandshakeCrypto(
+      _logSuccess(
+        client: clientAtStart,
+        source: 'nts_warm_cookies',
+        message: formatWarmSuccess(outcome),
+        backend: outcome.trustBackend,
+        crypto: HandshakeCryptoSummary(
           host: entry.hostname,
           tlsKeyExchangeGroup: outcome.tlsKeyExchangeGroup,
           tlsCipherSuite: outcome.tlsCipherSuite,
-          clientPolicy: _activeCryptoPolicy,
-        );
-      }
+        ),
+      );
     } on NtsError catch (err) {
       _logError('nts_warm_cookies', err, entry.hostname, clientAtStart);
     } on FrbException catch (err, stack) {
@@ -584,26 +563,13 @@ class NtsController {
     final clientAtStart = client;
     try {
       final synced = await clientAtStart.getTime(spec: entry.spec);
-      final stale = !_isCurrent(clientAtStart);
-      state.log.info(
-        'nts_get_time',
-        stale
-            ? '${formatGetTimeSuccess(synced)}$_staleNote'
-            : formatGetTimeSuccess(synced),
-        host: entry.hostname,
-        trustBackend: synced.trustBackend,
+      _logSuccess(
+        client: clientAtStart,
+        source: 'nts_get_time',
+        message: formatGetTimeSuccess(synced),
+        backend: synced.trustBackend,
+        crypto: HandshakeCryptoSummary.legacy(entry.hostname, synced),
       );
-      if (!stale) {
-        _setLastHandshakeBackend(
-          host: entry.hostname,
-          backend: synced.trustBackend,
-          source: 'nts_get_time',
-        );
-        state.lastHandshakeCrypto.value = null;
-        if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
-          _recordObservedPostQuantum(entry.hostname, true);
-        }
-      }
       return synced;
     } on NtsError catch (err) {
       _logError('nts_get_time', err, entry.hostname, clientAtStart);
@@ -684,6 +650,10 @@ class NtsController {
           provenance: strict.context.provenance,
         ),
         host: entry.hostname,
+        handshakes: [
+          HandshakeCryptoSummary.legacy(entry.hostname, legacy),
+          HandshakeCryptoSummary.strict(entry.hostname, strict.time),
+        ],
       );
     } on StrictClockError catch (err) {
       state.log.error(
@@ -842,31 +812,19 @@ class NtsController {
         context: context,
       );
       final utcNow = synced.utcNow();
-      final stale = !_isCurrent(clientAtStart);
-      final line = formatGetTimeStrictSuccess(
-        synced,
-        provenance: context.provenance,
-        utcNow: utcNow,
+      _logSuccess(
+        client: clientAtStart,
+        source: source,
+        message: formatGetTimeStrictSuccess(
+          synced,
+          provenance: context.provenance,
+          utcNow: utcNow,
+        ),
+        backend: synced.trustBackend,
+        crypto: HandshakeCryptoSummary.strict(entry.hostname, synced),
       );
-      state.log.info(
-        source,
-        stale ? '$line$_staleNote' : line,
-        host: entry.hostname,
-        trustBackend: synced.trustBackend,
-      );
-      if (!stale) {
-        _setLastHandshakeBackend(
-          host: entry.hostname,
-          backend: synced.trustBackend,
-          source: source,
-        );
-        state.lastHandshakeCrypto.value = null;
-        if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
-          _recordObservedPostQuantum(entry.hostname, true);
-        }
-        if (identical(context, _strictContext)) {
-          _lastStrict = (time: synced, context: context);
-        }
+      if (_isCurrent(clientAtStart) && identical(context, _strictContext)) {
+        _lastStrict = (time: synced, context: context);
       }
       return (time: synced, context: context);
     } on NtsError catch (err) {

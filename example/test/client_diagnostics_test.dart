@@ -98,6 +98,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 200));
         await tester.pump();
         expect(state.observedPostQuantum.value['time.xargs.org'], isTrue);
+        expect(find.textContaining('Post-quantum negotiated'), findsOneWidget);
+        expect(
+          find.textContaining('Post-quantum negotiated (simulated)'),
+          native ? findsNothing : findsOneWidget,
+        );
         final source = native ? 'verified live' : 'simulated';
         final chip = find.widgetWithText(FilterChip, 'PQ');
         expect(

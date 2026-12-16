@@ -302,6 +302,14 @@ tarball.
 
 ### Added
 
+- **Get Time reports the winning sample's negotiated crypto.**
+  `NtsSyncedTime` and `StrictSyncedTime` now expose `tlsKeyExchangeGroup`,
+  `tlsCipherSuite` and `aeadId`. The new constructor arguments are optional.
+  If you implement `NtsSyncedTime` yourself, add the three nullable getters.
+  The example's **Latest result** distinguishes post-quantum key exchange
+  from classical fallback without guessing when the group is unavailable.
+  ([#514](https://github.com/nick-llewellyn/nts/pull/514))
+
 - **The example app's server search matches locations and its actions never
   retarget.** Search now also matches a server's location, and the search
   text and filter survive a switch to the Log tab and back. NTS Query, Warm

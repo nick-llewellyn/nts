@@ -69,9 +69,9 @@ exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD):
   **simulated** from the catalog. The PQ filter includes them, but the
   badge tooltip and accessibility label never call them verified live.
 - On the native bridge, live badge updates are positive-only: a successful
-  **Strict PQ (256-bit)** query or warm-up promotes the host to a
-  live-verified **`PQ`** badge, and a **Standard (PQ preferred)** query
-  promotes the host only when all three dimensions (`kx=`, `cipher=`,
+  **Strict PQ (256-bit)** query, warm-up or Get Time promotes the host
+  to a live-verified **`PQ`** badge. A **Standard (PQ preferred)** query
+  or Get Time promotes it only when all three dimensions (`kx=`, `cipher=`,
   and `aead=`) are reported and meet strict-PQ strength (`Standard`
   warm-ups do not carry `aeadId` and therefore cannot promote a host).
 - A weaker `Standard` negotiation or missing telemetry does not revoke
@@ -177,6 +177,26 @@ Because `CryptoPolicy` is fixed at `NtsClient` construction, changing
 the dropdown disposes the active client, mints a new one, and clears the
 per-client handshake status rows until the next handshake completes.
 
+### Did this request use post-quantum key exchange?
+
+Select **Standard (PQ preferred)** and tap **Get Time**. Above the log
+preview, **Latest result** shows the winning sample's key exchange, TLS
+cipher and NTS encryption algorithm. The same summary appears for **NTS
+Query** and **Warm Cookies** (which does not report NTS encryption).
+
+- **Post-quantum negotiated** means the TLS key exchange used ML-KEM,
+  for example `X25519MLKEM768`. This does not by itself establish that
+  the symmetric algorithms also met the strict policy.
+- **Classical fallback** means a classical group such as `X25519` was
+  used, even if the server has a **PQ** badge.
+- **Key exchange unavailable** means the group was missing or unrecognised.
+  Other reported details are still shown. **Cryptographic details
+  unavailable** means none were reported.
+
+Mock results are marked **(simulated)**. **Compare clocks** shows the
+legacy and strict results separately: each burst has its own winning
+sample. **Strict clock** controls timekeeping, not the crypto policy.
+
 Below the action strip, the **Trust status** panel shows both
 `last-handshake-backend:` (the resolved `TrustBackend`) and
 `last-handshake-crypto:` (the negotiated TLS key-exchange group, TLS
@@ -250,7 +270,8 @@ entry — a headline with the round-trip time and the server's reported
 UTC, and an indented continuation with the cryptographic detail
 (authenticated-encryption algorithm, remaining cookie count, and — when
 reported — the negotiated TLS 1.3 key-exchange group `kx=` and cipher
-suite `cipher=`).
+suite `cipher=`). Get Time also logs `kx=`, `cipher=` and `aead=` for
+the winning sample when available, including each leg of Compare clocks.
 
 The view follows the latest entries, including bursts. Scroll up to read
 older entries without being pulled forward, then scroll back to the bottom

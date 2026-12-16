@@ -39,7 +39,7 @@ import '../data/server_entry.dart';
 import 'clock_mode.dart';
 import 'favorites_store.dart';
 import 'log_buffer.dart';
-import 'nts_format.dart' show isPostQuantumKeyExchangeGroup;
+import 'log_entry.dart' show HandshakeCryptoSummary;
 
 /// Sentinel value used by [regionFilter] to represent "no filter".
 const String kAllRegions = 'All regions';
@@ -94,24 +94,6 @@ final class StrictClockUnavailable extends StrictClockSnapshot {
     StrictClockError(:final message) => message,
     _ => '$error',
   };
-}
-
-/// Negotiated cryptographic parameters from the active client's most recent
-/// successful `NTS Query` or `Warm Cookies` handshake.
-final class HandshakeCryptoSummary {
-  const HandshakeCryptoSummary({
-    required this.host,
-    this.tlsKeyExchangeGroup,
-    this.tlsCipherSuite,
-    this.aeadId,
-  });
-
-  final String host;
-  final int? tlsKeyExchangeGroup;
-  final int? tlsCipherSuite;
-  final int? aeadId;
-
-  bool get isPostQuantum => isPostQuantumKeyExchangeGroup(tlsKeyExchangeGroup);
 }
 
 /// Aggregate state container injected once at startup. Held by the
@@ -234,9 +216,7 @@ class AppState {
   final Signal<String> customRootsLabel;
 
   /// Trust backend the controller's per-instance `NtsClient`
-  /// resolved to on its most-recent successful query / warm.
-  /// Updated in-band by [NtsController] from
-  /// [NtsTimeSample.trustBackend] / [NtsWarmCookiesOutcome.trustBackend].
+  /// resolved to on its most recent successful query, warm or Get Time.
   /// `null` until the first successful per-client handshake. This is
   /// the load-bearing field for the trust-status panel's "last
   /// handshake" row, which is the sole surface for per-handshake
@@ -244,9 +224,8 @@ class AppState {
   final Signal<TrustBackend?> lastHandshakeBackend;
 
   /// Negotiated TLS KX group, cipher suite, and AEAD from the active
-  /// client's most recent successful query or warm. Cleared whenever the
-  /// client is re-minted or a `getTime` call (which does not carry KX/AEAD
-  /// telemetry) supersedes the handshake.
+  /// client's most recent successful operation. Get Time reports the
+  /// winning sample, not the warm-up. Cleared when the client is replaced.
   final Signal<HandshakeCryptoSummary?> lastHandshakeCrypto;
 
   /// Runtime per-host post-quantum observations recorded by

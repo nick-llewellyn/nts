@@ -58,6 +58,9 @@ final class StrictSyncedTime {
     required this.roundTripMicros,
     required this.samplesUsed,
     required this.trustBackend,
+    this.tlsKeyExchangeGroup,
+    this.tlsCipherSuite,
+    this.aeadId,
     this.offsetMicros = 0,
     this.jitterMicros = 0,
     int? errorBoundMicros,
@@ -111,6 +114,19 @@ final class StrictSyncedTime {
 
   /// Trust-anchor backend that authenticated the winning sample.
   final TrustBackend trustBackend;
+
+  /// IANA TLS key-exchange group from the winning sample's session, not
+  /// the warm-up or the requested policy. A strict clock does not imply
+  /// post-quantum key exchange. `null` means not reported. New in 13.0.
+  final int? tlsKeyExchangeGroup;
+
+  /// IANA TLS cipher suite from the winning sample's session, or `null`
+  /// when not reported. New in 13.0.
+  final int? tlsCipherSuite;
+
+  /// IANA NTS AEAD identifier from the winning sample. Always populated by
+  /// `getTimeStrict`; defaults to `null` for direct construction. New in 13.0.
+  final int? aeadId;
 
   /// Coordinate the anchor and every projection are on.
   ClockSourceDescriptor get descriptor => _anchor.descriptor;

@@ -3622,6 +3622,52 @@ void main() {
   group('getTime convenience layer', () {
     const spec = NtsServerSpec(host: 'time.example', port: 4460);
 
+    for (final strict in [false, true]) {
+      for (final group in [0x11ec, 0x001d, null]) {
+        test('winning sample supplies crypto (strict clock: $strict, '
+            'group: $group), even when TLS details are absent', () async {
+          // Neither the warm-up, the lowest raw RTT, nor the final query
+          // describes the session that supplied the lowest peer delay.
+          api.nextWarm = _ffiWarm(
+            3,
+            tlsKeyExchangeGroup: 0x0017,
+            tlsCipherSuite: 0x1303,
+          );
+          final cipher = group == null ? null : 0x1302;
+          ffi.NtsTimeSample sample(int rtt, int delay, {bool winner = false}) =>
+              _ffiSample(
+                roundTripMicros: rtt,
+                peerDelayMicros: delay,
+                recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+                recvClockGeneration: api.strictGeneration,
+                tlsKeyExchangeGroup: winner ? group : 0x0018,
+                tlsCipherSuite: winner ? cipher : 0x1301,
+                aeadId: winner ? 17 : 15,
+              );
+          api.queryScript = [
+            () => sample(3000, 2500),
+            () => sample(6000, 1000, winner: true),
+            () => sample(5000, 4000),
+          ];
+          if (strict) {
+            final time = await ntsGetTimeStrict(
+              spec: spec,
+              context: StrictClockContext.resolveForTesting(),
+            );
+            expect(time.tlsKeyExchangeGroup, group);
+            expect(time.tlsCipherSuite, cipher);
+            expect(time.aeadId, 17);
+          } else {
+            final time = await ntsGetTime(spec: spec);
+            expect(time.tlsKeyExchangeGroup, group);
+            expect(time.tlsCipherSuite, cipher);
+            expect(time.aeadId, 17);
+          }
+          expect(api.queryDispatches, 3);
+        });
+      }
+    }
+
     test('warm + burst happy path picks the lowest-RTT sample and '
         'applies roundTrip/2 compensation', () async {
       api.nextWarm = _ffiWarm(8);
@@ -4702,6 +4748,9 @@ void main() {
       expect(synced.offsetMicros, 0);
       expect(synced.jitterMicros, 0);
       expect(synced.errorBoundMicros, 228);
+      expect(synced.tlsKeyExchangeGroup, isNull);
+      expect(synced.tlsCipherSuite, isNull);
+      expect(synced.aeadId, isNull);
     });
   });
 
