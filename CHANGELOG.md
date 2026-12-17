@@ -12,7 +12,8 @@ tarball.
   Each such `query` rechecks the original chain and host at the later of
   the live clock and the rounded floor, without renewing the idle lifetime.
   This is not fresh TLS proof of possession. Ordinary clients and forced
-  warm-ups are unchanged. Rebuild the native library with the new bindings.
+  warm-ups are unchanged. Rebuild the native library with the new bindings
+  ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
 
 ## 13.0.0
 
