@@ -838,17 +838,17 @@ bounded on two axes:
 - **Capacity.** At most `SESSION_TABLE_CAP` (64) entries across all
   `(host:port, verification_time)` keys. Installing a *new* key into a
   full table evicts the least-recently-used entry, ranked by the
-  `Session::atime` stamp that each successful cookie draw refreshes.
+  `Session::atime` stamp that each successful exact-policy draw refreshes.
   Re-installing a `(host:port, verification_time)` key already cached
   — the re-handshake that follows cookie exhaustion under the same
-  policy — replaces in place and evicts nothing. A caller that
+  policy — replaces in place and evicts nothing. By default, a caller that
   advances an `AtLeast` floor on every sync against the same host
   allocates a new key per distinct floor; older floor entries remain
   in the shared 64-entry table (preserving delayed waiters and
   generation-matched cookie deposits) until idle expiry, LRU eviction,
   or an explicit `invalidate(spec)` (which clears every policy entry
   for that host).
-- **Idle TTL.** An entry not drawn from within
+- **Idle TTL.** An entry without an exact-policy draw within
   `SESSION_TABLE_IDLE_TTL` (24 hours) is dropped. The stamp is a
   `BootInstant`, so idle time keeps accruing while the device is
   suspended rather than freezing for the duration of the sleep.
@@ -891,14 +891,13 @@ the policy-scoped session map (`map: Mutex<HashMap<SessionKey, Session>>`).
 `SessionKey` stores the **resolved whole-second**
 `Option<VerificationTimePolicy>` (after truncation for `Exact` /
 ceiling rounding for `AtLeast`, matching the whole-second `UnixTime`
-granularity TLS verification evaluates). The registry guarantees that
-concurrent `SessionTable::checkout` and `SessionTable::warm_cookies`
-calls against the same `(host:port, verification_time)` key collapse
-onto exactly one in-flight `establish_session` call rather than each
-running their own duplicate KE handshake, while calls with distinct
-resolved verification-time policies remain isolated and never satisfy,
-fail, or overwrite one another (sub-second inputs that round to the same
-whole-second policy share a slot and cache entry).
+granularity TLS verification evaluates). When `SessionTable::checkout`
+and `SessionTable::warm_cookies` need a handshake, the registry collapses
+concurrent attempts for the same `(host:port, verification_time)` key onto
+one in-flight `establish_session` call. Distinct resolved policies never
+share a handshake, propagate its failure across slots or overwrite each
+other's cache entries. Sub-second inputs that round to the same whole-second
+policy share a slot and cache entry.
 
 The role-election loop in `checkout_with_policy_and_android_init` (the
 production loop invoked by `checkout`, with `checkout_with` and
@@ -914,6 +913,27 @@ per iteration:
    rolled-back clock. The `map` lock is dropped before any singleflight
    bookkeeping so a slow leader on another key cannot serialise
    unrelated cache hits behind itself.
+
+   Only `NtsClient.withBundledRevalidation` adds a step here, at most
+   once per query, never on a warm-up. If the requested `AtLeast` entry
+   is absent, look for the highest strictly lower **handshake** floor
+   with cookies and evidence for the same KE host and port. A KE at F
+   can serve F+3 then F+1, each with its own check, but never F−1.
+   The bounded scan snapshots only the key, generation and shared public
+   chain (complete DER, at most eight certificates and 64 KiB). The
+   bundled WebPKI verifier uses the client's crypto provider to check
+   that chain and the KE name, not the UDP destination, at
+   `max(system_now, rounded_floor)` outside both locks.
+
+   Under the map lock, check the original deadline and strict clock again,
+   require the target still absent and the source generation still live,
+   and take one cookie if available. Do not refresh `atime`, move the
+   entry, copy the pool or cache the verdict. Deposits and evictions
+   still follow the original generation. Missing or rejected evidence
+   and races fall through to ordinary checkout with the remaining budget;
+   clock faults and timeout stop the call. A local draw incurs no KE
+   network timings. It proves neither fresh TLS key possession nor that
+   the server still presents this chain.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `SessionKey` to become the
    leader; on a colliding key, clone the existing slot and become a

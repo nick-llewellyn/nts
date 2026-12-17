@@ -3110,6 +3110,7 @@ mod live_integration {
             trust_mode: KeTrustMode::PlatformWithFallback,
             crypto_policy: KeCryptoPolicy::Standard,
             verification_time_override: None,
+            retain_peer_chain: false,
             phase_reporter: None,
         };
         let outcome = perform_handshake(&req, &clock).expect("handshake");
@@ -3335,6 +3336,7 @@ mod ke_outcome {
             tls_key_exchange_group: None,
             tls_cipher_suite: None,
             fallback_due_to_uninit_android_jni: false,
+            peer_chain: None,
         };
         assert_zeroizing_vec(&outcome.c2s_key);
         assert_zeroizing_vec(&outcome.s2c_key);
@@ -3391,6 +3393,7 @@ mod ke_outcome {
             tls_key_exchange_group: Some(0x11ec),
             tls_cipher_suite: Some(0x1302),
             fallback_due_to_uninit_android_jni: false,
+            peer_chain: None,
         };
         let rendered = format!("{outcome:?}");
         assert_eq!(
@@ -3746,6 +3749,17 @@ pub(crate) mod loopback_preferred_aeads {
     pub(crate) fn spawn_ke_server_with_config(
         cfg: TestKeServerConfig,
     ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        (port, spawn_ke_server_on(listener, cfg))
+    }
+
+    /// Serve one real KE on a caller-owned endpoint so successive checkouts
+    /// can use the same host and port without rebinding or sleeping.
+    pub(crate) fn spawn_ke_server_on(
+        listener: TcpListener,
+        cfg: TestKeServerConfig,
+    ) -> std::thread::JoinHandle<ServerHandshakeResult> {
         let leaf_der = CertificateDer::from(cfg.leaf_der_bytes);
         let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cfg.leaf_key_bytes));
 
@@ -3758,10 +3772,7 @@ pub(crate) mod loopback_preferred_aeads {
         server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
         let server_cfg = Arc::new(server_cfg);
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-
-        let handle = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let (mut tcp, _) = listener.accept().expect("accept client");
             tcp.set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("server read timeout");
@@ -3834,8 +3845,7 @@ pub(crate) mod loopback_preferred_aeads {
                 tls_key_exchange_group,
                 tls_cipher_suite,
             }
-        });
-        (port, handle)
+        })
     }
 
     /// Builds a loopback [`KeRequest`] pinned to `127.0.0.1:port` with a
@@ -3858,8 +3868,107 @@ pub(crate) mod loopback_preferred_aeads {
             verification_time_override: Some(VerificationTimePolicy::Exact(
                 UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)),
             )),
+            retain_peer_chain: false,
             phase_reporter: None,
         }
+    }
+
+    pub(crate) fn loopback_floor_verifier(
+        policy: KeCryptoPolicy,
+        now: std::time::SystemTime,
+    ) -> BundledFloorVerifier {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(test_ca_der())).unwrap();
+        BundledFloorVerifier {
+            verifier: WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                policy.crypto_provider(),
+            )
+            .build()
+            .unwrap(),
+            clock: PreEpochSafeTimeProvider::with_fixed_system_time(true, now),
+        }
+    }
+
+    // Only the test roots and the wall clock differ from the bundled path.
+    pub(crate) fn loopback_floor_handshake(
+        req: &KeRequest,
+        clock: &SequentialReader,
+    ) -> Result<KeOutcome, KeFailure> {
+        perform_handshake_with_tls_builder(req, clock, |mode, cp, policy| {
+            assert_eq!(mode, KeTrustMode::BundledOnly);
+            let tp = PreEpochSafeTimeProvider::with_fixed_system_time(true, std::time::UNIX_EPOCH);
+            let cfg = build_with_custom_roots_and_time_provider(
+                &test_ca_der(),
+                cp,
+                policy,
+                Arc::new(tp),
+            )?;
+            Ok(TlsConfigBuild {
+                config: Arc::new(cfg),
+                initial_backend: KeTrustBackend::WebpkiRoots,
+                fallback_due_to_uninit_android_jni: false,
+                #[cfg(target_os = "android")]
+                hybrid: None,
+            })
+        })
+    }
+
+    #[test]
+    fn floor_revalidation_retains_only_complete_bounded_opt_in_chains() {
+        let mut req = make_loopback_ke_request(4460, test_ca_der());
+        let chain = [CertificateDer::from(test_leaf_der())];
+        let original = req.verification_time_override;
+        req.verification_time_override = Some(VerificationTimePolicy::AtLeast(
+            UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS)),
+        ));
+        req.retain_peer_chain = true;
+        for mode in [
+            req.trust_mode.clone(),
+            KeTrustMode::PlatformWithFallback,
+            KeTrustMode::PlatformOnly,
+        ] {
+            req.trust_mode = mode;
+            assert!(retain_chain(&req, &chain).is_none());
+        }
+        req.trust_mode = KeTrustMode::BundledOnly;
+        req.retain_peer_chain = false;
+        assert!(retain_chain(&req, &chain).is_none());
+        req.retain_peer_chain = true;
+        assert_eq!(retain_chain(&req, &chain).unwrap().as_ref(), &chain);
+        let limit = vec![CertificateDer::from(vec![0; 8192]); 8];
+        assert_eq!(retain_chain(&req, &limit).unwrap().as_ref(), &limit);
+        assert!(retain_chain(&req, &[]).is_none());
+        assert!(retain_chain(&req, &vec![chain[0].clone(); 9]).is_none());
+        assert!(retain_chain(
+            &req,
+            &[CertificateDer::from(vec![0; 65536]), chain[0].clone()]
+        )
+        .is_none());
+        for non_floor in [None, original] {
+            req.verification_time_override = non_floor;
+            assert!(retain_chain(&req, &chain).is_none());
+        }
+    }
+
+    #[test]
+    fn floor_revalidation_uses_live_expiry_floor_name_and_bundled_roots() {
+        let chain: PeerChain = Arc::from([CertificateDer::from(test_leaf_der())]);
+        let valid = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VERIFY_TIME_SECS));
+        let expired = UnixTime::since_unix_epoch(Duration::from_secs(1_830_297_600));
+        let verifier_at = |time| loopback_floor_verifier(KeCryptoPolicy::Standard, time);
+        let rolled_back = verifier_at(std::time::UNIX_EPOCH - Duration::from_secs(1));
+        assert!(rolled_back.accepts(&chain, "127.0.0.1", valid));
+        let too_early = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+        assert!(!rolled_back.accepts(&chain, "127.0.0.1", too_early));
+        assert!(!rolled_back.accepts(&chain, "127.0.0.2", valid));
+        assert!(!rolled_back.accepts(&chain, "invalid name", valid));
+        assert!(!rolled_back.accepts(&chain, "127.0.0.1", expired));
+        let late = verifier_at(std::time::UNIX_EPOCH + Duration::from_secs(expired.as_secs()));
+        assert!(!late.accepts(&chain, "127.0.0.1", valid));
+        let mut public = BundledFloorVerifier::new(KeCryptoPolicy::Standard).unwrap();
+        public.clock = rolled_back.clock;
+        assert!(!public.accepts(&chain, "127.0.0.1", valid));
     }
 
     /// Runs a real loopback TLS 1.3 NTS-KE handshake through
@@ -4910,7 +5019,7 @@ pub(crate) mod loopback_preferred_aeads {
         roots
             .add(CertificateDer::from(decode_hex(TEST_CHAIN_CA_DER_HEX)))
             .expect("add chain CA");
-        let inner: Arc<dyn ServerCertVerifier> =
+        let inner =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), nts_crypto_provider())
                 .build()
                 .expect("build webpki verifier");
@@ -4922,6 +5031,14 @@ pub(crate) mod loopback_preferred_aeads {
         let rolled_back_2024 = UnixTime::since_unix_epoch(Duration::from_secs(1_717_200_000)); // 2024-06-01T00:00:00Z
                                                                                                // Floor after intermediate expiry (2025-06-01), while leaf is still valid (until 2028-01-01).
         let floor_2026 = UnixTime::since_unix_epoch(Duration::from_secs(1_780_272_000)); // 2026-06-01T00:00:00Z
+
+        let local = BundledFloorVerifier {
+            verifier: inner.clone(),
+            clock: PreEpochSafeTimeProvider::with_fixed_system_time(true, std::time::UNIX_EPOCH),
+        };
+        let chain: PeerChain = Arc::from([leaf.clone(), inter.clone()]);
+        assert!(local.accepts(&chain, "127.0.0.1", rolled_back_2024));
+        assert!(!local.accepts(&chain, "127.0.0.1", floor_2026));
 
         // Sanity check: the chain is valid in 2024.
         let at_2024 = crate::nts::hybrid_verifier::TimeOverrideVerifier::with_policy(

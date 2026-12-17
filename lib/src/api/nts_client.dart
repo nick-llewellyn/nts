@@ -44,7 +44,7 @@ part of 'nts.dart';
 ///
 /// **Initialization**: `await NtsBridge.ensureInitialized()` must
 /// have completed
-/// before the [NtsClient] default constructor or any of its
+/// before either [NtsClient] constructor or any of its
 /// methods is called — the constructor synchronously dispatches
 /// through the FRB bridge to mint the underlying Rust handle, and
 /// the methods reach the same dispatch table. This is the same
@@ -145,6 +145,33 @@ class NtsClient {
     }
   }
 
+  /// Creates a [TrustMode.bundledOnly] client for successive [query] calls
+  /// with advancing [VerificationTime.atLeast] floors. Keep this client
+  /// between calls. The ordinary constructor never enables this behaviour.
+  ///
+  /// If there is no entry for the requested policy, a session for the same
+  /// key-exchange host and port with a strictly lower rounded handshake floor
+  /// can supply one cookie. Each such draw checks the original certificate
+  /// chain and host again against the bundled roots using [cryptoPolicy] at
+  /// the later of the live clock and the new rounded floor. It does not
+  /// renew the session's idle lifetime. Only complete chains of at most
+  /// eight certificates and 64 KiB are retained. Missing evidence or a
+  /// rejected check falls back to normal checkout within the same timeout.
+  ///
+  /// A local check **does not prove fresh TLS key possession** or detect a
+  /// new certificate. [warmCookies], [getTime] and [getTimeStrict] still
+  /// request a fresh handshake. As with [NtsClient], await
+  /// [NtsBridge.ensureInitialized] first and call [dispose] when finished.
+  factory NtsClient.withBundledRevalidation({
+    CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
+  }) => NtsClient._(
+    _syncGuard(
+      () => ffi.NtsClient.withBundledRevalidation(
+        cryptoPolicy: _ffiCryptoPolicy(cryptoPolicy),
+      ),
+    ),
+  );
+
   /// Trust-anchor policy this client was constructed with.
   /// Synchronous: backed by a one-byte read on the Rust side.
   ///
@@ -180,9 +207,11 @@ class NtsClient {
   /// wrapper.
   /// `verificationTime` carries the same [VerificationTime] policy
   /// semantics ([VerificationTime.exact] or [VerificationTime.atLeast])
-  /// documented on [ntsQuery], including exact policy-scoped cache and
-  /// singleflight isolation. The [NtsTimeSample] return
-  /// shape is identical too — see [ntsQuery]'s dartdoc for the raw
+  /// documented on [ntsQuery]. Only [NtsClient.withBundledRevalidation]
+  /// can additionally check an earlier floor on a miss. That local check
+  /// counts against [timeout] but adds no KE network time to the sample.
+  /// Concurrent handshakes remain isolated by resolved policy.
+  /// See [ntsQuery]'s dartdoc for the raw
   /// protocol primitives the sample exposes and how to apply the
   /// one-way-delay correction, and for the bridge admission gate,
   /// which applies to this method unchanged: the gate is isolate-wide

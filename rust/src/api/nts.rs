@@ -72,8 +72,8 @@ use crate::nts::hybrid_verifier::VerificationTimePolicy;
 #[cfg(test)]
 use crate::nts::ke::OFFERED_AEAD_IDS;
 use crate::nts::ke::{
-    perform_handshake, KeCryptoPolicy, KeError, KeFailure, KeOutcome, KePhaseTimings, KeRequest,
-    KeTimeoutPhase, KeTrustMode, PhaseReporter,
+    perform_handshake, BundledFloorVerifier, KeCryptoPolicy, KeError, KeFailure, KeOutcome,
+    KePhaseTimings, KeRequest, KeTimeoutPhase, KeTrustMode, PeerChain, PhaseReporter,
 };
 use crate::nts::ntp::{build_client_request, parse_server_response, ClientRequest, NtpError};
 
@@ -1267,6 +1267,7 @@ pub enum VerificationTime {
 struct HandshakePolicy {
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
+    retain_peer_chain: bool,
 }
 
 impl HandshakePolicy {
@@ -1275,6 +1276,7 @@ impl HandshakePolicy {
         Self {
             trust_mode,
             crypto_policy: KeCryptoPolicy::Standard,
+            retain_peer_chain: false,
         }
     }
 }
@@ -1856,7 +1858,7 @@ struct Session {
     ///
     /// NTS cookies are cryptographically bound to the C2S/S2C keys
     /// negotiated during the KE that produced them (RFC 8915 §6). The
-    /// global session table is keyed only by `host:port`, so a
+    /// session table is keyed by endpoint and time policy, so a
     /// concurrent `nts_warm_cookies` (or a `checkout` that triggered
     /// its own re-handshake) can replace the entry while an in-flight
     /// `nts_query` is still waiting on the wire. When that query
@@ -1910,8 +1912,8 @@ struct Session {
     /// this session. Same cached-value provenance as
     /// `tls_key_exchange_group`.
     tls_cipher_suite: Option<u16>,
-    /// Last time this session was installed or drawn from on a
-    /// successful checkout. Drives both eviction policies in
+    /// Last install or exact-policy draw. A locally revalidated draw
+    /// does not extend the lifetime. Drives both eviction policies in
     /// [`prune_sessions`]: the [`SESSION_TABLE_IDLE_TTL`] age check
     /// and the [`SESSION_TABLE_CAP`] least-recently-used ordering.
     ///
@@ -1934,10 +1936,11 @@ struct Session {
     /// Certificate verification-time policy under which this session's
     /// NTS-KE TLS handshake was established (`None` = live system clock,
     /// `Some(Exact(t))` = pinned override, `Some(AtLeast(f))` = floor
-    /// clamp). Enforced on cache hits via [`verification_time_satisfies`]
-    /// so a weaker or differently-pinned cached session cannot satisfy a
-    /// stricter caller.
+    /// clamp). Ordinary hits require [`verification_time_satisfies`]. A
+    /// cross-floor draw needs a fresh, independent certificate check.
     verification_time: Option<VerificationTimePolicy>,
+    /// Public evidence from this specific KE, never shared across clients.
+    peer_chain: Option<PeerChain>,
 }
 
 /// Whether a cached session established under `established` may safely
@@ -1984,7 +1987,7 @@ fn verification_time_satisfies(
 ///   to the same whole-second policy, which evaluate identical whole-second
 ///   `UnixTime` checks — collapse onto one handshake and hit cache in O(1).
 ///
-/// Note on capacity: a caller that advances its `AtLeast` floor on every
+/// Note on capacity: by default a caller advancing its `AtLeast` floor on every
 /// sync against the same host installs a new entry per distinct floor,
 /// leaving older floor entries in the shared 64-entry `SessionTable`
 /// until idle expiry (24 h), LRU eviction, or an explicit
@@ -2764,12 +2767,13 @@ fn prune_sessions(
 /// Per-host, policy-scoped session table keyed by `(host:port,
 /// verification_time)` so two specs with different KE ports — or calls
 /// with distinct [`VerificationTime`] policies — stay isolated even when
-/// they share a hostname.
+/// they share a hostname. Only an opted-in query may draw from an earlier
+/// floor, and only after a new check, without changing the cache key.
 ///
 /// Bounded: at most [`SESSION_TABLE_CAP`] (64) entries total across all
 /// hosts and verification-time policies, each dropped once idle for
 /// [`SESSION_TABLE_IDLE_TTL`] (24 hours). See [`prune_sessions`] for the
-/// eviction policy. Advancing an `AtLeast` floor over time creates new
+/// eviction policy. By default, advancing an `AtLeast` floor creates new
 /// keys per floor until old entries age out, are LRU-evicted, or are
 /// cleared via [`invalidate`](Self::invalidate) (which drops all policy
 /// entries for a host) or [`clear`](Self::clear).
@@ -2794,6 +2798,7 @@ fn prune_sessions(
 /// pull `SessionTable` into the bindable surface.
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) struct SessionTable {
+    floor_verifier: Option<BundledFloorVerifier>,
     map: Mutex<HashMap<SessionKey, Session>>,
     /// Per-key singleflight registry. Holds an `Arc<HandshakeSlot>` for
     /// every `(host:port, verification_time)` whose handshake is
@@ -2818,6 +2823,7 @@ pub(crate) struct SessionTable {
 impl SessionTable {
     fn new() -> Self {
         Self {
+            floor_verifier: None,
             map: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             seen_uids: Mutex::new(SeenUidCache::new()),
@@ -2939,6 +2945,17 @@ impl NtsClient {
         }
     }
 
+    /// Opt in to checking the original bundled certificate chain locally on
+    /// queries with a higher AtLeast floor. Warm-ups still perform fresh KE.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn with_bundled_revalidation(crypto_policy: CryptoPolicy) -> Self {
+        let mut client = Self::with_policy(TrustMode::BundledOnly, crypto_policy);
+        // If construction fails, leave the optimisation off. Normal KE still
+        // requires the same bundled verifier and reports construction failures.
+        client.table.floor_verifier = BundledFloorVerifier::new(client.crypto_policy).ok();
+        client
+    }
+
     /// Trust-anchor policy this client was constructed with. Useful
     /// for diagnostics and for callers that round-trip a client
     /// handle through their own configuration layer and need to
@@ -2965,6 +2982,7 @@ impl NtsClient {
         HandshakePolicy {
             trust_mode: self.trust_mode.clone(),
             crypto_policy: self.crypto_policy,
+            retain_peer_chain: self.table.floor_verifier.is_some(),
         }
     }
 
@@ -3632,6 +3650,7 @@ where
         trust_mode: policy.trust_mode,
         crypto_policy: policy.crypto_policy,
         verification_time_override: verification_time,
+        retain_peer_chain: policy.retain_peer_chain,
         phase_reporter: reporter.cloned(),
     };
     let outcome: KeOutcome = run_handshake(&req, clock)
@@ -3722,6 +3741,7 @@ where
         atime: BootInstant::UNSTAMPED,
         retire_on_android_platform_init,
         verification_time,
+        peer_chain: outcome.peer_chain,
     };
     Ok((session, outcome.phase_timings))
 }
@@ -3872,6 +3892,99 @@ fn build_query_context(s: &Session, cookie: Zeroizing<Vec<u8>>) -> QueryContext 
 }
 
 impl SessionTable {
+    /// On an opted-in query miss, check at most one earlier floor for this
+    /// KE endpoint. Never re-key the entry, copy a jar, cache a verdict or
+    /// refresh the source's idle lifetime. The original generation remains
+    /// the owner of deposits and evictions. No singleflight slot is involved.
+    fn revalidated_draw(
+        &self,
+        clock: &SequentialReader,
+        deadline: BootInstant,
+        spec: &NtsServerSpec,
+        target: &SessionKey,
+    ) -> Result<Option<QueryContext>, NtsError> {
+        let (Some(verifier), Some(VerificationTimePolicy::AtLeast(floor))) =
+            (&self.floor_verifier, target.verification_time)
+        else {
+            return Ok(None);
+        };
+        let fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
+        // Sample under the map lock on both sides of verification. Even a
+        // rejection or a racing install must not grant a new time budget.
+        let checked_now = || {
+            let now = clock.instant().map_err(&fault)?;
+            if now
+                .checked_remaining_until(deadline)
+                .map_err(&fault)?
+                .is_zero()
+            {
+                // Same attribution as the ordinary pre-handshake check.
+                return Err(NtsError::Timeout {
+                    phase: TimeoutPhase::DnsTimeout,
+                    trust_backend: None,
+                });
+            }
+            Ok(now)
+        };
+        let live = |now: BootInstant, s: &Session| match now.checked_duration_since(s.atime) {
+            Ok(age) => Ok(age < SESSION_TABLE_IDLE_TTL),
+            Err(ClockFault::GenerationChanged { .. }) => Ok(false),
+            Err(e) => Err(fault(e)),
+        };
+        let (key, generation, chain) = {
+            let map = lock_recover(&self.map);
+            let now = checked_now()?;
+            if map.contains_key(target) {
+                return Ok(None);
+            }
+            // Compare with the floor of the original KE, not the last query.
+            let mut best: Option<(u64, &SessionKey, u64, &PeerChain)> = None;
+            for (key, s) in map.iter() {
+                let (Some(VerificationTimePolicy::AtLeast(previous)), Some(chain)) =
+                    (key.verification_time, &s.peer_chain)
+                else {
+                    continue;
+                };
+                if key.host_port == target.host_port
+                    && previous.as_secs() < floor.as_secs()
+                    && s.verification_time == key.verification_time
+                    && s.cookies_remaining() > 0
+                    && s.trust_backend == TrustBackend::WebpkiRoots
+                    && !s.retire_on_android_platform_init
+                    && live(now, s)?
+                    && best.is_none_or(|(at, ..)| previous.as_secs() > at)
+                {
+                    best = Some((previous.as_secs(), key, s.generation, chain));
+                }
+            }
+            let Some((_, key, generation, chain)) = best else {
+                return Ok(None);
+            };
+            (key.clone(), generation, Arc::clone(chain))
+        };
+        // No locks during certificate verification. The host is the KE name,
+        // not a potentially redirected NTP endpoint.
+        let accepted = verifier.accepts(&chain, &spec.host, floor);
+        #[cfg(test)]
+        tests::AFTER_FLOOR_CHECK.with(|hook| {
+            if let Some(run) = hook.take() {
+                run();
+            }
+        });
+        let mut map = lock_recover(&self.map);
+        let now = checked_now()?;
+        if !accepted || map.contains_key(target) {
+            return Ok(None);
+        }
+        let Some(s) = map.get_mut(&key) else {
+            return Ok(None);
+        };
+        if s.generation != generation || !live(now, s)? {
+            return Ok(None);
+        }
+        Ok(s.jar.take().map(|cookie| build_query_context(s, cookie)))
+    }
+
     /// Elect a singleflight leader or join an active slot for `key`.
     ///
     /// When `retry_origin` is `Some(prev)` (a waiter waking from a retirable
@@ -4126,6 +4239,11 @@ impl SessionTable {
         let cache_key = SessionKey::new(key.clone(), verification_time);
         let session_fault = NtsError::clock_fault(ClockFaultStage::Session, clock);
         let mut retry_from_slot: Option<Arc<HandshakeSlot>> = None;
+        // A waiter can revisit phase A. Bound local verification to one
+        // attempt for the whole checkout, not one per election.
+        let local_floor = self.floor_verifier.is_some()
+            && matches!(verification_time, Some(VerificationTimePolicy::AtLeast(_)));
+        let mut try_local = local_floor;
         loop {
             // Phase A: try the cache. Return immediately on a hit with
             // at least one cookie. Sample Android JNI readiness before
@@ -4170,6 +4288,18 @@ impl SessionTable {
                     if s.cookies_remaining() > 0
                         && verification_time_satisfies(s.verification_time, verification_time)
                     {
+                        // A requested-floor install can race a local check.
+                        // Do not spend its cookie or refresh its stamp if the
+                        // original deadline elapsed before this recheck. Let
+                        // the normal miss path attribute pre-KE exhaustion.
+                        if local_floor
+                            && now
+                                .checked_remaining_until(deadline)
+                                .map_err(&session_fault)?
+                                .is_zero()
+                        {
+                            return Ok(None);
+                        }
                         // `cookies_remaining > 0` implies `take` returns
                         // `Some` (both read the same queue under the
                         // same `map` lock), so this should not surface
@@ -4204,6 +4334,12 @@ impl SessionTable {
             };
             if let Some((ctx, _)) = take_cached(android_init_ready)? {
                 return Ok((ctx, KePhaseTimings::default()));
+            }
+            if try_local {
+                try_local = false;
+                if let Some(ctx) = self.revalidated_draw(clock, deadline, spec, &cache_key)? {
+                    return Ok((ctx, KePhaseTimings::default()));
+                }
             }
 
             #[cfg(test)]

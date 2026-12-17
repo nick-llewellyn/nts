@@ -464,6 +464,18 @@ class _RecordingApi implements NtsRustLibApi {
   }
 
   @override
+  ffi.NtsClient crateApiNtsNtsClientWithBundledRevalidation({
+    required ffi.CryptoPolicy cryptoPolicy,
+  }) {
+    final failure = nextSyncThrow;
+    if (failure != null) throw failure;
+    final fake = _FakeFfiNtsClient();
+    clientTrustModes[fake] = const ffi.TrustMode.bundledOnly();
+    clientCryptoPolicies[fake] = cryptoPolicy;
+    return fake;
+  }
+
+  @override
   ffi.NtsClient crateApiNtsNtsClientWithPolicy({
     required ffi.TrustMode trustMode,
     required ffi.CryptoPolicy cryptoPolicy,
@@ -3179,6 +3191,35 @@ void main() {
           api.lastClientWithTrustModeMode,
           const ffi.TrustMode.platformOnly(),
         );
+      },
+    );
+
+    test('local revalidation has its own bundled-only constructor', () {
+      final standard = NtsClient.withBundledRevalidation();
+      final strict = NtsClient.withBundledRevalidation(
+        cryptoPolicy: CryptoPolicy.strictPostQuantum,
+      );
+      addTearDown(standard.dispose);
+      addTearDown(strict.dispose);
+      expect(standard.trustMode, TrustMode.bundledOnly);
+      expect(standard.cryptoPolicy, CryptoPolicy.standard);
+      expect(strict.trustMode, TrustMode.bundledOnly);
+      expect(strict.cryptoPolicy, CryptoPolicy.strictPostQuantum);
+      expect(api.clientNewCalls, 0);
+      expect(api.clientWithTrustModeCalls, 0);
+      expect(api.clientWithPolicyCalls, 0);
+    });
+
+    test(
+      'revalidation constructor guards decoding but preserves StateError',
+      () {
+        api.nextSyncThrow = RangeError.range(9, 0, 4, 'byteOffset');
+        expect(
+          NtsClient.withBundledRevalidation,
+          throwsA(isA<NtsErrorAbiMismatch>()),
+        );
+        api.nextSyncThrow = StateError('not initialized');
+        expect(NtsClient.withBundledRevalidation, throwsStateError);
       },
     );
 

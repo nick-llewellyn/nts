@@ -19,9 +19,8 @@ use super::hybrid_verifier::{PreEpochSafeTimeProvider, VerificationTimePolicy};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::pem::PemObject;
-#[cfg(test)]
-use rustls::pki_types::UnixTime;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream, SupportedProtocolVersion};
 use zeroize::Zeroizing;
 
@@ -675,6 +674,8 @@ pub struct KeRequest {
     /// Chain, name, and signature validation are unaffected. `None`
     /// leaves the system-clock behaviour untouched.
     pub verification_time_override: Option<VerificationTimePolicy>,
+    /// Opt in to retaining bounded public certificate evidence after KE.
+    pub(crate) retain_peer_chain: bool,
     /// Advisory live-phase channel for the singleflight machinery in
     /// `crate::api::nts`. When `Some`, [`perform_handshake`] records the
     /// milestone it is currently inside (Connect, Tls, KE record I/O) at
@@ -954,6 +955,8 @@ pub struct KeOutcome {
     /// targets, for `BundledOnly`/`Custom`, for `Platform` outcomes, and
     /// for post-bootstrap native-verifier construction errors).
     pub fallback_due_to_uninit_android_jni: bool,
+    /// Only for opted-in bundled-only handshakes with an AtLeast floor.
+    pub(crate) peer_chain: Option<PeerChain>,
 }
 
 impl std::fmt::Debug for KeOutcome {
@@ -992,6 +995,7 @@ impl std::fmt::Debug for KeOutcome {
             .field("trust_backend", &self.trust_backend)
             .field("tls_key_exchange_group", &self.tls_key_exchange_group)
             .field("tls_cipher_suite", &self.tls_cipher_suite)
+            .field("peer_chain", &self.peer_chain.is_some())
             .field(
                 "fallback_due_to_uninit_android_jni",
                 &self.fallback_due_to_uninit_android_jni,
@@ -2197,23 +2201,83 @@ fn build_webpki_only_config(
     Ok(cfg)
 }
 
+// Public peer certificates only. Never truncate the chain or retain a TLS
+// connection. An over-budget chain is still a perfectly usable ordinary KE.
+pub(crate) type PeerChain = Arc<[CertificateDer<'static>]>;
+
+fn retain_chain(req: &KeRequest, chain: &[CertificateDer<'static>]) -> Option<PeerChain> {
+    const MAX_CERTS: usize = 8;
+    const MAX_BYTES: usize = 64 * 1024;
+    if !req.retain_peer_chain
+        || req.trust_mode != KeTrustMode::BundledOnly
+        || !matches!(
+            req.verification_time_override,
+            Some(VerificationTimePolicy::AtLeast(_))
+        )
+        || chain.is_empty()
+        || chain.len() > MAX_CERTS
+    {
+        return None;
+    }
+    chain
+        .iter()
+        .try_fold(MAX_BYTES, |left, cert| left.checked_sub(cert.len()))?;
+    Some(Arc::from(chain))
+}
+
+// Both KE and local checks use this exact verifier construction. The local
+// verifier has no time override attached: resolve a fresh time on each draw.
+fn bundled_verifier(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<WebPkiServerVerifier>, KeError> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| {
+            KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
+        })
+}
+
+pub(crate) struct BundledFloorVerifier {
+    verifier: Arc<WebPkiServerVerifier>,
+    clock: PreEpochSafeTimeProvider,
+}
+
+impl BundledFloorVerifier {
+    pub(crate) fn new(policy: KeCryptoPolicy) -> Result<Self, KeError> {
+        Ok(Self {
+            verifier: bundled_verifier(policy.crypto_provider())?,
+            clock: PreEpochSafeTimeProvider::new(true),
+        })
+    }
+
+    pub(crate) fn accepts(&self, chain: &PeerChain, host: &str, floor: UnixTime) -> bool {
+        let Some((leaf, intermediates)) = chain.split_first() else {
+            return false;
+        };
+        let Ok(name) = ServerName::try_from(host) else {
+            return false;
+        };
+        let Some(now) = self.clock.current_time() else {
+            return false;
+        };
+        let at = VerificationTimePolicy::AtLeast(floor).resolve(now);
+        self.verifier
+            .verify_server_cert(leaf, intermediates, &name, &[], at)
+            .is_ok()
+    }
+}
+
 fn build_with_webpki_roots(
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Build the webpki verifier explicitly with `crypto_policy.crypto_provider()`
-    // so it can be wrapped by `maybe_wrap_time_override` and never falls
-    // back to a host-installed default `CryptoProvider`.
     let provider = crypto_policy.crypto_provider();
-    let verifier: Arc<dyn ServerCertVerifier> =
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| {
-                KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
-            })?;
-    let verifier = maybe_wrap_time_override(verifier, verification_time_override);
+    let verifier = maybe_wrap_time_override(
+        bundled_verifier(provider.clone())?,
+        verification_time_override,
+    );
     let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
         verification_time_override.is_some(),
     ));
@@ -2709,6 +2773,9 @@ where
         tls_key_exchange_group,
         tls_cipher_suite,
         fallback_due_to_uninit_android_jni: build.fallback_due_to_uninit_android_jni,
+        peer_chain: conn
+            .peer_certificates()
+            .and_then(|chain| retain_chain(req, chain)),
     })
 }
 
