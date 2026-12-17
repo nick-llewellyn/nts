@@ -5934,7 +5934,7 @@ fn serve_loopback_ntp(
         ext_type, parse_authenticator_body, parse_extensions, NtpHeader, EXT_HEADER_LEN, HEADER_LEN,
     };
     use crate::nts::records::aead::AES_SIV_CMAC_512;
-    use crate::nts::test_helpers::craft_response_with_nonce;
+    use crate::nts::test_helpers::craft_response_with;
 
     let server_c2s =
         AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
@@ -5969,8 +5969,7 @@ fn serve_loopback_ntp(
             .expect("server verifies client NTP request under exported C2S key");
         assert!(opened.is_empty());
 
-        let nonce = vec![u8::try_from(index).unwrap(); server_s2c.nonce_len()];
-        let reply = craft_response_with_nonce(uid, &[&pair[1]], &server_s2c, &[], &nonce, |h| {
+        let reply = craft_response_with(uid, &[&pair[1]], &server_s2c, &[], |h| {
             h.origin_timestamp = client_tx;
         });
         udp.send_to(&reply, src).expect("UDP server send");
