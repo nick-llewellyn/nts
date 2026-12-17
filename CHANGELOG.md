@@ -12,8 +12,14 @@ tarball.
   Each such `query` rechecks the original chain and host at the later of
   the live clock and the rounded floor, without renewing the idle lifetime.
   This is not fresh TLS proof of possession. Ordinary clients and forced
-  warm-ups are unchanged. Rebuild the native library with the new bindings
-  ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
+  warm-ups are unchanged ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
+
+- **Breaking native ABI change for separately built libraries.** The new
+  constructor changes the generated dispatch table. With the 13.1 Dart
+  bindings, `NtsBridge.ensureInitialized()` rejects a 13.0.0 native library
+  with a `StateError`, even if you only use existing APIs. If you ship
+  `libnts_rust` separately, rebuild it from the matching 13.1 sources and
+  bindings ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
 
 ## 13.0.0
 

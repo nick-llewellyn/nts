@@ -968,9 +968,10 @@ impl std::fmt::Debug for KeOutcome {
     /// `ntpv4_port`, `ntpv4_server_record`, `ke_peer`, `aead_id`,
     /// `warnings`, `phase_timings`, `trust_backend`,
     /// `tls_key_exchange_group`, `tls_cipher_suite`,
-    /// `fallback_due_to_uninit_android_jni`) pass through
-    /// verbatim. See the type-level rustdoc on [`KeOutcome`] for the
-    /// threat model.
+    /// `fallback_due_to_uninit_android_jni`) pass through verbatim.
+    /// `peer_chain` contains public certificates, but `Debug` prints only
+    /// whether the chain is present (`true` or `false`), not the DER bytes.
+    /// See the type-level rustdoc on [`KeOutcome`] for the threat model.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeOutcome")
             .field("ntpv4_host", &self.ntpv4_host)

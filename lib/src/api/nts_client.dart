@@ -162,6 +162,8 @@ class NtsClient {
   /// new certificate. [warmCookies], [getTime] and [getTimeStrict] still
   /// request a fresh handshake. As with [NtsClient], await
   /// [NtsBridge.ensureInitialized] first and call [dispose] when finished.
+  ///
+  /// New in 13.1.
   factory NtsClient.withBundledRevalidation({
     CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   }) => NtsClient._(
@@ -208,8 +210,9 @@ class NtsClient {
   /// `verificationTime` carries the same [VerificationTime] policy
   /// semantics ([VerificationTime.exact] or [VerificationTime.atLeast])
   /// documented on [ntsQuery]. Only [NtsClient.withBundledRevalidation]
-  /// can additionally check an earlier floor on a miss. That local check
-  /// counts against [timeout] but adds no KE network time to the sample.
+  /// (new in 13.1) can recheck an earlier session's certificate chain at a
+  /// higher floor on a miss. That local check counts against [timeout] but
+  /// adds no KE network time to the sample.
   /// Concurrent handshakes remain isolated by resolved policy.
   /// See [ntsQuery]'s dartdoc for the raw
   /// protocol primitives the sample exposes and how to apply the

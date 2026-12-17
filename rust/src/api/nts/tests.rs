@@ -10237,7 +10237,8 @@ mod floor_revalidation {
                 &clock,
                 spec,
                 deadline,
-                4,
+                // Even loopback KE shares DNS workers with parallel tests.
+                64,
                 requested,
                 &|s, d, cap, rep| {
                     assert_eq!(d, deadline);
@@ -10421,6 +10422,35 @@ mod floor_revalidation {
             map[&SessionKey::new(session_key(&spec), floor(START))].cookies_remaining(),
             2
         );
+    }
+
+    #[test]
+    fn ineligible_sources_are_skipped_without_spending_a_cookie() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let bundled = TrustBackend::WebpkiRoots;
+        // Vary one field at a time on an otherwise eligible source. Keep the
+        // map key fixed so the last case tests the stored policy independently.
+        for (backend, retire, policy) in [
+            (TrustBackend::Platform, false, floor(START)),
+            (bundled, true, floor(START)),
+            (bundled, false, floor(START - 1)),
+        ] {
+            let (table, spec, target) = fixture();
+            let source = SessionKey::new(session_key(&spec), floor(START));
+            {
+                let mut map = lock_recover(&table.map);
+                let session = map.get_mut(&source).unwrap();
+                session.trust_backend = backend;
+                session.retire_on_android_platform_init = retire;
+                session.verification_time = policy;
+            }
+            let draw = table
+                .revalidated_draw(&clock, test_deadline_5s(&clock), &spec, &target)
+                .unwrap();
+            assert!(draw.is_none(), "{backend:?}, retire={retire}, {policy:?}");
+            assert_eq!(lock_recover(&table.map)[&source].cookies_remaining(), 2);
+        }
     }
 
     #[test]
