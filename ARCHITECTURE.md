@@ -904,19 +904,25 @@ production loop invoked by `checkout`, with `checkout_with` and
 `checkout_with_android_init` as test-only wrappers) runs three phases
 per iteration:
 
-1. **Cache hit (`map` lock briefly).** If the table holds a session
-   for the exact `SessionKey` (`(host:port, verification_time)`) with
-   at least one cookie remaining (and neither expired by the idle TTL
-   nor retired by late Android JNI bootstrap), pop a cookie and return
-   immediately. Exact policy matching prevents both weaker-policy reuse
+1. **Cache hit (`map` lock briefly).** Look up the exact `SessionKey`
+   (`(host:port, verification_time)`). A hit requires a cookie and a
+   session neither expired by the idle TTL nor retired by late Android
+   JNI bootstrap. Exact policy matching prevents both weaker-policy reuse
    and higher-floor `NotValidYet` leakage onto lower-floor callers on a
    rolled-back clock. The `map` lock is dropped before any singleflight
    bookkeeping so a slow leader on another key cannot serialise
    unrelated cache hits behind itself.
 
-   Only `NtsClient.withBundledRevalidation` adds a step here, at most
-   once per query, never on a warm-up. If the requested `AtLeast` entry
-   is absent, look for the highest strictly lower **handshake** floor
+   For `AtLeast` queries on `NtsClient.withBundledRevalidation`, every
+   exact-key draw also requires time left on the original deadline. This
+   applies to the initial lookup, a waiter retry and the leader's recheck
+   after election, even if no local certificate check ran. An expired
+   budget turns the lookup into a miss without spending a cookie or
+   refreshing `atime`. On a hit, pop one cookie, refresh `atime` and return.
+
+   Only these opted-in queries can try local verification, at most once
+   per query, never on a warm-up. If the requested `AtLeast` entry is
+   absent, look for the highest strictly lower **handshake** floor
    with cookies and evidence for the same KE host and port. A KE at F
    can serve F+3 then F+1, each with its own check, but never F−1.
    The bounded scan snapshots only the key, generation and shared public
@@ -960,7 +966,7 @@ per iteration:
    `retire_on_android_platform_init` / `retry_on_android_platform_init`
    / `no_attempt_deadline` flags. Waiters park on the slot's `Condvar`
    bounded by their own per-call wall-clock budget; on wake they loop
-   back to phase 1 and pop a cookie of their own (preserving any
+   back to phase 1 to try to draw their own cookie (preserving any
    retirable pre-bootstrap slot across phase 1 on every cache miss —
    even if readiness is still `false` during phase 1 — so a subsequent
    `false -> true` bootstrap flip before the next handshake still links

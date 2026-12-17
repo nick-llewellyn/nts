@@ -4288,10 +4288,12 @@ impl SessionTable {
                     if s.cookies_remaining() > 0
                         && verification_time_satisfies(s.verification_time, verification_time)
                     {
-                        // A requested-floor install can race a local check.
-                        // Do not spend its cookie or refresh its stamp if the
-                        // original deadline elapsed before this recheck. Let
-                        // the normal miss path attribute pre-KE exhaustion.
+                        // For opted-in AtLeast queries, enforce the original
+                        // deadline on every exact-key draw: initial lookup,
+                        // waiter retry and post-election leader recheck. This
+                        // includes installs that race a local check. On expiry,
+                        // leave the cookie and atime untouched and let the
+                        // miss path report the timeout.
                         if local_floor
                             && now
                                 .checked_remaining_until(deadline)
