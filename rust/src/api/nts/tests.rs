@@ -5923,57 +5923,39 @@ fn nts_client_strict_pq_warm_cookies_succeeds_with_pq_256bit_peer() {
     );
 }
 
-#[test]
-fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
-    use crate::nts::aead::{AeadKey, KEY_LEN_SIV_512};
-    use crate::nts::ke::tests::loopback_preferred_aeads::{
-        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
-        TestKeServerConfig, TEST_VERIFY_TIME_MS,
-    };
-    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+/// The first cookie comes from KE. Each authenticated response supplies
+/// exactly the cookie the next request must present.
+fn serve_loopback_ntp(
+    udp: &UdpSocket,
+    ke: &crate::nts::ke::tests::loopback_preferred_aeads::ServerHandshakeResult,
+    cookies: &[[u8; 64]],
+) {
     use crate::nts::ntp::{
         ext_type, parse_authenticator_body, parse_extensions, NtpHeader, EXT_HEADER_LEN, HEADER_LEN,
     };
     use crate::nts::records::aead::AES_SIV_CMAC_512;
-    use crate::nts::test_helpers::craft_response_with;
+    use crate::nts::test_helpers::craft_response_with_nonce;
 
-    // Public `NtsClient::with_policy` → empty-cache `query` runs a fresh
-    // strict KE handshake and completes the authenticated AEAD-NTPv4 exchange.
-    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
-    udp.set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set UDP read timeout");
-    let udp_port = udp.local_addr().expect("UDP local addr").port();
-
-    let (query_port, ke_server) = spawn_ke_server_with_config(TestKeServerConfig {
-        provider: KeCryptoPolicy::Standard.crypto_provider(),
-        leaf_der_bytes: test_leaf_der(),
-        leaf_key_bytes: test_leaf_key_der(),
-        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
-        selected_aead_id: AES_SIV_CMAC_512,
-        expected_key_len: KEY_LEN_SIV_512,
-        server_cookie: vec![0xD2u8; 64],
-        ntp_port: Some(udp_port),
-    });
-
-    let ntp_server = std::thread::spawn(move || {
-        let ke = ke_server.join().expect("query KE server thread");
-        let server_c2s =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
-        let server_s2c =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.s2c).expect("server S2C key");
-
-        let mut buf = [0u8; 2048];
+    let server_c2s =
+        AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
+    let server_s2c =
+        AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.s2c).expect("server S2C key");
+    let mut buf = [0u8; 2048];
+    for (index, pair) in cookies.windows(2).enumerate() {
         let (n, src) = udp.recv_from(&mut buf).expect("UDP server recv");
         let req = &buf[..n];
         let hdr: [u8; HEADER_LEN] = req[..HEADER_LEN].try_into().expect("NTP header");
         let client_tx = NtpHeader::from_bytes(&hdr).transmit_timestamp;
         let exts = parse_extensions(&req[HEADER_LEN..]).expect("NTP extensions");
-        let uid = exts
+        let uid = &exts
             .iter()
             .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
             .expect("UID extension")
-            .body
-            .to_vec();
+            .body;
+        let mut sent = exts.iter().filter(|e| e.field_type == ext_type::NTS_COOKIE);
+        let cookie = sent.next().expect("cookie extension");
+        assert!(sent.next().is_none(), "more than one cookie in request");
+        assert!(cookie.body == pair[0], "unexpected cookie at query {index}");
         let auth_ext = exts.last().expect("authenticator extension");
         assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
         let auth_offset = req.len() - (EXT_HEADER_LEN + auth_ext.body.len());
@@ -5987,11 +5969,45 @@ fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
             .expect("server verifies client NTP request under exported C2S key");
         assert!(opened.is_empty());
 
-        let fresh_cookie = [0xD3u8; 64];
-        let reply = craft_response_with(&uid, &[&fresh_cookie], &server_s2c, &[], |h| {
+        let nonce = vec![u8::try_from(index).unwrap(); server_s2c.nonce_len()];
+        let reply = craft_response_with_nonce(uid, &[&pair[1]], &server_s2c, &[], &nonce, |h| {
             h.origin_timestamp = client_tx;
         });
         udp.send_to(&reply, src).expect("UDP server send");
+    }
+}
+
+#[test]
+fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
+    use crate::nts::aead::KEY_LEN_SIV_512;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+
+    // Public `NtsClient::with_policy` → empty-cache `query` runs a fresh
+    // strict KE handshake and completes the authenticated AEAD-NTPv4 exchange.
+    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
+    udp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP read timeout");
+    let udp_port = udp.local_addr().expect("UDP local addr").port();
+    let cookies = [[0xD2; 64], [0xD3; 64]];
+    let (query_port, ke_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: KeCryptoPolicy::Standard.crypto_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: cookies[0].to_vec(),
+        ntp_port: Some(udp_port),
+    });
+
+    let ntp_server = std::thread::spawn(move || {
+        let ke = ke_server.join().expect("query KE server thread");
+        serve_loopback_ntp(&udp, &ke, &cookies);
         ke
     });
 
@@ -10191,8 +10207,8 @@ fn make_policy_session(
 mod floor_revalidation {
     use super::*;
     use crate::nts::ke::tests::loopback_preferred_aeads::{
-        loopback_floor_handshake, loopback_floor_verifier, spawn_ke_server_on, test_leaf_der,
-        test_leaf_key_der, TestKeServerConfig,
+        loopback_floor_handshake, loopback_floor_verifier, spawn_ke_server_on,
+        spawn_ke_server_with_config, test_leaf_der, test_leaf_key_der, TestKeServerConfig,
     };
     use std::cell::Cell;
     use std::net::TcpListener;
@@ -10224,6 +10240,23 @@ mod floor_revalidation {
         table.install(&spec, s);
         let target = SessionKey::new(session_key(&spec), floor(START + 1));
         (Arc::new(table), spec, target)
+    }
+
+    fn floor_server_config(
+        client: &NtsClient,
+        server_cookie: Vec<u8>,
+        ntp_port: Option<u16>,
+    ) -> TestKeServerConfig {
+        TestKeServerConfig {
+            provider: client.crypto_policy.crypto_provider(),
+            leaf_der_bytes: test_leaf_der(),
+            leaf_key_bytes: test_leaf_key_der(),
+            expected_offered_aeads: client.crypto_policy.offered_aead_ids(),
+            selected_aead_id: aead_ids::AES_SIV_CMAC_512,
+            expected_key_len: crate::nts::aead::KEY_LEN_SIV_512,
+            server_cookie,
+            ntp_port,
+        }
     }
 
     fn loopback_checkout(
@@ -10258,16 +10291,7 @@ mod floor_revalidation {
                             assert_eq!(req.verification_time_override, requested);
                             let server = spawn_ke_server_on(
                                 listener.try_clone().unwrap(),
-                                TestKeServerConfig {
-                                    provider: client.crypto_policy.crypto_provider(),
-                                    leaf_der_bytes: test_leaf_der(),
-                                    leaf_key_bytes: test_leaf_key_der(),
-                                    expected_offered_aeads: client.crypto_policy.offered_aead_ids(),
-                                    selected_aead_id: aead_ids::AES_SIV_CMAC_512,
-                                    expected_key_len: crate::nts::aead::KEY_LEN_SIV_512,
-                                    server_cookie: vec![0; 16],
-                                    ntp_port: None,
-                                },
+                                floor_server_config(client, vec![0; 16], None),
                             );
                             calls.set(calls.get() + 1);
                             let outcome = loopback_floor_handshake(req, reader)?;
@@ -10351,6 +10375,81 @@ mod floor_revalidation {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn advancing_floor_queries_reuse_authenticated_response_cookies() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        for crypto in [CryptoPolicy::Standard, CryptoPolicy::StrictPostQuantum] {
+            let mut client = NtsClient::with_bundled_revalidation(crypto);
+            client.table.floor_verifier =
+                Some(loopback_floor_verifier(client.crypto_policy, UNIX_EPOCH));
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let cookies = [1u8, 2, 3, 4].map(|id| [id; 64]);
+            let (port, server) = spawn_ke_server_with_config(floor_server_config(
+                &client,
+                cookies[0].to_vec(),
+                Some(udp.local_addr().unwrap().port()),
+            ));
+            let spec = NtsServerSpec {
+                host: "127.0.0.1".into(),
+                port,
+            };
+            // Warm through the normal install path with the test CA and fixed
+            // clock. Join the one-shot KE server before any public query: a
+            // fallback handshake cannot rescue a lost deposit.
+            let clock = SequentialReader::bind();
+            let warm = client
+                .table
+                .warm_cookies_with_policy_and_android_init(
+                    &clock,
+                    &spec,
+                    test_deadline_5s(&clock),
+                    64,
+                    floor(START),
+                    &|s, deadline, cap, reporter| {
+                        establish_session_with_handshake(
+                            &clock,
+                            s,
+                            deadline,
+                            cap,
+                            client.handshake_policy(),
+                            floor(START),
+                            reporter,
+                            loopback_floor_handshake,
+                        )
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!(warm.fresh_cookies, 1);
+            let ke = server.join().unwrap();
+            let key = SessionKey::new(session_key(&spec), floor(START));
+            let generation = lock_recover(&client.table.map)[&key].generation;
+            std::thread::scope(|scope| {
+                scope.spawn(|| serve_loopback_ntp(&udp, &ke, &cookies));
+                for step in 1..u64::try_from(cookies.len()).unwrap() {
+                    let millis = i64::try_from((START + step) * 1_000).unwrap();
+                    let sample = client
+                        .query(
+                            spec.clone(),
+                            5_000,
+                            64,
+                            Some(VerificationTime::AtLeast(millis)),
+                        )
+                        .unwrap();
+                    assert_eq!(sample.fresh_cookies, 1);
+                    assert_eq!(sample.phase_timings.connect_micros, 0);
+                    assert_eq!(sample.phase_timings.tls_handshake_micros, 0);
+                    assert_eq!(sample.phase_timings.ke_record_io_micros, 0);
+                    let map = lock_recover(&client.table.map);
+                    assert_eq!(map.len(), 1);
+                    assert_eq!(map[&key].generation, generation);
+                    assert_eq!(map[&key].cookies_remaining(), 1);
+                }
+            });
         }
     }
 

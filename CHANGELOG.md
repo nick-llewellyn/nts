@@ -13,8 +13,9 @@ tarball.
   `NtsClient.withBundledRevalidation()` changes the generated dispatch
   table. With the 13.1 Dart bindings, `NtsBridge.ensureInitialized()`
   rejects a 13.0.0 native library with a `StateError`, even if you only
-  use existing APIs. If you ship `libnts_rust` separately, rebuild it from
-  the matching 13.1 sources and bindings
+  use existing APIs. As in 13.0.0, the Dart bindings and native library
+  must come from the same release. If you ship `libnts_rust` separately,
+  rebuild it from the matching 13.1 sources and deploy both together
   ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
 
 ### Added

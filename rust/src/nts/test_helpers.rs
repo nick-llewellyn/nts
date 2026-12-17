@@ -126,6 +126,20 @@ pub(crate) fn craft_response_with(
     aad_extras: &[(u16, &[u8])],
     tweak: impl FnOnce(&mut NtpHeader),
 ) -> Vec<u8> {
+    let nonce = vec![0x66u8; s2c.nonce_len()];
+    craft_response_with_nonce(uid, fresh_cookies, s2c, aad_extras, &nonce, tweak)
+}
+
+/// Like [`craft_response_with`], but lets a loopback server use a distinct
+/// nonce for each response under the same session key.
+pub(crate) fn craft_response_with_nonce(
+    uid: &[u8],
+    fresh_cookies: &[&[u8]],
+    s2c: &AeadKey,
+    aad_extras: &[(u16, &[u8])],
+    nonce: &[u8],
+    tweak: impl FnOnce(&mut NtpHeader),
+) -> Vec<u8> {
     let mut header = NtpHeader::client_request(0xCAFE_BABE_1234_5678);
     header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
     header.stratum = 1;
@@ -143,9 +157,8 @@ pub(crate) fn craft_response_with(
     for c in fresh_cookies {
         plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, c));
     }
-    let nonce = vec![0x66u8; s2c.nonce_len()];
-    let sealed = s2c.seal_packet(&packet, &nonce, &plaintext).unwrap();
-    let auth_body = encode_authenticator_body(&nonce, &sealed, 0).unwrap();
+    let sealed = s2c.seal_packet(&packet, nonce, &plaintext).unwrap();
+    let auth_body = encode_authenticator_body(nonce, &sealed, 0).unwrap();
     packet.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth_body));
     packet
 }
