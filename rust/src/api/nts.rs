@@ -5843,29 +5843,29 @@ where
         crate::nts::trust_state::TRUST_STATE.record_default_backend(ctx.trust_backend.into());
     }
 
-    // Fail-fast recovery: two distinct on-wire signals indicate the
-    // cached session is out of step with the server and must be
-    // replaced rather than continuing to drain its now-stale cookie
-    // pool through identical failures and the caller's per-source
-    // exponential backoff (the multi-hour recovery stall observed
-    // downstream in consumers).
+    // Fail-fast recovery: treat either signal as a reason to replace
+    // the session, not as proof that the server rotated its keys.
+    // Draining a stale pool through repeated failures and per-source
+    // exponential backoff has stalled recovery for hours downstream.
     //
     // 1. `NtpError::Aead` — the local C2S seal in
     //    `build_client_request` or the S2C verify in
-    //    `parse_server_response` failed a tag check. The cached
-    //    C2S/S2C keys are out of step with the server's current
-    //    master key (the canonical master-key-rotation symptom).
+    //    `parse_server_response` failed. This can happen when the
+    //    server rotates its master key.
     //
     // 2. `NtpError::StaleCookie` — RFC 8915 §5.7 NTSN Kiss-of-Death
-    //    with a matching Unique Identifier. A standards-compliant
-    //    server that cannot validate the cookie sends an NTSN reply
-    //    *without* an Authenticator (it has no usable session keys
-    //    to AEAD-sign with), so a parser that only evicted on
-    //    `Aead` would miss this shape entirely and the next call
-    //    would keep draining the same dead cookie pool. The
-    //    matching UID correlates the response to this request but
-    //    does not authenticate it. As for `Aead`, an opted-in client
-    //    also retires older chains at this endpoint for cross-floor use.
+    //    with a matching Unique Identifier (UID). A server that cannot
+    //    validate the cookie has no session keys to authenticate NTSN.
+    //    The UID correlates the reply with the request but cannot rule
+    //    out a forged notice from a peer that observed the UID. This
+    //    affects availability only: NTSN never yields a time sample,
+    //    and NTP time responses still require AEAD authentication.
+    //
+    // Either signal evicts the generation used by this query. On an
+    // opted-in client, other sessions cached at this KE endpoint before
+    // checkout lose cross-floor eligibility but keep their own-policy
+    // cookies. A fresh eligible KE can restore cross-floor reuse. This
+    // includes a KE whose session was installed during this query.
     //
     // The closure operates on `NtpError` rather than the converted
     // `NtsError` because `From<NtpError>` collapses both rekey

@@ -1080,12 +1080,13 @@ falls back to normal checkout within the original timeout. A local check
 adds no key-exchange network time to `phaseTimings`; DNS for the UDP
 exchange can still contribute. Measure around the call for total latency.
 
-If authentication fails or the server reports a stale cookie, `query`
-returns the error and drops the failed session. For that client and KE
-host and port, other sessions cached before the query can still serve
-matching policies, but cannot serve higher floors. Cross-floor reuse
-requires a fresh key exchange. A replacement installed by another query
-or warm-up while the failed query was in flight counts.
+If NTP authentication fails or a stale-cookie notice (`NTSN`) matches
+the request, `query` returns an error and drops the failed session.
+Unlike a time sample, the notice is unauthenticated. For that client and
+key-exchange endpoint, other sessions cached before the query can still
+serve matching policies, but cannot serve higher floors. Cross-floor reuse
+can resume with a fresh eligible session, even one installed by another
+query or warm-up while the failed query was in flight.
 
 **A local check does not prove fresh possession of the TLS key or detect
 certificate rotation.** Use `warmCookies` for a fresh key exchange.
