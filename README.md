@@ -311,6 +311,11 @@ to plug into `NtsServerSpec`, see the community-maintained
 
 ### Upgrading
 
+If you ship `libnts_rust` separately, rebuild it from the same release
+as the Dart bindings and deploy both together. The 13.1 bindings change
+native dispatch indices. `NtsBridge.ensureInitialized()` rejects a 13.0.0
+library with `StateError` even if you never use the new constructor.
+
 Upgrading from 12.x? Wrap a `DateTime` override in
 `VerificationTime.exact(instant)` or use `VerificationTime.atLeast(floor)`
 for a lower bound. Use the same policy when warming and querying to
@@ -1074,6 +1079,13 @@ The client keeps only complete chains of up to eight certificates and
 falls back to normal checkout within the original timeout. A local check
 adds no key-exchange network time to `phaseTimings`; DNS for the UDP
 exchange can still contribute. Measure around the call for total latency.
+
+If authentication fails or the server reports a stale cookie, `query`
+returns the error and drops the failed session. For that client and KE
+host and port, other sessions cached before the query can still serve
+matching policies, but cannot serve higher floors. Cross-floor reuse
+requires a fresh key exchange. A replacement installed by another query
+or warm-up while the failed query was in flight counts.
 
 **A local check does not prove fresh possession of the TLS key or detect
 certificate rotation.** Use `warmCookies` for a fresh key exchange.

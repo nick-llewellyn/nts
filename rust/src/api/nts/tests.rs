@@ -2969,32 +2969,11 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         .expect("client table poisoned")
         .insert(SessionKey::unpinned(&key), session);
 
-    let handler = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        let (n, src) = faux_server
-            .recv_from(&mut buf)
-            .expect("faux server recv_from");
-        // Same mode-bit flip as the default-client test: forces
-        // the AEAD verify in `parse_server_response` to trip a
-        // tag mismatch and raise `NtpError::Aead`, which is the
-        // canonical rekey signal `nts_query_inner` evicts on.
-        buf[0] = (buf[0] & !0b0000_0111) | 0b0000_0100;
-        faux_server
-            .send_to(&buf[..n], src)
-            .expect("faux server send_to");
-    });
-
     let spec = NtsServerSpec {
         host: host.to_owned(),
         port: server_port,
     };
-    let result = client.query(spec.clone(), 2_000, 64, None);
-    handler.join().expect("faux server thread panicked");
-
-    match result {
-        Err(NtsError::Authentication { .. }) => {}
-        other => panic!("expected NtsError::Authentication, got {other:?}"),
-    }
+    expect_loopback_auth_failure(&client, spec, faux_server, None);
 
     // Eviction landed on the client's own table.
     let g = client.table.map.lock().expect("client table poisoned");
@@ -3015,6 +2994,31 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         g.get(&SessionKey::unpinned(&key)).is_none(),
         "per-client query must not touch the default table",
     );
+}
+
+fn expect_loopback_auth_failure(
+    client: &NtsClient,
+    spec: NtsServerSpec,
+    faux_server: UdpSocket,
+    verification_time: Option<VerificationTime>,
+) {
+    let handler = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, src) = faux_server
+            .recv_from(&mut buf)
+            .expect("faux server recv_from");
+        // Same mode-bit flip as the default-client test: forces
+        // the AEAD verify in `parse_server_response` to trip a
+        // tag mismatch and raise `NtpError::Aead`, which is the
+        // canonical rekey signal `nts_query_inner` evicts on.
+        buf[0] = (buf[0] & !0b0000_0111) | 0b0000_0100;
+        faux_server
+            .send_to(&buf[..n], src)
+            .expect("faux server send_to");
+    });
+    let result = client.query(spec, 2_000, 64, verification_time);
+    handler.join().expect("faux server thread panicked");
+    assert!(matches!(result, Err(NtsError::Authentication { .. })));
 }
 
 // ------------------------------------------------------------------
@@ -10351,6 +10355,67 @@ mod floor_revalidation {
     }
 
     #[test]
+    fn auth_failure_requires_fresh_ke_before_another_cross_floor_draw() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut client = NtsClient::with_bundled_revalidation(CryptoPolicy::Standard);
+        client.table.floor_verifier = Some(loopback_floor_verifier(
+            KeCryptoPolicy::Standard,
+            UNIX_EPOCH,
+        ));
+        let host = session_key(&spec);
+        let failed = next_session_generation();
+        let sibling = next_session_generation();
+        // The lower floor was established later, but still before the query.
+        // Comparing generation numbers to the failed one would miss it.
+        for (at, generation) in [(START + 1, failed), (START, sibling)] {
+            let mut s = make_policy_session(&spec.host, generation, 2, floor(at));
+            s.ntpv4_port = udp.local_addr().unwrap().port();
+            s.trust_backend = TrustBackend::WebpkiRoots;
+            s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
+                test_leaf_der(),
+            )]));
+            client.table.install(&spec, s);
+        }
+        expect_loopback_auth_failure(
+            &client,
+            spec.clone(),
+            udp,
+            Some(VerificationTime::AtLeast(
+                i64::try_from(START + 2).unwrap() * 1000,
+            )),
+        );
+        let calls = Cell::new(0);
+        let checkout = |at| loopback_checkout(&client, &listener, &spec, floor(at), &calls).0;
+        let fresh = checkout(START + 2);
+        assert_eq!(calls.get(), 1, "must not fall back to the sibling");
+        let map = lock_recover(&client.table.map);
+        assert!(!map.contains_key(&SessionKey::new(host.clone(), floor(START + 1))));
+        assert_eq!(
+            map[&SessionKey::new(host.clone(), floor(START))].cookies_remaining(),
+            2
+        );
+        drop(map);
+        assert_eq!(checkout(START).session_generation, sibling);
+        client.table.deposit_cookies(
+            &host,
+            fresh.session_generation,
+            vec![Zeroizing::new(vec![0; 16])],
+        );
+        assert_eq!(
+            checkout(START + 3).session_generation,
+            fresh.session_generation
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn warm_still_performs_ke_and_exact_hit_wins_over_revalidation() {
         let _shared = crate::nts::boottime::test_sync::shared();
         let clock = SequentialReader::bind();
@@ -10549,7 +10614,7 @@ mod floor_revalidation {
             &spec,
             make_policy_session(&spec.host, 72, 1, floor(START + 2)),
         );
-        table.evict_session(&host, 71);
+        table.evict_session(&host, 71, Some(72));
         let map = lock_recover(&table.map);
         assert!(!map.contains_key(&key));
         assert_eq!(map.len(), 1);
@@ -10581,9 +10646,84 @@ mod floor_revalidation {
         assert_eq!(draw().unwrap().session_generation, 71);
         table.install(&spec, make_policy_session(&spec.host, 73, 1, floor(START)));
         table.deposit_cookies(&host, 71, vec![Zeroizing::new(vec![0; 16])]);
-        table.evict_session(&host, 71);
+        table.evict_session(&host, 71, Some(72));
         assert_eq!(lock_recover(&table.map)[&original].cookies_remaining(), 1);
         assert!(draw().is_none());
+    }
+
+    #[test]
+    fn late_rekey_preserves_concurrent_ke_and_other_endpoints() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        for warm in [false, true] {
+            for fail_first in [false, true] {
+                let (table, spec, target) = fixture();
+                let host = session_key(&spec);
+                let source = SessionKey::new(host.clone(), floor(START));
+                let other = NtsServerSpec {
+                    port: 4461,
+                    ..spec.clone()
+                };
+                let evidence = lock_recover(&table.map)[&source].peer_chain.clone();
+                let session = |generation| {
+                    let mut s = make_policy_session(&spec.host, generation, 2, floor(START));
+                    s.trust_backend = TrustBackend::WebpkiRoots;
+                    s.peer_chain = evidence.clone();
+                    s
+                };
+                let sibling = next_session_generation();
+                table.install(&other, session(sibling));
+                table.install(&spec, session(next_session_generation()));
+                // The new KE has returned but has not yet been installed.
+                let pending = Cell::new(Some(session(0)));
+                let cutoff = next_session_generation();
+                let failed = hit(&table, &spec, target.verification_time);
+                // Exhaust the old pool so even a query can replace it.
+                hit(&table, &spec, floor(START));
+                let fail = || table.evict_session(&host, failed.session_generation, Some(cutoff));
+                if fail_first {
+                    fail();
+                }
+                let clock = SequentialReader::bind();
+                let handshake = |_: &NtsServerSpec, _, _, _: Option<&PhaseReporter>| {
+                    Ok((pending.take().unwrap(), KePhaseTimings::default()))
+                };
+                let deadline = test_deadline_5s(&clock);
+                if warm {
+                    table
+                        .warm_cookies_with_policy_and_android_init(
+                            &clock,
+                            &spec,
+                            deadline,
+                            4,
+                            floor(START),
+                            &handshake,
+                            &|| false,
+                        )
+                        .unwrap();
+                } else {
+                    table
+                        .checkout_with_policy_and_android_init(
+                            &clock,
+                            &spec,
+                            deadline,
+                            4,
+                            floor(START),
+                            &handshake,
+                            &|| false,
+                        )
+                        .unwrap();
+                }
+                if !fail_first {
+                    fail();
+                }
+                let fresh = hit(&table, &spec, target.verification_time);
+                assert!(fresh.session_generation > cutoff);
+                assert_eq!(
+                    hit(&table, &other, target.verification_time).session_generation,
+                    sibling
+                );
+            }
+        }
     }
 
     #[test]
@@ -10642,6 +10782,7 @@ mod floor_revalidation {
             Replace,
             InstallTarget,
             LastCookie,
+            SiblingRekey,
         }
         let _shared = crate::nts::boottime::test_sync::shared();
         for race in [
@@ -10650,6 +10791,7 @@ mod floor_revalidation {
             Race::Replace,
             Race::InstallTarget,
             Race::LastCookie,
+            Race::SiblingRekey,
         ] {
             let (table, spec, target) = fixture();
             let source = SessionKey::new(session_key(&spec), floor(START));
@@ -10697,6 +10839,13 @@ mod floor_revalidation {
                 Race::LastCookie => {
                     assert_eq!(hit(&table, &spec, floor(START + 2)).session_generation, 71);
                 }
+                Race::SiblingRekey => {
+                    table.install(
+                        &spec,
+                        make_policy_session(&spec.host, 72, 1, floor(START + 2)),
+                    );
+                    table.evict_session(&session_key(&spec), 72, Some(73));
+                }
             }
             release.release();
             assert!(worker.join().unwrap().unwrap().is_none());
@@ -10709,6 +10858,10 @@ mod floor_revalidation {
                     assert_eq!(map[&target].cookies_remaining(), 1);
                 }
                 Race::LastCookie => assert_eq!(map[&source].cookies_remaining(), 0),
+                Race::SiblingRekey => {
+                    assert!(map[&source].peer_chain.is_none());
+                    assert_eq!(map[&source].cookies_remaining(), 1);
+                }
             }
         }
     }
@@ -11898,7 +12051,7 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     }
 
     // Evicting gen 100 drops ONLY the unpinned entry; gen 101 survives.
-    table.evict_session(&host_port, 100);
+    table.evict_session(&host_port, 100, None);
     {
         let g = table.map.lock().expect("table lock");
         assert!(g.get(&SessionKey::new(host_port.clone(), None)).is_none());

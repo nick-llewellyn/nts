@@ -1854,7 +1854,8 @@ impl NtpAddress {
 
 /// Cached per-(KE host:port) session built from a successful handshake.
 struct Session {
-    /// Process-wide unique identifier for *this* handshake instance.
+    /// Process-wide unique identifier for *this* handshake instance,
+    /// assigned at installation. Zero means not yet installed.
     ///
     /// NTS cookies are cryptographically bound to the C2S/S2C keys
     /// negotiated during the KE that produced them (RFC 8915 §6). The
@@ -2022,16 +2023,23 @@ impl Session {
     fn cookies_remaining(&self) -> usize {
         self.jar.count()
     }
+
+    /// Stamp both leader paths under the map lock. A handshake can pause
+    /// between returning from KE and publishing its session. Only the
+    /// install decides which side of a query's rekey cutoff it belongs to.
+    fn for_install(mut self, now: BootInstant) -> Self {
+        self.atime = now;
+        // Synthetic handshakes can supply a fixed generation for tests.
+        if self.generation == 0 {
+            self.generation = next_session_generation();
+        }
+        self
+    }
 }
 
-/// Mint a fresh, monotonically-increasing session generation ID.
-///
-/// `Relaxed` is sufficient because the value is only ever compared for
-/// equality against a snapshot taken under the same `SessionTable`
-/// mutex that gates every read/write of the table. The mutex provides
-/// the cross-thread happens-before relationship; the atomic is here
-/// purely to give us a cheap uniqueness oracle without having to widen
-/// the lock-protected state.
+/// Session installs and opted-in query cutoffs share one total order.
+/// `Relaxed` suffices: the read-modify-writes order the IDs, not session
+/// contents, which are published and read under the session map lock.
 fn next_session_generation() -> u64 {
     static GEN: AtomicU64 = AtomicU64::new(1);
     GEN.fetch_add(1, Ordering::Relaxed)
@@ -3718,7 +3726,7 @@ where
     }
     let retire_on_android_platform_init = outcome.fallback_due_to_uninit_android_jni;
     let session = Session {
-        generation: next_session_generation(),
+        generation: 0, // Assigned with `atime` by `Session::for_install`.
         aead_id: outcome.aead_id,
         c2s_key,
         s2c_key,
@@ -3979,7 +3987,9 @@ impl SessionTable {
         let Some(s) = map.get_mut(&key) else {
             return Ok(None);
         };
-        if s.generation != generation || !live(now, s)? {
+        // A rekey signal on a sibling can revoke this chain while the
+        // verifier is outside the lock, without evicting this generation.
+        if s.generation != generation || s.peer_chain.is_none() || !live(now, s)? {
             return Ok(None);
         }
         Ok(s.jar.take().map(|cookie| build_query_context(s, cookie)))
@@ -4543,9 +4553,7 @@ impl SessionTable {
                                     )));
                                     return Err(err);
                                 }
-                                let mut session = session;
-                                session.atime = now;
-                                g.insert(cache_key.clone(), session);
+                                g.insert(cache_key.clone(), session.for_install(now));
                                 let s =
                                     g.get_mut(&cache_key).expect("just inserted under this key");
                                 // A late leader cannot use a cookie. Leave it
@@ -4960,9 +4968,7 @@ impl SessionTable {
                                     )));
                                     return Err(err);
                                 }
-                                let mut session = session;
-                                session.atime = now;
-                                g.insert(cache_key.clone(), session);
+                                g.insert(cache_key.clone(), session.for_install(now));
                                 now
                             };
                             // Publish the leader's harvested count
@@ -5166,10 +5172,11 @@ impl SessionTable {
     /// `NtpError::StaleCookie` (RFC 8915 §5.7 unauthenticated `NTSN`
     /// Kiss-of-Death with a matching Unique Identifier). Removing the
     /// entry rather than just clearing the jar ensures the now-unusable
-    /// C2S/S2C keys are also released; the next [`checkout`](Self::checkout)
-    /// sees no entry and performs a fresh KE handshake immediately, instead
-    /// of draining 7 more stale cookies through identical failures and the
-    /// caller's exponential backoff over multiple hours.
+    /// C2S/S2C keys are also released. For opted-in clients, withdraw the
+    /// evidence for cross-floor draws from every other KE at this endpoint
+    /// that predates the query. Otherwise the next miss could simply draw
+    /// from another old pool. Those sessions remain usable at their own
+    /// policies; only a fresh KE can supply new evidence.
     ///
     /// The generation guard is symmetric with
     /// [`deposit_cookies`](Self::deposit_cookies): if a concurrent
@@ -5179,15 +5186,19 @@ impl SessionTable {
     /// and the new session must not be evicted. Without the guard a
     /// single transient auth error would force every concurrent caller
     /// for the same host through a redundant re-handshake.
-    fn evict_session(&self, spec_key: &str, expected_generation: u64) {
-        let mut guard = lock_recover(&self.map);
-        let match_key = guard
-            .iter()
-            .find(|(k, s)| k.host_port == spec_key && s.generation == expected_generation)
-            .map(|(k, _)| k.clone());
-        if let Some(k) = match_key {
-            guard.remove(&k);
-        }
+    fn evict_session(&self, spec_key: &str, expected_generation: u64, rekey_cutoff: Option<u64>) {
+        lock_recover(&self.map).retain(|key, session| {
+            if key.host_port != spec_key {
+                return true;
+            }
+            if session.generation == expected_generation {
+                return false;
+            }
+            if rekey_cutoff.is_some_and(|cutoff| session.generation < cutoff) {
+                session.peer_chain = None;
+            }
+            true
+        });
     }
 
     /// Replace any existing entry for `(spec's host:port,
@@ -5250,7 +5261,7 @@ fn deposit_cookies(spec_key: &str, expected_generation: u64, cookies: Vec<Zeroiz
 
 #[cfg(test)]
 fn evict_session(spec_key: &str, expected_generation: u64) {
-    default_session_table().evict_session(spec_key, expected_generation);
+    default_session_table().evict_session(spec_key, expected_generation, None);
 }
 
 #[cfg(test)]
@@ -5822,6 +5833,9 @@ where
     let admission_fault = NtsError::clock_fault(ClockFaultStage::Admission, &clock);
     let (started, timeout) = budget.into().admit(&clock)?;
     let deadline = started.checked_add(timeout).map_err(&admission_fault)?;
+    // Neither floor order nor the failed session's generation identifies
+    // every old pool. Preserve other sessions installed during this query.
+    let rekey_cutoff = policy.retain_peer_chain.then(next_session_generation);
     let (ctx, ke_timings) =
         table.checkout(&clock, &spec, deadline, cap, policy, verification_time)?;
     let session_generation = ctx.session_generation;
@@ -5849,11 +5863,9 @@ where
     //    to AEAD-sign with), so a parser that only evicted on
     //    `Aead` would miss this shape entirely and the next call
     //    would keep draining the same dead cookie pool. The
-    //    matching UID echoed from the request is the only
-    //    authenticity signal here; an off-path attacker who could
-    //    observe one wire packet and forge a UID-matching NTSN can
-    //    at worst force one extra KE handshake before the next
-    //    legitimate response heals the session.
+    //    matching UID correlates the response to this request but
+    //    does not authenticate it. As for `Aead`, an opted-in client
+    //    also retires older chains at this endpoint for cross-floor use.
     //
     // The closure operates on `NtpError` rather than the converted
     // `NtsError` because `From<NtpError>` collapses both rekey
@@ -5882,7 +5894,7 @@ where
         |e: NtsError| -> NtsError { e.with_trust_backend(Some(ctx.trust_backend)) };
     let evict_on_rekey_signal = |err: NtpError| -> NtsError {
         if matches!(&err, NtpError::Aead(_) | NtpError::StaleCookie) {
-            table.evict_session(&key, session_generation);
+            table.evict_session(&key, session_generation, rekey_cutoff);
         }
         attribute_post_handshake(NtsError::from(err))
     };

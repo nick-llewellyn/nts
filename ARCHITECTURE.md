@@ -932,14 +932,25 @@ per iteration:
    `max(system_now, rounded_floor)` outside both locks.
 
    Under the map lock, check the original deadline and strict clock again,
-   require the target still absent and the source generation still live,
-   and take one cookie if available. Do not refresh `atime`, move the
-   entry, copy the pool or cache the verdict. Deposits and evictions
-   still follow the original generation. Missing or rejected evidence
-   and races fall through to ordinary checkout with the remaining budget;
-   clock faults and timeout stop the call. A local draw incurs no KE
-   network timings. It proves neither fresh TLS key possession nor that
-   the server still presents this chain.
+   require the target still absent and the source generation still live
+   with its chain retained, and take one cookie if available. Do not
+   refresh `atime`, move the entry, copy the pool or cache the verdict.
+   Deposits and evictions still follow the original generation. Missing
+   or rejected evidence and races fall through to ordinary checkout with
+   the remaining budget; clock faults and timeout stop the call. A local
+   draw incurs no KE network timings. It proves neither fresh TLS key
+   possession nor that the server still presents this chain.
+
+   An opted-in query reserves a generation number before checkout. Both
+   query and warm-up leaders assign session generations at installation
+   under the map lock, not when the handshake returns. On `Aead` or a
+   matching `StaleCookie`, return the error without retrying, evict the
+   failed generation and clear the retained chains of other sessions
+   installed before that cutoff on the same client and KE endpoint.
+   Those sessions can still serve their own policies. A different session
+   installed during the query retains its chain, even if it replaced the
+   failed generation. Checking chain presence again under the lock keeps
+   a verification already in progress from drawing after revocation.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `SessionKey` to become the
    leader; on a colliding key, clone the existing slot and become a
