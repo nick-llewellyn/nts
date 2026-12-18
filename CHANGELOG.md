@@ -24,10 +24,14 @@ tarball.
   client reuse a session for a higher `VerificationTime.atLeast` floor.
   Each such `query` rechecks the original chain and host at the later of
   the live clock and the rounded floor, without renewing the idle lifetime.
-  This is not fresh TLS proof of possession. After an authentication
-  failure or stale-cookie response, reuse across floors requires a fresh
-  handshake (including one completed concurrently). Ordinary clients and
-  forced warm-ups are unchanged
+  This is not fresh TLS proof of possession. Each query records a cutoff
+  before session lookup. Successful queries do not apply it. Only an NTP
+  authentication failure or a matching stale-cookie notice (`NTSN`) makes
+  the cutoff relevant: the client evicts the failed session and limits
+  other sessions installed before the cutoff at that key-exchange endpoint
+  to their own policies. A different session installed after the cutoff can
+  still serve higher floors even if its handshake finished earlier.
+  Ordinary clients and forced warm-ups are unchanged
   ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
 
 ## 13.0.0
