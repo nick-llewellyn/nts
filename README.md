@@ -1080,17 +1080,21 @@ falls back to normal checkout within the original timeout. A local check
 adds no key-exchange network time to `phaseTimings`; DNS for the UDP
 exchange can still contribute. Measure around the call for total latency.
 
-If NTP authentication fails or a stale-cookie notice (`NTSN`) matches
-the request, `query` drops the failed session and returns an error without
-retrying. Unlike a time sample, the notice is unauthenticated.
+Each `query` on this client records a cutoff just before session lookup.
+A successful query does not revoke eligibility for higher floors.
+The client applies the cutoff **only if NTP authentication fails or a
+stale-cookie notice (`NTSN`) matches the request**. Unlike a time sample,
+the notice is unauthenticated.
 
-For other sessions on the same client and key-exchange endpoint, what
-matters is **when the client installs the session**, not when the handshake
-finishes. The query sets a cutoff just before session lookup. Sessions
-installed before the cutoff can still serve their own policies, but not
-higher floors. For example, a concurrent warm-up can finish its handshake
-before the cutoff and install its session afterward. That session remains
-eligible for reuse across floors if it passes the usual checks.
+In either case, `query` drops the failed session and returns an error
+without retrying. For other sessions on the same client and key-exchange
+endpoint, **installation order** determines the effect of that failure:
+
+- Sessions installed before the cutoff can still serve their own policies,
+  but no longer serve higher floors.
+- Sessions installed after the cutoff remain eligible for higher floors
+  if they pass the usual checks. For example, a concurrent warm-up can
+  finish its handshake before the cutoff and install its session afterward.
 
 **A local check does not prove fresh possession of the TLS key or detect
 certificate rotation.** Use `warmCookies` for a fresh key exchange.

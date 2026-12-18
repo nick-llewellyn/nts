@@ -158,13 +158,17 @@ class NtsClient {
   /// eight certificates and 64 KiB are retained. Missing evidence or a
   /// rejected check falls back to normal checkout within the same timeout.
   ///
-  /// On an authentication failure or a matching stale-cookie response,
-  /// [query] evicts the failed session and returns the error without retrying.
-  /// The query sets a cutoff just before session lookup. Other sessions
-  /// installed before that cutoff for the same KE host and port can still
-  /// serve their own policies, but not higher floors. If another [query] or
-  /// [warmCookies] installs an eligible session after the cutoff, it can
-  /// serve higher floors even if its handshake finished before the cutoff.
+  /// Each [query] records a cutoff just before session lookup. A successful
+  /// query does not revoke eligibility for higher floors. The client applies
+  /// the cutoff only if NTP authentication fails or a stale-cookie notice
+  /// (`NTSN`) matches the request.
+  ///
+  /// In either case, [query] evicts the failed session and returns the error
+  /// without retrying. For the same KE host and port, this client can still
+  /// use other sessions installed before the cutoff for their own policies,
+  /// but not for higher floors. If another [query] or [warmCookies] installs
+  /// an eligible session after the cutoff, it can serve higher floors even
+  /// if its handshake finished before the cutoff.
   ///
   /// A local check **does not prove fresh TLS key possession** or detect a
   /// new certificate. [warmCookies], [getTime] and [getTimeStrict] still
