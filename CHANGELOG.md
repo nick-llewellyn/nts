@@ -5,7 +5,7 @@ Entries for `5.2.4` and earlier live in
 which is kept in the repository but excluded from the published
 tarball.
 
-## 13.1
+## 13.1.0
 
 ### Breaking
 
