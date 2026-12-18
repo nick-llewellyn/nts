@@ -3353,7 +3353,7 @@ mod ke_outcome {
     /// (assertion-failure messages, panic payloads, accidental log
     /// lines).
     ///
-    /// The assertion shape has four legs:
+    /// The assertion shape has five legs:
     ///
     /// 1. The redaction marker `<redacted` appears exactly three
     ///    times — once per redacted field. Asserting the count
@@ -3371,9 +3371,10 @@ mod ke_outcome {
     ///    leaking the bytes themselves.
     /// 4. The non-secret host field still appears verbatim,
     ///    proving the manual impl didn't over-redact.
+    /// 5. Retaining a certificate changes only the `peer_chain` boolean.
     #[test]
     fn ke_outcome_debug_redacts_exporter_keys_and_cookies() {
-        let outcome = KeOutcome {
+        let mut outcome = KeOutcome {
             ntpv4_host: "ntp.example.test".to_owned(),
             ntpv4_port: 4123,
             ntpv4_server_record: true,
@@ -3430,6 +3431,14 @@ mod ke_outcome {
         assert!(
             rendered.contains("fallback_due_to_uninit_android_jni: false"),
             "non-secret uninit-JNI provenance flag must remain visible: {rendered}",
+        );
+        assert!(rendered.contains("peer_chain: false"));
+        let leaf = CertificateDer::from(loopback_preferred_aeads::test_leaf_der());
+        outcome.peer_chain = Some(Arc::from([leaf]));
+        assert_eq!(
+            format!("{outcome:?}"),
+            rendered.replace("peer_chain: false", "peer_chain: true"),
+            "Debug must report only the presence of the peer chain",
         );
         let fallback_outcome = KeOutcome {
             fallback_due_to_uninit_android_jni: true,

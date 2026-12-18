@@ -3018,7 +3018,10 @@ fn expect_loopback_auth_failure(
     });
     let result = client.query(spec, 2_000, 64, verification_time);
     handler.join().expect("faux server thread panicked");
-    assert!(matches!(result, Err(NtsError::Authentication { .. })));
+    match result {
+        Err(NtsError::Authentication { .. }) => {}
+        other => panic!("expected NtsError::Authentication, got {other:?}"),
+    }
 }
 
 // ------------------------------------------------------------------
