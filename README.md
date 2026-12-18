@@ -311,6 +311,11 @@ to plug into `NtsServerSpec`, see the community-maintained
 
 ### Upgrading
 
+If you ship `libnts_rust` separately, rebuild it from the same release
+as the Dart bindings and deploy both together. The 13.1 bindings change
+native dispatch indices. `NtsBridge.ensureInitialized()` rejects a 13.0.0
+library with `StateError` even if you never use the new constructor.
+
 Upgrading from 12.x? Wrap a `DateTime` override in
 `VerificationTime.exact(instant)` or use `VerificationTime.atLeast(floor)`
 for a lower bound. Use the same policy when warming and querying to
@@ -1053,6 +1058,45 @@ still awaiting its library load has not installed entrypoint state
 yet, so `state` reads `uninitialized` for the whole of that window and
 a second call site guarding on it maps its library anyway.
 
+## Local checks for advancing verification floors
+
+If you advance a trusted lower bound on each sync, keep one
+`NtsClient.withBundledRevalidation()` and call `query` with
+`VerificationTime.atLeast(floor)`. This constructor fixes trust to
+`TrustMode.bundledOnly` and accepts either `cryptoPolicy`. The ordinary
+`NtsClient(trustMode: TrustMode.bundledOnly)` does **not** opt in.
+
+Exact cache hits still win. If the requested entry is absent, the client
+can use a session for the same key-exchange host and port whose original
+`atLeast` floor is strictly lower after rounding up to whole seconds.
+A handshake at F can serve F+3 then F+1, but each draw needs a separate
+check of the original chain and host against the bundled roots at
+`max(system_now, floor)`. No check authorizes a draw below F.
+
+The client keeps only complete chains of up to eight certificates and
+64 KiB of DER per eligible session. A local draw does not renew the
+24-hour idle lifetime. Missing evidence, an empty pool or a failed check
+falls back to normal checkout within the original timeout. A local check
+adds no key-exchange network time to `phaseTimings`; DNS for the UDP
+exchange can still contribute. Measure around the call for total latency.
+
+If NTP authentication fails or a stale-cookie notice (`NTSN`) matches
+the request, `query` drops the failed session and returns an error without
+retrying. Unlike a time sample, the notice is unauthenticated.
+
+For other sessions on the same client and key-exchange endpoint, what
+matters is **when the client installs the session**, not when the handshake
+finishes. The query sets a cutoff just before session lookup. Sessions
+installed before the cutoff can still serve their own policies, but not
+higher floors. For example, a concurrent warm-up can finish its handshake
+before the cutoff and install its session afterward. That session remains
+eligible for reuse across floors if it passes the usual checks.
+
+**A local check does not prove fresh possession of the TLS key or detect
+certificate rotation.** Use `warmCookies` for a fresh key exchange.
+`getTime` and `getTimeStrict` also start with a warm-up. Live-clock and
+`exact` queries, other trust modes and handshake sharing are unchanged.
+
 ## API summary
 
 | Symbol | Purpose |
@@ -1068,6 +1112,7 @@ a second call site guarding on it maps its library anyway.
 | `ntsDnsPoolStats()` | Synchronous snapshot of the bounded DNS resolver pool counters (`inFlight`, `highWaterMark`, `recovered`, `refused`, `spawnFailed`). See ARCHITECTURE.md for the saturation signature. |
 | `ntsTrustStatus()` | Synchronous snapshot (`NtsTrustStatus`) of the process-global trust-anchor diagnostic state. Seven observables: `defaultClientBackend` (resolved session backend most recently recorded by a default-singleton session checkout — session acquisition before NTP — or warm-cookies result; `null` until the first such event completes), four cumulative counters partitioning those recorded backend events by backend (`defaultBackendPlatformCount`, `defaultBackendHybridCount`, `defaultBackendWebpkiCount`, `defaultBackendCustomCount`; includes cache hits, waiters, and queries that fail after checkout, excludes failed KE attempts, and default-singleton `ntsGetTime` / `ntsGetTimeStrict` calls can contribute multiple events via their warm + burst sequence — not successful-query counts), `androidPlatformInitSucceeded` (static JNI bootstrap flag), and `androidHybridFallbackCount` (Android-only). Platform-irrelevant fields report sentinel values (`null` / `false` / `0`). Cheap enough for a UI poll loop. |
 | `NtsClient({trustMode = TrustMode.platformWithFallback, customRoots, cryptoPolicy = CryptoPolicy.standard})` | Owned client with its own policy-scoped `(host:port, verificationTime)` session table — cookies, AEAD keys, and KE sessions are isolated from the default singleton and from other clients. Methods: `query` / `warmCookies` / `getTime` / `getTimeStrict` (per-client equivalents of the top-level functions, taking `VerificationTime?` for exact or floor-clamped checks and `StrictClockContext?`; `warmCookies`/`getTime` replace only the matching `verificationTime` policy's cached session), `invalidate(spec)` (drop every cached session for `spec`'s `host:port` across all `VerificationTime` policies) / `clear()` (drop all; both calls also detach handshakes already in flight, new in 13.0, which may finish for their current callers but cannot refill the table or serve later calls), `dispose()` (release the native handle and the whole session table eagerly instead of waiting for the GC finalizer — optional, idempotent, and distinct from `clear()` in that it ends the client rather than emptying it), and the `trustMode` and `cryptoPolicy` getters. `customRoots` is required (and only valid) when `trustMode` is `TrustMode.custom`. |
+| `NtsClient.withBundledRevalidation({cryptoPolicy = CryptoPolicy.standard})` | Bundled-only client with [local checks for advancing verification floors](#local-checks-for-advancing-verification-floors) on `query`. New in 13.1. |
 | `kDefaultTimeout` | Package default for `timeout` (`Duration(milliseconds: 5000)`). |
 | `kDefaultDnsConcurrencyCap` | Package default for `dnsConcurrencyCap` (`4`, sized for mobile pthread-stack budgets — see the constant's dartdoc). |
 | `kDefaultBridgeConcurrencyCap` | Package default for `bridgeConcurrencyCap` (`4`, sized to the smallest common mobile FRB worker pool — see the constant's dartdoc). |
@@ -1086,7 +1131,7 @@ a second call site guarding on it maps its library anyway.
 | `NtsTrustStatus` | `defaultClientBackend`, `defaultBackendPlatformCount`, `defaultBackendHybridCount`, `defaultBackendWebpkiCount`, `defaultBackendCustomCount`, `androidPlatformInitSucceeded`, `androidHybridFallbackCount`. Returned by `ntsTrustStatus()`; the four `defaultBackend*Count` fields partition recorded default-singleton backend events (completed session checkouts before NTP, including cache hits, plus warm-cookies results, including waiters; failed KE attempts do not increment them, while queries failing after checkout still do, and default-singleton `ntsGetTime` / `ntsGetTimeStrict` can contribute multiple events). Per-counter monotonic across consecutive snapshots. |
 | `TrustMode` | `platformWithFallback` (default; falls back to the `webpki-roots` static bundle on `build_with_native_verifier` failure, on Android when JNI bootstrap has not succeeded since 12.0.0, or on Android when a non-null `VerificationTime` is supplied since 13.0.0), `platformOnly` (refuses the silent fallback; each of those conditions surfaces as `NtsError.trustBackendUnavailable`), `bundledOnly` (validates only against the bundled `webpki-roots` static set — no platform-store consultation, eliminating TLS-inspection exposure at the cost of rejecting private/enterprise-CA certificates), `custom` (validates only against caller-supplied roots passed as `customRoots` on the `NtsClient` constructor, PEM or DER). Caller-selected at `NtsClient` construction; immutable for the life of the client. See the per-variant dartdoc for the Android `HybridVerifier`'s separate per-chain interaction. |
 | `CryptoPolicy` | `standard` (default; offers hybrid `X25519MLKEM768` first with classical fallbacks, all TLS 1.3 cipher suites, and NTS AEADs `[17, 31, 15, 30]`), `strictPostQuantum` (fail-closed ML-KEM-only key exchange `X25519MLKEM768` / `SECP256R1MLKEM768` / `MLKEM1024` / `MLKEM768`, 256-bit-only TLS 1.3 cipher suites `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`, and 256-bit-only NTS AEADs `[17, 31]`; TLS 1.3 `CertificateVerify` and `rustls-webpki` chain validation still admit classical WebPKI + `ML-DSA-{44,65,87}`, while Android/Apple/Windows platform modes remain OS-dependent). Caller-selected at `NtsClient` construction (or per-call on `ntsGetTime` / `ntsGetTimeStrict`); immutable for the life of an `NtsClient`. |
-| `VerificationTime` | Sealed policy (`VerificationTime.exact(DateTime)` / `VerificationTime.atLeast(DateTime)`, new in 13.0.0) controlling the timestamp used for TLS certificate validity-window checks (`null` uses the live system clock). `exact` replaces `now` unconditionally (cold-start clock-skew rescue; sub-second precision truncated); `atLeast` clamps `max(system_now, floor)` inside `verify_server_cert` (RTC-rollback defence; sub-second precision rounded up to whole seconds so `effective_now >= floor` holds). Pre-1970 system clocks are handled without panicking inside rustls's time provider (with `null`, pre-epoch readings fail cleanly as `NtsError.network`). Strictly honoured on leaf and intermediate certificates by `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux platform — note that `rustls-webpki` does not check trust-anchor validity windows, including for `customRoots`), and forwarded to full-chain OS verifiers on Apple (`SecTrustSetVerifyDate`, where upstream `rustls-platform-verifier` rejects effective times before `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` / `NtsError.network` in both platform modes without construction-time fallback — use `bundledOnly` or `custom` for earlier dates) and Windows (`FILETIME`, failing closed past `2185-07-21T23:34:33Z` to guard against upstream `u64` overflow — use `bundledOnly` or `custom` for later dates), where OS-level revocation/OCSP caching remains OS-dependent. On Android (new in 13.0.0), because `X509TrustManagerExtensions.checkServerTrusted` ties intermediate/root checks to the device clock, a non-null `VerificationTime` routes `platformWithFallback` to `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails closed on `platformOnly` with `NtsError.trustBackendUnavailable`. Both the session cache and singleflight require exact `(host:port, verificationTime)` matching over the resolved whole-second policy after rounding, so distinct resolved policies never satisfy, fail, or overwrite each other (while sub-second inputs that round to the same whole-second policy share a slot/entry). |
+| `VerificationTime` | Sealed policy (`VerificationTime.exact(DateTime)` / `VerificationTime.atLeast(DateTime)`, new in 13.0.0) controlling the timestamp used for TLS certificate validity-window checks (`null` uses the live system clock). `exact` replaces `now` unconditionally (cold-start clock-skew rescue; sub-second precision truncated); `atLeast` clamps `max(system_now, floor)` inside `verify_server_cert` (RTC-rollback defence; sub-second precision rounded up to whole seconds so `effective_now >= floor` holds). Pre-1970 system clocks are handled without panicking inside rustls's time provider (with `null`, pre-epoch readings fail cleanly as `NtsError.network`). Strictly honoured on leaf and intermediate certificates by `WebPkiServerVerifier` (`bundledOnly`, `custom`, Linux platform — note that `rustls-webpki` does not check trust-anchor validity windows, including for `customRoots`), and forwarded to full-chain OS verifiers on Apple (`SecTrustSetVerifyDate`, where upstream `rustls-platform-verifier` rejects effective times before `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` / `NtsError.network` in both platform modes without construction-time fallback — use `bundledOnly` or `custom` for earlier dates) and Windows (`FILETIME`, failing closed past `2185-07-21T23:34:33Z` to guard against upstream `u64` overflow — use `bundledOnly` or `custom` for later dates), where OS-level revocation/OCSP caching remains OS-dependent. On Android (new in 13.0.0), because `X509TrustManagerExtensions.checkServerTrusted` ties intermediate/root checks to the device clock, a non-null `VerificationTime` routes `platformWithFallback` to `WebPkiServerVerifier` (reporting `TrustBackend.webpkiRoots`) and fails closed on `platformOnly` with `NtsError.trustBackendUnavailable`. By default the cache and singleflight require exact `(host:port, verificationTime)` matching after rounding. Sub-second inputs that round to the same policy share a slot and entry. Only `NtsClient.withBundledRevalidation` can recheck an earlier floor for a query; handshakes remain separate across policies. |
 | `TrustBackend` | `platform` (OS trust store via `rustls-platform-verifier`), `platformWithHybridFallback` (Android-only — platform verifier's view was overridden by the `webpki-roots` fallback for a curated platform-failure shape such as Let's Encrypt R12 missing-OCSP-AIA chains), `webpkiRoots` (`bundledOnly`, or `platformWithFallback` fallback on verifier construction failure, missing Android JNI bootstrap since 12.0.0, or non-null `VerificationTime` on Android since 13.0.0; loses visibility into MDM / user-installed roots), `custom` (caller-supplied custom root certificates authenticated the chain). Carried per-handshake on `NtsTimeSample.trustBackend` / `NtsWarmCookiesOutcome.trustBackend`, also exposed process-globally via `NtsTrustStatus.defaultClientBackend`. |
 | `NtsError` | Sealed class: `invalidSpec`, `network`, `keProtocol`, `ntpProtocol`, `authentication`, `timeout(TimeoutPhase)`, `noCookies`, `trustBackendUnavailable`, `internal`, `abiMismatch`, `clockFault(stage: ClockFaultStage, fault: StrictClockError, generation, trustBackend?)`. For `clockFault`, `trustBackend` identifies the backend attributed to the fault, when available. An admission fault can lack it even after a successful warm-up. `clockFault` means the clock the call was bound to could not vouch for the result; every entry point can raise it, with or without a `context`, because the native core runs its own clock reads strictly for every caller. |
 | `ClockFaultStage` | `admission`, `handshake`, `session`, `udp`, `receipt`, `awaitResult`, `attribution`, `projection`. Carried on `NtsError.clockFault` to name where in the call the read that faulted served. The first five are native stages any call can report; the last three are Dart-authored and fire only on the strict surfaces (`ntsGetTimeStrict`, `NtsClient.getTimeStrict`, or `ntsQuery` / `ntsWarmCookies` given `context`). |

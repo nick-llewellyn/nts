@@ -214,6 +214,24 @@ void main() {
       expect(NtsBridge.state, NtsBridgeState.native);
     });
 
+    test(
+      'bundled revalidation constructor round-trips native policies offline',
+      () {
+        for (final policy in CryptoPolicy.values) {
+          final client = NtsClient.withBundledRevalidation(
+            cryptoPolicy: policy,
+          );
+          try {
+            expect(client.trustMode, TrustMode.bundledOnly);
+            expect(client.cryptoPolicy, policy);
+            expect(client.invalidate(_cloudflare), isFalse);
+          } finally {
+            client.dispose();
+          }
+        }
+      },
+    );
+
     // Offline: a loopback listener stands in for a stalled NTS-KE server.
     // Disposing a real native bridge must settle the calls still queued
     // at the admission gate, and the call already running on a native

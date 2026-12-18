@@ -942,7 +942,7 @@ enum CryptoPolicy {
 /// change as described above; use [TrustMode.custom] with the private CA
 /// if a time override must work with a private chain.
 ///
-/// **Session-cache and singleflight isolation:** cached sessions and
+/// **Default session-cache and singleflight isolation:** cached sessions and
 /// in-flight singleflight handshakes are partitioned by exact
 /// `(host:port, verificationTime)` equality over the **resolved
 /// whole-second policy after rounding** (`exact` truncated to whole
@@ -962,6 +962,14 @@ enum CryptoPolicy {
 /// cache entry per distinct resolved floor within the 64-entry LRU /
 /// 24-hour TTL table; call `NtsClient.invalidate(spec)` to eagerly
 /// clear all policy entries for a host.
+///
+/// `NtsClient.withBundledRevalidation()` (new in 13.1) adds a query-only
+/// exception. If the requested entry is absent and the rounded `atLeast`
+/// floor is strictly higher than the original handshake's floor, the client
+/// can use one cookie after rechecking the original chain and host at
+/// `max(system_now, floor)`.
+/// This neither shares handshakes across policies nor caches the verdict
+/// or extends the session's idle lifetime.
 sealed class VerificationTime {
   const VerificationTime._();
 

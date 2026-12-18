@@ -5,6 +5,30 @@ Entries for `5.2.4` and earlier live in
 which is kept in the repository but excluded from the published
 tarball.
 
+## 13.1
+
+### Breaking
+
+- **Native ABI change for separately built libraries.** Adding
+  `NtsClient.withBundledRevalidation()` changes the generated dispatch
+  table. With the 13.1 Dart bindings, `NtsBridge.ensureInitialized()`
+  rejects a 13.0.0 native library with a `StateError`, even if you only
+  use existing APIs. As in 13.0.0, the Dart bindings and native library
+  must come from the same release. If you ship `libnts_rust` separately,
+  rebuild it from the matching 13.1 sources and deploy both together
+  ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
+
+### Added
+
+- `NtsClient.withBundledRevalidation()` lets a long-lived bundled-only
+  client reuse a session for a higher `VerificationTime.atLeast` floor.
+  Each such `query` rechecks the original chain and host at the later of
+  the live clock and the rounded floor, without renewing the idle lifetime.
+  This is not fresh TLS proof of possession. After an authentication
+  failure or stale-cookie response, reuse across floors requires a fresh
+  handshake (including one completed concurrently). Ordinary clients and
+  forced warm-ups are unchanged
+  ([#522](https://github.com/nick-llewellyn/nts/pull/522)).
 
 ## 13.0.0
 

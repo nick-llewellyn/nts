@@ -1494,6 +1494,7 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         atime: BootInstant::now(),
         retire_on_android_platform_init: false,
         verification_time: None,
+        peer_chain: None,
     }
 }
 
@@ -2968,32 +2969,11 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         .expect("client table poisoned")
         .insert(SessionKey::unpinned(&key), session);
 
-    let handler = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        let (n, src) = faux_server
-            .recv_from(&mut buf)
-            .expect("faux server recv_from");
-        // Same mode-bit flip as the default-client test: forces
-        // the AEAD verify in `parse_server_response` to trip a
-        // tag mismatch and raise `NtpError::Aead`, which is the
-        // canonical rekey signal `nts_query_inner` evicts on.
-        buf[0] = (buf[0] & !0b0000_0111) | 0b0000_0100;
-        faux_server
-            .send_to(&buf[..n], src)
-            .expect("faux server send_to");
-    });
-
     let spec = NtsServerSpec {
         host: host.to_owned(),
         port: server_port,
     };
-    let result = client.query(spec.clone(), 2_000, 64, None);
-    handler.join().expect("faux server thread panicked");
-
-    match result {
-        Err(NtsError::Authentication { .. }) => {}
-        other => panic!("expected NtsError::Authentication, got {other:?}"),
-    }
+    expect_loopback_auth_failure(&client, spec, faux_server, None);
 
     // Eviction landed on the client's own table.
     let g = client.table.map.lock().expect("client table poisoned");
@@ -3014,6 +2994,34 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         g.get(&SessionKey::unpinned(&key)).is_none(),
         "per-client query must not touch the default table",
     );
+}
+
+fn expect_loopback_auth_failure(
+    client: &NtsClient,
+    spec: NtsServerSpec,
+    faux_server: UdpSocket,
+    verification_time: Option<VerificationTime>,
+) {
+    let handler = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, src) = faux_server
+            .recv_from(&mut buf)
+            .expect("faux server recv_from");
+        // Same mode-bit flip as the default-client test: forces
+        // the AEAD verify in `parse_server_response` to trip a
+        // tag mismatch and raise `NtpError::Aead`, which is the
+        // canonical rekey signal `nts_query_inner` evicts on.
+        buf[0] = (buf[0] & !0b0000_0111) | 0b0000_0100;
+        faux_server
+            .send_to(&buf[..n], src)
+            .expect("faux server send_to");
+    });
+    let result = client.query(spec, 2_000, 64, verification_time);
+    handler.join().expect("faux server thread panicked");
+    match result {
+        Err(NtsError::Authentication { .. }) => {}
+        other => panic!("expected NtsError::Authentication, got {other:?}"),
+    }
 }
 
 // ------------------------------------------------------------------
@@ -5918,57 +5926,39 @@ fn nts_client_strict_pq_warm_cookies_succeeds_with_pq_256bit_peer() {
     );
 }
 
-#[test]
-fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
-    use crate::nts::aead::{AeadKey, KEY_LEN_SIV_512};
-    use crate::nts::ke::tests::loopback_preferred_aeads::{
-        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
-        TestKeServerConfig, TEST_VERIFY_TIME_MS,
-    };
-    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+/// The first cookie comes from KE. Each authenticated response supplies
+/// exactly the cookie the next request must present.
+fn serve_loopback_ntp(
+    udp: &UdpSocket,
+    ke: &crate::nts::ke::tests::loopback_preferred_aeads::ServerHandshakeResult,
+    cookies: &[[u8; 64]],
+) {
     use crate::nts::ntp::{
         ext_type, parse_authenticator_body, parse_extensions, NtpHeader, EXT_HEADER_LEN, HEADER_LEN,
     };
     use crate::nts::records::aead::AES_SIV_CMAC_512;
     use crate::nts::test_helpers::craft_response_with;
 
-    // Public `NtsClient::with_policy` → empty-cache `query` runs a fresh
-    // strict KE handshake and completes the authenticated AEAD-NTPv4 exchange.
-    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
-    udp.set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set UDP read timeout");
-    let udp_port = udp.local_addr().expect("UDP local addr").port();
-
-    let (query_port, ke_server) = spawn_ke_server_with_config(TestKeServerConfig {
-        provider: KeCryptoPolicy::Standard.crypto_provider(),
-        leaf_der_bytes: test_leaf_der(),
-        leaf_key_bytes: test_leaf_key_der(),
-        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
-        selected_aead_id: AES_SIV_CMAC_512,
-        expected_key_len: KEY_LEN_SIV_512,
-        server_cookie: vec![0xD2u8; 64],
-        ntp_port: Some(udp_port),
-    });
-
-    let ntp_server = std::thread::spawn(move || {
-        let ke = ke_server.join().expect("query KE server thread");
-        let server_c2s =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
-        let server_s2c =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.s2c).expect("server S2C key");
-
-        let mut buf = [0u8; 2048];
+    let server_c2s =
+        AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.c2s).expect("server C2S key");
+    let server_s2c =
+        AeadKey::from_keying_material(AES_SIV_CMAC_512, &ke.s2c).expect("server S2C key");
+    let mut buf = [0u8; 2048];
+    for (index, pair) in cookies.windows(2).enumerate() {
         let (n, src) = udp.recv_from(&mut buf).expect("UDP server recv");
         let req = &buf[..n];
         let hdr: [u8; HEADER_LEN] = req[..HEADER_LEN].try_into().expect("NTP header");
         let client_tx = NtpHeader::from_bytes(&hdr).transmit_timestamp;
         let exts = parse_extensions(&req[HEADER_LEN..]).expect("NTP extensions");
-        let uid = exts
+        let uid = &exts
             .iter()
             .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
             .expect("UID extension")
-            .body
-            .to_vec();
+            .body;
+        let mut sent = exts.iter().filter(|e| e.field_type == ext_type::NTS_COOKIE);
+        let cookie = sent.next().expect("cookie extension");
+        assert!(sent.next().is_none(), "more than one cookie in request");
+        assert!(cookie.body == pair[0], "unexpected cookie at query {index}");
         let auth_ext = exts.last().expect("authenticator extension");
         assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
         let auth_offset = req.len() - (EXT_HEADER_LEN + auth_ext.body.len());
@@ -5982,11 +5972,44 @@ fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
             .expect("server verifies client NTP request under exported C2S key");
         assert!(opened.is_empty());
 
-        let fresh_cookie = [0xD3u8; 64];
-        let reply = craft_response_with(&uid, &[&fresh_cookie], &server_s2c, &[], |h| {
+        let reply = craft_response_with(uid, &[&pair[1]], &server_s2c, &[], |h| {
             h.origin_timestamp = client_tx;
         });
         udp.send_to(&reply, src).expect("UDP server send");
+    }
+}
+
+#[test]
+fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
+    use crate::nts::aead::KEY_LEN_SIV_512;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
+        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
+    use crate::nts::records::aead::AES_SIV_CMAC_512;
+
+    // Public `NtsClient::with_policy` → empty-cache `query` runs a fresh
+    // strict KE handshake and completes the authenticated AEAD-NTPv4 exchange.
+    let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
+    udp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP read timeout");
+    let udp_port = udp.local_addr().expect("UDP local addr").port();
+    let cookies = [[0xD2; 64], [0xD3; 64]];
+    let (query_port, ke_server) = spawn_ke_server_with_config(TestKeServerConfig {
+        provider: KeCryptoPolicy::Standard.crypto_provider(),
+        leaf_der_bytes: test_leaf_der(),
+        leaf_key_bytes: test_leaf_key_der(),
+        expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+        selected_aead_id: AES_SIV_CMAC_512,
+        expected_key_len: KEY_LEN_SIV_512,
+        server_cookie: cookies[0].to_vec(),
+        ntp_port: Some(udp_port),
+    });
+
+    let ntp_server = std::thread::spawn(move || {
+        let ke = ke_server.join().expect("query KE server thread");
+        serve_loopback_ntp(&udp, &ke, &cookies);
         ke
     });
 
@@ -9293,16 +9316,13 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
     };
     use crate::nts::ke::{
         build_tls_config_with_policy, nts_crypto_provider, perform_handshake_with_tls_builder,
-        CustomRootsBytes, KeCryptoPolicy, KeTrustBackend, KeTrustMode, OFFERED_AEAD_IDS,
+        CustomRootsBytes, KeTrustBackend, KeTrustMode, OFFERED_AEAD_IDS,
     };
     use crate::nts::records::aead::AES_SIV_CMAC_512;
 
     let _shared = crate::nts::boottime::test_sync::shared();
     let clock = SequentialReader::bind();
-    let policy = HandshakePolicy {
-        trust_mode: KeTrustMode::PlatformWithFallback,
-        crypto_policy: KeCryptoPolicy::Standard,
-    };
+    let policy = HandshakePolicy::standard(KeTrustMode::PlatformWithFallback);
     let (ok_port, ok_server) = spawn_ke_server_with_config(TestKeServerConfig {
         provider: nts_crypto_provider(),
         leaf_der_bytes: test_leaf_der(),
@@ -9395,15 +9415,12 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
     };
     use crate::nts::ke::{
         build_tls_config_with_policy, perform_handshake_with_tls_builder, CustomRootsBytes,
-        KeCryptoPolicy, KeTrustBackend, KeTrustMode,
+        KeTrustBackend, KeTrustMode,
     };
 
     let _shared = crate::nts::boottime::test_sync::shared();
     let clock = SequentialReader::bind();
-    let policy = HandshakePolicy {
-        trust_mode: KeTrustMode::PlatformWithFallback,
-        crypto_policy: KeCryptoPolicy::Standard,
-    };
+    let policy = HandshakePolicy::standard(KeTrustMode::PlatformWithFallback);
     for uninit_jni in [true, false] {
         let (rej_port, rej_server) = spawn_reject_ke_server();
         let rej_spec = NtsServerSpec {
@@ -10189,6 +10206,927 @@ fn make_policy_session(
     s
 }
 
+mod floor_revalidation {
+    use super::*;
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        loopback_floor_handshake, loopback_floor_verifier, spawn_ke_server_on,
+        spawn_ke_server_with_config, test_leaf_der, test_leaf_key_der, TestKeServerConfig,
+    };
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use std::time::UNIX_EPOCH;
+
+    const START: u64 = 1_800_000_000;
+
+    fn floor(seconds: u64) -> Option<VerificationTimePolicy> {
+        Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
+            Duration::from_secs(seconds),
+        )))
+    }
+
+    fn fixture() -> (Arc<SessionTable>, NtsServerSpec, SessionKey) {
+        let mut table = SessionTable::new();
+        table.floor_verifier = Some(loopback_floor_verifier(
+            KeCryptoPolicy::Standard,
+            UNIX_EPOCH,
+        ));
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: 4460,
+        };
+        let mut s = make_policy_session(&spec.host, 71, 2, floor(START));
+        s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
+            test_leaf_der(),
+        )]));
+        s.trust_backend = TrustBackend::WebpkiRoots;
+        table.install(&spec, s);
+        let target = SessionKey::new(session_key(&spec), floor(START + 1));
+        (Arc::new(table), spec, target)
+    }
+
+    fn floor_server_config(
+        client: &NtsClient,
+        server_cookie: Vec<u8>,
+        ntp_port: Option<u16>,
+    ) -> TestKeServerConfig {
+        TestKeServerConfig {
+            provider: client.crypto_policy.crypto_provider(),
+            leaf_der_bytes: test_leaf_der(),
+            leaf_key_bytes: test_leaf_key_der(),
+            expected_offered_aeads: client.crypto_policy.offered_aead_ids(),
+            selected_aead_id: aead_ids::AES_SIV_CMAC_512,
+            expected_key_len: crate::nts::aead::KEY_LEN_SIV_512,
+            server_cookie,
+            ntp_port,
+        }
+    }
+
+    fn loopback_checkout(
+        client: &NtsClient,
+        listener: &TcpListener,
+        spec: &NtsServerSpec,
+        requested: Option<VerificationTimePolicy>,
+        calls: &Cell<usize>,
+    ) -> (QueryContext, KePhaseTimings) {
+        let clock = SequentialReader::bind();
+        let deadline = test_deadline_5s(&clock);
+        client
+            .table
+            .checkout_with_policy_and_android_init(
+                &clock,
+                spec,
+                deadline,
+                // Even loopback KE shares DNS workers with parallel tests.
+                64,
+                requested,
+                &|s, d, cap, rep| {
+                    assert_eq!(d, deadline);
+                    establish_session_with_handshake(
+                        &clock,
+                        s,
+                        d,
+                        cap,
+                        client.handshake_policy(),
+                        requested,
+                        rep,
+                        |req, reader| {
+                            assert_eq!(req.verification_time_override, requested);
+                            let server = spawn_ke_server_on(
+                                listener.try_clone().unwrap(),
+                                floor_server_config(client, vec![0; 16], None),
+                            );
+                            calls.set(calls.get() + 1);
+                            let outcome = loopback_floor_handshake(req, reader)?;
+                            server.join().unwrap();
+                            Ok(outcome)
+                        },
+                    )
+                },
+                &|| false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn loopback_ke_rechecks_later_floors_without_refreshing_or_rekeying() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let host = session_key(&spec);
+        let key = SessionKey::new(host.clone(), floor(START));
+        for crypto in [CryptoPolicy::Standard, CryptoPolicy::StrictPostQuantum] {
+            for opt_in in [false, true] {
+                let mut client = if opt_in {
+                    NtsClient::with_bundled_revalidation(crypto)
+                } else {
+                    NtsClient::with_policy(TrustMode::BundledOnly, crypto)
+                };
+                assert_eq!(client.trust_mode(), TrustMode::BundledOnly);
+                assert_eq!(client.handshake_policy().retain_peer_chain, opt_in);
+                if opt_in {
+                    client.table.floor_verifier =
+                        Some(loopback_floor_verifier(client.crypto_policy, UNIX_EPOCH));
+                }
+                let table = &client.table;
+                let calls = Cell::new(0);
+                let checkout = |step| {
+                    loopback_checkout(&client, &listener, &spec, floor(START + step), &calls)
+                };
+                let (first, _) = checkout(0);
+                let stamp = lock_recover(&table.map)[&key].atime;
+                let mut previous = first.session_generation;
+                for step in 1..=9 {
+                    // Synthetic replenishment, not a UDP exchange or latency measurement.
+                    table.deposit_cookies(&host, previous, vec![Zeroizing::new(vec![0; 16])]);
+                    let (ctx, timing) = checkout(step);
+                    assert_eq!(ctx.session_generation == first.session_generation, opt_in);
+                    if opt_in {
+                        assert_eq!(timing, KePhaseTimings::default());
+                        assert_eq!(ctx.tls_key_exchange_group, first.tls_key_exchange_group);
+                        assert_eq!(ctx.tls_cipher_suite, first.tls_cipher_suite);
+                    }
+                    previous = ctx.session_generation;
+                }
+                let expected = if opt_in { 1 } else { 10 };
+                assert_eq!(calls.get(), expected);
+                {
+                    let map = lock_recover(&table.map);
+                    assert_eq!(map.len(), expected);
+                    assert_eq!(map[&key].atime, stamp);
+                    assert_eq!(map[&key].peer_chain.is_some(), opt_in);
+                    assert_eq!(map[&key].cookies_remaining(), usize::from(!opt_in));
+                }
+                if opt_in {
+                    // The prior successes must not substitute for a new check.
+                    // Corrupt the retained chain only; the server is still valid.
+                    table.deposit_cookies(&host, previous, vec![Zeroizing::new(vec![0; 16])]);
+                    lock_recover(&table.map).get_mut(&key).unwrap().peer_chain = Some(Arc::from([
+                        rustls::pki_types::CertificateDer::from(vec![0]),
+                    ]));
+                    let (fresh, _) = checkout(9);
+                    assert_eq!(calls.get(), 2);
+                    assert_ne!(fresh.session_generation, previous);
+                    let map = lock_recover(&table.map);
+                    assert_eq!(map[&key].cookies_remaining(), 1);
+                    assert_eq!(
+                        map[&SessionKey::new(host.clone(), floor(START + 9))].generation,
+                        fresh.session_generation
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn advancing_floor_queries_reuse_authenticated_response_cookies() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        for crypto in [CryptoPolicy::Standard, CryptoPolicy::StrictPostQuantum] {
+            let mut client = NtsClient::with_bundled_revalidation(crypto);
+            client.table.floor_verifier =
+                Some(loopback_floor_verifier(client.crypto_policy, UNIX_EPOCH));
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let cookies = [1u8, 2, 3, 4].map(|id| [id; 64]);
+            let (port, server) = spawn_ke_server_with_config(floor_server_config(
+                &client,
+                cookies[0].to_vec(),
+                Some(udp.local_addr().unwrap().port()),
+            ));
+            let spec = NtsServerSpec {
+                host: "127.0.0.1".into(),
+                port,
+            };
+            // Warm through the normal install path with the test CA and fixed
+            // clock. Join the one-shot KE server before any public query: a
+            // fallback handshake cannot rescue a lost deposit.
+            let clock = SequentialReader::bind();
+            let warm = client
+                .table
+                .warm_cookies_with_policy_and_android_init(
+                    &clock,
+                    &spec,
+                    test_deadline_5s(&clock),
+                    64,
+                    floor(START),
+                    &|s, deadline, cap, reporter| {
+                        establish_session_with_handshake(
+                            &clock,
+                            s,
+                            deadline,
+                            cap,
+                            client.handshake_policy(),
+                            floor(START),
+                            reporter,
+                            loopback_floor_handshake,
+                        )
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!(warm.fresh_cookies, 1);
+            let ke = server.join().unwrap();
+            let key = SessionKey::new(session_key(&spec), floor(START));
+            let generation = lock_recover(&client.table.map)[&key].generation;
+            std::thread::scope(|scope| {
+                scope.spawn(|| serve_loopback_ntp(&udp, &ke, &cookies));
+                for step in 1..u64::try_from(cookies.len()).unwrap() {
+                    let millis = i64::try_from((START + step) * 1_000).unwrap();
+                    let sample = client
+                        .query(
+                            spec.clone(),
+                            5_000,
+                            64,
+                            Some(VerificationTime::AtLeast(millis)),
+                        )
+                        .unwrap();
+                    assert_eq!(sample.fresh_cookies, 1);
+                    assert_eq!(sample.phase_timings.connect_micros, 0);
+                    assert_eq!(sample.phase_timings.tls_handshake_micros, 0);
+                    assert_eq!(sample.phase_timings.ke_record_io_micros, 0);
+                    let map = lock_recover(&client.table.map);
+                    assert_eq!(map.len(), 1);
+                    assert_eq!(map[&key].generation, generation);
+                    assert_eq!(map[&key].cookies_remaining(), 1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn auth_failure_requires_fresh_ke_before_another_cross_floor_draw() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut client = NtsClient::with_bundled_revalidation(CryptoPolicy::Standard);
+        client.table.floor_verifier = Some(loopback_floor_verifier(
+            KeCryptoPolicy::Standard,
+            UNIX_EPOCH,
+        ));
+        let host = session_key(&spec);
+        let failed = next_session_generation();
+        let sibling = next_session_generation();
+        // The lower floor was established later, but still before the query.
+        // Comparing generation numbers to the failed one would miss it.
+        for (at, generation) in [(START + 1, failed), (START, sibling)] {
+            let mut s = make_policy_session(&spec.host, generation, 2, floor(at));
+            s.ntpv4_port = udp.local_addr().unwrap().port();
+            s.trust_backend = TrustBackend::WebpkiRoots;
+            s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
+                test_leaf_der(),
+            )]));
+            client.table.install(&spec, s);
+        }
+        expect_loopback_auth_failure(
+            &client,
+            spec.clone(),
+            udp,
+            Some(VerificationTime::AtLeast(
+                i64::try_from(START + 2).unwrap() * 1000,
+            )),
+        );
+        let calls = Cell::new(0);
+        let checkout = |at| loopback_checkout(&client, &listener, &spec, floor(at), &calls).0;
+        let fresh = checkout(START + 2);
+        assert_eq!(calls.get(), 1, "must not fall back to the sibling");
+        let map = lock_recover(&client.table.map);
+        assert!(!map.contains_key(&SessionKey::new(host.clone(), floor(START + 1))));
+        assert_eq!(
+            map[&SessionKey::new(host.clone(), floor(START))].cookies_remaining(),
+            2
+        );
+        drop(map);
+        assert_eq!(checkout(START).session_generation, sibling);
+        client.table.deposit_cookies(
+            &host,
+            fresh.session_generation,
+            vec![Zeroizing::new(vec![0; 16])],
+        );
+        assert_eq!(
+            checkout(START + 3).session_generation,
+            fresh.session_generation
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn warm_still_performs_ke_and_exact_hit_wins_over_revalidation() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let (table, spec, target) = fixture();
+        let requested = target.verification_time;
+        let warm = table
+            .warm_cookies_with_policy_and_android_init(
+                &clock,
+                &spec,
+                test_deadline_5s(&clock),
+                4,
+                requested,
+                &|s, _, _, _| {
+                    Ok((
+                        make_policy_session(&s.host, 72, 3, requested),
+                        KePhaseTimings::default(),
+                    ))
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(warm.fresh_cookies, 3);
+        let (ctx, _) = table
+            .checkout_with_policy_and_android_init(
+                &clock,
+                &spec,
+                test_deadline_5s(&clock),
+                4,
+                requested,
+                &|_, _, _, _| panic!("exact hit should use the warm result"),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(ctx.session_generation, 72);
+        let map = lock_recover(&table.map);
+        assert_eq!(map[&target].cookies_remaining(), 2);
+        assert_eq!(
+            map[&SessionKey::new(session_key(&spec), floor(START))].cookies_remaining(),
+            2
+        );
+    }
+
+    #[test]
+    fn rejected_check_uses_fresh_ke_only_for_requested_floor() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let (table, spec, _) = fixture();
+        let expired = floor(1_830_297_600);
+        let (ctx, _) = table
+            .checkout_with_policy_and_android_init(
+                &clock,
+                &spec,
+                test_deadline_5s(&clock),
+                4,
+                expired,
+                &|s, _, _, _| {
+                    Ok((
+                        make_policy_session(&s.host, 72, 2, expired),
+                        KePhaseTimings::default(),
+                    ))
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(ctx.session_generation, 72);
+        let map = lock_recover(&table.map);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map[&SessionKey::new(session_key(&spec), floor(START))].cookies_remaining(),
+            2
+        );
+    }
+
+    #[test]
+    fn ineligible_sources_are_skipped_without_spending_a_cookie() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let bundled = TrustBackend::WebpkiRoots;
+        // Vary one field at a time on an otherwise eligible source. Keep the
+        // map key fixed so the last case tests the stored policy independently.
+        for (backend, retire, policy) in [
+            (TrustBackend::Platform, false, floor(START)),
+            (bundled, true, floor(START)),
+            (bundled, false, floor(START - 1)),
+        ] {
+            let (table, spec, target) = fixture();
+            let source = SessionKey::new(session_key(&spec), floor(START));
+            {
+                let mut map = lock_recover(&table.map);
+                let session = map.get_mut(&source).unwrap();
+                session.trust_backend = backend;
+                session.retire_on_android_platform_init = retire;
+                session.verification_time = policy;
+            }
+            let draw = table
+                .revalidated_draw(&clock, test_deadline_5s(&clock), &spec, &target)
+                .unwrap();
+            assert!(draw.is_none(), "{backend:?}, retire={retire}, {policy:?}");
+            assert_eq!(lock_recover(&table.map)[&source].cookies_remaining(), 2);
+        }
+    }
+
+    #[test]
+    fn skips_other_policies_endpoints_expired_budgets_and_stale_sessions() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let clock = SequentialReader::bind();
+        let (table, spec, target) = fixture();
+        let deadline = test_deadline_5s(&clock);
+        let exact = Some(VerificationTimePolicy::Exact(UnixTime::since_unix_epoch(
+            Duration::from_secs(START + 1),
+        )));
+        for policy in [None, exact, floor(START - 1), floor(START)] {
+            let key = SessionKey::new(session_key(&spec), policy);
+            assert!(table
+                .revalidated_draw(&clock, deadline, &spec, &key)
+                .unwrap()
+                .is_none());
+        }
+        let other = NtsServerSpec {
+            port: 4461,
+            ..spec.clone()
+        };
+        let key = SessionKey::new(session_key(&other), target.verification_time);
+        assert!(table
+            .revalidated_draw(&clock, deadline, &other, &key)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            table.revalidated_draw(&clock, clock.instant().unwrap(), &spec, &target),
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                ..
+            })
+        ));
+        let source = SessionKey::new(session_key(&spec), floor(START));
+        let ttl = i64::try_from(SESSION_TABLE_IDLE_TTL.as_micros()).unwrap();
+        lock_recover(&table.map).get_mut(&source).unwrap().atime =
+            BootInstant::from_micros(clock.instant().unwrap().micros() - ttl);
+        assert!(table
+            .revalidated_draw(&clock, deadline, &spec, &target)
+            .unwrap()
+            .is_none());
+        assert_eq!(lock_recover(&table.map)[&source].cookies_remaining(), 2);
+    }
+
+    fn hit(
+        table: &SessionTable,
+        spec: &NtsServerSpec,
+        policy: Option<VerificationTimePolicy>,
+    ) -> QueryContext {
+        let clock = SequentialReader::bind();
+        table
+            .checkout_with_policy_and_android_init(
+                &clock,
+                spec,
+                test_deadline_5s(&clock),
+                4,
+                policy,
+                &|_, _, _, _| panic!("unexpected KE"),
+                &|| false,
+            )
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn rounded_floors_compare_to_the_ke_not_the_previous_draw_or_udp_name() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let (table, spec, _) = fixture();
+        let host = session_key(&spec);
+        let key = SessionKey::new(host.clone(), floor(START));
+        lock_recover(&table.map).get_mut(&key).unwrap().ntpv4_host = "redirect.invalid".into();
+        let rounded = |offset| {
+            validate_verification_time(Some(VerificationTime::AtLeast(
+                i64::try_from(START).unwrap() * 1000 + offset,
+            )))
+            .unwrap()
+        };
+        let checked = std::rc::Rc::new(Cell::new(0));
+        for (offset, expected_checks) in [(-999, 0), (0, 0), (2_001, 1), (1, 2), (999, 3)] {
+            let count = checked.clone();
+            AFTER_FLOOR_CHECK.set(Some(Box::new(move || count.set(count.get() + 1))));
+            let ctx = hit(&table, &spec, rounded(offset));
+            AFTER_FLOOR_CHECK.set(None);
+            assert_eq!(checked.get(), expected_checks);
+            assert_eq!(ctx.session_generation, 71);
+            assert_eq!(ctx.ntpv4_host, "redirect.invalid");
+            table.deposit_cookies(
+                &host,
+                ctx.session_generation,
+                vec![Zeroizing::new(vec![0; 16])],
+            );
+        }
+        assert_eq!(lock_recover(&table.map)[&key].cookies_remaining(), 2);
+        table.install(
+            &spec,
+            make_policy_session(&spec.host, 72, 1, floor(START + 2)),
+        );
+        table.evict_session(&host, 71, Some(72));
+        let map = lock_recover(&table.map);
+        assert!(!map.contains_key(&key));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.values().next().unwrap().generation, 72);
+    }
+
+    #[test]
+    fn highest_eligible_source_wins_and_a_rejection_never_tries_a_second_chain() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let (table, spec, _) = fixture();
+        let host = session_key(&spec);
+        let original = SessionKey::new(host.clone(), floor(START));
+        let newer = SessionKey::new(host.clone(), floor(START + 1));
+        let mut session = make_policy_session(&spec.host, 72, 2, newer.verification_time);
+        session.trust_backend = TrustBackend::WebpkiRoots;
+        session.peer_chain = lock_recover(&table.map)[&original].peer_chain.clone();
+        table.install(&spec, session);
+        assert_eq!(hit(&table, &spec, floor(START + 2)).session_generation, 72);
+        lock_recover(&table.map).get_mut(&newer).unwrap().peer_chain = Some(Arc::from([]));
+        let clock = SequentialReader::bind();
+        let target = SessionKey::new(host.clone(), floor(START + 2));
+        let draw = || {
+            table
+                .revalidated_draw(&clock, test_deadline_5s(&clock), &spec, &target)
+                .unwrap()
+        };
+        assert!(draw().is_none());
+        lock_recover(&table.map).get_mut(&newer).unwrap().peer_chain = None;
+        assert_eq!(draw().unwrap().session_generation, 71);
+        table.install(&spec, make_policy_session(&spec.host, 73, 1, floor(START)));
+        table.deposit_cookies(&host, 71, vec![Zeroizing::new(vec![0; 16])]);
+        table.evict_session(&host, 71, Some(72));
+        assert_eq!(lock_recover(&table.map)[&original].cookies_remaining(), 1);
+        assert!(draw().is_none());
+    }
+
+    #[test]
+    fn late_rekey_preserves_concurrent_ke_and_other_endpoints() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        for warm in [false, true] {
+            for fail_first in [false, true] {
+                let (table, spec, target) = fixture();
+                let host = session_key(&spec);
+                let source = SessionKey::new(host.clone(), floor(START));
+                let other = NtsServerSpec {
+                    port: 4461,
+                    ..spec.clone()
+                };
+                let evidence = lock_recover(&table.map)[&source].peer_chain.clone();
+                let session = |generation| {
+                    let mut s = make_policy_session(&spec.host, generation, 2, floor(START));
+                    s.trust_backend = TrustBackend::WebpkiRoots;
+                    s.peer_chain = evidence.clone();
+                    s
+                };
+                let sibling = next_session_generation();
+                table.install(&other, session(sibling));
+                table.install(&spec, session(next_session_generation()));
+                // The new KE has returned but has not yet been installed.
+                let pending = Cell::new(Some(session(0)));
+                let cutoff = next_session_generation();
+                let failed = hit(&table, &spec, target.verification_time);
+                // Exhaust the old pool so even a query can replace it.
+                hit(&table, &spec, floor(START));
+                let fail = || table.evict_session(&host, failed.session_generation, Some(cutoff));
+                if fail_first {
+                    fail();
+                }
+                let clock = SequentialReader::bind();
+                let handshake = |_: &NtsServerSpec, _, _, _: Option<&PhaseReporter>| {
+                    Ok((pending.take().unwrap(), KePhaseTimings::default()))
+                };
+                let deadline = test_deadline_5s(&clock);
+                if warm {
+                    table
+                        .warm_cookies_with_policy_and_android_init(
+                            &clock,
+                            &spec,
+                            deadline,
+                            4,
+                            floor(START),
+                            &handshake,
+                            &|| false,
+                        )
+                        .unwrap();
+                } else {
+                    table
+                        .checkout_with_policy_and_android_init(
+                            &clock,
+                            &spec,
+                            deadline,
+                            4,
+                            floor(START),
+                            &handshake,
+                            &|| false,
+                        )
+                        .unwrap();
+                }
+                if !fail_first {
+                    fail();
+                }
+                let fresh = hit(&table, &spec, target.verification_time);
+                assert!(fresh.session_generation > cutoff);
+                assert_eq!(
+                    hit(&table, &other, target.verification_time).session_generation,
+                    sibling
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opt_in_does_not_share_another_clients_chain_or_another_floors_handshake() {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let (table, spec, target) = fixture();
+        let other = NtsClient::with_bundled_revalidation(CryptoPolicy::StrictPostQuantum);
+        let clock = SequentialReader::bind();
+        assert!(other
+            .table
+            .revalidated_draw(&clock, test_deadline_5s(&clock), &spec, &target)
+            .unwrap()
+            .is_none());
+        // No usable evidence: the two misses must lead independent KEs.
+        lock_recover(&table.map)
+            .values_mut()
+            .next()
+            .unwrap()
+            .peer_chain = None;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = BoundedRelease::new();
+        let mut leaders = Vec::new();
+        for step in [1, 2] {
+            let entered = Arc::new(BoundedRelease::new());
+            leaders.push(spawn_blocking_policy_leader(
+                &table,
+                &spec,
+                floor(START + step),
+                71 + step,
+                &calls,
+                &entered,
+                &release,
+            ));
+            entered
+                .handle()
+                .wait_release(Duration::from_secs(5))
+                .unwrap();
+        }
+        assert_eq!(lock_recover(&table.inflight).len(), 2);
+        release.release();
+        for (i, leader) in leaders.into_iter().enumerate() {
+            assert_eq!(
+                leader.join().unwrap().unwrap().0.session_generation,
+                72 + i as u64
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_mutations_cannot_authorize_a_stale_draw() {
+        #[derive(Clone, Copy)]
+        enum Race {
+            Invalidate,
+            Clear,
+            Replace,
+            InstallTarget,
+            LastCookie,
+            SiblingRekey,
+        }
+        let _shared = crate::nts::boottime::test_sync::shared();
+        for race in [
+            Race::Invalidate,
+            Race::Clear,
+            Race::Replace,
+            Race::InstallTarget,
+            Race::LastCookie,
+            Race::SiblingRekey,
+        ] {
+            let (table, spec, target) = fixture();
+            let source = SessionKey::new(session_key(&spec), floor(START));
+            let unrelated = NtsServerSpec {
+                port: 4461,
+                ..spec.clone()
+            };
+            table.install(
+                &unrelated,
+                make_policy_session(&unrelated.host, 80, 1, None),
+            );
+            // Leave a single cookie. Pause the verifier after its verdict but
+            // before it can re-lock the map, while another caller runs.
+            assert_eq!(hit(&table, &spec, floor(START)).session_generation, 71);
+            let entered = Arc::new(BoundedRelease::new());
+            let release = BoundedRelease::new();
+            let ready = entered.clone();
+            let resume = release.handle();
+            let other = table.clone();
+            let endpoint = spec.clone();
+            let requested = target.clone();
+            let worker = thread::spawn(move || {
+                let clock = SequentialReader::bind();
+                AFTER_FLOOR_CHECK.set(Some(Box::new(move || {
+                    ready.release();
+                    resume.wait_release(Duration::from_secs(5)).unwrap();
+                })));
+                other.revalidated_draw(&clock, test_deadline_5s(&clock), &endpoint, &requested)
+            });
+            entered
+                .handle()
+                .wait_release(Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(hit(&table, &unrelated, None).session_generation, 80);
+            match race {
+                Race::Invalidate => assert!(table.invalidate(&spec)),
+                Race::Clear => table.clear(),
+                Race::Replace => {
+                    table.install(&spec, make_policy_session(&spec.host, 72, 1, floor(START)));
+                }
+                Race::InstallTarget => table.install(
+                    &spec,
+                    make_policy_session(&spec.host, 73, 1, target.verification_time),
+                ),
+                Race::LastCookie => {
+                    assert_eq!(hit(&table, &spec, floor(START + 2)).session_generation, 71);
+                }
+                Race::SiblingRekey => {
+                    table.install(
+                        &spec,
+                        make_policy_session(&spec.host, 72, 1, floor(START + 2)),
+                    );
+                    table.evict_session(&session_key(&spec), 72, Some(73));
+                }
+            }
+            release.release();
+            assert!(worker.join().unwrap().unwrap().is_none());
+            let map = lock_recover(&table.map);
+            match race {
+                Race::Invalidate | Race::Clear => assert!(!map.contains_key(&source)),
+                Race::Replace => assert_eq!(map[&source].cookies_remaining(), 1),
+                Race::InstallTarget => {
+                    assert_eq!(map[&source].cookies_remaining(), 1);
+                    assert_eq!(map[&target].cookies_remaining(), 1);
+                }
+                Race::LastCookie => assert_eq!(map[&source].cookies_remaining(), 0),
+                Race::SiblingRekey => {
+                    assert!(map[&source].peer_chain.is_none());
+                    assert_eq!(map[&source].cookies_remaining(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_generation_is_a_miss_but_a_future_session_stamp_is_a_clock_fault() {
+        use crate::nts::boottime::{invalidate_generation, test_sync};
+        let _exclusive = test_sync::exclusive();
+        let (table, spec, target) = fixture();
+        invalidate_generation();
+        let clock = SequentialReader::bind();
+        let deadline = test_deadline_5s(&clock);
+        assert!(table
+            .revalidated_draw(&clock, deadline, &spec, &target)
+            .unwrap()
+            .is_none());
+        let source = SessionKey::new(session_key(&spec), floor(START));
+        lock_recover(&table.map).get_mut(&source).unwrap().atime = deadline;
+        assert!(matches!(
+            table.revalidated_draw(&clock, deadline, &spec, &target),
+            Err(NtsError::ClockFault {
+                stage: ClockFaultStage::Session,
+                fault: NtsClockFault::Regression { .. },
+                ..
+            })
+        ));
+        assert_eq!(lock_recover(&table.map)[&source].cookies_remaining(), 2);
+    }
+
+    #[test]
+    fn expired_election_after_target_install_spends_neither_pool() {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _shared = test_sync::shared();
+        let seconds = std::rc::Rc::new(Cell::new(100));
+        let read = seconds.clone();
+        with_raw_override(
+            move || {
+                Ok(RawSample::Linux {
+                    sec: read.get(),
+                    nsec: 0,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let (table, spec, target) = fixture();
+                let requested = target.verification_time;
+                let other = table.clone();
+                let endpoint = spec.clone();
+                AFTER_FLOOR_CHECK.set(Some(Box::new(move || {
+                    other.install(
+                        &endpoint,
+                        make_policy_session(&endpoint.host, 72, 1, requested),
+                    );
+                })));
+                BEFORE_QUERY_ELECTION.set(Some(Box::new(move || seconds.set(105))));
+                let result = table.checkout_with_policy_and_android_init(
+                    &clock,
+                    &spec,
+                    test_deadline_5s(&clock),
+                    4,
+                    requested,
+                    &|_, _, _, _| panic!("expired fallback must not start KE"),
+                    &|| false,
+                );
+                assert!(matches!(
+                    result,
+                    Err(NtsError::Timeout {
+                        phase: TimeoutPhase::DnsTimeout,
+                        ..
+                    })
+                ));
+                let map = lock_recover(&table.map);
+                assert_eq!(
+                    map[&SessionKey::new(session_key(&spec), floor(START))].cookies_remaining(),
+                    2
+                );
+                assert_eq!(map[&target].cookies_remaining(), 1);
+                assert_eq!(map[&target].atime.micros(), 100_000_000);
+            },
+        );
+    }
+
+    #[test]
+    fn clock_and_deadline_are_checked_again_before_spending_a_cookie_or_retrying() {
+        use crate::nts::boottime::{
+            invalidate_generation, test_sync, with_raw_override, RawSample,
+        };
+        let _exclusive = test_sync::exclusive();
+        for (elapsed, rejected) in [(5, false), (5, true), (1, false), (0, false)] {
+            let seconds = std::rc::Rc::new(Cell::new(100));
+            let read = seconds.clone();
+            with_raw_override(
+                move || {
+                    Ok(RawSample::Linux {
+                        sec: read.get(),
+                        nsec: 0,
+                    })
+                },
+                || {
+                    let clock = SequentialReader::bind();
+                    let (table, spec, target) = fixture();
+                    let key = SessionKey::new(session_key(&spec), floor(START));
+                    if elapsed == 1 {
+                        // Original idle TTL expires during verification; the call
+                        // itself still has four seconds to run a fresh handshake.
+                        let ttl = i64::try_from(SESSION_TABLE_IDLE_TTL.as_micros()).unwrap();
+                        lock_recover(&table.map).get_mut(&key).unwrap().atime =
+                            BootInstant::from_micros(101_000_000 - ttl);
+                    }
+                    let deadline = test_deadline_5s(&clock);
+                    AFTER_FLOOR_CHECK.set(Some(Box::new(move || {
+                        seconds.set(100 + elapsed);
+                        if elapsed == 0 {
+                            invalidate_generation();
+                        }
+                    })));
+                    let requested = if rejected {
+                        floor(1_830_297_600)
+                    } else {
+                        target.verification_time
+                    };
+                    let result = table.checkout_with_policy_and_android_init(
+                        &clock,
+                        &spec,
+                        deadline,
+                        4,
+                        requested,
+                        &|s, d, _, _| {
+                            assert_eq!(elapsed, 1);
+                            assert_eq!(d, deadline);
+                            assert_eq!(clock.remaining_until(d).unwrap(), Duration::from_secs(4));
+                            Ok((
+                                make_policy_session(&s.host, 72, 1, requested),
+                                KePhaseTimings::default(),
+                            ))
+                        },
+                        &|| false,
+                    );
+                    match elapsed {
+                        0 => assert!(matches!(
+                            result,
+                            Err(NtsError::ClockFault {
+                                stage: ClockFaultStage::Session,
+                                ..
+                            })
+                        )),
+                        1 => assert_eq!(result.unwrap().0.session_generation, 72),
+                        _ => assert!(matches!(
+                            result,
+                            Err(NtsError::Timeout {
+                                phase: TimeoutPhase::DnsTimeout,
+                                ..
+                            })
+                        )),
+                    }
+                    if elapsed != 1 {
+                        assert_eq!(lock_recover(&table.map)[&key].cookies_remaining(), 2);
+                    }
+                },
+            );
+        }
+    }
+}
+
 /// SessionTable Phase A cache-hit enforcement:
 /// - Unpinned (`None`) cache does NOT satisfy `AtLeast(floor)`.
 /// - Lower-floor `AtLeast(f1)` cache does NOT satisfy `AtLeast(f2 > f1)`.
@@ -10558,6 +11496,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
 }
 
 thread_local! {
+    pub(super) static AFTER_FLOOR_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_QUERY_ELECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_RETRY_ELECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
@@ -11213,7 +12152,7 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     }
 
     // Evicting gen 100 drops ONLY the unpinned entry; gen 101 survives.
-    table.evict_session(&host_port, 100);
+    table.evict_session(&host_port, 100, None);
     {
         let g = table.map.lock().expect("table lock");
         assert!(g.get(&SessionKey::new(host_port.clone(), None)).is_none());

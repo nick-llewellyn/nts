@@ -143,7 +143,9 @@ pub(crate) fn craft_response_with(
     for c in fresh_cookies {
         plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, c));
     }
-    let nonce = vec![0x66u8; s2c.nonce_len()];
+    // Loopback queries can share one session key across multiple replies.
+    let mut nonce = vec![0u8; s2c.nonce_len()];
+    getrandom::fill(&mut nonce).expect("generate server response nonce");
     let sealed = s2c.seal_packet(&packet, &nonce, &plaintext).unwrap();
     let auth_body = encode_authenticator_body(&nonce, &sealed, 0).unwrap();
     packet.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth_body));
