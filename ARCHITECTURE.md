@@ -941,15 +941,18 @@ per iteration:
    draw incurs no KE network timings. It proves neither fresh TLS key
    possession nor that the server still presents this chain.
 
-   An opted-in query reserves a generation number before checkout. Both
-   query and warm-up leaders assign session generations at installation
-   under the map lock, not when the handshake returns. On `Aead` or a
-   matching `StaleCookie`, return the error without retrying, evict the
-   failed generation and clear the retained chains of other sessions
-   installed before that cutoff on the same client and KE endpoint.
-   Those sessions can still serve their own policies. A different session
-   installed during the query retains its chain, even if it replaced the
-   failed generation. Checking chain presence again under the lock keeps
+   An opted-in query reserves a generation number as its cutoff before
+   checkout. Query and warm-up leaders assign generations under the map
+   lock when they install a session, not when the handshake returns.
+   Only installation makes the session visible to other queries.
+
+   On `Aead` or a matching `StaleCookie`, return the error without retrying
+   and evict the failed generation regardless of its age. On the same client
+   and KE endpoint, clear the retained chains of other sessions installed
+   before the cutoff. They can still serve their own policies. A different
+   session installed after the cutoff retains its chain, even if it replaced
+   the failed generation. This holds even when the new handshake finished
+   before the cutoff. Checking chain presence again under the lock keeps
    a verification already in progress from drawing after revocation.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `SessionKey` to become the
