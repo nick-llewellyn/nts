@@ -30,16 +30,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # Same prerequisite as cross-platform.yml on a Flutter cache miss.
-      - name: Ensure unzip is available
-        shell: bash
-        run: |
-          if ! command -v unzip >/dev/null; then
-            choco install unzip --version=6.0.0.20250209 --yes --no-progress
-          fi
-          unzip -v >/dev/null
-
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      # Requires v2.24.0+ (subosito/flutter-action#409), which falls back
+      # to Windows system `tar.exe` when Git for Windows omits `unzip`.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           cache: true

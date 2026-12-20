@@ -131,20 +131,12 @@ jobs:
         working-directory: rust
         run: cargo test --lib --locked -- --nocapture
 
-      # flutter-action needs unzip on a cache miss. Git for Windows no
-      # longer always supplies it (actions/runner-images#15504).
-      - name: Ensure unzip is available for Flutter on Windows
-        if: runner.os == 'Windows'
-        run: |
-          if ! command -v unzip >/dev/null; then
-            choco install unzip --version=6.0.0.20250209 --yes --no-progress
-          fi
-          unzip -v >/dev/null
-
       # No `flutter-version` matrix: this workflow validates *platform*.
       # The SDK-floor matrix already lives in `ci.yml`.
+      # Requires v2.24.0+ (subosito/flutter-action#409), which falls back
+      # to Windows system `tar.exe` when Git for Windows omits `unzip`.
       - name: Setup Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: 'stable'
           cache: true
