@@ -8,6 +8,7 @@
 [![codecov](https://codecov.io/gh/nick-llewellyn/nts/graph/badge.svg)](https://codecov.io/gh/nick-llewellyn/nts)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=nick-llewellyn_nts&metric=alert_status)](https://sonarcloud.io/dashboard?id=nick-llewellyn_nts)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nick-llewellyn/nts/badge)](https://scorecard.dev/viewer/?uri=github.com/nick-llewellyn/nts)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13137/badge)](https://www.bestpractices.dev/projects/13137)
 [![Pub Version](https://img.shields.io/pub/v/nts.svg)](https://pub.dev/packages/nts)
 [![MIT License](https://img.shields.io/badge/license-MIT-purple.svg)](https://opensource.org/licenses/MIT)
 
