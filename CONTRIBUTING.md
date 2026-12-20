@@ -98,6 +98,11 @@ belong in separate pull requests.
 
 ## Quality gates
 
+New functionality and bug fixes are expected to add or update automated
+tests covering the changed behaviour — Rust unit tests under
+`rust/src/**` and/or Dart tests under `test/**` (and `example/test/**`
+for example or CLI changes).
+
 Run the gates relevant to your change before pushing. The full list,
 with the conditions under which each applies, is in
 [DEVELOPMENT.md](DEVELOPMENT.md#contribution-workflow); the common
