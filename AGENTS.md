@@ -927,8 +927,9 @@ Then push the branch and open a PR via the standard loop in the
 local `<protected-branch>`.** The two layers of defence are
 asymmetric across the two branch names:
 
-- For `main`, GitHub branch protection (with `enforce_admins: true`)
-  refuses the push at the remote, and the local `pre-push` hook
+- For `main`, the default-branch GitHub Repository Ruleset (with
+  `bypass_actors: []`, enforcing rules for admins too) refuses the
+  push at the remote, and the local `pre-push` hook
   refuses it too provided `core.hooksPath` was activated for this
   clone (see "Local hook setup" in `DEVELOPMENT.md`).
 - For `master`, no remote-side rule is configured in this repo —
@@ -969,21 +970,22 @@ consumes:
    tripping `pre-push` and layer 2. All three hooks require
    activation per clone: `git config core.hooksPath tool/hooks`.
    Without activation, layer 1 contributes nothing.
-2. **GitHub branch protection** — the rule on `main` does the
-   actual blocking at the remote and consists of two configured
-   gates:
-     - The protection rule itself refuses direct pushes from
-       non-admin contributors. `enforce_admins: true` extends
-       that refusal to admin/owner accounts, closing the
-       maintainer-bypass path that otherwise would let a single
-       `git push` skip every required check (re-apply with
-       `gh api -X POST /repos/<owner>/<repo>/branches/main/protection/enforce_admins`).
+2. **GitHub Repository Ruleset on `main`** — the active default-branch
+   ruleset does the actual blocking at the remote and consists of two
+   configured gates (inspect with
+   `gh api /repos/<owner>/<repo>/rules/branches/main`):
+     - The `pull_request`, `deletion`, `non_fast_forward`, and
+       `required_linear_history` rules refuse direct pushes, deletions,
+       and force pushes from non-admin contributors. Keeping
+       `bypass_actors: []` extends that refusal to admin/owner accounts,
+       closing the maintainer-bypass path that otherwise would let a
+       single `git push` skip every required check.
      - `required_status_checks` refuses the PR merge until the eight
-       listed contexts (`Detect changed paths`, `Dart tests gate`,
-       `Verify FRB bindings are in sync`, `Rust build + tests +
-       coverage`, `Hooks shell-syntax check`, `Hooks behaviour
+       listed GitHub Actions contexts (`Detect changed paths`, `Dart
+       tests gate`, `Verify FRB bindings are in sync`, `Rust build +
+       tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour
        check`, `Android KGP gate matrix`, `Dependency review`) report
-       success.
+       success against an up-to-date branch.
 
 CI is not a separate enforcement layer — it does not gate the
 merge. It runs the workflows that publish the status checks
@@ -995,9 +997,9 @@ gets validated rather than skipping every heavy job and reaching
 the merge gate unverified.
 
 The hook layer exists because the remote layer can only act once
-a commit already exists locally: the branch protection rule
+a commit already exists locally: the default-branch ruleset
 refuses the push from non-admin contributors (and from admins too
-once `enforce_admins: true` is set), and the
+while `bypass_actors` is empty), and the
 `required_status_checks` gate refuses the PR merge after CI
 publishes its statuses. A direct commit on local `main` is a
 recoverable mistake (either remote gate plus the linear-history

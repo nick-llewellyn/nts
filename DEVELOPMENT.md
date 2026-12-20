@@ -864,21 +864,26 @@ attribution is not rewritten on merge.
 
 ### Required `main` branch protection settings
 
-Configure these on GitHub at *Settings → Branches → Branch
-protection rules → main*:
+Configure these on GitHub as an active Repository Ruleset at
+*Settings → Rules → Rulesets* targeting `~DEFAULT_BRANCH` (with an
+empty `bypass_actors` list so administrators cannot bypass the rules;
+inspect the active rules with
+`gh api /repos/<owner>/<repo>/rules/branches/main`):
 
 | Setting | Value | Why |
 |---------|-------|-----|
-| Require a pull request before merging | **on** | Forces every change through the CI pipeline and creates a reviewable diff. |
-| Required number of approvals before merging | **0** | Solo-maintainer repo; CI is the gate, not a second pair of eyes. |
-| Dismiss stale pull request approvals when new commits are pushed | **off** | No-op at 0 approvals; explicitly off so the setting is unambiguous. |
-| Require status checks to pass before merging | **on** | Required checks: `Detect changed paths`, `Dart tests gate`, `Verify FRB bindings are in sync`, `Rust build + tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour check`, `Android KGP gate matrix`, `Dependency review`. Every PR to `main` triggers the workflow regardless of paths; irrelevant jobs skip via `if:` (skipped → passing for branch protection). `Detect changed paths` is required directly so a `changes`-job failure (transient paths-filter error, network blip) surfaces as a hard fail rather than cascading into "skipped → passing" on every dependent gate. The `Dart tests gate` aggregator job resolves a matrix-skip naming quirk: when the `build` job is skipped via `if:`, GitHub collapses both Flutter-version matrix legs into one check using the unexpanded template name, so the per-leg names cannot be required directly; the aggregator reports one stable name regardless of expansion, and additionally requires `needs.changes.result == 'success'` for defense-in-depth so a `changes` failure cannot leak through as a skip. `Hooks shell-syntax check` and `Hooks behaviour check` are both required so the local-enforcement layer fails closed on two separate regression shapes — parse / presence / exec-bit (caught by the syntax job) and runtime policy logic (caught by the behaviour job, which is the only check that would catch a recurrence of the round-9 unquoted-heredoc bug). The surrounding `rust`/`dart`/`bindings` filters don't cover `tool/hooks/`, so without these two gates a hook regression could merge unnoticed. `Android KGP gate matrix` is required for the same fail-closed reason on the Android side: the `newDsl` / `builtInKotlin` gate in `android/build.gradle.kts` is only exercised by `tool/test_android_kgp_gate.sh`, which no other job runs, so a regression in that gate would otherwise merge unnoticed. `Dependency review` is required so a PR cannot introduce a Dart or Rust dependency version with a moderate-or-higher advisory, which is what `SECURITY.md` promises; it is PR-only, runs on every PR, and judges only what the PR introduces. `Audit Rust dependencies` is deliberately not required; see [Dependency audit](#dependency-audit-audityml). Codecov keeps reporting on doc-only commits via `.codecov.yml` carryforward flags. |
-| Require branches to be up to date before merging | **on** | Catches semantic conflicts CI would miss when `main` advances mid-PR. |
-| Require conversation resolution before merging | **on** | Self-applied: forces the author to mark their own follow-ups as addressed. |
-| Require linear history | **on** | Pairs with the squash-only merge policy below; matches the `vX.Y.Z` tag-driven release flow. |
-| Allow force pushes | **off** | Protected refs should never rewrite history. |
-| Allow deletions | **off** | `main` is the canonical ref. |
-| Enforce all configured restrictions for administrators (`enforce_admins`) | **on** | Subjects the maintainer account to the rules configured above (required status checks, linear history, pull-request workflow). Without this, admins can bypass each of those rules with a single `git push` or web-UI merge, and the PR-only policy becomes advisory for the role most likely to violate it. Re-apply with `gh api -X POST /repos/<owner>/<repo>/branches/main/protection/enforce_admins`; toggle off with the matching `DELETE`. |
+| Require a pull request before merging (`pull_request`) | **on** | Forces every change through the CI pipeline and creates a reviewable diff. `allowed_merge_methods` is restricted to `["squash"]`, reinforcing the repo-level squash-only policy below. |
+| Required number of approvals before merging (`required_approving_review_count`) | **0** | Solo-maintainer repo; CI is the gate, not a second pair of eyes. |
+| Dismiss stale pull request approvals when new commits are pushed (`dismiss_stale_reviews_on_push`) | **off** | No-op at 0 approvals; explicitly off so the setting is unambiguous. |
+| Require extra approval for unattributed changes (`require_extra_approval_for_unattributed_changes`) | **off** | Explicitly off so automated or solo-maintainer PRs cannot unexpectedly require a non-author approval under the 0-approvals policy. |
+| Require status checks to pass before merging (`required_status_checks`) | **on** | Required checks (all pinned to GitHub Actions, `integration_id: 15368`, with `do_not_enforce_on_create: false`): `Detect changed paths`, `Dart tests gate`, `Verify FRB bindings are in sync`, `Rust build + tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour check`, `Android KGP gate matrix`, `Dependency review`. Every PR to `main` triggers the workflow regardless of paths; irrelevant jobs skip via `if:` (skipped → passing for branch protection). `Detect changed paths` is required directly so a `changes`-job failure (transient paths-filter error, network blip) surfaces as a hard fail rather than cascading into "skipped → passing" on every dependent gate. The `Dart tests gate` aggregator job resolves a matrix-skip naming quirk: when the `build` job is skipped via `if:`, GitHub collapses both Flutter-version matrix legs into one check using the unexpanded template name, so the per-leg names cannot be required directly; the aggregator reports one stable name regardless of expansion, and additionally requires `needs.changes.result == 'success'` for defense-in-depth so a `changes` failure cannot leak through as a skip. `Hooks shell-syntax check` and `Hooks behaviour check` are both required so the local-enforcement layer fails closed on two separate regression shapes — parse / presence / exec-bit (caught by the syntax job) and runtime policy logic (caught by the behaviour job, which is the only check that would catch a recurrence of the round-9 unquoted-heredoc bug). The surrounding `rust`/`dart`/`bindings` filters don't cover `tool/hooks/`, so without these two gates a hook regression could merge unnoticed. `Android KGP gate matrix` is required for the same fail-closed reason on the Android side: the `newDsl` / `builtInKotlin` gate in `android/build.gradle.kts` is only exercised by `tool/test_android_kgp_gate.sh`, which no other job runs, so a regression in that gate would otherwise merge unnoticed. `Dependency review` is required so a PR cannot introduce a Dart or Rust dependency version with a moderate-or-higher advisory, which is what `SECURITY.md` promises; it is PR-only, runs on every PR, and judges only what the PR introduces. `Audit Rust dependencies` is deliberately not required; see [Dependency audit](#dependency-audit-audityml). Codecov keeps reporting on doc-only commits via `.codecov.yml` carryforward flags. |
+| Require branches to be up to date before merging (`strict_required_status_checks_policy`) | **on** | Catches semantic conflicts CI would miss when `main` advances mid-PR. |
+| Require conversation resolution before merging (`required_review_thread_resolution`) | **on** | Self-applied: forces the author to mark their own follow-ups as addressed. |
+| Require linear history (`required_linear_history`) | **on** | Pairs with the squash-only merge policy below; matches the `vX.Y.Z` tag-driven release flow. |
+| Block force pushes (`non_fast_forward`) | **on** | Protected refs should never rewrite history. |
+| Restrict deletions (`deletion`) | **on** | `main` is the canonical ref. |
+| Copilot code review (`copilot_code_review`) | **on** (`review_on_push: true`, drafts off) | Automatically triggers a Copilot review on each push to a ready-for-review PR targeting `main`. |
+| Bypass list (`bypass_actors`) | **empty (`[]`)** | Subjects the maintainer/admin account to every rule configured above (required status checks, linear history, pull-request workflow) — the ruleset equivalent of classic `enforce_admins: true`. Without an empty bypass list, admins can bypass each rule with a single `git push` or web-UI merge, making the PR-only policy advisory for the role most likely to violate it. Repository Rulesets are also readable by OpenSSF Scorecard without an admin PAT, whereas classic branch protection is not. |
 
 The following three settings live under *Settings → General → Pull
 Requests* (repo-level, not branch-scoped) but are listed here because
@@ -948,8 +953,8 @@ The hooks are POSIX shell and depend only on `git` itself.
   branch.
 
 All three hooks honour the standard `--no-verify` escape; pair
-this layer with `enforce_admins: true` above so the bypass loses
-its second line of defence.
+this layer with the ruleset's empty `bypass_actors` list above so the
+bypass loses its second line of defence.
 
 The functional test suite for these hooks lives at
 `tool/hooks/test_hooks.sh` and can be run locally without arguments
