@@ -971,21 +971,26 @@ consumes:
    activation per clone: `git config core.hooksPath tool/hooks`.
    Without activation, layer 1 contributes nothing.
 2. **GitHub Repository Ruleset on `main`** — the active default-branch
-   ruleset does the actual blocking at the remote and consists of two
-   configured gates (inspect with
-   `gh api /repos/<owner>/<repo>/rules/branches/main`):
-     - The `pull_request`, `deletion`, `non_fast_forward`, and
-       `required_linear_history` rules refuse direct pushes, deletions,
-       and force pushes from non-admin contributors. Keeping
-       `bypass_actors: []` extends that refusal to admin/owner accounts,
-       closing the maintainer-bypass path that otherwise would let a
-       single `git push` skip every required check.
+   ruleset does the actual blocking at the remote (inspect the full
+   rule set with `gh api /repos/<owner>/<repo>/rules/branches/main`;
+   canonical table in `DEVELOPMENT.md`):
+     - The `pull_request` (with `required_review_thread_resolution:
+       true` and `allowed_merge_methods: ["squash"]`), `deletion`,
+       `non_fast_forward`, and `required_linear_history` rules refuse
+       direct pushes, deletions, force pushes, unresolved review
+       threads, and non-squash merges from non-admin contributors.
+       Keeping `bypass_actors: []` extends that refusal to admin/owner
+       accounts, closing the maintainer-bypass path that otherwise
+       would let a single `git push` skip every required check.
      - `required_status_checks` refuses the PR merge until the eight
        listed GitHub Actions contexts (`Detect changed paths`, `Dart
        tests gate`, `Verify FRB bindings are in sync`, `Rust build +
        tests + coverage`, `Hooks shell-syntax check`, `Hooks behaviour
        check`, `Android KGP gate matrix`, `Dependency review`) report
        success against an up-to-date branch.
+     - `copilot_code_review` (`review_on_push: true`, drafts excluded)
+       triggers an automated Copilot review on each push to a
+       ready-for-review PR.
 
 CI is not a separate enforcement layer — it does not gate the
 merge. It runs the workflows that publish the status checks

@@ -967,10 +967,10 @@ with `m: unbound variable` under `set -u` before the recovery
 recipe could print).
 
 This layer exists because the remote layer can only act after the
-commit already exists locally: GitHub branch protection rejects the
-push when `refs/heads/main` is updated, and the required-check /
-PR-only merge settings reject the merge when a PR is squashed on
-GitHub. Either way, a plain or merge commit on local `main` is
+commit already exists locally: the default-branch Repository Ruleset
+rejects the push when `refs/heads/main` is updated, and the
+required-check / PR-only merge rules reject the merge when a PR is
+squashed on GitHub. Either way, a plain or merge commit on local `main` is
 recoverable but it consumes a `git reflog` window and reorders the
 natural workflow; the commit-time hooks close that window for the
 two common shapes (plain commit, merge commit). Rebases that
