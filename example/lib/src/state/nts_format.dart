@@ -1211,7 +1211,9 @@ bool isErrorSeverity(NtsError err) =>
 ///   the `From<AeadError> for NtsError` impl in the same file).
 ///   [NtsErrorAuthentication] is reserved for
 ///   cryptographic-verification failures on a fully negotiated AEAD
-///   (tag mismatch, malformed AEAD input). A monitoring rule wired
+///   (tag mismatch; pre-tag wire-shape errors such as malformed nonces
+///   or short ciphertexts surface as non-refusal [NtsErrorNtpProtocol]
+///   instead). A monitoring rule wired
 ///   to "tag mismatch" alarms must therefore key on
 ///   [NtsErrorAuthentication] only, not [NtsErrorKeProtocol].
 /// - **NTP Kiss-of-Death (KoD) and unsynchronized-server states tunnel

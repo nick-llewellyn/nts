@@ -202,14 +202,17 @@ sealed class NtsError implements Exception {
     String? kissCode,
   }) = NtsErrorNtpProtocol;
 
-  /// AEAD seal/open failed (tag mismatch, malformed input).
+  /// AEAD seal/open failed (tag mismatch).
   ///
   /// Reserved for cryptographic-verification failures of the AEAD
   /// primitive itself on a fully negotiated algorithm — i.e. the
   /// `Aes128Siv`/`Aes256Siv`/`Aes128GcmSiv`/`Aes256GcmSiv`
   /// `decrypt`/`encrypt` call returned an error against a key derived
-  /// from the TLS exporter. A monitoring rule wired to "tag mismatch"
-  /// alarms should key on this variant only.
+  /// from the TLS exporter. Pre-tag wire-shape errors (malformed nonce
+  /// lengths, or ciphertexts shorter than the authentication tag)
+  /// surface as non-refusal [NtsError.ntpProtocol] instead and retain
+  /// the session. A monitoring rule wired to "tag mismatch" alarms
+  /// should key on this variant only.
   ///
   /// AEAD-algorithm *negotiation* failures during NTS-KE — a server
   /// picking an AEAD identifier this client does not implement —
@@ -435,14 +438,19 @@ final class NtsErrorKeProtocol extends NtsError {
 /// Variant: NTPv4 packet parsing or extension validation failed, or the
 /// server refused the request.
 ///
-/// Some of these failures come from the server itself: a refusal, a clock
-/// it reports as unsynchronized, or a reply that echoes the wrong request.
-/// They are authenticated, so they are reported as soon as they arrive.
+/// Some of these failures come from the server itself: an authenticated
+/// refusal, a clock it reports as unsynchronized, or a reply that echoes
+/// the wrong request. They passed the AEAD check, so they are reported as
+/// soon as they arrive (an authenticated `NTSN` also evicts the session
+/// immediately).
 ///
 /// The others come from a packet that did not prove where it came from.
 /// Since 14.0 such a packet is discarded and the call keeps waiting for a
-/// genuine reply, so the error means none arrived in time and describes the
-/// packet that was discarded. Earlier releases reported it at once.
+/// genuine reply — until the call deadline for malformed packets, or for
+/// up to 500 ms for an unauthenticated `NTSN` notice with a matching
+/// Unique Identifier (which then evicts the session). When reported, the
+/// error means no genuine reply arrived in time and describes the
+/// discarded packet. Earlier releases reported it at once.
 final class NtsErrorNtpProtocol extends NtsError {
   /// NTPv4 parse / extension / KoD diagnostic, for people to read. Test
   /// [kissCode] rather than this text to recognise a refusal.
@@ -496,7 +504,11 @@ final class NtsErrorNtpProtocol extends NtsError {
       : 'NtsError.ntpProtocol($message, backend: ${trustBackend!.name})';
 }
 
-/// Variant: AEAD seal/open failed (tag mismatch or malformed input).
+/// Variant: AEAD seal/open failed (tag mismatch).
+///
+/// Pre-tag wire-shape errors (malformed nonce lengths, or ciphertexts
+/// shorter than the authentication tag) surface as non-refusal
+/// [NtsErrorNtpProtocol] instead and retain the session.
 final class NtsErrorAuthentication extends NtsError {
   /// AEAD seal/open diagnostic.
   final String message;

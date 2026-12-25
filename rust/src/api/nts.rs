@@ -1513,12 +1513,15 @@ pub enum NtsError {
         /// when the server could not read the cookie (RFC 8915 §5.7).
         kiss_code: Option<String>,
     },
-    /// AEAD seal/open failed (tag mismatch, malformed input).
+    /// AEAD seal/open failed (tag mismatch).
     ///
     /// Reserved for cryptographic-verification failures of the AEAD
     /// primitive itself on a fully negotiated algorithm — i.e. the
     /// `aes_siv` / `aes_gcm_siv` `decrypt` / `encrypt` call returned
-    /// an error against a key derived from the TLS exporter. A
+    /// an error against a key derived from the TLS exporter. Pre-tag
+    /// wire-shape errors (malformed nonce lengths, or ciphertexts
+    /// shorter than the authentication tag) surface as non-refusal
+    /// `NtsError::NtpProtocol` instead and retain the session. A
     /// monitoring rule wired to "tag mismatch" alarms should key on
     /// this variant only.
     ///

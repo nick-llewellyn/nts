@@ -37,10 +37,14 @@ tarball.
   that could reach the socket could end a query with one packet, and one
   that could see the request could also make the client drop its session.
   If no genuine reply arrives, the call still reports why the packet was
-  rejected, but only once the timeout has passed. An unauthenticated
-  stale-cookie notice (`NTSN`) or a failed tag is acted on after half a
-  second; an authenticated `NTSN` now evicts the session immediately
-  (previously it returned an error without dropping the session)
+  rejected, but only once the timeout has passed. Malformed wire nonces
+  (such as a wrong-length GCM-SIV nonce) and ciphertexts shorter than the
+  authentication tag now surface as non-refusal `NtsError.ntpProtocol`
+  without dropping the session, rather than `NtsError.authentication`. An
+  unauthenticated stale-cookie notice (`NTSN`) or a failed tag is acted on
+  after half a second; an authenticated `NTSN` now evicts the session
+  immediately (previously it returned an error without dropping the
+  session)
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **On Android, the default trust mode no longer overrides a certificate
   that the platform reports as revoked.** Under
