@@ -2271,6 +2271,103 @@ mod receive_loop {
     }
 
     #[test]
+    fn a_malformed_nonce_does_not_shorten_the_wait_or_evict_the_session() {
+        fn exchange_gcm_siv(
+            timeout_ms: u32,
+            replies: impl FnOnce(&Request, &AeadKey) -> Vec<(Duration, Vec<u8>)> + Send + 'static,
+        ) -> Outcome {
+            let _shared = crate::nts::boottime::test_sync::shared();
+            let server = UdpSocket::bind("127.0.0.1:0").expect("bind server");
+            server
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("server read timeout");
+            let port = server.local_addr().expect("server addr").port();
+            let client = NtsClient::new();
+            let key = SessionKey::unpinned(&format!("127.0.0.1:{port}"));
+            let mut session = make_test_session("127.0.0.1", port, next_session_generation());
+            let gcm_key = AeadKey::from_keying_material(aead_ids::AES_256_GCM_SIV, &[0u8; 32])
+                .expect("32-byte GCM-SIV key");
+            session.aead_id = aead_ids::AES_256_GCM_SIV;
+            session.c2s_key = gcm_key.clone();
+            session.s2c_key = gcm_key.clone();
+            session.jar.put_many([vec![0xEF; 64]]);
+            lock_recover(&client.table.map).insert(key.clone(), session);
+            let handler = thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let (n, src) = server.recv_from(&mut buf).expect("server recv");
+                let header: [u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().expect("header");
+                let request = Request {
+                    uid: parse_extensions(&buf[HEADER_LEN..n])
+                        .expect("request extensions")
+                        .into_iter()
+                        .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
+                        .expect("request UID")
+                        .body,
+                    t1: NtpHeader::from_bytes(&header).transmit_timestamp,
+                };
+                for (delay, reply) in replies(&request, &gcm_key) {
+                    thread::sleep(delay);
+                    let _ = server.send_to(&reply, src);
+                }
+            });
+            let started = Instant::now();
+            let result = client.query(
+                NtsServerSpec {
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                },
+                timeout_ms,
+                64,
+                None,
+            );
+            let took = started.elapsed();
+            handler.join().expect("server thread");
+            let session_kept = lock_recover(&client.table.map).contains_key(&key);
+            Outcome {
+                result,
+                session_kept,
+                took,
+            }
+        }
+
+        fn bad_nonce_packet(r: &Request) -> Vec<u8> {
+            use crate::nts::ntp::{encode_authenticator_body, encode_extension, mode, VERSION_4};
+            let mut header = NtpHeader::client_request(0);
+            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+            header.stratum = 1;
+            header.origin_timestamp = r.t1;
+            let mut pkt = header.to_bytes().to_vec();
+            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &r.uid));
+            let auth = encode_authenticator_body(&[0xAA], &[0u8; 16], 0).expect("1-byte nonce");
+            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+            pkt
+        }
+
+        // A genuine reply arriving past REKEY_SIGNAL_GRACE still wins and
+        // keeps the session.
+        let past_grace = REKEY_SIGNAL_GRACE + Duration::from_millis(150);
+        let out = exchange_gcm_siv(2_000, move |r, key| {
+            let genuine = craft_response_with(&r.uid, &[&[7; 64]], key, &[], |h| {
+                h.origin_timestamp = r.t1;
+            });
+            vec![(NOW, bad_nonce_packet(r)), (past_grace, genuine)]
+        });
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        assert!(out.session_kept);
+
+        // With no genuine reply, wait the full deadline (past the 500 ms
+        // grace period) and do not evict the session.
+        let out = exchange_gcm_siv(800, move |r, _| vec![(NOW, bad_nonce_packet(r))]);
+        assert!(
+            matches!(&out.result, Err(NtsError::Authentication { message, .. }) if message.contains("nonce")),
+            "{:?}",
+            out.result
+        );
+        assert!(out.session_kept);
+        assert!(out.took >= Duration::from_millis(750), "{:?}", out.took);
+    }
+
+    #[test]
     fn silence_is_still_a_timeout() {
         let out = exchange(200, |_| Vec::new());
         assert!(

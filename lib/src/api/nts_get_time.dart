@@ -83,23 +83,32 @@ class _BurstPacer {
       handshake.connectMicros,
       handshake.tlsHandshakeMicros,
     );
-    limit = _atLeast(_kFirstAttempt, roundTrip * 2);
+    _udpLimit = _atLeast(_kFirstAttempt, roundTrip * 2);
   }
 
-  late Duration limit;
+  late Duration _udpLimit;
   int? _fastestMicros;
   bool _handshakeSuspected = false;
+  bool _retryHandshake = false;
+
+  Duration get limit => _retryHandshake ? _kGetTimeTimeout : _udpLimit;
+
+  bool get needsRecovery => _retryHandshake;
 
   void landed(NtsTimeSample sample) {
     // The NTP host can need its own lookup on every query.
     final cost = sample.roundTripMicros + sample.phaseTimings.dnsMicros;
     final fastest = _fastestMicros = math.min(_fastestMicros ?? cost, cost);
-    limit = _atLeast(_kMinAttempt, fastest * 2);
+    _udpLimit = _atLeast(_kMinAttempt, fastest * 2);
     _handshakeSuspected = false;
+    _retryHandshake = false;
   }
 
   // Whether [error] must end the burst instead of costing it one sample.
   bool endsBurst(NtsError error) {
+    // Consume any armed full-budget recovery so a UDP-side failure on the
+    // recovery attempt restores the paced limit instead of leaving it wide.
+    _retryHandshake = false;
     switch (error) {
       case NtsErrorNtpProtocol(:final kissCode):
         // The server asked the client to stop.
@@ -108,16 +117,18 @@ class _BurstPacer {
         // ran out waiting for the genuine reply.
         _lengthen();
       case NtsErrorTimeout(
-        phase: TimeoutPhase.connect ||
+        phase: TimeoutPhase.dnsTimeout ||
+            TimeoutPhase.connect ||
             TimeoutPhase.tls ||
             TimeoutPhase.keRecordIo,
       ):
         // Another caller used up or dropped the session, and this
-        // attempt was too short for the handshake that replaces it.
-        // Give one more handshake all the time there is.
+        // attempt was too short for the handshake that replaces it (or
+        // DNS timed out on either leg). Give one more attempt all the
+        // time there is.
         if (_handshakeSuspected) return true;
         _handshakeSuspected = true;
-        limit = _kGetTimeTimeout;
+        _retryHandshake = true;
       case NtsErrorTimeout():
         _lengthen();
       case NtsErrorNetwork():
@@ -143,7 +154,7 @@ class _BurstPacer {
   }
 
   void _lengthen() {
-    if (_fastestMicros == null) limit *= 2;
+    if (_fastestMicros == null) _udpLimit *= 2;
   }
 
   static Duration _atLeast(Duration floor, int micros) =>
@@ -327,7 +338,7 @@ Future<NtsSyncedTime> _getTime({
   Object? lastError;
   StackTrace? lastStack;
   String? kissCode;
-  for (var i = 0; i < burst; i++) {
+  for (var i = 0; i < burst || pacer.needsRecovery; i++) {
     final left = remaining();
     if (left < _kMinDispatchBudget) break;
     try {
@@ -502,7 +513,7 @@ Future<StrictSyncedTime> _getTimeStrict({
   Object? lastError;
   StackTrace? lastStack;
   String? kissCode;
-  for (var i = 0; i < burst; i++) {
+  for (var i = 0; i < burst || pacer.needsRecovery; i++) {
     // This reading is also the attribution floor for the sample the
     // query returns: a stamp below it predates the dispatch and cannot
     // be this query's receipt.

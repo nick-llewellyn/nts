@@ -4243,6 +4243,7 @@ void main() {
           '($path)', () async {
         const handshake = Duration(milliseconds: 2500);
         for (final phase in [
+          ffi.TimeoutPhase.dnsTimeout,
           ffi.TimeoutPhase.connect,
           ffi.TimeoutPhase.tls,
           ffi.TimeoutPhase.keRecordIo,
@@ -4263,15 +4264,90 @@ void main() {
         }
       });
 
+      test('a handshake timeout on the last burst iteration still gets its '
+          'full-budget recovery ($path)', () async {
+        const handshake = Duration(milliseconds: 2500);
+        for (final phase in [
+          ffi.TimeoutPhase.dnsTimeout,
+          ffi.TimeoutPhase.connect,
+          ffi.TimeoutPhase.tls,
+          ffi.TimeoutPhase.keRecordIo,
+        ]) {
+          final cutShort = ffi.NtsError.timeout(phase: phase);
+          // Single-cookie burst: recovery must not be dropped by the cap.
+          api.reset();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+          ];
+          expect(await samplesUsed(), 1, reason: 'burst=1 $phase');
+          expect(api.queryTimeouts[0], 1000, reason: 'burst=1 $phase');
+          expect(api.queryTimeouts[1], inInclusiveRange(6900, 7000));
+
+          // Multi-cookie burst failing on its final slot.
+          api.reset();
+          api.nextWarm = _ffiWarm(2);
+          api.queryScript = [
+            sample,
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+          ];
+          expect(await samplesUsed(), 2, reason: 'burst=2 $phase');
+          expect(api.queryTimeouts[1], 500, reason: 'burst=2 $phase');
+          expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+
+          // A failed recovery after the cap still stops after one try.
+          api.reset();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [cutShort, cutShort, sample];
+          await expectLater(samplesUsed(), throwsA(isA<NtsErrorTimeout>()));
+          expect(api.queryTimeouts, hasLength(2), reason: 'cap $phase');
+        }
+      });
+
+      test('a UDP rejection on the recovery attempt restores the steady-state '
+          'limit ($path)', () async {
+        const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        const unsync = ffi.NtsError.ntpProtocol(
+          message: 'server reports unsynchronized clock',
+        );
+        api.reset();
+        api.nextWarm = _ffiWarm(5);
+        api.queryScript = [
+          sample,
+          () {
+            api.suspendOffsetMicros += 500_000;
+            throw tls;
+          },
+          () {
+            api.suspendOffsetMicros += 200_000;
+            throw unsync;
+          },
+          lost,
+          sample,
+        ];
+        expect(await samplesUsed(), 2);
+        expect(api.queryTimeouts[1], 500);
+        expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+        // Restored to 500 ms so the lost datagram does not burn the budget.
+        expect(api.queryTimeouts[3], 500);
+        expect(api.queryTimeouts[4], 500);
+      });
+
       test('a second failure that may be a handshake ends the burst '
           '($path)', () async {
         const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        const dns = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsTimeout);
         const network = ffi.NtsError.network(message: 'refused');
         for (final (first, second) in [
           (tls, tls),
           (tls, network),
           (network, tls),
           (network, network),
+          (dns, dns),
+          (dns, network),
+          (network, dns),
         ]) {
           api.reset();
           api.nextWarm = _ffiWarm(8);

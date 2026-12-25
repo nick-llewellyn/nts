@@ -461,10 +461,13 @@ call. That part is yours.
   wait by 1.5 each time, up to 5 days, until a key exchange and a query
   with its keys have both succeeded.
 
-`NTSN` is not authenticated, because the server has no keys to sign it
-with. Someone who can see your traffic can forge one. A query ignores it
-if the genuine reply follows within half a second. Otherwise it costs you
-a handshake, but it can never produce a wrong time.
+`NTSN` is normally not authenticated, because a server that cannot read
+the cookie has no keys to sign it with. Someone who can see your traffic
+can forge one. A query ignores an unauthenticated `NTSN` if the genuine
+reply follows within half a second; otherwise it drops the session and
+costs you a handshake, but it can never produce a wrong time. If a server
+sends an authenticated `NTSN`, the client treats it as final and drops the
+session immediately.
 
 Below `ntsGetTime`, the package stops at protocol primitives by
 design: the right filter (lowest-delay, median, Marzullo across
@@ -1124,9 +1127,9 @@ exchange can still contribute. Measure around the call for total latency.
 Each `query` on this client records a cutoff just before session lookup.
 A successful query does not revoke eligibility for higher floors.
 The client applies the cutoff **only if NTP authentication fails or a
-stale-cookie notice (`NTSN`) matches the request**, and no genuine reply
-follows within half a second. Unlike a time sample, the notice is
-unauthenticated.
+stale-cookie notice (`NTSN`) matches the request**: immediately for an
+authenticated `NTSN`, or after half a second with no genuine reply for a
+failed tag or the usual unauthenticated `NTSN`.
 
 In either case, `query` drops the failed session and returns an error
 without retrying. For other sessions on the same client and key-exchange

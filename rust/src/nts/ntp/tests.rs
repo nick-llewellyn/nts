@@ -1137,3 +1137,30 @@ mod client_request {
         );
     }
 }
+
+mod error_classification {
+    use super::*;
+
+    #[test]
+    fn rekey_signal_excludes_pre_tag_aead_input_errors() {
+        assert!(NtpError::Aead(AeadError::OpenFailed).is_rekey_signal());
+        assert!(NtpError::Aead(AeadError::SealFailed).is_rekey_signal());
+        assert!(NtpError::StaleCookie.is_rekey_signal());
+        assert!(NtpError::KissOfDeath("NTSN".to_owned()).is_rekey_signal());
+
+        assert!(!NtpError::Aead(AeadError::InvalidNonceLength {
+            actual: 1,
+            expected: 12,
+        })
+        .is_rekey_signal());
+        assert!(!NtpError::Aead(AeadError::InvalidKeyLength {
+            actual: 1,
+            expected: 32,
+        })
+        .is_rekey_signal());
+        assert!(!NtpError::Aead(AeadError::UnsupportedAlgorithm(999)).is_rekey_signal());
+        assert!(!NtpError::KissOfDeath("RATE".to_owned()).is_rekey_signal());
+        assert!(!NtpError::EmptyNonce.is_rekey_signal());
+        assert!(!NtpError::Unsynchronized.is_rekey_signal());
+    }
+}

@@ -57,6 +57,27 @@ class _PolicyBridge extends MockNtsApi {
   _PolicyBridge() : super(random: _NeverZero());
 
   final calls = <(String, ffi.VerificationTime?)>[];
+  int? refuseAfterQueries;
+  String? refuseCode;
+  int _queriesRun = 0;
+
+  void resetRefusal() {
+    refuseAfterQueries = null;
+    refuseCode = null;
+    _queriesRun = 0;
+  }
+
+  void _maybeRefuse() {
+    final limit = refuseAfterQueries;
+    final code = refuseCode;
+    if (limit == null || code == null) return;
+    if (_queriesRun++ >= limit) {
+      throw ffi.NtsError.ntpProtocol(
+        message: "kiss-o'-death: $code",
+        kissCode: code,
+      );
+    }
+  }
 
   @override
   Future<ffi.NtsWarmCookiesOutcome> crateApiNtsNtsWarmCookies({
@@ -82,6 +103,7 @@ class _PolicyBridge extends MockNtsApi {
     ffi.VerificationTime? verificationTime,
   }) {
     calls.add(('singleton query', verificationTime));
+    _maybeRefuse();
     return super.crateApiNtsNtsQuery(
       spec: spec,
       timeoutMs: timeoutMs,
@@ -117,6 +139,7 @@ class _PolicyBridge extends MockNtsApi {
     ffi.VerificationTime? verificationTime,
   }) {
     calls.add(('client query', verificationTime));
+    _maybeRefuse();
     return super.crateApiNtsNtsClientQuery(
       that: that,
       spec: spec,
@@ -1007,6 +1030,78 @@ void main() {
 
       expect(out.successes.map((s) => s.source), ['nts_get_time']);
       expect(out.notes.single.json['missing'], ['strict']);
+    });
+
+    test(
+      'skips the strict half when legacy succeeds with a kissCode',
+      () async {
+        addTearDown(mockApi.resetRefusal);
+        mockApi
+          ..resetRefusal()
+          ..refuseAfterQueries = 1
+          ..refuseCode = 'RATE';
+        final out = _Recorder();
+
+        await runCompareHost(
+          pqHost,
+          out,
+          client: null,
+          context: StrictClockContext.resolveForTesting(),
+          requiredBackend: null,
+          verificationTime: null,
+        );
+
+        expect(out.events, [
+          'start nts_compare_clocks time.xargs.org',
+          'start nts_get_time time.xargs.org',
+          'success nts_get_time time.xargs.org',
+          'note:WARN nts_compare_clocks incomplete time.xargs.org',
+        ]);
+        expect(out.successes.single.text, contains('kiss=RATE'));
+        expect(out.successes.single.json['kiss_code'], 'RATE');
+        final note = out.notes.single;
+        expect(note.level, 'WARN');
+        expect(note.event, 'incomplete');
+        expect(note.text, contains('RATE'));
+        expect(note.json, {
+          'missing': ['strict'],
+          'kiss_code': 'RATE',
+        });
+      },
+    );
+
+    test('skips the strict half when legacy fails with a kissCode', () async {
+      addTearDown(mockApi.resetRefusal);
+      mockApi
+        ..resetRefusal()
+        ..refuseAfterQueries = 0
+        ..refuseCode = 'DENY';
+      final out = _Recorder();
+
+      await runCompareHost(
+        pqHost,
+        out,
+        client: null,
+        context: StrictClockContext.resolveForTesting(),
+        requiredBackend: null,
+        verificationTime: null,
+      );
+
+      expect(out.events, [
+        'start nts_compare_clocks time.xargs.org',
+        'start nts_get_time time.xargs.org',
+        'failure nts_get_time time.xargs.org',
+        'note:WARN nts_compare_clocks incomplete time.xargs.org',
+      ]);
+      expect(out.successes, isEmpty);
+      final note = out.notes.single;
+      expect(note.level, 'WARN');
+      expect(note.event, 'incomplete');
+      expect(note.text, contains('DENY'));
+      expect(note.json, {
+        'missing': ['legacy', 'strict'],
+        'kiss_code': 'DENY',
+      });
     });
   });
 

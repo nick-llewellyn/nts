@@ -6043,28 +6043,36 @@ where
         crate::nts::trust_state::TRUST_STATE.record_default_backend(ctx.trust_backend.into());
     }
 
-    // Fail-fast recovery: treat either signal as a reason to replace
+    // Fail-fast recovery: treat any rekey signal as a reason to replace
     // the session, not as proof that the server rotated its keys.
     // Draining a stale pool through repeated failures and per-source
     // exponential backoff has stalled recovery for hours downstream.
     //
-    // 1. `NtpError::Aead` — the local C2S seal in
-    //    `build_client_request` or the S2C verify in
-    //    `parse_server_response` failed. This can happen when the
-    //    server rotates its master key.
+    // 1. `NtpError::Aead(AeadError::SealFailed | AeadError::OpenFailed)` —
+    //    the local C2S seal in `build_client_request` or the S2C tag check
+    //    in `parse_server_response` failed. This can happen when the
+    //    server rotates its master key. Pre-tag input errors (such as
+    //    `InvalidNonceLength` on GCM-SIV) are excluded so malformed wire
+    //    packets are discarded without evicting a valid session.
     //
-    // 2. `NtpError::StaleCookie` — RFC 8915 §5.7 NTSN Kiss-of-Death
-    //    with a matching Unique Identifier (UID). A server that cannot
-    //    validate the cookie has no session keys to authenticate NTSN.
-    //    The UID correlates the reply with the request but cannot rule
-    //    out a forged notice from a peer that observed the UID. This
-    //    affects availability only: NTSN never yields a time sample,
-    //    and NTP time responses still require AEAD authentication.
+    // 2. `NtpError::StaleCookie` — RFC 8915 §5.7 unauthenticated NTSN
+    //    Kiss-of-Death with a matching Unique Identifier (UID). A server
+    //    that cannot validate the cookie has no session keys to
+    //    authenticate NTSN. The UID correlates the reply with the request
+    //    but cannot rule out a forged notice from a peer that observed the
+    //    UID. This affects availability only: NTSN never yields a time
+    //    sample, and NTP time responses still require AEAD authentication.
     //
-    // Neither signal is acted on while a genuine reply can still arrive;
-    // see `SentRequest::receive`.
+    // 3. `NtpError::KissOfDeath("NTSN")` — an authenticated NTSN that
+    //    passed the AEAD check. Unlike the two unauthenticated signals
+    //    above, `SentRequest::receive` treats it as final and returns it
+    //    immediately without waiting for `REKEY_SIGNAL_GRACE`, so it
+    //    evicts the session at once.
     //
-    // Either signal evicts the generation used by this query. On an
+    // Signals 1 (on receive) and 2 are not acted on while a genuine reply
+    // can still arrive; see `SentRequest::receive`.
+    //
+    // Any of these signals evicts the generation used by this query. On an
     // opted-in client, other sessions cached at this KE endpoint before
     // checkout lose cross-floor eligibility but keep their own-policy
     // cookies. A fresh eligible KE can restore cross-floor reuse. This

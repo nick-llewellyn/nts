@@ -280,16 +280,25 @@ impl NtpError {
     }
 
     /// Whether this failure is a reason to replace the cached session: a
-    /// failed tag, or an NTSN notice (RFC 8915 §5.7), which normally
-    /// arrives without authentication as [`Self::StaleCookie`].
+    /// failed AEAD seal/open, or an NTSN notice (RFC 8915 §5.7), which
+    /// normally arrives without authentication as [`Self::StaleCookie`].
+    ///
+    /// Pre-tag AEAD input errors (such as [`AeadError::InvalidNonceLength`]
+    /// on GCM-SIV) are excluded so a malformed wire packet is discarded
+    /// without shortening the receive wait or evicting a valid session.
     ///
     /// No wildcard arm, for the same reason as [`Self::is_authenticated`].
     #[must_use]
     pub fn is_rekey_signal(&self) -> bool {
         match self {
-            Self::Aead(_) | Self::StaleCookie => true,
+            Self::Aead(AeadError::OpenFailed | AeadError::SealFailed) | Self::StaleCookie => true,
             Self::KissOfDeath(code) => code == "NTSN",
-            Self::PacketTooShort
+            Self::Aead(
+                AeadError::InvalidNonceLength { .. }
+                | AeadError::InvalidKeyLength { .. }
+                | AeadError::UnsupportedAlgorithm(_),
+            )
+            | Self::PacketTooShort
             | Self::TruncatedExtension
             | Self::InvalidExtensionLength
             | Self::UnexpectedMode { .. }

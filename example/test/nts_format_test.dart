@@ -1476,6 +1476,42 @@ void main() {
       final out = formatGetTimeSuccess(synced);
       // Constructor default: errorBoundMicros = roundTripMicros ~/ 2.
       expect(out, contains('error≤±17.83ms (root distance)'));
+      expect(out, isNot(contains('kiss=')));
+    });
+
+    test('renders kissCode on the headline when the burst was refused', () {
+      final context = StrictClockContext.resolveForTesting();
+      final reading = context.now();
+      final utc = DateTime.utc(2026);
+      final legacy = NtsSyncedTime(
+        utcUnixMicros: utc.microsecondsSinceEpoch,
+        roundTripMicros: 20_000,
+        samplesUsed: 2,
+        trustBackend: TrustBackend.platform,
+        kissCode: 'RATE',
+      );
+      final strict = StrictSyncedTime(
+        context: context,
+        anchor: reading,
+        reference: reading,
+        utcUnixMicros: utc.microsecondsSinceEpoch,
+        roundTripMicros: 20_000,
+        samplesUsed: 2,
+        trustBackend: TrustBackend.platform,
+        kissCode: 'DENY',
+      );
+      expect(
+        formatGetTimeSuccess(legacy).split('\n').first,
+        endsWith('  kiss=RATE'),
+      );
+      expect(
+        formatGetTimeStrictSuccess(
+          strict,
+          provenance: context.provenance,
+          utcNow: utc,
+        ).split('\n').first,
+        endsWith('  kiss=DENY'),
+      );
     });
   });
 
@@ -1614,12 +1650,48 @@ void main() {
       expect(json['jitter_micros'], 400);
       expect(json['error_bound_micros'], 17_000);
       expect(json['trust_backend'], 'webpkiRoots');
+      expect(json['kiss_code'], isNull);
       // `utc` is the projected instant and agrees with its micros twin.
       final utc = DateTime.parse(json['utc'] as String);
       expect(utc.isUtc, isTrue);
       expect(utc.microsecondsSinceEpoch, json['utc_unix_micros']);
       expect(() => jsonEncode(json), returnsNormally);
     });
+
+    test(
+      'jsonGetTimeSuccess and jsonGetTimeStrictSuccess include kiss_code',
+      () {
+        final context = StrictClockContext.resolveForTesting();
+        final reading = context.now();
+        final utc = DateTime.utc(2026);
+        final legacy = NtsSyncedTime(
+          utcUnixMicros: utc.microsecondsSinceEpoch,
+          roundTripMicros: 20_000,
+          samplesUsed: 2,
+          trustBackend: TrustBackend.platform,
+          kissCode: 'RATE',
+        );
+        final strict = StrictSyncedTime(
+          context: context,
+          anchor: reading,
+          reference: reading,
+          utcUnixMicros: utc.microsecondsSinceEpoch,
+          roundTripMicros: 20_000,
+          samplesUsed: 2,
+          trustBackend: TrustBackend.platform,
+          kissCode: 'DENY',
+        );
+        expect(jsonGetTimeSuccess(legacy)['kiss_code'], 'RATE');
+        expect(
+          jsonGetTimeStrictSuccess(
+            strict,
+            provenance: context.provenance,
+            utcNow: utc,
+          )['kiss_code'],
+          'DENY',
+        );
+      },
+    );
 
     test('jsonGetTimeStrictSuccess adds the clock the result is bound to', () {
       final context = StrictClockContext.resolveForTesting();
@@ -1643,6 +1715,7 @@ void main() {
       expect(json['reference_micros'], strict.referenceMicros);
       expect(json['anchor_micros'], strict.anchorMicros);
       expect(json['error_bound_micros'], 21_000);
+      expect(json['kiss_code'], isNull);
       expect(() => jsonEncode(json), returnsNormally);
     });
 
@@ -2085,9 +2158,21 @@ void main() {
         jsonError(const NtsError.keProtocol(message: 'bad alpn'))['severity'],
         'error',
       );
+      expect(jsonError(const NtsError.ntpProtocol(message: 'bad pkt')), {
+        'error_type': 'NtpProtocol',
+        'message': 'NtpProtocol: bad pkt',
+        'severity': 'error',
+      });
       expect(
-        jsonError(const NtsError.ntpProtocol(message: 'bad pkt'))['severity'],
-        'error',
+        jsonError(
+          const NtsError.ntpProtocol(message: 'kod RATE', kissCode: 'RATE'),
+        ),
+        {
+          'error_type': 'NtpProtocol',
+          'message': 'NtpProtocol: kod RATE',
+          'severity': 'error',
+          'kiss_code': 'RATE',
+        },
       );
       expect(
         jsonError(const NtsError.internal(message: 'panic'))['severity'],

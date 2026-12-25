@@ -341,9 +341,11 @@ of rejection do not wait that long:
 
 - **Authenticated rejections** (a Kiss-o'-Death, an unsynchronized reply
   or a wrong origin timestamp, each past the AEAD check) are final.
-  Nothing better will follow.
-- **Rekey signals** (an `NTSN` notice with a matching Unique Identifier,
-  or a failed tag) shorten the wait to `REKEY_SIGNAL_GRACE`, 500 ms. An
+  Nothing better will follow. An authenticated `NTSN` also evicts the
+  session immediately.
+- **Unauthenticated rekey signals** (an unauthenticated `NTSN` notice with
+  a matching Unique Identifier, or a failed AEAD tag) shorten the wait to
+  `REKEY_SIGNAL_GRACE`, 500 ms. An
   observer can forge either, so the genuine reply gets time to arrive. A
   genuine `NTSN` is also unauthenticated and nothing follows it, so
   waiting for the whole deadline would charge every key rotation the
@@ -981,9 +983,11 @@ per iteration:
    lock when they install a session, not when the handshake returns.
    Only installation makes the session visible to other queries.
 
-   On `Aead` or a matching `StaleCookie` that no genuine reply followed
-   within the grace period, return the error without retrying and evict
-   the failed generation regardless of its age. On the same client and
+   On an authenticated `KissOfDeath("NTSN")` (immediately), or on a
+   failed `Aead` seal/open or a matching unauthenticated `StaleCookie`
+   that no genuine reply followed within the grace period, return the
+   error without retrying and evict the failed generation regardless of
+   its age. On the same client and
    KE endpoint, clear the retained chains of other sessions installed
    before the cutoff. They can still serve their own policies. A
    different session installed after the cutoff retains its chain, even

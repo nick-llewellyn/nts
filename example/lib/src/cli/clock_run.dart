@@ -15,6 +15,7 @@ import 'package:nts/nts.dart'
     show
         NtsClient,
         NtsError,
+        NtsErrorNtpProtocol,
         NtsServerSpec,
         NtsSyncedTime,
         StrictClockContext,
@@ -283,6 +284,22 @@ Future<NtsSyncedTime?> runLegacyHost(
   required TrustBackend? requiredBackend,
   required VerificationTime? verificationTime,
   String source = 'nts_get_time',
+}) async => (await _runLegacyHost(
+  spec,
+  out,
+  client: client,
+  requiredBackend: requiredBackend,
+  verificationTime: verificationTime,
+  source: source,
+)).time;
+
+Future<({NtsSyncedTime? time, String? kissCode})> _runLegacyHost(
+  NtsServerSpec spec,
+  ClockRunReporter out, {
+  required NtsClient? client,
+  required TrustBackend? requiredBackend,
+  required VerificationTime? verificationTime,
+  String source = 'nts_get_time',
 }) async {
   out.start(source, spec.host, 'Starting getTime');
   try {
@@ -291,7 +308,7 @@ Future<NtsSyncedTime?> runLegacyHost(
         : await client.getTime(spec: spec, verificationTime: verificationTime);
     if (requiredBackend != null && time.trustBackend != requiredBackend) {
       out.trustMismatch(source, spec.host, requiredBackend, time.trustBackend);
-      return null;
+      return (time: null, kissCode: time.kissCode);
     }
     out.success(
       source,
@@ -299,16 +316,18 @@ Future<NtsSyncedTime?> runLegacyHost(
       text: formatGetTimeSuccess(time),
       jsonPayload: jsonGetTimeSuccess(time),
     );
-    return time;
+    return (time: time, kissCode: time.kissCode);
   } on NtsError catch (err) {
+    final kissCode = err is NtsErrorNtpProtocol ? err.kissCode : null;
     if (_trustViolation(err, requiredBackend, out, source, spec.host)) {
-      return null;
+      return (time: null, kissCode: kissCode);
     }
     out.failure(source, spec.host, err);
+    return (time: null, kissCode: kissCode);
   } catch (err) {
     out.unhandled(source, spec.host, err);
   }
-  return null;
+  return (time: null, kissCode: null);
 }
 
 /// One `getTimeStrict` run bound to [context], with the same client
@@ -373,6 +392,8 @@ Future<StrictRun?> runStrictHost(
 /// the two projections taken at the same instant, as the GUI's Compare
 /// mode does. Both halves report under their own sources, so a consumer
 /// reading the stream sees each path's result as well as the comparison.
+/// Skips the strict half when the server refused the legacy call with a
+/// kiss code.
 Future<void> runCompareHost(
   NtsServerSpec spec,
   ClockRunReporter out, {
@@ -387,13 +408,28 @@ Future<void> runCompareHost(
     spec.host,
     'Starting legacy getTime, then strict getTimeStrict',
   );
-  final legacy = await runLegacyHost(
+  final legacyRun = await _runLegacyHost(
     spec,
     out,
     client: client,
     requiredBackend: requiredBackend,
     verificationTime: verificationTime,
   );
+  if (legacyRun.kissCode case final code?) {
+    final missing = [if (legacyRun.time == null) 'legacy', 'strict'];
+    out.note(
+      level: 'WARN',
+      source: source,
+      host: spec.host,
+      event: 'incomplete',
+      text:
+          'Comparison skipped \u2014 server refused legacy getTime with '
+          '$code; not starting strict getTimeStrict',
+      jsonPayload: {'missing': missing, 'kiss_code': code},
+    );
+    return;
+  }
+  final legacy = legacyRun.time;
   final strict = await runStrictHost(
     spec,
     out,
