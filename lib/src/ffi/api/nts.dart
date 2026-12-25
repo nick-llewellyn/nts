@@ -1658,9 +1658,10 @@ enum TrustBackend {
   /// `HybridVerifier` for one of the curated platform-failure shapes
   /// documented there (R8 stripped the AAR classes, or a `Revoked`
   /// verdict met the conditions listed on
-  /// [TrustMode.platformWithFallback]). Up to 13.x every `Revoked`
-  /// verdict was overridden. Indicates the platform verifier's view was rejected and the
-  /// static bundle was authoritative for this chain.
+  /// [TrustMode.platformWithFallback]). Up to 13.x that mode
+  /// retried every `Revoked` verdict. Indicates the platform
+  /// verifier's view was rejected and the static bundle was
+  /// authoritative for this chain.
   platformWithHybridFallback,
 
   /// [TrustMode.bundledOnly] was selected, or

@@ -618,12 +618,12 @@ enum TrustBackend {
   /// pinned corporate CAs.
   platform,
 
-  /// Android-only: the platform verifier ran first, but its result
-  /// was overridden by the `webpki-roots` fallback inside the
-  /// hybrid verifier for one of the curated platform-failure shapes
-  /// (R8 stripped the AAR classes, or a `Revoked` verdict met the
+  /// Android-only: the platform verifier ran first, but its result was
+  /// overridden by the `webpki-roots` fallback inside the hybrid
+  /// verifier for one of the curated platform-failure shapes (R8
+  /// stripped the AAR classes, or a `Revoked` verdict met the
   /// conditions listed on [TrustMode.platformWithFallback]). Up to 13.x
-  /// every `Revoked` verdict was overridden. Indicates the platform
+  /// that mode retried every `Revoked` verdict. Indicates the platform
   /// verifier's view was rejected and the static bundle was
   /// authoritative for this chain.
   platformWithHybridFallback,

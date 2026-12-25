@@ -70,6 +70,9 @@ internal object RevocationCheck {
         try {
             return check.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
         } finally {
+            // Without an interrupt: this keeps a check that has not started
+            // from starting, and leaves a running one alone.
+            check.cancel(false)
             threads.remove(check)
         }
     }
