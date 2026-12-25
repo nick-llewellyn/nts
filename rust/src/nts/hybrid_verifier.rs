@@ -1036,13 +1036,10 @@ mod tests {
         let (leaf, intermediates, server_name, now) = dummy_args();
         let result =
             verifier.verify_server_cert(&leaf, &intermediates, &server_name, b"staple", now);
-        assert!(
-            matches!(
-                result,
-                Err(Error::InvalidCertificate(CertificateError::Revoked))
-            ),
-            "{result:?}",
-        );
+        assert!(matches!(
+            result,
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        ));
         assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0);
         assert_eq!(verifier.fallback_count(), 0);
     }
