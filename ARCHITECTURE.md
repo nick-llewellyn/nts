@@ -1135,9 +1135,9 @@ The four resolutions (`TrustBackend`):
   CA independently of OS configuration, use `TrustMode.custom`.
 - **`platformWithHybridFallback`** — Android-only. The platform
   verifier ran first and rejected the chain, but the rejection
-  matched a curated platform-failure shape (a certificate revocation
-  list (CRL) that could not be downloaded, or R8-stripped AAR classes).
-  The `webpki-roots` static bundle was then consulted and accepted
+  matched a curated platform-failure shape (an unconfirmed `Revoked`
+  verdict, or R8-stripped AAR classes; see "Per-chain fallback on
+  Android" below). The `webpki-roots` static bundle was then consulted and accepted
   the chain. The decision is made inside `HybridVerifier`
   (`rust/src/nts/hybrid_verifier.rs`); the curated failure shapes
   are documented at the call site there. Indicates the platform
@@ -1226,11 +1226,14 @@ of these must hold:
 - The server stapled no OCSP response. Android rejects a stale or badly
   signed one, and the server chooses what it staples.
 - `RevocationCheck` (Kotlin, reached through `rust/src/android_init.rs`)
-  repeats the CRL check and finds that the CRL could not be downloaded, or
-  that it does not list the certificate. Android caches the first result
-  for 30 seconds. The repeat gets one second, and no answer means no retry.
+  repeats the certificate revocation list (CRL) check and finds that the
+  CRL could not be downloaded, or that it does not list the certificate.
+  Android caches the first result for 30 seconds. The repeat gets one
+  second, and no answer means no retry. A stalled download cannot be
+  interrupted, so at most four can hold a thread; further checks time out.
 
-Otherwise the verdict stands, and the caller sees `NtsError.network`.
+The upstream verifier drops the reason for its verdict, so this is a second
+check and not proof of what the first one found. Otherwise the verdict stands, and the caller sees `NtsError.network`.
 Some gaps remain. An attacker who blocks the CRL download can still have a
 revoked certificate accepted. Paths that never ask the platform do not
 check revocation: `bundledOnly`, `custom`, and the `webpkiRoots` fallbacks

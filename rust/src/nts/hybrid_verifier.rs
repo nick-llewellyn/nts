@@ -3,9 +3,9 @@
 //! Wraps [`rustls_platform_verifier::Verifier`] so that the system trust
 //! store (and any user / MDM-installed roots) remains the primary source
 //! of truth for chain validation. When the platform reports
-//! [`CertificateError::Revoked`] only because it could not download the
-//! certificate's revocation list (CRL), this verifier retries the chain
-//! against [`webpki_roots::TLS_SERVER_ROOTS`].
+//! [`CertificateError::Revoked`] and a second look at the certificate's
+//! revocation list (CRL) does not confirm it, this verifier retries the
+//! chain against [`webpki_roots::TLS_SERVER_ROOTS`].
 //!
 //! # Why
 //!
@@ -30,7 +30,11 @@
 //!   verdict has another cause.
 //! - The server stapled no OCSP response. Android rejects a staple that is
 //!   stale or badly signed, and the server chooses what it staples.
-//! - [`CrlProbe`] confirms that the CRL is the cause.
+//! - [`CrlProbe`] finds that the CRL could not be downloaded, or that it
+//!   does not list the certificate.
+//!
+//! The upstream verifier drops the reason for its verdict, so this is a
+//! second check and not proof of what the first one found.
 //!
 //! An attacker who can block the CRL download can still have a revoked
 //! certificate accepted, as with an OCSP responder. `PlatformOnly` closes
@@ -118,7 +122,7 @@ fn names_ocsp_responder(cert: &CertificateDer<'_>) -> bool {
 }
 
 /// Platform-first verifier with a webpki-roots safety net for chains
-/// whose only platform-side failure is a CRL that could not be downloaded.
+/// that the platform reported as revoked without a CRL to confirm it.
 ///
 /// Construction is cheap: the platform [`Verifier`][PlatformVerifier]
 /// uses the provided `CryptoProvider` and the webpki-roots trust anchor
@@ -259,10 +263,10 @@ impl HybridVerifier {
         self
     }
 
-    /// Whether a `Revoked` verdict from the platform only means that it
-    /// could not download the CRL. The probe goes last because it repeats
-    /// part of the platform's check.
-    fn revoked_for_want_of_a_crl(
+    /// Whether a `Revoked` verdict from the platform may be retried, as set
+    /// out in the module docs. The probe goes last because it repeats part
+    /// of the platform's check.
+    fn may_retry_revoked(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
@@ -336,7 +340,7 @@ impl ServerCertVerifier for HybridVerifier {
             Ok(v) => Ok(v),
             Err(Error::InvalidCertificate(CertificateError::Revoked))
                 if self.trust_mode == KeTrustMode::PlatformWithFallback
-                    && self.revoked_for_want_of_a_crl(end_entity, intermediates, ocsp_response) =>
+                    && self.may_retry_revoked(end_entity, intermediates, ocsp_response) =>
             {
                 let fallback = self.fallback()?;
                 let result = fallback.verify_server_cert(
@@ -359,7 +363,7 @@ impl ServerCertVerifier for HybridVerifier {
                     let host = host_for_log(server_name);
                     log::warn!(
                         target: "nts::hybrid_verifier",
-                        "platform verifier could not download the CRL for {host}; webpki-roots fallback accepted the chain (see the README's Android notes on android:networkSecurityConfig)",
+                        "platform verifier reported Revoked for {host}, but a second CRL check did not confirm it; webpki-roots fallback accepted the chain (blocked CRL downloads are one cause — see the README's Android notes on android:networkSecurityConfig)",
                     );
                     self.record_fallback();
                 }
@@ -1043,12 +1047,14 @@ mod tests {
     /// A `Revoked` verdict is final unless every condition for the retry
     /// holds, although the fallback would accept the chain each time.
     #[test]
-    fn platform_with_fallback_retries_revoked_only_for_want_of_a_crl() {
-        // An authorityInfoAccess entry that names a responder, between
-        // other bytes, and one for `id-ad-caIssuers`, which does not.
-        let with_responder = [b"leaf".as_slice(), &OCSP_ACCESS_METHOD, b"\x86\x01u"].concat();
-        let mut ca_issuers = with_responder.clone();
-        ca_issuers[13] = 0x02;
+    fn platform_with_fallback_retries_revoked_only_if_every_condition_holds() {
+        // authorityInfoAccess values as OpenSSL encodes them, each with the
+        // location "u": one names a responder, the other only the issuer's
+        // certificate. Written out, so that a wrong constant fails here.
+        let with_responder =
+            b"\x30\x0f\x30\x0d\x06\x08\x2b\x06\x01\x05\x05\x07\x30\x01\x86\x01u".to_vec();
+        let ca_issuers =
+            b"\x30\x0f\x30\x0d\x06\x08\x2b\x06\x01\x05\x05\x07\x30\x02\x86\x01u".to_vec();
 
         let unavailable: CrlProbe = |_, _| true;
         let not_the_cause: CrlProbe = |_, _| false;

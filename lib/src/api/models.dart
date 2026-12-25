@@ -621,9 +621,9 @@ enum TrustBackend {
   /// Android-only: the platform verifier ran first, but its result
   /// was overridden by the `webpki-roots` fallback inside the
   /// hybrid verifier for one of the curated platform-failure shapes
-  /// (the certificate's revocation list could not be downloaded, or R8
-  /// stripped the AAR classes). Since 14.0 the fallback no longer
-  /// overrides any other `Revoked` verdict. Indicates the platform
+  /// (R8 stripped the AAR classes, or a `Revoked` verdict met the
+  /// conditions listed on [TrustMode.platformWithFallback]). Up to 13.x
+  /// every `Revoked` verdict was overridden. Indicates the platform
   /// verifier's view was rejected and the static bundle was
   /// authoritative for this chain.
   platformWithHybridFallback,
@@ -733,11 +733,20 @@ enum TrustMode {
   /// Default behaviour.
   ///
   /// On Android this mode also retries a chain that the platform
-  /// verifier rejected, if R8 stripped the verifier's classes or if the
-  /// certificate names no OCSP responder and its revocation list could
-  /// not be downloaded. The static bundle does not check revocation.
-  /// Since 14.0 every other `Revoked` verdict is final and surfaces as
-  /// [NtsErrorNetwork]; earlier releases retried them all.
+  /// verifier rejected, in two cases. One is that R8 stripped the
+  /// verifier's classes. The other, since 14.0, is a `Revoked` verdict
+  /// that meets all of these conditions:
+  ///
+  /// - The certificate names no OCSP responder.
+  /// - The server stapled no OCSP response.
+  /// - A second check finds that the certificate's revocation list
+  ///   could not be downloaded, or does not list the certificate.
+  ///
+  /// Any other `Revoked` verdict is final ([NtsErrorNetwork]), and so is one whose
+  /// second check fails or takes too long. Earlier releases retried
+  /// every `Revoked` verdict. The static bundle does not check
+  /// revocation, so blocking the download of the list can still get a
+  /// revoked certificate accepted.
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
@@ -767,8 +776,8 @@ enum TrustMode {
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
-  ///    failure shapes (a certificate revocation list that could
-  ///    not be downloaded, and R8-stripped
+  ///    failure shapes (an unconfirmed `Revoked` verdict, as
+  ///    described on [TrustMode.platformWithFallback], and R8-stripped
   ///    `org.rustls.platformverifier.*` JNI failures). Both arms
   ///    now propagate the platform verifier's error verbatim. As a
   ///    result, a `platformOnly` Android caller will *never*

@@ -1101,10 +1101,10 @@ pub enum TrustBackend {
     /// Android-only: the platform verifier ran first, but its result
     /// was overridden by the `webpki-roots` fallback inside
     /// `HybridVerifier` for one of the curated platform-failure shapes
-    /// documented there (the certificate's revocation list could not be
-    /// downloaded, or R8 stripped the AAR classes). Since 14.0 the
-    /// fallback no longer overrides any other `Revoked` verdict.
-    /// Indicates the platform verifier's view was rejected and the
+    /// documented there (R8 stripped the AAR classes, or a `Revoked`
+    /// verdict met the conditions listed on
+    /// [`TrustMode::PlatformWithFallback`]). Up to 13.x every `Revoked`
+    /// verdict was overridden. Indicates the platform verifier's view was rejected and the
     /// static bundle was authoritative for this chain.
     PlatformWithHybridFallback,
     /// [`TrustMode::BundledOnly`] was selected, or
@@ -1140,11 +1140,20 @@ pub enum TrustMode {
     /// [`NtsClient::new`].
     ///
     /// On Android this mode also retries a chain that the platform
-    /// verifier rejected, if R8 stripped the verifier's classes or if
-    /// the certificate names no OCSP responder and its revocation list
-    /// could not be downloaded. The static bundle does not check
-    /// revocation. Since 14.0 every other `Revoked` verdict is final;
-    /// earlier releases retried them all.
+    /// verifier rejected, in two cases. One is that R8 stripped the
+    /// verifier's classes. The other, since 14.0, is a `Revoked` verdict
+    /// that meets all of these conditions:
+    ///
+    /// - The certificate names no OCSP responder.
+    /// - The server stapled no OCSP response.
+    /// - A second check finds that the certificate's revocation list
+    ///   could not be downloaded, or does not list the certificate.
+    ///
+    /// Any other `Revoked` verdict is final, and so is one whose
+    /// second check fails or takes too long. Earlier releases retried
+    /// every `Revoked` verdict. The static bundle does not check
+    /// revocation, so blocking the download of the list can still get a
+    /// revoked certificate accepted.
     PlatformWithFallback,
     /// Refuses every silent fallback to the `webpki-roots` static
     /// bundle. Use when a pinned corporate CA or an MDM-installed
@@ -1163,8 +1172,8 @@ pub enum TrustMode {
     /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
     ///    `HybridVerifier` no longer retries against `webpki-roots`
     ///    for the two curated fallback-eligible failure shapes
-    ///    (a certificate revocation list that could not be downloaded,
-    ///    and R8-stripped `org.rustls.platformverifier.*` JNI failures).
+    ///    (an unconfirmed `Revoked` verdict, as described on
+    ///    [`TrustMode::PlatformWithFallback`], and R8-stripped `org.rustls.platformverifier.*` JNI failures).
     ///    Both arms now propagate the platform verifier's error
     ///    verbatim. As a result, a `PlatformOnly` Android caller
     ///    will *never* observe
@@ -1454,8 +1463,8 @@ pub struct NtsTrustStatus {
     /// process start. Always zero on non-Android platforms (no
     /// `HybridVerifier` exists). Non-zero on Android indicates at
     /// least one chain arrived whose only platform-side failure was
-    /// a curated fallback-eligible shape (a revocation list that could
-    /// not be downloaded, R8-stripped AAR classes). `i64` for the same
+    /// a curated fallback-eligible shape (an unconfirmed `Revoked`
+    /// verdict, R8-stripped AAR classes). `i64` for the same
     /// binding reason as `default_backend_platform_count`.
     pub android_hybrid_fallback_count: i64,
 }

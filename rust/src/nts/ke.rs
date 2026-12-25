@@ -1810,7 +1810,7 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Verifier selection:
 /// - **Android**: [`HybridVerifier`](crate::nts::hybrid_verifier::HybridVerifier)
 ///   (platform verifier with a webpki-roots fallback that activates only on a
-///   `CertificateError::Revoked` caused by a CRL that could not be downloaded,
+///   `CertificateError::Revoked` that a second CRL check does not confirm,
 ///   or on the `rustls-platform-verifier` JNI-failure marker that R8-stripped
 ///   AAR classes produce). Although the module is compiled unconditionally
 ///   on all platforms to run contract tests in host CI, the verifier is only

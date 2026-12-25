@@ -16,7 +16,7 @@
 //!
 //! # Wire contract
 //!
-//! This module exports a single JNI symbol mangled for the Kotlin class
+//! From Kotlin to Rust, this module exports a single JNI symbol mangled for the Kotlin class
 //! `com.nllewellyn.nts.PlatformInit` declaring
 //!
 //! ```kotlin
@@ -29,11 +29,24 @@
 //! `NtsPlugin.onAttachedToEngine` hook. Consumers do not have to declare or
 //! call anything themselves — adding `nts` to `pubspec.yaml` is sufficient.
 //!
+//! From Rust to Kotlin, it calls one static method of
+//! `com.nllewellyn.nts.RevocationCheck` ([`RevocationCheck.kt`]):
+//!
+//! ```kotlin
+//! @JvmStatic fun isCrlUnavailableOrClean(chain: Array<ByteArray>): Boolean
+//! ```
+//!
+//! The class name, the method name and the signature are repeated here and
+//! in the keep rule in `android/consumer-rules.pro`. Change all three
+//! together. Nothing fails at build time if they differ: the lookup fails
+//! at runtime, a warning is logged, and no `Revoked` verdict is retried.
+//!
 //! The FQDN is intentionally neutral (under the maintainer's reverse-DNS
 //! rather than the example app's package) so the Rust crate ships a stable
 //! ABI that does not change when the example app is rebranded.
 //!
 //! [`PlatformInit.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt
+//! [`RevocationCheck.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/RevocationCheck.kt
 
 use std::sync::OnceLock;
 

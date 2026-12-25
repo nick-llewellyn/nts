@@ -16,8 +16,11 @@ tarball.
   server certificate was accepted and reported as
   `TrustBackend.platformWithHybridFallback`. The key exchange now fails
   with `NtsError.network`, which also covers connection failures. One
-  retry remains: when the certificate names no OCSP responder, as with
-  Let's Encrypt, and its revocation list (CRL) could not be downloaded.
+  retry remains. It requires that the certificate names no OCSP responder,
+  as with Let's Encrypt, that the server stapled no OCSP response, and
+  that a second check finds the certificate's revocation list (CRL) could
+  not be downloaded or does not list it. An attacker who blocks that
+  download can therefore still get a revoked certificate accepted.
   Handshakes that use the bundled roots from the start, for example with a
   `VerificationTime` on Android, still do not check revocation. Other
   trust modes and other platforms are unchanged
