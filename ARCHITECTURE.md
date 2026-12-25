@@ -792,10 +792,13 @@ sample lands. The limit applies from dispatch, so time spent queued at the
 bridge gate counts against the 8-second total but not against the
 attempt. The pacer also decides when to stop. A refusal or a failed tag
 ends the burst. If another caller has used up the session, a query runs a
-handshake; one that the server rejects ends the burst, and one that times
-out is tried once more with the whole remaining budget. A `Network` error
-does not say which leg failed, so a second one without a sample in between
-ends the burst as well. The receipt stamp closes the anchor gap: advancing
+handshake; one that the server rejects ends the burst. Handshake-phase
+timeouts (`dnsTimeout`, `connect`, `tls`, `keRecordIo`) and `Network`
+errors share one suspected-handshake allowance until a sample lands: a
+timeout gets one full-budget recovery attempt when it is the first such
+failure since the last sample, and any second such failure (timeout or
+`Network`, in either order) without a sample in between ends the burst.
+The receipt stamp closes the anchor gap: advancing
 the compensated UTC by `now − recvBoottimeMicros` (when the stamp
 passes an epoch-plausibility window; otherwise the post-`await`
 approximation) excludes scheduling latency that the pre-7.1

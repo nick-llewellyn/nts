@@ -4224,6 +4224,10 @@ void main() {
           ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
           // Junk arrived first, so the expired wait reports that instead.
           ffi.NtsError.ntpProtocol(message: 'packet too short'),
+          // Malformed GCM-SIV wire nonce surfaces as non-refusal NtpProtocol.
+          ffi.NtsError.ntpProtocol(
+            message: 'AEAD: AEAD expects a 12-byte nonce, got 1',
+          ),
         ]) {
           api.reset();
           api.nextWarm = _ffiWarm(8);
@@ -4235,6 +4239,40 @@ void main() {
           // 1 s and 2 s are too short; the third attempt is long enough.
           expect(api.queryTimeouts.take(3), [1000, 2000, 4000]);
         }
+      });
+
+      test('a replacement handshake with slow KE DNS does not inflate UDP '
+          'pacing before the first cache-hit sample ($path)', () async {
+        const cutShort = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        api.reset();
+        api.nextWarm = _ffiWarm(4);
+        api.queryScript = [
+          () {
+            api.suspendOffsetMicros += 1_000_000;
+            throw cutShort;
+          },
+          () {
+            api.suspendOffsetMicros += 3_060_000;
+            return _ffiSample(
+              roundTripMicros: 20_000,
+              phaseTimings: _ffiPhaseTimings(
+                dns: 3_000_000,
+                connect: 20_000,
+                tls: 20_000,
+              ),
+              recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+              recvClockGeneration: api.strictGeneration,
+            );
+          },
+          lost,
+          sample,
+        ];
+        expect(await samplesUsed(), 2);
+        expect(api.queryTimeouts[0], 1000);
+        expect(api.queryTimeouts[1], inInclusiveRange(6900, 7000));
+        // Slow KE DNS must not turn the lost UDP query into a 6 s wait.
+        expect(api.queryTimeouts[2], 1000);
+        expect(api.queryTimeouts[3], 2000);
       });
 
       // Another caller of the same client can use up or drop the session

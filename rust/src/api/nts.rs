@@ -1744,11 +1744,28 @@ impl From<KeFailure> for NtsError {
 
 impl From<NtpError> for NtsError {
     fn from(e: NtpError) -> Self {
-        if let NtpError::Aead(a) = e {
-            return Self::Authentication {
-                message: a.to_string(),
-                trust_backend: None,
-            };
+        if let NtpError::Aead(a) = &e {
+            match a {
+                AeadError::OpenFailed | AeadError::SealFailed => {
+                    return Self::Authentication {
+                        message: a.to_string(),
+                        trust_backend: None,
+                    };
+                }
+                AeadError::UnsupportedAlgorithm(_) => {
+                    return Self::KeProtocol {
+                        message: a.to_string(),
+                        trust_backend: None,
+                    };
+                }
+                // Pre-tag input-shape failures (such as a malformed wire
+                // nonce length on GCM-SIV) do not evict the session and
+                // must surface as non-refusal `NtpProtocol`, like
+                // `EmptyNonce` and `MalformedAuthenticator`, so callers
+                // (and `_BurstPacer`) do not treat them as terminal tag
+                // mismatches.
+                AeadError::InvalidNonceLength { .. } | AeadError::InvalidKeyLength { .. } => {}
+            }
         }
         // Server refusals keep their code as data, so a caller can back
         // off without parsing `message`. An unauthenticated NTSN carries
@@ -5812,6 +5829,7 @@ impl SentRequest<'_> {
     fn receive(&self) -> Result<VerifiedReply, NoReply> {
         let mut buf = [0u8; 2048];
         let mut listen_for = self.timeout;
+        let mut listen_deadline = self.deadline;
         let mut discarded: Option<NtpError> = None;
         loop {
             // Re-arm the read timeout against the call-wide deadline
@@ -5864,9 +5882,10 @@ impl SentRequest<'_> {
                 .read()
                 .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, self.clock))?;
             // Socket timeout rounding and wake-up delays can deliver a
-            // packet after expiry. Use the same generation-bound stamp,
-            // not a new read.
-            if receipt.micros >= self.deadline.micros() {
+            // packet after either the call deadline or a shortened rekey
+            // grace deadline. Use the same generation-bound stamp, not a
+            // new read.
+            if receipt.micros >= listen_deadline.micros() {
                 return Err(NoReply::after(
                     NtsError::Timeout {
                         phase: TimeoutPhase::Ntp,
@@ -5922,7 +5941,13 @@ impl SentRequest<'_> {
                 if !discarded.as_ref().is_some_and(NtpError::is_rekey_signal) {
                     let arrived =
                         Duration::from_micros(receipt.micros.abs_diff(self.started.micros()));
-                    listen_for = self.timeout.min(arrived + REKEY_SIGNAL_GRACE);
+                    let grace = self.timeout.min(arrived.saturating_add(REKEY_SIGNAL_GRACE));
+                    listen_for = grace;
+                    if let Ok(grace_deadline) = self.started.checked_add(grace) {
+                        if grace_deadline.micros() < listen_deadline.micros() {
+                            listen_deadline = grace_deadline;
+                        }
+                    }
                     discarded = Some(rejection);
                 }
             } else if discarded.is_none() {

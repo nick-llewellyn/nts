@@ -306,11 +306,14 @@ Future<NtsTimeSample> _defaultQuery({
 /// Since 14.0 the burst also ends as soon as the server refuses or a
 /// reply fails authentication. If another caller has used up the session,
 /// a query has to repeat the handshake. A handshake the server rejects
-/// ends the burst, and one that times out is tried once more. A second
-/// [NtsError.network] without a sample in between ends it too, because
-/// that can be a handshake as well. Samples already taken are used.
-/// Earlier releases carried on, which could repeat the handshake for every
-/// remaining query.
+/// ends the burst. Handshake-phase timeouts (`dnsTimeout`, `connect`,
+/// `tls`, `keRecordIo`) and [NtsError.network] share one suspected-
+/// handshake allowance until a sample lands: a timeout gets one
+/// full-budget recovery attempt only when it is the first such failure
+/// since the last sample, and any second such failure (timeout or
+/// [NtsError.network], in either order) without a sample in between ends
+/// the burst. Samples already taken are used. Earlier releases carried
+/// on, which could repeat the handshake for every remaining query.
 ///
 /// A refusal is thrown as [NtsErrorNtpProtocol] when no sample landed, and
 /// otherwise reported on [NtsSyncedTime.kissCode]. This call does not back

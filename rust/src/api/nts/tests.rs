@@ -2338,7 +2338,9 @@ mod receive_loop {
             header.origin_timestamp = r.t1;
             let mut pkt = header.to_bytes().to_vec();
             pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &r.uid));
-            let auth = encode_authenticator_body(&[0xAA], &[0u8; 16], 0).expect("1-byte nonce");
+            let mut bad_nonce = [0u8; 1];
+            getrandom::fill(&mut bad_nonce).expect("generate malformed nonce");
+            let auth = encode_authenticator_body(&bad_nonce, &[0u8; 16], 0).expect("1-byte nonce");
             pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
             pkt
         }
@@ -2356,15 +2358,164 @@ mod receive_loop {
         assert!(out.session_kept);
 
         // With no genuine reply, wait the full deadline (past the 500 ms
-        // grace period) and do not evict the session.
+        // grace period), keep the session, and surface non-refusal
+        // NtpProtocol rather than Authentication.
         let out = exchange_gcm_siv(800, move |r, _| vec![(NOW, bad_nonce_packet(r))]);
         assert!(
-            matches!(&out.result, Err(NtsError::Authentication { message, .. }) if message.contains("nonce")),
+            matches!(
+                &out.result,
+                Err(NtsError::NtpProtocol {
+                    message,
+                    kiss_code: None,
+                    ..
+                }) if message.contains("nonce")
+            ),
             "{:?}",
             out.result
         );
         assert!(out.session_kept);
         assert!(out.took >= Duration::from_millis(750), "{:?}", out.took);
+    }
+
+    #[test]
+    fn a_short_ciphertext_does_not_shorten_the_wait_or_evict_the_session() {
+        fn short_ct_packet(r: &Request) -> Vec<u8> {
+            use crate::nts::ntp::{encode_authenticator_body, encode_extension, mode, VERSION_4};
+            let mut header = NtpHeader::client_request(0);
+            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+            header.stratum = 1;
+            header.origin_timestamp = r.t1;
+            let mut pkt = header.to_bytes().to_vec();
+            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &r.uid));
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).expect("generate test nonce");
+            let auth = encode_authenticator_body(&nonce, &[0u8; 4], 0).expect("short ciphertext");
+            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+            pkt
+        }
+
+        // A genuine reply arriving past REKEY_SIGNAL_GRACE still wins and
+        // keeps the session.
+        let past_grace = REKEY_SIGNAL_GRACE + Duration::from_millis(150);
+        let out = exchange(2_000, move |r| {
+            vec![(NOW, short_ct_packet(r)), (past_grace, r.genuine())]
+        });
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        assert!(out.session_kept);
+
+        // Without a genuine reply, wait the full deadline, keep the
+        // session, and surface MalformedAuthenticator as non-refusal
+        // NtpProtocol.
+        let out = exchange(800, move |r| vec![(NOW, short_ct_packet(r))]);
+        assert!(
+            matches!(
+                &out.result,
+                Err(NtsError::NtpProtocol {
+                    message,
+                    kiss_code: None,
+                    ..
+                }) if message.contains("malformed")
+            ),
+            "{:?}",
+            out.result
+        );
+        assert!(out.session_kept);
+        assert!(out.took >= Duration::from_millis(750), "{:?}", out.took);
+    }
+
+    #[test]
+    fn a_reply_stamped_at_or_after_rekey_grace_is_rejected() {
+        use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+        let _exclusive = test_sync::exclusive();
+
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind server");
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        client
+            .connect(server.local_addr().expect("server addr"))
+            .expect("connect client");
+        let client_addr = client.local_addr().expect("client addr");
+
+        let key = AeadKey::from_keying_material(aead_ids::AES_SIV_CMAC_256, &[0u8; 32])
+            .expect("32-byte SIV key");
+        let uid = vec![0x42u8; 32];
+        let t1 = 0xDEAD_BEEF_CAFE_F00Du64;
+        let forged_ntsn = craft_unauthenticated_ntsn(Some(&uid));
+        let genuine = craft_response_with(&uid, &[&[7; 64]], &key, &[], |h| {
+            h.origin_timestamp = t1;
+        });
+        server
+            .send_to(&forged_ntsn, client_addr)
+            .expect("send ntsn");
+        server.send_to(&genuine, client_addr).expect("send genuine");
+
+        // Clock reads:
+        // 1: start (0 ms) -> call deadline is 5000 ms
+        // 2: iter 1 elapsed_since (0 ms)
+        // 3: iter 1 receipt for NTSN (10 ms) -> rekey grace deadline is 510 ms
+        // 4: iter 2 elapsed_since (500 ms -> 10 ms remain, arm_recv succeeds)
+        // 5: iter 2 receipt for late genuine reply (510 ms == grace deadline,
+        //    still well before the 5000 ms call deadline)
+        let mut ms_reads = [0i64, 0, 10, 500, 510].into_iter();
+        let result = with_raw_override(
+            move || {
+                let ms = ms_reads.next().expect("unexpected extra clock read");
+                Ok(RawSample::Linux {
+                    sec: 100 + ms / 1_000,
+                    nsec: (ms % 1_000) * 1_000_000,
+                })
+            },
+            || {
+                let clock = SequentialReader::bind();
+                let timeout = Duration::from_secs(5);
+                let started = clock.instant().expect("start");
+                let deadline = started.checked_add(timeout).expect("deadline");
+                let req = SentRequest {
+                    clock: &clock,
+                    socket: &client,
+                    started,
+                    timeout,
+                    deadline,
+                    sent_at: started,
+                    send_at: AwakeInstant::now(),
+                    uid: &uid,
+                    transmit_timestamp: t1,
+                    s2c_key: &key,
+                };
+                req.receive()
+            },
+        );
+        assert!(
+            matches!(result, Err(NoReply::Rejected(NtpError::StaleCookie))),
+            "expected StaleCookie rejection at grace boundary, got {}",
+            match result {
+                Ok(_) => "Ok(VerifiedReply)".to_owned(),
+                Err(NoReply::Rejected(e)) => format!("Err(Rejected({e:?}))"),
+                Err(NoReply::Failed(e)) => format!("Err(Failed({e:?}))"),
+            }
+        );
+    }
+
+    #[test]
+    fn ntp_aead_error_mapping_keeps_tag_failures_terminal_and_invalid_nonce_recoverable() {
+        use crate::nts::aead::AeadError;
+        assert!(matches!(
+            NtsError::from(NtpError::Aead(AeadError::OpenFailed)),
+            NtsError::Authentication { .. }
+        ));
+        assert!(matches!(
+            NtsError::from(NtpError::Aead(AeadError::SealFailed)),
+            NtsError::Authentication { .. }
+        ));
+        assert!(matches!(
+            NtsError::from(NtpError::Aead(AeadError::InvalidNonceLength {
+                actual: 1,
+                expected: 12,
+            })),
+            NtsError::NtpProtocol {
+                kiss_code: None,
+                ..
+            }
+        ));
     }
 
     #[test]

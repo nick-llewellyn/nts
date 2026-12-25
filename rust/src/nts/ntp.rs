@@ -810,6 +810,14 @@ pub fn parse_server_response(
     }
 
     let auth_body = parse_authenticator_body(&extensions[auth_idx].body)?;
+    // Every supported AEAD carries a `TAG_LEN`-byte authentication tag.
+    // Reject shorter ciphertexts here as a malformed packet before
+    // calling `open_packet`, which would report `AeadError::OpenFailed`
+    // and falsely trigger rekey grace and session eviction even though
+    // no tag could be verified.
+    if auth_body.ciphertext.len() < TAG_LEN {
+        return Err(NtpError::MalformedAuthenticator);
+    }
     let aad_end = HEADER_LEN
         + extensions[..auth_idx]
             .iter()

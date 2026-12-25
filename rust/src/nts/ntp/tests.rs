@@ -1163,4 +1163,30 @@ mod error_classification {
         assert!(!NtpError::EmptyNonce.is_rekey_signal());
         assert!(!NtpError::Unsynchronized.is_rekey_signal());
     }
+
+    #[test]
+    fn parse_response_rejects_ciphertext_shorter_than_tag_as_malformed() {
+        let (_, s2c) = fresh_keys();
+        for ct_len in [0usize, TAG_LEN - 1] {
+            let mut header = NtpHeader::client_request(0);
+            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+            header.stratum = 1;
+            header.origin_timestamp = CLIENT_TX;
+            let mut pkt = header.to_bytes().to_vec();
+            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+            let mut nonce = vec![0u8; s2c.nonce_len()];
+            getrandom::fill(&mut nonce).expect("generate test nonce");
+            let ct = vec![0u8; ct_len];
+            let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+
+            let err = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
+                .expect_err("short ciphertext must be rejected");
+            assert!(
+                matches!(err, NtpError::MalformedAuthenticator),
+                "ct_len={ct_len}: expected MalformedAuthenticator, got {err:?}",
+            );
+            assert!(!err.is_rekey_signal());
+        }
+    }
 }

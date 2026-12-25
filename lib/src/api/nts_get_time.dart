@@ -96,10 +96,27 @@ class _BurstPacer {
   bool get needsRecovery => _retryHandshake;
 
   void landed(NtsTimeSample sample) {
-    // The NTP host can need its own lookup on every query.
-    final cost = sample.roundTripMicros + sample.phaseTimings.dnsMicros;
-    final fastest = _fastestMicros = math.min(_fastestMicros ?? cost, cost);
-    _udpLimit = _atLeast(_kMinAttempt, fastest * 2);
+    final t = sample.phaseTimings;
+    final ranHandshake =
+        t.connectMicros > 0 ||
+        t.tlsHandshakeMicros > 0 ||
+        t.keRecordIoMicros > 0;
+    if (!ranHandshake) {
+      // Cache-hit query: `dnsMicros` is pure NTP-host lookup time, which
+      // can recur on every burst query.
+      final cost = sample.roundTripMicros + t.dnsMicros;
+      final fastest = _fastestMicros = math.min(_fastestMicros ?? cost, cost);
+      _udpLimit = _atLeast(_kMinAttempt, fastest * 2);
+    } else if (_fastestMicros == null) {
+      // A replacement handshake ran before any cache-hit sample, so
+      // `dnsMicros` also includes the one-off KE-host lookup. Pace from
+      // the handshake/UDP round trip without polluting `_fastestMicros`.
+      final roundTrip = math.min(t.connectMicros, t.tlsHandshakeMicros);
+      _udpLimit = _atLeast(
+        _kFirstAttempt,
+        math.max(roundTrip, sample.roundTripMicros) * 2,
+      );
+    }
     _handshakeSuspected = false;
     _retryHandshake = false;
   }

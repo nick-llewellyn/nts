@@ -314,11 +314,14 @@ same three the app's Get Time button offers.
 | `compare` | Both against each host, then one line comparing the two projections taken at the same instant | Both. |
 
 A `legacy` result looks like the query's `OK` line, with the burst size
-and the worst-case error bound in place of the stratum. Both `legacy` and
-`strict` text results include the winning sample's `kx=`, `cipher=` and
-`aead=` when reported. Read `kx=` to distinguish hybrid `X25519MLKEM768`
-from classical `X25519`, not the requested crypto policy. These fields
-appear in **text** output, not in [clock-mode JSON](#json-output):
+and the worst-case error bound in place of the stratum. When the server
+ended the burst early with a refusal kiss code after earlier samples
+landed, the headline appends `kiss=<code>` (for example `kiss=RATE`). Both
+`legacy` and `strict` text results include the winning sample's `kx=`,
+`cipher=` and `aead=` when reported. Read `kx=` to distinguish hybrid
+`X25519MLKEM768` from classical `X25519`, not the requested crypto policy.
+These fields appear in **text** output, not in
+[clock-mode JSON](#json-output):
 
 ```text
 … INFO  nts_get_time [time.cloudflare.com]  OK  rtt=  3.16ms  samples=8  utc=…
@@ -337,8 +340,12 @@ then `Δ(strict−legacy)=+346µs ±38µs at one instant` with each path's UTC,
 round trip, offset θ and clock below it. The `±` is rounded up like the
 error bound. The Δ prints in milliseconds or seconds only when that is
 exact and in whole microseconds otherwise, so rounding it cannot move an
-end of the interval outside the real one. If either half fails, the other
-is still reported and the comparison is flagged `Comparison incomplete`.
+end of the interval outside the real one. If the legacy leg receives a
+server refusal kiss code (whether it failed or returned partial samples),
+`compare` skips the strict leg rather than querying a refusing server
+again and logs `Comparison skipped`. For any other failure on either half,
+the other half is still reported and the comparison is flagged
+`Comparison incomplete`.
 
 **What changes compared with a raw query.** `getTime` and `getTimeStrict`
 warm their own cookies and run on one fixed total budget with fixed
@@ -615,7 +622,8 @@ events for `nts_warm_cookies` carry `cookies`, `trust_backend`, the same
 events add `error_type` (the variant tag —
 `Network`, `Timeout`, `Authentication`, …), `message` (the same
 human-readable description text mode prints), and `severity` (`warn`
-or `error`).
+or `error`); `Timeout` errors add `phase`, and `NtpProtocol` refusals add
+`kiss_code`.
 
 Run options add fields to **every** event, including pool statistics,
 starts, warnings and errors. `trust_mode` appears only
@@ -641,7 +649,8 @@ Clock-mode events carry these fields:
   `strict`), `utc` and `utc_unix_micros` (the *projected current*
   instant), `anchor_utc_unix_micros` (the instant the sample was
   anchored to), `rtt_micros`, `samples_used`, `offset_micros`,
-  `jitter_micros`, `error_bound_micros` and `trust_backend`. Strict
+  `jitter_micros`, `error_bound_micros`, `trust_backend` and `kiss_code`
+  (`null` when the server refused nothing). Strict
   results add `clock_provenance`, `clock_backend`,
   `clock_semantics_version`, `clock_conversion_version`,
   `clock_generation`, `reference_micros` and `anchor_micros`.
@@ -658,7 +667,9 @@ Clock-mode events carry these fields:
   not be read) arrives as an `error` event whose `error_type` is the
   `StrictClock…` subtype.
 - `incomplete` (`nts_compare_clocks`): a `compare` half produced no
-  time; `missing` lists which (`legacy`, `strict`).
+  time or was skipped; `missing` lists which (`legacy`, `strict`), and
+  `kiss_code` is included when the strict leg was skipped after a legacy
+  server refusal.
 
 A `--require-trust-backend` mismatch arrives as an `error` event with
 `error_type` set to `TrustBackendMismatch`, alongside the resolved

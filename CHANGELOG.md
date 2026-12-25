@@ -21,10 +21,14 @@ tarball.
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **The burst ends when the server refuses.** It stops as soon as a query
   fails with a kiss code or a failed authentication tag. If a query has to
-  repeat the handshake, a rejected handshake ends the burst and one that
-  times out is tried once more; a second network error without a sample in
-  between ends it too. Samples already taken are used; otherwise that error
-  is thrown. Before, the remaining queries were still sent, and after an
+  repeat the handshake, a rejected handshake ends the burst.
+  Handshake-phase timeouts (`dnsTimeout`, `connect`, `tls`, `keRecordIo`)
+  and `NtsError.network` share one suspected-handshake allowance per
+  sample: a timeout gets one full-budget recovery attempt when it is the
+  first such failure since the last sample, and any second such failure
+  (timeout or `Network`, in either order) without a sample in between ends
+  the burst. Samples already taken are used; otherwise that error is
+  thrown. Before, the remaining queries were still sent, and after an
   `NTSN` or a failed tag each of them ran a new handshake
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **Queries discard invalid UDP packets instead of failing on the first
