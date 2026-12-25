@@ -438,10 +438,15 @@ call. That part is yours.
   the fastest exchange, with a floor of half a second.
 - **Stop when the server refuses.** `NtsErrorNtpProtocol.kissCode` is
   set when it does. If `ntsGetTime` already had samples, it returns them
-  and sets `kissCode` on the result instead. `RATE` means query less often. `DENY` and `RSTR`
-  mean stop using this server. `NTSN` means the server could not read
-  the cookie; the session is dropped, and the next call runs a new
-  handshake.
+  and sets `kissCode` on the result instead. `RATE` means query less
+  often. `DENY` and `RSTR` mean stop using this server. `NTSN` means the
+  server could not read the cookie; the session is dropped, and the next
+  call runs a new handshake.
+- **Leave time between calls to one server.** Many servers ignore excess
+  requests without saying so, and the call then times out or returns
+  fewer samples. In our tests, some public servers answered about ten
+  quick requests and then ignored most of the rest. One `ntsGetTime` call
+  sends up to eight, so wait about two minutes before the next.
 - **Back off between failed calls.** Every `ntsGetTime` call, and every
   `ntsQuery` without a usable session, runs a full key exchange.
   [RFC 8915 §4.2](https://www.rfc-editor.org/rfc/rfc8915.html#section-4.2)

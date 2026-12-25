@@ -349,6 +349,10 @@ of rejection do not wait that long:
   waiting for the whole deadline would charge every key rotation the
   caller's full timeout. Only the first signal starts the period. On a
   path slower than that, an early forgery still costs the session.
+  In December 2026, one of 1,687 NTP round trips from a Pixel 6 and an
+  iPhone 13 in the UK took longer (555 ms, over LTE to Japan). They
+  covered Wi-Fi and mobile data, and servers in Europe, the Americas
+  and Asia, but no congested or satellite link.
 
 Both newtypes anchor on `nts::boottime::BootInstant`, the sleep-aware
 counterpart to `std::time::Instant` described in the clock section
