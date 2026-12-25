@@ -742,11 +742,11 @@ enum TrustMode {
   /// - A second check finds that the certificate's revocation list
   ///   could not be downloaded, or does not list the certificate.
   ///
-  /// Any other `Revoked` verdict is final ([NtsErrorNetwork]), and so is one whose
-  /// second check fails or takes too long. Earlier releases retried
-  /// every `Revoked` verdict. The static bundle does not check
-  /// revocation, so blocking the download of the list can still get a
-  /// revoked certificate accepted.
+  /// Any other `Revoked` verdict is final ([NtsErrorNetwork]), and so
+  /// is one whose second check fails or takes too long. Earlier
+  /// releases retried every `Revoked` verdict. The static bundle does
+  /// not check revocation, so blocking the download of the list can
+  /// still get a revoked certificate accepted.
   ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA

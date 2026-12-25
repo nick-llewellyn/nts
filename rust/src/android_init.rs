@@ -200,6 +200,7 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
                         let _ = REVOCATION_CHECK.set(check);
                     }
                     Err(e) => {
+                        env.exception_describe();
                         env.exception_clear();
                         log::warn!(target: "nts::android", "RevocationCheck did not load: {e}");
                     }

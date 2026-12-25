@@ -1727,7 +1727,8 @@ sealed class TrustMode with _$TrustMode {
   ///    `HybridVerifier` no longer retries against `webpki-roots`
   ///    for the two curated fallback-eligible failure shapes
   ///    (an unconfirmed `Revoked` verdict, as described on
-  ///    [TrustMode.platformWithFallback], and R8-stripped `org.rustls.platformverifier.*` JNI failures).
+  ///    [TrustMode.platformWithFallback], and R8-stripped
+  ///    `org.rustls.platformverifier.*` JNI failures).
   ///    Both arms now propagate the platform verifier's error
   ///    verbatim. As a result, a `PlatformOnly` Android caller
   ///    will *never* observe

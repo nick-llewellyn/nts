@@ -1232,13 +1232,14 @@ of these must hold:
   second, and no answer means no retry. A stalled download cannot be
   interrupted, so at most four can hold a thread; further checks time out.
 
-The upstream verifier drops the reason for its verdict, so this is a second
-check and not proof of what the first one found. Otherwise the verdict stands, and the caller sees `NtsError.network`.
-Some gaps remain. An attacker who blocks the CRL download can still have a
-revoked certificate accepted. Paths that never ask the platform do not
-check revocation: `bundledOnly`, `custom`, and the `webpkiRoots` fallbacks
-listed above. Android's own CRL download has no read timeout, so the first
-check can outlast the call's deadline.
+If any of those conditions is not met, the verdict stands and the caller
+sees `NtsError.network`. The upstream verifier drops the reason for its
+verdict, so `RevocationCheck` is a second check and not proof of what the
+first one found. Some gaps remain. An attacker who blocks the CRL download
+can still have a revoked certificate accepted. Paths that never ask the
+platform do not check revocation: `bundledOnly`, `custom`, and the
+`webpkiRoots` fallbacks listed above. Android's own CRL download has no
+read timeout, so the first check can outlast the call's deadline.
 
 **Trust-anchor selection guidance:** prefer `platformWithFallback`
 for general-purpose use; switch to `bundledOnly` when the threat
