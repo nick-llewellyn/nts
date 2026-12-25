@@ -97,6 +97,7 @@ jobs:
               - 'example/android/**'
               - 'example/pubspec.yaml'
               - 'tool/test_android_kgp_gate.sh'
+              - 'tool/test_revocation_check.sh'
 
       # Exercise the same matcher and rules on a local diff, not the PR's
       # files. base: HEAD selects staged/unstaged changes even on a PR.
@@ -1042,6 +1043,9 @@ jobs:
       - name: Exercise plugin registration after a missing JNI symbol
         run: sh tool/test_android_kgp_gate.sh --test-startup
 
+      - name: Exercise the CRL check against a local server
+        run: sh tool/test_revocation_check.sh
+
       - name: Run KGP gate matrix
         run: sh tool/test_android_kgp_gate.sh
 
@@ -1069,6 +1073,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" dex packages \
             --defined-only "$apk" > "$RUNNER_TEMP/nts-apk-classes.txt"
           for cls in com.nllewellyn.nts.NtsPlugin com.nllewellyn.nts.PlatformInit \
+                     com.nllewellyn.nts.RevocationCheck \
                      org.rustls.platformverifier.CertificateVerifier; do
             awk -v cls="$cls" '$NF == cls { found=1 } END { exit !found }' \
               "$RUNNER_TEMP/nts-apk-classes.txt" || {

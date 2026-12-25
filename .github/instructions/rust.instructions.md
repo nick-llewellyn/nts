@@ -70,11 +70,12 @@ them is this repository's most repeated documentation defect.
    platform verifier with no per-chain retry. On Android the platform
    verifier was built successfully, but an individual chain verdict
    falls back to webpki. Under `PlatformWithFallback` exactly two
-   verdicts are
-   retried: `CertificateError::Revoked` (Let's Encrypt R12/R8 chains
-   omit the OCSP responder URL, so the platform reports `Revoked` when
-   it merely could not check) and `Error::General` carrying the
-   `rustls-platform-verifier` JNI-failure marker. Every other category
+   verdicts are retried: an unconfirmed `CertificateError::Revoked`, and
+   `Error::General` carrying the `rustls-platform-verifier` JNI-failure
+   marker. The first applies only if the leaf names no OCSP responder, no
+   OCSP response was stapled, and `android_init::crl_unavailable_or_clean`
+   finds that the CRL could not be downloaded or does not list the leaf.
+   Any other `Revoked`, or a check that cannot run, is final. Every other category
    (`Expired`, `UnknownIssuer`, `BadEncoding`, other `General` errors)
    propagates verbatim. Under `PlatformOnly` neither retry runs and
    `Revoked` propagates unchanged.

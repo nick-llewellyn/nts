@@ -119,9 +119,13 @@ it has already shipped once.
    the platform verifier is constructed and used, but an *individual
    chain* verdict falls back to webpki. Under `PlatformWithFallback`
    exactly two platform verdicts are retried, and no others:
-   - `CertificateError::Revoked` — Let's Encrypt R12/R8 chains omit
-     the OCSP responder URL, so the platform reports `Revoked` when it
-     merely could not check. The certs are not revoked.
+   - `CertificateError::Revoked`, only when unconfirmed.
+     `rustls-platform-verifier` reports every revocation-check failure as
+     `Revoked`. The retry requires a leaf that names no OCSP responder,
+     no stapled OCSP response, and `android_init::crl_unavailable_or_clean`
+     finding that the CRL could not be downloaded or does not list the
+     leaf. Any other `Revoked`, or a check that cannot run, is final:
+     `webpki-roots` does not check revocation.
    - `Error::General` carrying the `rustls-platform-verifier`
      JNI-failure marker — R8 stripped the AAR classes on Android.
 
@@ -135,9 +139,10 @@ path it means, and verify the claim by reading these two files even
 when the PR does not touch them.
 
 - Does prose that says "falls back" say *when*? Both paths, or one?
-- Does it keep the per-chain retry set at exactly `Revoked` and the
-  JNI marker? Text implying every failure retries is wrong, and so is
-  text implying `Revoked` propagates under `PlatformWithFallback`.
+- Does it keep the per-chain retry set at exactly an unconfirmed
+  `Revoked` and the JNI marker? Text implying every failure retries is
+  wrong, and so is text implying that every `Revoked` does, or that none
+  does, under `PlatformWithFallback`.
 - Does it distinguish `platformOnly` from `platformWithFallback` for
   both cases? That asymmetry is the whole point of the two modes, and
   the build-time case is where `TrustBackendUnavailable` comes from.
