@@ -41,9 +41,9 @@ pub mod trust_state;
 pub(crate) mod test_helpers;
 
 // `HybridVerifier` runs on Android in production (it salvages NTS-KE
-// handshakes against servers whose Let's Encrypt R12 leaves omit the
-// OCSP responder URL — the platform `PKIXRevocationChecker` rejects
-// those as `Revoked` even though they're valid). The module is
+// handshakes against servers whose certificate names only a CRL that
+// could not be fetched — the platform verifier reports those as
+// `Revoked` although it could not tell). The module is
 // compiled on every platform so its `KeTrustMode`-gating contract
 // can be unit-tested in the host-platform CI run; only the
 // Android-only `build_with_native_verifier_android` call site in

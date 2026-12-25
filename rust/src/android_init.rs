@@ -35,11 +35,121 @@
 //!
 //! [`PlatformInit.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt
 
-use jni::objects::{JClass, JObject};
+use std::sync::OnceLock;
+
+use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JValue};
 use jni::sys::jboolean;
-use jni::EnvUnowned;
+use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
+use rustls::pki_types::{CertificateDer, ServerName};
 
 use crate::nts::trust_state::TRUST_STATE;
+
+/// What [`leaf_is_revoked`] needs to reach
+/// `com.nllewellyn.nts.RevocationCheck` from any thread.
+struct RevocationCheck {
+    vm: JavaVM,
+    class: Global<JClass<'static>>,
+}
+
+static REVOCATION_CHECK: OnceLock<RevocationCheck> = OnceLock::new();
+
+impl RevocationCheck {
+    /// Resolve the class while the JVM is still inside a call from the
+    /// host app's own code. `FindClass` on a thread attached later uses
+    /// the system class loader, which cannot see app classes.
+    fn load(env: &mut Env<'_>) -> jni::errors::Result<Self> {
+        let class = env.find_class(jni_str!("com/nllewellyn/nts/RevocationCheck"))?;
+        Ok(Self {
+            vm: env.get_java_vm()?,
+            class: env.new_global_ref(class)?,
+        })
+    }
+
+    fn ask(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        host: &str,
+        ocsp_response: &[u8],
+    ) -> jni::errors::Result<bool> {
+        self.vm.attach_current_thread_for_scope(|env| {
+            let answer = self.call(env, end_entity, intermediates, host, ocsp_response);
+            if answer.is_err() {
+                // A pending exception would surface in whatever JNI call
+                // this thread makes next.
+                env.exception_describe();
+                env.exception_clear();
+            }
+            answer
+        })
+    }
+
+    fn call(
+        &self,
+        env: &mut Env<'_>,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        host: &str,
+        ocsp_response: &[u8],
+    ) -> jni::errors::Result<bool> {
+        let chain =
+            JObjectArray::<JByteArray>::new(env, intermediates.len() + 1, &JByteArray::null())?;
+        for (i, cert) in std::iter::once(end_entity).chain(intermediates).enumerate() {
+            let der = env.byte_array_from_slice(cert)?;
+            chain.set_element(env, i, &der)?;
+        }
+        let host = env.new_string(host)?;
+        let staple = if ocsp_response.is_empty() {
+            JByteArray::null()
+        } else {
+            env.byte_array_from_slice(ocsp_response)?
+        };
+        env.call_static_method(
+            &self.class,
+            jni_str!("isRevoked"),
+            jni_sig!((byte[][], JString, byte[]) -> jboolean),
+            &[
+                JValue::from(&JObject::from(chain)),
+                JValue::from(&host),
+                JValue::from(&staple),
+            ],
+        )?
+        .z()
+    }
+}
+
+/// Whether Android knows the leaf to be revoked, asked after
+/// `rustls-platform-verifier` reported `Revoked`. Returns `true` when
+/// the question cannot be answered. See
+/// [`crate::nts::hybrid_verifier::RevocationProbe`].
+pub(crate) fn leaf_is_revoked(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    server_name: &ServerName<'_>,
+    ocsp_response: &[u8],
+) -> bool {
+    let Some(check) = REVOCATION_CHECK.get() else {
+        log::warn!(
+            target: "nts::android",
+            "RevocationCheck is not available; treating the certificate as revoked"
+        );
+        return true;
+    };
+    check
+        .ask(
+            end_entity,
+            intermediates,
+            &server_name.to_str(),
+            ocsp_response,
+        )
+        .unwrap_or_else(|e| {
+            log::warn!(
+                target: "nts::android",
+                "RevocationCheck failed ({e}); treating the certificate as revoked"
+            );
+            true
+        })
+}
 
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
 ///
@@ -92,6 +202,19 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
     env.with_env(|env| -> jni::errors::Result<bool> {
         match rustls_platform_verifier::android::init_with_env(env, context) {
             Ok(()) => {
+                // Before the latch below, so a handshake that sees the
+                // verifier as ready also sees the class. A failure does not
+                // fail the bootstrap: `leaf_is_revoked` then refuses every
+                // `Revoked` verdict instead of retrying it.
+                match RevocationCheck::load(env) {
+                    Ok(check) => {
+                        let _ = REVOCATION_CHECK.set(check);
+                    }
+                    Err(e) => {
+                        env.exception_clear();
+                        log::warn!(target: "nts::android", "RevocationCheck did not load: {e}");
+                    }
+                }
                 // Latch the process-wide flag (with `Release` ordering) so
                 // `nts/ke.rs::build_tls_config_inner` knows the platform
                 // verifier is initialized and `nts_trust_status()` reports

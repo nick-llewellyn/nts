@@ -40,8 +40,7 @@
 //! `tracing/release_max_level_warn`, so `trace!`/`debug!`/`info!` call
 //! sites in either crate family are compiled away in release builds.
 //! Only `warn!`/`error!` reach this subscriber in production binaries —
-//! including the `nts::hybrid_verifier` Let's Encrypt R12 fallback
-//! warning and any future error-level diagnostic.
+//! including any future error-level diagnostic.
 
 use std::sync::Once;
 

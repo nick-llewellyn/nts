@@ -621,8 +621,9 @@ enum TrustBackend {
   /// Android-only: the platform verifier ran first, but its result
   /// was overridden by the `webpki-roots` fallback inside the
   /// hybrid verifier for one of the curated platform-failure shapes
-  /// (missing-OCSP-AIA chains such as Let's Encrypt R12, R8-stripped
-  /// AAR classes). Indicates the platform verifier's view was
+  /// (Android could not determine the certificate's revocation status, or
+  /// R8 stripped the AAR classes). Since 14.0 a certificate Android knows
+  /// to be revoked is rejected instead. Indicates the platform verifier's view was
   /// rejected and the static bundle was authoritative for this chain.
   platformWithHybridFallback,
 
@@ -758,8 +759,9 @@ enum TrustMode {
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
-  ///    failure shapes (missing-OCSP-AIA chains such as Let's
-  ///    Encrypt R12, and R8-stripped
+  ///    failure shapes (an undetermined revocation status, as for
+  ///    a Let's Encrypt certificate whose CRL could not be
+  ///    downloaded, and R8-stripped
   ///    `org.rustls.platformverifier.*` JNI failures). Both arms
   ///    now propagate the platform verifier's error verbatim. As a
   ///    result, a `platformOnly` Android caller will *never*

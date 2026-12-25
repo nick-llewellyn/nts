@@ -1359,8 +1359,8 @@ class NtsTrustStatus {
   /// process start. Always zero on non-Android platforms (no
   /// `HybridVerifier` exists). Non-zero on Android indicates at
   /// least one chain arrived whose only platform-side failure was
-  /// a curated fallback-eligible shape (missing OCSP-AIA,
-  /// R8-stripped AAR classes, etc.). `i64` for the same binding
+  /// a curated fallback-eligible shape (undetermined revocation
+  /// status, R8-stripped AAR classes). `i64` for the same binding
   /// reason as `default_backend_platform_count`.
   final PlatformInt64 androidHybridFallbackCount;
 
@@ -1656,8 +1656,8 @@ enum TrustBackend {
   /// Android-only: the platform verifier ran first, but its result
   /// was overridden by the `webpki-roots` fallback inside
   /// `HybridVerifier` for one of the curated platform-failure shapes
-  /// documented there (missing-OCSP-AIA chains such as Let's Encrypt
-  /// R12, R8-stripped AAR classes). Indicates the platform verifier's
+  /// documented there (Android could not determine the certificate's
+  /// revocation status, or R8 stripped the AAR classes). Indicates the platform verifier's
   /// view was rejected and the static bundle was authoritative for
   /// this chain.
   platformWithHybridFallback,
@@ -1708,8 +1708,7 @@ sealed class TrustMode with _$TrustMode {
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    `HybridVerifier` no longer retries against `webpki-roots`
   ///    for the two curated fallback-eligible failure shapes
-  ///    (missing-OCSP-AIA chains such as Let's Encrypt R12, and
-  ///    R8-stripped `org.rustls.platformverifier.*` JNI failures).
+  ///    (an undetermined revocation status, and R8-stripped `org.rustls.platformverifier.*` JNI failures).
   ///    Both arms now propagate the platform verifier's error
   ///    verbatim. As a result, a `PlatformOnly` Android caller
   ///    will *never* observe

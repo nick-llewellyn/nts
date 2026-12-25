@@ -2,27 +2,33 @@
 //!
 //! Wraps [`rustls_platform_verifier::Verifier`] so that the system trust
 //! store (and any user / MDM-installed roots) remains the primary source
-//! of truth for chain validation. When — and only when — the platform
-//! reports [`CertificateError::Revoked`], this verifier retries the chain
-//! against [`webpki_roots::TLS_SERVER_ROOTS`].
+//! of truth for chain validation. When the platform reports
+//! [`CertificateError::Revoked`] but only because it could not find out,
+//! this verifier retries the chain against
+//! [`webpki_roots::TLS_SERVER_ROOTS`].
 //!
 //! # Why
 //!
-//! Android's [`PKIXRevocationChecker`] hard-fails any chain whose leaf
-//! does not advertise an OCSP responder URL in the AIA extension and
-//! does not arrive with a stapled OCSP response. Let's Encrypt's R12
-//! intermediate (and the short-lived profile rotated under it)
-//! deliberately omits the OCSP entry per
-//! <https://letsencrypt.org/2024/12/05/ending-ocsp.html>, so every
-//! NTS-KE handshake to a server using that chain (e.g. `nts.netnod.se`,
-//! `ptbtime1.ptb.de`) fails with a misleading `Revoked` status. The
-//! certs are not actually revoked: the platform simply cannot check.
+//! `rustls-platform-verifier` reports every failure of Android's
+//! [`PKIXRevocationChecker`] as `Revoked`, and that checker fails hard in
+//! one case that is not a revocation: the leaf names no OCSP responder
+//! and its CRL cannot be fetched. Let's Encrypt certificates have carried
+//! only a CRL URL since
+//! <https://letsencrypt.org/2024/12/05/ending-ocsp.html>, and most public
+//! NTS servers use them. CRLs are served over cleartext HTTP. The AAR
+//! that ships with `rustls-platform-verifier` 0.7.1 permits the hosts it
+//! knows, so the check normally works. It still fails when the host app
+//! has its own network security config without those hosts, or when the
+//! download fails.
 //!
-//! Falling back specifically on `Revoked` preserves the platform path
-//! for every other failure category (`Expired`, `UnknownIssuer`,
-//! `BadEncoding`, …) — those genuinely indicate a bad chain regardless
-//! of OCSP — while letting Let's Encrypt-style chains succeed against
-//! a static webpki-roots anchor set.
+//! The two cases need opposite answers. `webpki-roots` does not check
+//! revocation, so retrying a certificate the platform knows to be revoked
+//! would accept it. [`RevocationProbe`] asks Android for the reason, and
+//! only an undetermined status is retried. That matches what the platform
+//! does for a certificate that names an OCSP responder it cannot reach.
+//!
+//! Every other failure category (`Expired`, `UnknownIssuer`,
+//! `BadEncoding`, …) indicates a bad chain and propagates.
 //!
 //! # `TrustMode` gating (4.0.0)
 //!
@@ -82,8 +88,17 @@ use crate::nts::trust_state::TRUST_STATE;
 /// behavioural regression.
 const NATIVE_VERIFIER_JNI_MARKER: &str = "failed to call native verifier";
 
+/// Asks the platform whether it knows the leaf to be revoked, after it
+/// reported `Revoked` for the chain. Must return `true` when it cannot
+/// tell, so that a probe that fails never accepts a certificate.
+///
+/// Arguments: end entity, intermediates, server name, stapled OCSP
+/// response (empty when there is none).
+pub(crate) type RevocationProbe =
+    fn(&CertificateDer<'_>, &[CertificateDer<'_>], &ServerName<'_>, &[u8]) -> bool;
+
 /// Platform-first verifier with a webpki-roots safety net for chains
-/// whose only platform-side failure is a missing OCSP responder URL.
+/// whose only platform-side failure is an undetermined revocation status.
 ///
 /// Construction is cheap: the platform [`Verifier`][PlatformVerifier]
 /// uses the provided `CryptoProvider` and the webpki-roots trust anchor
@@ -125,6 +140,8 @@ pub struct HybridVerifier {
     /// fallback so it never falls back to a host-installed default
     /// `CryptoProvider`.
     crypto_provider: Arc<CryptoProvider>,
+    /// Decides whether a `Revoked` verdict is a real revocation.
+    is_revoked: RevocationProbe,
 }
 
 impl HybridVerifier {
@@ -144,6 +161,12 @@ impl HybridVerifier {
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider,
+            #[cfg(target_os = "android")]
+            is_revoked: crate::android_init::leaf_is_revoked,
+            // Never constructed in production off Android, where nothing
+            // could answer.
+            #[cfg(not(target_os = "android"))]
+            is_revoked: |_, _, _, _| true,
         })
     }
 
@@ -163,6 +186,7 @@ impl HybridVerifier {
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider: crate::nts::ke::nts_crypto_provider(),
+            is_revoked: |_, _, _, _| false,
         }
     }
 
@@ -203,7 +227,16 @@ impl HybridVerifier {
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider: crate::nts::ke::nts_crypto_provider(),
+            is_revoked: |_, _, _, _| false,
         }
+    }
+
+    /// Replace the probe of a verifier built by one of the constructors
+    /// above, whose own probe reports an undetermined status.
+    #[cfg(test)]
+    pub(crate) fn with_revocation_probe(mut self, is_revoked: RevocationProbe) -> Self {
+        self.is_revoked = is_revoked;
+        self
     }
 
     /// Snapshot the per-instance fallback counter. `perform_handshake`
@@ -267,8 +300,16 @@ impl ServerCertVerifier for HybridVerifier {
         );
         match platform_result {
             Ok(v) => Ok(v),
+            // The probe goes last: it repeats the platform's check, and
+            // `PlatformOnly` has no use for the answer.
             Err(Error::InvalidCertificate(CertificateError::Revoked))
-                if self.trust_mode == KeTrustMode::PlatformWithFallback =>
+                if self.trust_mode == KeTrustMode::PlatformWithFallback
+                    && !(self.is_revoked)(
+                        end_entity,
+                        intermediates,
+                        server_name,
+                        ocsp_response,
+                    ) =>
             {
                 let fallback = self.fallback()?;
                 let result = fallback.verify_server_cert(
@@ -291,7 +332,7 @@ impl ServerCertVerifier for HybridVerifier {
                     let host = host_for_log(server_name);
                     log::warn!(
                         target: "nts::hybrid_verifier",
-                        "platform verifier reported Revoked for {host}; webpki-roots fallback accepted the chain (likely missing OCSP AIA, e.g. Let's Encrypt R12)",
+                        "platform verifier could not determine the revocation status of {host}; webpki-roots fallback accepted the chain (likely a blocked or failed CRL download — see the README's Android notes on android:networkSecurityConfig)",
                     );
                     self.record_fallback();
                 }
@@ -970,6 +1011,78 @@ mod tests {
              `fallback_count` must stay at 0 to keep the warn/counter alignment \
              (no `WARN nts::hybrid_verifier` line is emitted on a failed fallback)",
         );
+    }
+
+    /// A revocation the platform is sure of is final, although the
+    /// fallback would accept the chain. The probe sees the arguments of
+    /// the handshake.
+    #[test]
+    fn platform_with_fallback_never_retries_a_confirmed_revocation() {
+        let platform =
+            FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::Revoked)));
+        let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+        let verifier = HybridVerifier::with_platform_and_fallback(
+            KeTrustMode::PlatformWithFallback,
+            platform.clone(),
+            fallback.clone(),
+        )
+        .with_revocation_probe(|leaf, intermediates, name, staple| {
+            assert_eq!(leaf.as_ref(), b"leaf-stub");
+            assert!(intermediates.is_empty());
+            assert_eq!(name.to_str(), "nts.example.test");
+            assert_eq!(staple, b"staple");
+            true
+        });
+        let (leaf, intermediates, server_name, now) = dummy_args();
+        let result =
+            verifier.verify_server_cert(&leaf, &intermediates, &server_name, b"staple", now);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidCertificate(CertificateError::Revoked))
+            ),
+            "{result:?}",
+        );
+        assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0);
+        assert_eq!(verifier.fallback_count(), 0);
+    }
+
+    /// The probe repeats a network check, so it runs only when its answer
+    /// can change the outcome.
+    #[test]
+    fn the_revocation_probe_runs_only_for_a_retriable_revoked_verdict() {
+        let revoked: fn() -> Error = || Error::InvalidCertificate(CertificateError::Revoked);
+        let jni: fn() -> Error = || Error::General(NATIVE_VERIFIER_JNI_MARKER.to_owned());
+        let issuer: fn() -> Error = || Error::InvalidCertificate(CertificateError::UnknownIssuer);
+        for (mode, verdict) in [
+            (KeTrustMode::PlatformOnly, revoked),
+            (KeTrustMode::PlatformOnly, jni),
+            (KeTrustMode::PlatformWithFallback, jni),
+            (KeTrustMode::PlatformWithFallback, issuer),
+        ] {
+            let platform = FakePlatform::new(move || Err(verdict()));
+            let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+            let verifier = HybridVerifier::with_platform_and_fallback(mode, platform, fallback)
+                .with_revocation_probe(|_, _, _, _| panic!("probe must not run"));
+            let (leaf, intermediates, server_name, now) = dummy_args();
+            let _ = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
+        }
+    }
+
+    /// Off Android nothing can answer the probe, so a verifier built by
+    /// the production constructor must not retry.
+    #[test]
+    fn the_production_probe_fails_closed_off_android() {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = HybridVerifier::new(KeTrustMode::PlatformWithFallback, provider)
+            .expect("HybridVerifier::new");
+        let (leaf, intermediates, server_name, _) = dummy_args();
+        assert!((verifier.is_revoked)(
+            &leaf,
+            &intermediates,
+            &server_name,
+            &[]
+        ));
     }
 
     /// `nts-6ff` acceptance criterion (Revoked arm): when the

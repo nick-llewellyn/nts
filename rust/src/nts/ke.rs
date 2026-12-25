@@ -1809,10 +1809,10 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 ///
 /// Verifier selection:
 /// - **Android**: [`HybridVerifier`](crate::nts::hybrid_verifier::HybridVerifier)
-///   (platform verifier with a webpki-roots fallback that activates only on
-///   `CertificateError::Revoked` or the `rustls-platform-verifier` JNI-failure
-///   marker, to work around missing-OCSP-AIA chains such as Let's Encrypt R12 and
-///   R8-stripped AAR classes). Although the module is compiled unconditionally
+///   (platform verifier with a webpki-roots fallback that activates only on a
+///   `CertificateError::Revoked` that Android does not confirm as a real
+///   revocation, or on the `rustls-platform-verifier` JNI-failure marker that
+///   R8-stripped AAR classes produce). Although the module is compiled unconditionally
 ///   on all platforms to run contract tests in host CI, the verifier is only
 ///   instantiated in production under Android targets.
 /// - **Other platforms**: bare `rustls_platform_verifier::Verifier`,

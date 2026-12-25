@@ -1135,8 +1135,8 @@ The four resolutions (`TrustBackend`):
   CA independently of OS configuration, use `TrustMode.custom`.
 - **`platformWithHybridFallback`** — Android-only. The platform
   verifier ran first and rejected the chain, but the rejection
-  matched a curated platform-failure shape (e.g. missing-OCSP-AIA
-  chains such as Let's Encrypt R12, R8-stripped AAR classes). The
+  matched a curated platform-failure shape (an undetermined revocation
+  status, or R8-stripped AAR classes). The
   `webpki-roots` static bundle was then consulted and accepted
   the chain. The decision is made inside `HybridVerifier`
   (`rust/src/nts/hybrid_verifier.rs`); the curated failure shapes
@@ -1189,7 +1189,13 @@ construction):
   trust anchor and a silent downgrade to the public-CA bundle
   would defeat the deployment intent. `platformOnly` also disables
   Android's per-chain fallback: both retry branches in `HybridVerifier`
-  require `KeTrustMode::PlatformWithFallback`. A platform rejection
+  require `KeTrustMode::PlatformWithFallback`. Under that mode a `Revoked`
+  verdict is retried only after `RevocationCheck` (Kotlin, reached through
+  `rust/src/android_init.rs`) has asked Android for the reason.
+  `rustls-platform-verifier` reports a known revocation and an
+  undetermined status alike, and `webpki-roots` checks neither, so
+  retrying both would accept revoked certificates. If the check cannot
+  run, the verdict stands. A platform rejection
   therefore stays a rejection. This mode still trusts TLS-inspection
   CAs accepted by the platform.
 - **`bundledOnly`** — bypasses the platform store entirely. TLS
