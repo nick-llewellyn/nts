@@ -16,7 +16,7 @@
 //!
 //! # Wire contract
 //!
-//! This module exports a single JNI symbol mangled for the Kotlin class
+//! From Kotlin to Rust, this module exports a single JNI symbol mangled for the Kotlin class
 //! `com.nllewellyn.nts.PlatformInit` declaring
 //!
 //! ```kotlin
@@ -29,17 +29,116 @@
 //! `NtsPlugin.onAttachedToEngine` hook. Consumers do not have to declare or
 //! call anything themselves — adding `nts` to `pubspec.yaml` is sufficient.
 //!
+//! From Rust to Kotlin, it calls one static method of
+//! `com.nllewellyn.nts.RevocationCheck` ([`RevocationCheck.kt`]):
+//!
+//! ```kotlin
+//! @JvmStatic fun isCrlUnavailableOrClean(chain: Array<ByteArray>): Boolean
+//! ```
+//!
+//! The class name, the method name and the signature are repeated here and
+//! in the keep rule in `android/consumer-rules.pro`. Change all three
+//! together. Nothing fails at build time if they differ: the lookup fails
+//! at runtime, a warning is logged, and no `Revoked` verdict is retried.
+//!
 //! The FQDN is intentionally neutral (under the maintainer's reverse-DNS
 //! rather than the example app's package) so the Rust crate ships a stable
 //! ABI that does not change when the example app is rebranded.
 //!
 //! [`PlatformInit.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt
+//! [`RevocationCheck.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/RevocationCheck.kt
 
-use jni::objects::{JClass, JObject};
+use std::sync::OnceLock;
+
+use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JValue};
 use jni::sys::jboolean;
-use jni::EnvUnowned;
+use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
+use rustls::pki_types::CertificateDer;
 
 use crate::nts::trust_state::TRUST_STATE;
+
+/// What [`crl_unavailable_or_clean`] needs to reach
+/// `com.nllewellyn.nts.RevocationCheck` from any thread.
+struct RevocationCheck {
+    vm: JavaVM,
+    class: Global<JClass<'static>>,
+}
+
+static REVOCATION_CHECK: OnceLock<RevocationCheck> = OnceLock::new();
+
+impl RevocationCheck {
+    /// Resolve the class while the JVM is still inside a call from the
+    /// host app's own code. `FindClass` on a thread attached later uses
+    /// the system class loader, which cannot see app classes.
+    fn load(env: &mut Env<'_>) -> jni::errors::Result<Self> {
+        let class = env.find_class(jni_str!("com/nllewellyn/nts/RevocationCheck"))?;
+        Ok(Self {
+            vm: env.get_java_vm()?,
+            class: env.new_global_ref(class)?,
+        })
+    }
+
+    fn ask(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> jni::errors::Result<bool> {
+        self.vm.attach_current_thread_for_scope(|env| {
+            let answer = self.call(env, end_entity, intermediates);
+            if answer.is_err() {
+                // A pending exception would surface in whatever JNI call
+                // this thread makes next.
+                env.exception_describe();
+                env.exception_clear();
+            }
+            answer
+        })
+    }
+
+    fn call(
+        &self,
+        env: &mut Env<'_>,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> jni::errors::Result<bool> {
+        let chain =
+            JObjectArray::<JByteArray>::new(env, intermediates.len() + 1, &JByteArray::null())?;
+        for (i, cert) in std::iter::once(end_entity).chain(intermediates).enumerate() {
+            let der = env.byte_array_from_slice(cert)?;
+            chain.set_element(env, i, &der)?;
+        }
+        env.call_static_method(
+            &self.class,
+            jni_str!("isCrlUnavailableOrClean"),
+            jni_sig!((byte[][]) -> jboolean),
+            &[JValue::from(&JObject::from(chain))],
+        )?
+        .z()
+    }
+}
+
+/// Whether the leaf's CRL could not be downloaded, or was and does not
+/// list it. `false` when the question cannot be answered. See
+/// [`crate::nts::hybrid_verifier::CrlProbe`].
+pub(crate) fn crl_unavailable_or_clean(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+) -> bool {
+    let Some(check) = REVOCATION_CHECK.get() else {
+        log::warn!(
+            target: "nts::android",
+            "RevocationCheck is not available; treating the certificate as revoked"
+        );
+        return false;
+    };
+    check.ask(end_entity, intermediates).unwrap_or_else(|e| {
+        log::warn!(
+            target: "nts::android",
+            "RevocationCheck failed ({e}); treating the certificate as revoked"
+        );
+        false
+    })
+}
 
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
 ///
@@ -92,6 +191,20 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
     env.with_env(|env| -> jni::errors::Result<bool> {
         match rustls_platform_verifier::android::init_with_env(env, context) {
             Ok(()) => {
+                // Before the latch below, so a handshake that sees the
+                // verifier as ready also sees the class. A failure does not
+                // fail the bootstrap: without the class every `Revoked`
+                // verdict stands.
+                match RevocationCheck::load(env) {
+                    Ok(check) => {
+                        let _ = REVOCATION_CHECK.set(check);
+                    }
+                    Err(e) => {
+                        env.exception_describe();
+                        env.exception_clear();
+                        log::warn!(target: "nts::android", "RevocationCheck did not load: {e}");
+                    }
+                }
                 // Latch the process-wide flag (with `Release` ordering) so
                 // `nts/ke.rs::build_tls_config_inner` knows the platform
                 // verifier is initialized and `nts_trust_status()` reports

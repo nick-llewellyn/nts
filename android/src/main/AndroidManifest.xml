@@ -4,8 +4,9 @@
         a `com.android.library` module. The `nts` plugin itself contributes
         no components, permissions, or queries to the host application; the
         runtime contract is purely a `FlutterPlugin` (`NtsPlugin`) loaded
-        by `GeneratedPluginRegistrant` and a JNI Kotlin counterpart
-        (`PlatformInit`) referenced from `rust/src/android_init.rs`.
+        by `GeneratedPluginRegistrant` and two JNI Kotlin counterparts of
+        `rust/src/android_init.rs`: `PlatformInit`, which calls into Rust,
+        and `RevocationCheck`, which Rust calls.
 
         The `INTERNET` permission required for NTS-KE (TCP/4460) and NTPv4
         (UDP/123) is not declared here: it belongs in the host

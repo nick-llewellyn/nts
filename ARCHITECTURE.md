@@ -1172,9 +1172,9 @@ The four resolutions (`TrustBackend`):
   CA independently of OS configuration, use `TrustMode.custom`.
 - **`platformWithHybridFallback`** — Android-only. The platform
   verifier ran first and rejected the chain, but the rejection
-  matched a curated platform-failure shape (e.g. missing-OCSP-AIA
-  chains such as Let's Encrypt R12, R8-stripped AAR classes). The
-  `webpki-roots` static bundle was then consulted and accepted
+  matched a curated platform-failure shape (an unconfirmed `Revoked`
+  verdict, or R8-stripped AAR classes; see "Per-chain fallback on
+  Android" below). The `webpki-roots` static bundle was then consulted and accepted
   the chain. The decision is made inside `HybridVerifier`
   (`rust/src/nts/hybrid_verifier.rs`); the curated failure shapes
   are documented at the call site there. Indicates the platform
@@ -1213,6 +1213,8 @@ construction):
   not retired on JNI init). No new error variant is reachable.
   Appropriate for the broadest connectivity, including corporate/MDM
   networks where the platform store contains privately-installed roots.
+  On Android this mode also retries two kinds of per-chain failure; see
+  "Per-chain fallback on Android" below.
   **Security note:** the platform store is also the vector through
   which TLS-inspection appliances present intercepting
   certificates; see the trust-anchor selection guidance below.
@@ -1247,6 +1249,34 @@ construction):
   deployments. Like `bundledOnly`, the anchor set is fully
   caller-controlled, so a TLS-inspection appliance without the
   matching private key cannot intercept the exchange.
+
+**Per-chain fallback on Android.** Under `platformWithFallback`,
+`HybridVerifier` retries a chain against `webpki-roots` when the verifier's
+AAR classes were stripped, and for some `Revoked` verdicts.
+`rustls-platform-verifier` reports every failure of Android's revocation
+check as `Revoked`, and `webpki-roots` does not check revocation, so a
+retry is safe only if the verdict does not mean "revoked". Since 14.0 all
+of these must hold:
+
+- The leaf names no OCSP responder. Android tolerates a responder it
+  cannot reach, so for such a leaf `Revoked` has another cause.
+- The server stapled no OCSP response. Android rejects a stale or badly
+  signed one, and the server chooses what it staples.
+- `RevocationCheck` (Kotlin, reached through `rust/src/android_init.rs`)
+  repeats the certificate revocation list (CRL) check and finds that the
+  CRL could not be downloaded, or that it does not list the certificate.
+  Android caches the first result for 30 seconds. The repeat gets one
+  second, and no answer means no retry. A stalled download cannot be
+  interrupted, so at most four can hold a thread; further checks time out.
+
+If any of those conditions is not met, the verdict stands and the caller
+sees `NtsError.network`. The upstream verifier drops the reason for its
+verdict, so `RevocationCheck` is a second check and not proof of what the
+first one found. Some gaps remain. An attacker who blocks the CRL download
+can still have a revoked certificate accepted. Paths that never ask the
+platform do not check revocation: `bundledOnly`, `custom`, and the
+`webpkiRoots` fallbacks listed above. Android's own CRL download has no
+read timeout, so the first check can outlast the call's deadline.
 
 **Trust-anchor selection guidance:** prefer `platformWithFallback`
 for general-purpose use; switch to `bundledOnly` when the threat

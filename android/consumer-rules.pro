@@ -37,11 +37,19 @@
     private static native boolean nativeInit(android.content.Context);
 }
 
+# Called only over JNI, from `rust/src/android_init.rs`, so R8 sees no
+# reference to it. Without the class every `Revoked` verdict from the
+# platform verifier is final, including those that only mean the CRL could
+# not be downloaded.
+-keep class com.nllewellyn.nts.RevocationCheck {
+    public static boolean isCrlUnavailableOrClean(byte[][]);
+}
+
 # Our `FlutterPlugin` is loaded reflectively by the host app's
 # `GeneratedPluginRegistrant` based on the `pluginClass` declared in
 # `pubspec.yaml`. Keep the class so R8 does not eliminate it. We do
 # not add a wildcard rule on `com.nllewellyn.nts.**`: the only members
-# that need protecting from R8 are the JNI shim above and the
-# `FlutterPlugin` entry point here, both kept by their own explicit
-# `-keep` rules to avoid masking unrelated dead code in this package.
+# that need protecting from R8 are the two JNI classes above and the
+# `FlutterPlugin` entry point here, each kept by its own explicit
+# `-keep` rule to avoid masking unrelated dead code in this package.
 -keep class com.nllewellyn.nts.NtsPlugin { *; }
