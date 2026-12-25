@@ -49,6 +49,39 @@ import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts/src/ffi/frb_generated.dart';
 import 'package:nts/src/ffi/frb_generated.io.dart' show NtsRustLibWire;
 
+/// The variants of [NtsError], with what one of them does to a `getTime`
+/// burst when it is not a refusal.
+enum _ErrorKind {
+  invalidSpec(endsBurst: true),
+  network(endsBurst: false),
+  keProtocol(endsBurst: true),
+  ntpProtocol(endsBurst: false),
+  authentication(endsBurst: true),
+  timeout(endsBurst: false),
+  noCookies(endsBurst: true),
+  trustBackendUnavailable(endsBurst: true),
+  internal(endsBurst: false),
+  abiMismatch(endsBurst: true),
+  clockFault(endsBurst: false);
+
+  const _ErrorKind({required this.endsBurst});
+  final bool endsBurst;
+}
+
+_ErrorKind _errorKind(NtsError error) => switch (error) {
+  NtsErrorInvalidSpec() => _ErrorKind.invalidSpec,
+  NtsErrorNetwork() => _ErrorKind.network,
+  NtsErrorKeProtocol() => _ErrorKind.keProtocol,
+  NtsErrorNtpProtocol() => _ErrorKind.ntpProtocol,
+  NtsErrorAuthentication() => _ErrorKind.authentication,
+  NtsErrorTimeout() => _ErrorKind.timeout,
+  NtsErrorNoCookies() => _ErrorKind.noCookies,
+  NtsErrorTrustBackendUnavailable() => _ErrorKind.trustBackendUnavailable,
+  NtsErrorInternal() => _ErrorKind.internal,
+  NtsErrorAbiMismatch() => _ErrorKind.abiMismatch,
+  NtsErrorClockFault() => _ErrorKind.clockFault,
+};
+
 class _RecordingApi implements NtsRustLibApi {
   int? lastQueryTimeoutMs;
   int? lastQueryDnsCap;
@@ -659,10 +692,16 @@ class _FakeFfiNtsClient implements ffi.NtsClient {
   bool get isDisposed => _disposed;
 }
 
-ffi.PhaseTimings _zeroFfiPhaseTimings() => ffi.PhaseTimings(
-  dnsMicros: PlatformInt64Util.from(0),
-  connectMicros: PlatformInt64Util.from(0),
-  tlsHandshakeMicros: PlatformInt64Util.from(0),
+ffi.PhaseTimings _zeroFfiPhaseTimings() => _ffiPhaseTimings();
+
+ffi.PhaseTimings _ffiPhaseTimings({
+  int dns = 0,
+  int connect = 0,
+  int tls = 0,
+}) => ffi.PhaseTimings(
+  dnsMicros: PlatformInt64Util.from(dns),
+  connectMicros: PlatformInt64Util.from(connect),
+  tlsHandshakeMicros: PlatformInt64Util.from(tls),
   keRecordIoMicros: PlatformInt64Util.from(0),
 );
 
@@ -717,13 +756,14 @@ ffi.NtsTimeSample _ffiSample({
 
 ffi.NtsWarmCookiesOutcome _ffiWarm(
   int cookies, {
+  ffi.PhaseTimings? phaseTimings,
   ffi.TrustBackend trustBackend = ffi.TrustBackend.platform,
   Uint16List? keWarnings,
   int? tlsKeyExchangeGroup,
   int? tlsCipherSuite,
 }) => ffi.NtsWarmCookiesOutcome(
   freshCookies: cookies,
-  phaseTimings: _zeroFfiPhaseTimings(),
+  phaseTimings: phaseTimings ?? _zeroFfiPhaseTimings(),
   trustBackend: trustBackend,
   keWarnings: keWarnings ?? Uint16List(0),
   tlsKeyExchangeGroup: tlsKeyExchangeGroup,
@@ -1901,8 +1941,8 @@ void main() {
             const NtsError.keProtocol(message: 'tls'),
           ),
           (
-            const ffi.NtsError.ntpProtocol(message: 'kod'),
-            const NtsError.ntpProtocol(message: 'kod'),
+            const ffi.NtsError.ntpProtocol(message: 'kod', kissCode: 'RATE'),
+            const NtsError.ntpProtocol(message: 'kod', kissCode: 'RATE'),
           ),
           (
             const ffi.NtsError.authentication(message: 'mac'),
@@ -2707,7 +2747,7 @@ void main() {
       (
         const NtsError.ntpProtocol(message: 'a'),
         const NtsError.ntpProtocol(message: 'a'),
-        const NtsError.ntpProtocol(message: 'b'),
+        const NtsError.ntpProtocol(message: 'a', kissCode: 'RATE'),
         NtsErrorNtpProtocol,
         'NtsError.ntpProtocol(a)',
       ),
@@ -4073,11 +4113,8 @@ void main() {
         const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         _ffiSample(utcUnixMicros: 5_000_000, roundTripMicros: 2000),
         const ffi.NtsError.network(message: 'eof'),
-        const ffi.NtsError.network(message: 'eof again'),
-        const ffi.NtsError.network(message: 'eof 3'),
-        const ffi.NtsError.network(message: 'eof 4'),
-        const ffi.NtsError.network(message: 'eof 5'),
-        const ffi.NtsError.network(message: 'eof 6'),
+        for (var i = 0; i < 5; i++)
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
       ];
       final synced = await ntsGetTime(spec: spec);
       expect(synced.samplesUsed, 1);
@@ -4092,13 +4129,9 @@ void main() {
         'public twin', () async {
       api.nextWarm = _ffiWarm(8);
       api.queryScript = [
-        const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         const ffi.NtsError.network(message: 'first'),
-        const ffi.NtsError.network(message: 'second'),
-        const ffi.NtsError.network(message: 'third'),
-        const ffi.NtsError.network(message: 'fourth'),
-        const ffi.NtsError.network(message: 'fifth'),
-        const ffi.NtsError.network(message: 'sixth'),
+        for (var i = 0; i < 6; i++)
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         const ffi.NtsError.authentication(message: 'mac stripped'),
       ];
       await expectLater(
@@ -4113,6 +4146,435 @@ void main() {
       );
       expect(api.queryDispatches, 8);
     });
+
+    // One set of rules serves four entry points, so every case below runs
+    // on each of them.
+    for (final (path, viaClient, strict) in [
+      ('ntsGetTime', false, false),
+      ('ntsGetTimeStrict', false, true),
+      ('NtsClient.getTime', true, false),
+      ('NtsClient.getTimeStrict', true, true),
+    ]) {
+      Future<({int samplesUsed, String? kissCode})> burst() async {
+        final client = viaClient ? NtsClient() : null;
+        if (strict) {
+          final context = StrictClockContext.resolveForTesting();
+          final time = client == null
+              ? await ntsGetTimeStrict(spec: spec, context: context)
+              : await client.getTimeStrict(spec: spec, context: context);
+          return (samplesUsed: time.samplesUsed, kissCode: time.kissCode);
+        }
+        final time = client == null
+            ? await ntsGetTime(spec: spec)
+            : await client.getTime(spec: spec);
+        return (samplesUsed: time.samplesUsed, kissCode: time.kissCode);
+      }
+
+      Future<int> samplesUsed() async => (await burst()).samplesUsed;
+
+      // Stamped at return time so the strict path accepts it.
+      ffi.NtsTimeSample sample({int rtt = 20_000, int dns = 0}) => _ffiSample(
+        roundTripMicros: rtt,
+        phaseTimings: _ffiPhaseTimings(dns: dns),
+        recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+        recvClockGeneration: api.strictGeneration,
+      );
+
+      // A query over a path that needs [exchange] to answer. Like the
+      // native receive, it gives up only once its whole timeout is spent.
+      ffi.NtsTimeSample answerAfter(
+        Duration exchange, {
+        ffi.NtsError otherwise = const ffi.NtsError.timeout(
+          phase: ffi.TimeoutPhase.ntp,
+        ),
+      }) {
+        final given = Duration(milliseconds: api.queryTimeouts.last);
+        if (given < exchange) {
+          api.suspendOffsetMicros += given.inMicroseconds;
+          throw otherwise;
+        }
+        api.suspendOffsetMicros += exchange.inMicroseconds;
+        return sample(rtt: exchange.inMicroseconds);
+      }
+
+      ffi.NtsTimeSample lost() => answerAfter(const Duration(days: 1));
+
+      test('losing any one datagram costs one sample ($path)', () async {
+        for (var gap = 0; gap < 8; gap++) {
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [
+            for (var i = 0; i < 8; i++) i == gap ? lost : sample,
+          ];
+          final started = api.crateApiNtsNtsBoottimeMicros();
+          expect(await samplesUsed(), 7, reason: 'lost #$gap');
+          expect(api.queryTimeouts, hasLength(8), reason: 'lost #$gap');
+          expect(
+            api.crateApiNtsNtsBoottimeMicros() - started,
+            lessThan(1_500_000),
+            reason: 'lost #$gap',
+          );
+        }
+      });
+
+      test('a path slower than the first attempt still gets a sample '
+          '($path)', () async {
+        const slow = Duration(milliseconds: 3500);
+        for (final otherwise in const [
+          ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
+          // Junk arrived first, so the expired wait reports that instead.
+          ffi.NtsError.ntpProtocol(message: 'packet too short'),
+          // Malformed GCM-SIV wire nonce surfaces as non-refusal NtpProtocol.
+          ffi.NtsError.ntpProtocol(
+            message: 'AEAD: AEAD expects a 12-byte nonce, got 1',
+          ),
+        ]) {
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [
+            for (var i = 0; i < 8; i++)
+              () => answerAfter(slow, otherwise: otherwise),
+          ];
+          expect(await samplesUsed(), 1, reason: '$otherwise');
+          // 1 s and 2 s are too short; the third attempt is long enough.
+          expect(api.queryTimeouts.take(3), [1000, 2000, 4000]);
+        }
+      });
+
+      test('a replacement handshake with slow KE DNS does not inflate UDP '
+          'pacing before the first cache-hit sample ($path)', () async {
+        const cutShort = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        api.reset();
+        api.nextWarm = _ffiWarm(4);
+        api.queryScript = [
+          () {
+            api.suspendOffsetMicros += 1_000_000;
+            throw cutShort;
+          },
+          () {
+            api.suspendOffsetMicros += 3_060_000;
+            return _ffiSample(
+              roundTripMicros: 20_000,
+              phaseTimings: _ffiPhaseTimings(
+                dns: 3_000_000,
+                connect: 20_000,
+                tls: 20_000,
+              ),
+              recvBoottimeMicros: api.crateApiNtsNtsBoottimeMicros(),
+              recvClockGeneration: api.strictGeneration,
+            );
+          },
+          lost,
+          sample,
+        ];
+        expect(await samplesUsed(), 2);
+        expect(api.queryTimeouts[0], 1000);
+        expect(api.queryTimeouts[1], inInclusiveRange(6900, 7000));
+        // Slow KE DNS must not turn the lost UDP query into a 6 s wait.
+        expect(api.queryTimeouts[2], 1000);
+        expect(api.queryTimeouts[3], 2000);
+      });
+
+      // Another caller of the same client can use up or drop the session
+      // the warm-up installed. The next query then runs a handshake.
+      test('a repeated handshake gets the whole balance, once '
+          '($path)', () async {
+        const handshake = Duration(milliseconds: 2500);
+        for (final phase in [
+          ffi.TimeoutPhase.dnsTimeout,
+          ffi.TimeoutPhase.connect,
+          ffi.TimeoutPhase.tls,
+          ffi.TimeoutPhase.keRecordIo,
+        ]) {
+          final cutShort = ffi.NtsError.timeout(phase: phase);
+          api.reset();
+          api.nextWarm = _ffiWarm(4);
+          api.queryScript = [
+            sample,
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+            sample,
+          ];
+          expect(await samplesUsed(), 3, reason: '$phase');
+          expect(api.queryTimeouts[1], 500, reason: '$phase');
+          expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+          expect(api.queryTimeouts[3], 500, reason: '$phase');
+        }
+      });
+
+      test('a handshake timeout on the last burst iteration still gets its '
+          'full-budget recovery ($path)', () async {
+        const handshake = Duration(milliseconds: 2500);
+        for (final phase in [
+          ffi.TimeoutPhase.dnsTimeout,
+          ffi.TimeoutPhase.connect,
+          ffi.TimeoutPhase.tls,
+          ffi.TimeoutPhase.keRecordIo,
+        ]) {
+          final cutShort = ffi.NtsError.timeout(phase: phase);
+          // Single-cookie burst: recovery must not be dropped by the cap.
+          api.reset();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+          ];
+          expect(await samplesUsed(), 1, reason: 'burst=1 $phase');
+          expect(api.queryTimeouts[0], 1000, reason: 'burst=1 $phase');
+          expect(api.queryTimeouts[1], inInclusiveRange(6900, 7000));
+
+          // Multi-cookie burst failing on its final slot.
+          api.reset();
+          api.nextWarm = _ffiWarm(2);
+          api.queryScript = [
+            sample,
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+          ];
+          expect(await samplesUsed(), 2, reason: 'burst=2 $phase');
+          expect(api.queryTimeouts[1], 500, reason: 'burst=2 $phase');
+          expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+
+          // A failed recovery after the cap still stops after one try.
+          api.reset();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [cutShort, cutShort, sample];
+          await expectLater(samplesUsed(), throwsA(isA<NtsErrorTimeout>()));
+          expect(api.queryTimeouts, hasLength(2), reason: 'cap $phase');
+        }
+      });
+
+      test('a UDP rejection on the recovery attempt restores the steady-state '
+          'limit ($path)', () async {
+        const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        const unsync = ffi.NtsError.ntpProtocol(
+          message: 'server reports unsynchronized clock',
+        );
+        api.reset();
+        api.nextWarm = _ffiWarm(5);
+        api.queryScript = [
+          sample,
+          () {
+            api.suspendOffsetMicros += 500_000;
+            throw tls;
+          },
+          () {
+            api.suspendOffsetMicros += 200_000;
+            throw unsync;
+          },
+          lost,
+          sample,
+        ];
+        expect(await samplesUsed(), 2);
+        expect(api.queryTimeouts[1], 500);
+        expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+        // Restored to 500 ms so the lost datagram does not burn the budget.
+        expect(api.queryTimeouts[3], 500);
+        expect(api.queryTimeouts[4], 500);
+      });
+
+      test('a second failure that may be a handshake ends the burst '
+          '($path)', () async {
+        const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        const dns = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsTimeout);
+        const network = ffi.NtsError.network(message: 'refused');
+        for (final (first, second) in [
+          (tls, tls),
+          (tls, network),
+          (network, tls),
+          (network, network),
+          (dns, dns),
+          (dns, network),
+          (network, dns),
+        ]) {
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [first, second, for (var i = 0; i < 6; i++) sample];
+          await expectLater(samplesUsed(), throwsA(isA<NtsError>()));
+          expect(api.queryTimeouts, hasLength(2), reason: '$first, $second');
+
+          // A sample in between shows the session works again.
+          api.reset();
+          api.nextWarm = _ffiWarm(5);
+          api.queryScript = [first, sample, second, sample, sample];
+          expect(await samplesUsed(), 3, reason: '$first, $second');
+        }
+      });
+
+      test('the handshake sets the first attempt, and the fastest exchange '
+          'every later one ($path)', () async {
+        Future<List<int>> attempts(
+          ffi.PhaseTimings handshake,
+          List<ffi.NtsTimeSample Function()> script,
+        ) async {
+          api.reset();
+          api.nextWarm = _ffiWarm(script.length, phaseTimings: handshake);
+          api.queryScript = script;
+          await samplesUsed();
+          return api.queryTimeouts;
+        }
+
+        // Twice the handshake's own round trip on a slow path.
+        expect(
+          await attempts(_ffiPhaseTimings(connect: 1_500_000, tls: 1_600_000), [
+            sample,
+          ]),
+          [3000],
+        );
+        // A dead first address inflates only the connect time.
+        expect(
+          await attempts(_ffiPhaseTimings(connect: 4_000_000, tls: 30_000), [
+            sample,
+          ]),
+          [1000],
+        );
+        // Afterwards the NTP host's lookup counts too, a slower sample does
+        // not lengthen the limit, and a short round trip keeps the floor.
+        expect(
+          await attempts(_ffiPhaseTimings(), [
+            () => sample(rtt: 400_000, dns: 300_000),
+            () => sample(rtt: 900_000),
+            sample,
+            sample,
+          ]),
+          [1000, 1400, 1400, 500],
+        );
+      });
+
+      test('a refusal ends the burst and is reported ($path)', () async {
+        for (final code in ['RATE', 'DENY', 'RSTR', 'NTSN']) {
+          final refusal = ffi.NtsError.ntpProtocol(
+            message: 'kod',
+            kissCode: code,
+          );
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [refusal, for (var i = 0; i < 7; i++) sample];
+          await expectLater(
+            burst(),
+            throwsA(
+              isA<NtsErrorNtpProtocol>().having(
+                (e) => e.kissCode,
+                'kissCode',
+                code,
+              ),
+            ),
+          );
+          expect(api.queryTimeouts, hasLength(1), reason: code);
+
+          // Samples taken before the refusal are still good, and the
+          // caller still learns that the server refused.
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [
+            sample,
+            sample,
+            refusal,
+            for (var i = 0; i < 5; i++) sample,
+          ];
+          expect(await burst(), (samplesUsed: 2, kissCode: code));
+          expect(api.queryTimeouts, hasLength(3), reason: code);
+        }
+        api.reset();
+        api.nextWarm = _ffiWarm(1);
+        api.queryScript = [sample];
+        expect(await burst(), (samplesUsed: 1, kissCode: null));
+      });
+
+      test('every error either ends the burst or costs one sample '
+          '($path)', () async {
+        // Thrown by the native side. A decode failure stands for the
+        // variant that has no native counterpart.
+        final failures = <Object>[
+          const ffi.NtsError.invalidSpec('spec'),
+          const ffi.NtsError.network(message: 'eof'),
+          const ffi.NtsError.keProtocol(message: 'ke'),
+          const ffi.NtsError.ntpProtocol(message: 'unsynchronized'),
+          const ffi.NtsError.authentication(message: 'tag'),
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
+          const ffi.NtsError.noCookies(),
+          const ffi.NtsError.trustBackendUnavailable('roots'),
+          const ffi.NtsError.internal('rng'),
+          RangeError('decode'),
+          ffi.NtsError.clockFault(
+            stage: ffi.ClockFaultStage.receipt,
+            fault: ffi.NtsClockFault.suspendedInFlight(
+              boottimeMicros: PlatformInt64Util.from(2),
+              monotonicMicros: PlatformInt64Util.from(1),
+            ),
+            generation: PlatformInt64Util.from(api.strictGeneration),
+          ),
+        ];
+        final seen = <_ErrorKind>{};
+        for (final failure in failures) {
+          api.reset();
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [failure];
+          late final NtsError error;
+          try {
+            await burst();
+            fail('$failure must surface when it is the only result');
+          } on NtsError catch (e) {
+            error = e;
+          }
+          final kind = _errorKind(error);
+          seen.add(kind);
+
+          api.reset();
+          api.nextWarm = _ffiWarm(4);
+          api.queryScript = [sample, failure, sample, sample];
+          expect(
+            await samplesUsed(),
+            kind.endsBurst ? 1 : 3,
+            reason: '$failure',
+          );
+        }
+        // With the exhaustive switch in `_errorKind`, a new variant fails
+        // to compile there and then fails here until it has a case above.
+        expect(seen, _ErrorKind.values.toSet());
+      });
+
+      test('waiting for a bridge slot does not shorten the attempt '
+          '($path)', () async {
+        // Park every endpoint call so the test decides the order in which
+        // they return: three fillers, the warm-up, then one queued query.
+        final parked = <Completer<void>>[];
+        api.asyncGate = () {
+          final gate = Completer<void>();
+          parked.add(gate);
+          return gate.future;
+        };
+        // The gate is shared by the isolate: a failure here must not leave
+        // its slots taken for the tests that follow.
+        void release() {
+          api.asyncGate = null;
+          for (final gate in parked) {
+            if (!gate.isCompleted) gate.complete();
+          }
+        }
+
+        addTearDown(release);
+        api.nextWarm = _ffiWarm(1);
+        api.nextSample = sample();
+        final fillers = [for (var i = 0; i < 3; i++) ntsQuery(spec: spec)];
+        final used = samplesUsed();
+        await pumpEventQueue();
+        final queued = ntsQuery(spec: spec);
+        await pumpEventQueue();
+        expect(parked, hasLength(4));
+        parked[3].complete(); // The warm-up returns; `queued` takes its slot.
+        await pumpEventQueue();
+        expect(parked, hasLength(5));
+        api.suspendOffsetMicros += 1_500_000;
+        api.queryScript = [sample];
+        parked[4].complete(); // `queued` returns; the burst query dispatches.
+        await pumpEventQueue();
+        expect(api.queryTimeouts.last, 1000);
+        release();
+        expect(await used, 1);
+        await Future.wait([...fillers, queued]);
+      });
+    }
 
     test('a warm failure propagates as-is and dispatches no '
         'queries', () async {

@@ -1357,6 +1357,12 @@ class NtsSyncedTime {
   /// by `getTime`; defaults to `null` for direct construction. New in 13.0.
   final int? aeadId;
 
+  /// Kiss code of the refusal that ended the burst early, or `null` when
+  /// the server refused nothing. This time is still good: it uses the
+  /// samples taken before the refusal. Act on the code before the next
+  /// call, as described on [NtsErrorNtpProtocol.kissCode]. New in 14.0.
+  final String? kissCode;
+
   final int _anchorMicros;
 
   /// Construct a synchronized clock anchored at the current instant.
@@ -1394,6 +1400,7 @@ class NtsSyncedTime {
     this.offsetMicros = 0,
     this.jitterMicros = 0,
     int? errorBoundMicros,
+    this.kissCode,
   }) : errorBoundMicros = errorBoundMicros ?? roundTripMicros ~/ 2,
        _anchorMicros = MonotonicClock.instance.nowMicros();
 
@@ -1409,6 +1416,7 @@ class NtsSyncedTime {
     required this.offsetMicros,
     required this.jitterMicros,
     required this.errorBoundMicros,
+    required this.kissCode,
   });
 
   /// Current authenticated UTC time, projected from the anchor via
@@ -1436,7 +1444,7 @@ class NtsSyncedTime {
       'roundTripMicros: $roundTripMicros, '
       'samplesUsed: $samplesUsed, trustBackend: ${trustBackend.name}, '
       'offsetMicros: $offsetMicros, jitterMicros: $jitterMicros, '
-      'errorBoundMicros: $errorBoundMicros, '
+      'errorBoundMicros: $errorBoundMicros, kissCode: $kissCode, '
       'elapsedSinceSync: $elapsedSinceSync)';
 }
 

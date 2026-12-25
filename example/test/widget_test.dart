@@ -8,6 +8,8 @@
 // from the asset bundle in production) but on the reactive plumbing
 // the refactor introduced.
 
+// ignore_for_file: implementation_imports
+
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +25,7 @@ import 'package:nts/nts.dart'
         StrictClockProvenance,
         TrustBackend,
         TrustMode;
+import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts_example/clock_probe_main.dart'
     show ProbeRequests, probeHosted;
 import 'package:nts_example/main.dart' show BridgeUnavailableApp, NtsExampleApp;
@@ -106,6 +109,37 @@ void _expectFieldKept(WidgetTester tester, Finder field, String text) {
   expect(editable.focusNode.hasFocus, isTrue);
   expect(editable.controller.text, text);
   expect(tester.testTextInput.isVisible, isTrue);
+}
+
+class _RefusingMockApi extends MockNtsApi {
+  _RefusingMockApi({required this.refuseAfterQueries, required this.code});
+
+  final int refuseAfterQueries;
+  final String code;
+  int _queries = 0;
+
+  @override
+  Future<ffi.NtsTimeSample> crateApiNtsNtsClientQuery({
+    required ffi.NtsClient that,
+    required ffi.NtsServerSpec spec,
+    required int timeoutMs,
+    required int dnsConcurrencyCap,
+    ffi.VerificationTime? verificationTime,
+  }) {
+    if (_queries++ >= refuseAfterQueries) {
+      throw ffi.NtsError.ntpProtocol(
+        message: "kiss-o'-death: $code",
+        kissCode: code,
+      );
+    }
+    return super.crateApiNtsNtsClientQuery(
+      that: that,
+      spec: spec,
+      timeoutMs: timeoutMs,
+      dnsConcurrencyCap: dnsConcurrencyCap,
+      verificationTime: verificationTime,
+    );
+  }
 }
 
 void main() {
@@ -1358,6 +1392,35 @@ void main() {
       final compare = messages(h.state, 'nts_compare_clocks');
       expect(compare, hasLength(2));
       expect(compare.last, startsWith('Comparison abandoned'));
+    });
+
+    testWidgets('a compare run skips the strict leg when legacy ends with a '
+        'server refusal kiss code', (tester) async {
+      NtsRustLib.dispose();
+      NtsRustLib.initMock(
+        api: _RefusingMockApi(refuseAfterQueries: 1, code: 'RATE'),
+      );
+      addTearDown(() {
+        NtsRustLib.dispose();
+        NtsRustLib.initMock(api: mockApi);
+      });
+
+      final h = await pumpHome(tester, mode: ClockMode.compare);
+
+      await tester.tap(find.text('Get Time'));
+      await tester.pump(const Duration(milliseconds: 2000));
+      await tester.pump();
+
+      final legacyOk = messages(
+        h.state,
+        'nts_get_time',
+      ).firstWhere((m) => m.startsWith('OK '));
+      expect(legacyOk, contains('kiss=RATE'));
+      expect(messages(h.state, 'nts_get_time_strict'), isEmpty);
+      final compare = messages(h.state, 'nts_compare_clocks');
+      expect(compare, hasLength(2));
+      expect(compare.last, contains('Comparison skipped'));
+      expect(compare.last, contains('RATE'));
     });
   });
 

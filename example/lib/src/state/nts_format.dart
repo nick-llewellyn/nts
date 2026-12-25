@@ -1003,15 +1003,18 @@ String _timeCrypto(int? group, int? cipher, int? aead) =>
     '${tlsTelemetrySegment(group, cipher)}'
     '${aead == null ? '' : '  aead=${aeadLabel(aead)}'}';
 
+String _kissCodeSegment(String? code) => code == null ? '' : '  kiss=$code';
+
 /// Two-line success rendering of a `getTime` result.
 ///
 /// Mirrors the [formatQuerySuccess] headline / continuation shape so
 /// the log stays visually uniform. The headline carries the winning
 /// sample's RTT, the burst size that fed the lowest-delay selection,
-/// and the projected current UTC ([NtsSyncedTime.utcNow], not the
-/// anchored instant — reading it at format time demonstrates the
-/// monotonic projection the type exists for). The continuation
-/// carries the worst-case error bound
+/// the projected current UTC ([NtsSyncedTime.utcNow], not the anchored
+/// instant — reading it at format time demonstrates the monotonic
+/// projection the type exists for), and `kiss=<code>` when the server
+/// refused the rest of the burst ([NtsSyncedTime.kissCode]). The
+/// continuation carries the worst-case error bound
 /// ([NtsSyncedTime.errorBoundMicros], the RFC 5905 root-distance
 /// recipe: half the winning sample's network delay plus the
 /// server-reported root delay/dispersion contribution plus burst
@@ -1022,7 +1025,8 @@ String formatGetTimeSuccess(NtsSyncedTime time) {
   final rtt = formatRtt(time.roundTripMicros).padLeft(8);
   final bound = _formatBound(time.errorBoundMicros);
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
-      'utc=${time.utcNow.toIso8601String()}\n'
+      'utc=${time.utcNow.toIso8601String()}'
+      '${_kissCodeSegment(time.kissCode)}\n'
       '    \u2514\u2500 error\u2264\u00b1$bound (root distance)  '
       'trust=${formatTrustBackend(time.trustBackend)}'
       '${_timeCrypto(time.tlsKeyExchangeGroup, time.tlsCipherSuite, time.aeadId)}';
@@ -1058,7 +1062,8 @@ String formatGetTimeStrictSuccess(
   final bound = _formatBound(time.errorBoundMicros);
   final lag = formatRtt(time.anchorMicros - time.referenceMicros);
   return 'OK  rtt=$rtt  samples=${time.samplesUsed}  '
-      'utc=${utcNow.toIso8601String()}\n'
+      'utc=${utcNow.toIso8601String()}'
+      '${_kissCodeSegment(time.kissCode)}\n'
       '    \u2514\u2500 error\u2264\u00b1$bound (root distance)  '
       'trust=${formatTrustBackend(time.trustBackend)}'
       '${_timeCrypto(time.tlsKeyExchangeGroup, time.tlsCipherSuite, time.aeadId)}\n'
@@ -1206,16 +1211,17 @@ bool isErrorSeverity(NtsError err) =>
 ///   the `From<AeadError> for NtsError` impl in the same file).
 ///   [NtsErrorAuthentication] is reserved for
 ///   cryptographic-verification failures on a fully negotiated AEAD
-///   (tag mismatch, malformed AEAD input). A monitoring rule wired
+///   (tag mismatch; pre-tag wire-shape errors such as malformed nonces
+///   or short ciphertexts surface as non-refusal [NtsErrorNtpProtocol]
+///   instead). A monitoring rule wired
 ///   to "tag mismatch" alarms must therefore key on
 ///   [NtsErrorAuthentication] only, not [NtsErrorKeProtocol].
 /// - **NTP Kiss-of-Death (KoD) and unsynchronized-server states tunnel
 ///   through [NtsErrorNtpProtocol]**. The 4-octet KoD reference id
-///   (`RATE`, `DENY`, `RSTR`, `NTSN`, …) and the unsynchronised-leap
-///   flag are preserved verbatim in `message`; callers that want to
-///   distinguish "server told me to back off" from "server's clock is
-///   not yet steered" can substring-match the message rather than
-///   needing a dedicated error variant. The CLI / GUI surfaces here
+///   (`RATE`, `DENY`, `RSTR`, `NTSN`, …) is in `kissCode`, which is
+///   null when the server's clock is not yet steered, so callers can
+///   tell "server told me to back off" from that state without reading
+///   `message`. The CLI / GUI surfaces here
 ///   render the message verbatim under the `NtpProtocol:` prefix so a
 ///   reader sees the raw KoD text for free.
 String describeError(NtsError err) => switch (err) {
@@ -1397,6 +1403,7 @@ Map<String, Object?> jsonError(NtsError err) => {
   'message': describeError(err),
   'severity': isErrorSeverity(err) ? 'error' : 'warn',
   if (err is NtsErrorTimeout) 'phase': err.phase.name,
+  if (err case NtsErrorNtpProtocol(:final kissCode?)) 'kiss_code': kissCode,
 };
 
 /// JSON-shaped payload for the DNS resolver pool counters observed
@@ -1451,6 +1458,7 @@ Map<String, Object?> jsonGetTimeSuccess(NtsSyncedTime time) {
     'jitter_micros': time.jitterMicros,
     'error_bound_micros': time.errorBoundMicros,
     'trust_backend': time.trustBackend.name,
+    'kiss_code': time.kissCode,
   };
 }
 
@@ -1476,6 +1484,7 @@ Map<String, Object?> jsonGetTimeStrictSuccess(
     'jitter_micros': time.jitterMicros,
     'error_bound_micros': time.errorBoundMicros,
     'trust_backend': time.trustBackend.name,
+    'kiss_code': time.kissCode,
     ...jsonStrictClock(
       provenance: provenance,
       descriptor: time.descriptor,

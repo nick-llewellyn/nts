@@ -27,6 +27,7 @@ import 'package:nts/nts.dart'
         CryptoPolicy,
         NtsClient,
         NtsError,
+        NtsErrorNtpProtocol,
         NtsSyncedTime,
         StrictClockBootScopeUnavailable,
         StrictClockContext,
@@ -548,8 +549,11 @@ class NtsController {
   }
 
   /// [getTime]'s body. Returns the result, stale or not, so
-  /// [compareClocks] can project it, or `null` when the call failed.
-  Future<NtsSyncedTime?> _runGetTime(NtsServerEntry entry) async {
+  /// [compareClocks] can project it, along with any server refusal code
+  /// so a compare run does not query a refusing server again.
+  Future<({NtsSyncedTime? time, String? kissCode})> _runGetTime(
+    NtsServerEntry entry,
+  ) async {
     final client = _client;
     if (client == null) {
       state.log.warn(
@@ -557,7 +561,7 @@ class NtsController {
         'No NtsClient available — load a custom root certificate first.',
         host: entry.hostname,
       );
-      return null;
+      return (time: null, kissCode: null);
     }
     state.log.info('nts_get_time', 'Starting getTime', host: entry.hostname);
     final clientAtStart = client;
@@ -570,9 +574,13 @@ class NtsController {
         backend: synced.trustBackend,
         crypto: HandshakeCryptoSummary.legacy(entry.hostname, synced),
       );
-      return synced;
+      return (time: synced, kissCode: synced.kissCode);
     } on NtsError catch (err) {
       _logError('nts_get_time', err, entry.hostname, clientAtStart);
+      return (
+        time: null,
+        kissCode: err is NtsErrorNtpProtocol ? err.kissCode : null,
+      );
     } on FrbException catch (err, stack) {
       _logSupersededClient(
         'nts_get_time',
@@ -588,7 +596,7 @@ class NtsController {
         host: entry.hostname,
       );
     }
-    return null;
+    return (time: null, kissCode: null);
   }
 
   /// Run the strict `getTimeStrict` flow against `entry`: the same
@@ -609,7 +617,8 @@ class NtsController {
   /// still logs its own start and outcome lines; the comparison line is
   /// only posted when both produced a time on the client the run
   /// started with. A run whose client is replaced stops after the leg
-  /// in flight, and so does one the controller is disposed during.
+  /// in flight, and so does one the controller is disposed during or
+  /// one whose legacy leg received a server refusal kiss code.
   Future<void> compareClocks(NtsServerEntry entry) async {
     const source = 'nts_compare_clocks';
     final clientAtStart = _client;
@@ -618,8 +627,18 @@ class NtsController {
       'Starting legacy getTime, then strict getTimeStrict',
       host: entry.hostname,
     );
-    final legacy = await _runGetTime(entry);
+    final legacyRun = await _runGetTime(entry);
     if (!_comparisonCurrent(clientAtStart, entry.hostname)) return;
+    if (legacyRun.kissCode case final code?) {
+      state.log.warn(
+        source,
+        'Comparison skipped \u2014 server refused legacy getTime with '
+        '$code; not starting strict getTimeStrict',
+        host: entry.hostname,
+      );
+      return;
+    }
+    final legacy = legacyRun.time;
     final strict = await _runGetTimeStrict(entry);
     if (!_comparisonCurrent(clientAtStart, entry.hostname)) return;
     if (legacy == null || strict == null) {

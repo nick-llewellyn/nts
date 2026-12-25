@@ -330,6 +330,32 @@ I/O paths:
   tried first, because a UDP `connect` sends nothing and cannot tell a
   dead address from a live one.
 
+The receive step is a loop (`SentRequest::receive`). RFC 8915 §5.7
+requires a packet that fails the Unique Identifier or authentication
+check to be discarded, so such a packet is dropped and the socket is
+re-armed with what is left of the deadline. The stamps are taken on every
+arrival and only those of the accepted packet are used. When the deadline
+passes, the call reports what it discarded rather than a bare timeout: the
+first rekey signal if there was one, otherwise the first packet. Two kinds
+of rejection do not wait that long:
+
+- **Authenticated rejections** (a Kiss-o'-Death, an unsynchronized reply
+  or a wrong origin timestamp, each past the AEAD check) are final.
+  Nothing better will follow. An authenticated `NTSN` also evicts the
+  session immediately.
+- **Unauthenticated rekey signals** (an unauthenticated `NTSN` notice with
+  a matching Unique Identifier, or a failed AEAD tag) shorten the wait to
+  `REKEY_SIGNAL_GRACE`, 500 ms. An
+  observer can forge either, so the genuine reply gets time to arrive. A
+  genuine `NTSN` is also unauthenticated and nothing follows it, so
+  waiting for the whole deadline would charge every key rotation the
+  caller's full timeout. Only the first signal starts the period. On a
+  path slower than that, an early forgery still costs the session.
+  In December 2026, one of 1,687 NTP round trips from a Pixel 6 and an
+  iPhone 13 in the UK took longer (555 ms, over LTE to Japan). They
+  covered Wi-Fi and mobile data, and servers in Europe, the Americas
+  and Asia, but no congested or satellite link.
+
 Both newtypes anchor on `nts::boottime::BootInstant`, the sleep-aware
 counterpart to `std::time::Instant` described in the clock section
 below. On platforms where `Instant` stops during sleep, an
@@ -758,7 +784,21 @@ the
 per-sample θ values, derives the worst-case `errorBoundMicros`
 via the RFC 5905 root-distance recipe (delay/2 + rootDelay/2 +
 rootDispersion + ψ), and applies the `delay / 2` symmetric-path
-compensation. The receipt stamp closes the anchor gap: advancing
+compensation. The orchestrator also paces the burst (`_BurstPacer`),
+because a query waits out its whole timeout when its packet is lost. Each
+query gets a limit derived from the handshake's round trip, then from the
+fastest exchange so far, and the limit doubles after a timeout until a
+sample lands. The limit applies from dispatch, so time spent queued at the
+bridge gate counts against the 8-second total but not against the
+attempt. The pacer also decides when to stop. A refusal or a failed tag
+ends the burst. If another caller has used up the session, a query runs a
+handshake; one that the server rejects ends the burst. Handshake-phase
+timeouts (`dnsTimeout`, `connect`, `tls`, `keRecordIo`) and `Network`
+errors share one suspected-handshake allowance until a sample lands: a
+timeout gets one full-budget recovery attempt when it is the first such
+failure since the last sample, and any second such failure (timeout or
+`Network`, in either order) without a sample in between ends the burst.
+The receipt stamp closes the anchor gap: advancing
 the compensated UTC by `now − recvBoottimeMicros` (when the stamp
 passes an epoch-plausibility window; otherwise the post-`await`
 approximation) excludes scheduling latency that the pre-7.1
@@ -946,14 +986,18 @@ per iteration:
    lock when they install a session, not when the handshake returns.
    Only installation makes the session visible to other queries.
 
-   On `Aead` or a matching `StaleCookie`, return the error without retrying
-   and evict the failed generation regardless of its age. On the same client
-   and KE endpoint, clear the retained chains of other sessions installed
-   before the cutoff. They can still serve their own policies. A different
-   session installed after the cutoff retains its chain, even if it replaced
-   the failed generation. This holds even when the new handshake finished
-   before the cutoff. Checking chain presence again under the lock keeps
-   a verification already in progress from drawing after revocation.
+   On an authenticated `KissOfDeath("NTSN")` (immediately), or on a
+   failed `Aead` seal/open or a matching unauthenticated `StaleCookie`
+   that no genuine reply followed within the grace period, return the
+   error without retrying and evict the failed generation regardless of
+   its age. On the same client and
+   KE endpoint, clear the retained chains of other sessions installed
+   before the cutoff. They can still serve their own policies. A
+   different session installed after the cutoff retains its chain, even
+   if it replaced the failed generation. This holds even when the new
+   handshake finished before the cutoff. Checking chain presence again
+   under the lock keeps a verification already in progress from drawing
+   after revocation.
 2. **Leader-or-waiter election (`inflight` lock briefly).** Insert
    a fresh `Arc<HandshakeSlot>` keyed by `SessionKey` to become the
    leader; on a colliding key, clone the existing slot and become a

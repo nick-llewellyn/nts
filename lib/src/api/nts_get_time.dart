@@ -15,10 +15,11 @@ part of 'nts.dart';
 //
 // `_kGetTimeTimeout` is one total budget: a single sleep-aware
 // monotonic clock read before the handshake meters every underlying
-// call (see `clock.dart`), and each call receives only the remaining
-// balance; the budget keeps depleting across device suspend, so a
-// mid-call sleep surfaces as `timeout(ntp)` rather than a
-// stalled-then-overrun budget. The lower-level wrappers validate
+// call (see `clock.dart`), and no call receives more than the remaining
+// balance. Each burst query is limited further by `_BurstPacer`, so one
+// lost datagram cannot spend it all. The budget keeps depleting across
+// device suspend, so a mid-call sleep surfaces as `timeout(ntp)` rather
+// than a stalled-then-overrun budget. The lower-level wrappers validate
 // `timeout >= 1ms`, so a balance below that floor is refused here —
 // surfaced as `timeout(ntp)`, never rounded up and dispatched —
 // rather than tripping their `invalidSpec` range check with a
@@ -50,7 +51,134 @@ const Duration _kGetTimeTimeout = Duration(milliseconds: 8000);
 // disagree about when the budget is spent.
 const Duration _kMinDispatchBudget = Duration(milliseconds: 1);
 
-// The shape shared by the top-level `ntsWarmCookies` / `ntsQuery`
+// How long the first burst query waits for its reply when the handshake
+// gave no better idea of the path. Generous for one round trip, and small
+// enough that a lost datagram costs one sample rather than the call.
+const Duration _kFirstAttempt = Duration(seconds: 1);
+
+// Shortest wait for a burst query once a sample has landed. Covers
+// scheduling and a jittery radio on paths whose round trip is tiny.
+const Duration _kMinAttempt = Duration(milliseconds: 500);
+
+// Decides how long each burst query may take, and when to stop asking.
+//
+// NTP over UDP has no retransmission, so a query given the whole
+// remaining budget would spend all of it on one lost datagram. Until a
+// sample lands the path is unknown: start from the handshake's own round
+// trip and double after every reply that does not come, so a path slower
+// than the first guess still gets a sample. Afterwards allow twice the
+// fastest exchange. That can drop a slow reply that would have won the
+// selection, because the peer delay excludes time the server spent, but
+// it keeps the rest of the burst.
+//
+// RFC 8915 §5.7 forbids looping quickly between the NTS-KE and NTP
+// servers, so failures that send the next query into another handshake
+// are limited here too.
+class _BurstPacer {
+  _BurstPacer(PhaseTimings handshake) {
+    // TCP connect and the TLS flight take about one round trip each. The
+    // smaller is the better estimate: a dead address inflates only the
+    // connect time. Both are zero for a caller that shared a handshake.
+    final roundTrip = math.min(
+      handshake.connectMicros,
+      handshake.tlsHandshakeMicros,
+    );
+    _udpLimit = _atLeast(_kFirstAttempt, roundTrip * 2);
+  }
+
+  late Duration _udpLimit;
+  int? _fastestMicros;
+  bool _handshakeSuspected = false;
+  bool _retryHandshake = false;
+
+  Duration get limit => _retryHandshake ? _kGetTimeTimeout : _udpLimit;
+
+  bool get needsRecovery => _retryHandshake;
+
+  void landed(NtsTimeSample sample) {
+    final t = sample.phaseTimings;
+    final ranHandshake =
+        t.connectMicros > 0 ||
+        t.tlsHandshakeMicros > 0 ||
+        t.keRecordIoMicros > 0;
+    if (!ranHandshake) {
+      // Cache-hit query: `dnsMicros` is pure NTP-host lookup time, which
+      // can recur on every burst query.
+      final cost = sample.roundTripMicros + t.dnsMicros;
+      final fastest = _fastestMicros = math.min(_fastestMicros ?? cost, cost);
+      _udpLimit = _atLeast(_kMinAttempt, fastest * 2);
+    } else if (_fastestMicros == null) {
+      // A replacement handshake ran before any cache-hit sample, so
+      // `dnsMicros` also includes the one-off KE-host lookup. Pace from
+      // the handshake/UDP round trip without polluting `_fastestMicros`.
+      final roundTrip = math.min(t.connectMicros, t.tlsHandshakeMicros);
+      _udpLimit = _atLeast(
+        _kFirstAttempt,
+        math.max(roundTrip, sample.roundTripMicros) * 2,
+      );
+    }
+    _handshakeSuspected = false;
+    _retryHandshake = false;
+  }
+
+  // Whether [error] must end the burst instead of costing it one sample.
+  bool endsBurst(NtsError error) {
+    // Consume any armed full-budget recovery so a UDP-side failure on the
+    // recovery attempt restores the paced limit instead of leaving it wide.
+    _retryHandshake = false;
+    switch (error) {
+      case NtsErrorNtpProtocol(:final kissCode):
+        // The server asked the client to stop.
+        if (kissCode != null) return true;
+        // Otherwise a datagram was discarded, and the attempt usually
+        // ran out waiting for the genuine reply.
+        _lengthen();
+      case NtsErrorTimeout(
+        phase: TimeoutPhase.dnsTimeout ||
+            TimeoutPhase.connect ||
+            TimeoutPhase.tls ||
+            TimeoutPhase.keRecordIo,
+      ):
+        // Another caller used up or dropped the session, and this
+        // attempt was too short for the handshake that replaces it (or
+        // DNS timed out on either leg). Give one more attempt all the
+        // time there is.
+        if (_handshakeSuspected) return true;
+        _handshakeSuspected = true;
+        _retryHandshake = true;
+      case NtsErrorTimeout():
+        _lengthen();
+      case NtsErrorNetwork():
+        // Either leg can fail this way, and the error does not say which.
+        if (_handshakeSuspected) return true;
+        _handshakeSuspected = true;
+      case NtsErrorAuthentication():
+        // The session is gone. A server whose cookies fail right after a
+        // handshake will not accept the next ones either.
+        return true;
+      case NtsErrorKeProtocol() ||
+          NtsErrorNoCookies() ||
+          NtsErrorTrustBackendUnavailable():
+        // A repeated handshake failed.
+        return true;
+      case NtsErrorInvalidSpec() || NtsErrorAbiMismatch():
+        // Cannot change within the call.
+        return true;
+      case NtsErrorClockFault() || NtsErrorInternal():
+        break;
+    }
+    return false;
+  }
+
+  void _lengthen() {
+    if (_fastestMicros == null) _udpLimit *= 2;
+  }
+
+  static Duration _atLeast(Duration floor, int micros) =>
+      Duration(microseconds: math.max(floor.inMicroseconds, micros));
+}
+
+// The shape shared by the top-level `ntsWarmCookies` / `_defaultQuery`
 // functions and their `NtsClient` method counterparts, so `_getTimeFor`
 // can select an endpoint pair by tear-off and bind the arguments once.
 typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
@@ -64,16 +192,24 @@ typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
 
 typedef _QueryEndpoint = Future<NtsTimeSample> Function({
   required NtsServerSpec spec,
-  Duration timeout,
-  int dnsConcurrencyCap,
-  int bridgeConcurrencyCap,
-  VerificationTime? verificationTime,
-  StrictClockContext? context,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required VerificationTime? verificationTime,
+  required StrictClockContext? context,
+  Duration? attemptLimit,
 });
+
+// One burst query: `timeout` is what is left of the whole call,
+// `attemptLimit` how long this query may take once it is dispatched.
+typedef _BurstQuery = Future<NtsTimeSample> Function(
+  Duration timeout,
+  Duration attemptLimit,
+);
 
 typedef _BoundEndpoints = ({
   Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  Future<NtsTimeSample> Function(Duration timeout) query,
+  _BurstQuery query,
 });
 
 // Shared preamble and closure binding for the `getTime` entry points.
@@ -95,7 +231,9 @@ _BoundEndpoints _bindGetTimeEndpoints({
   final _WarmEndpoint warmEndpoint = client == null
       ? ntsWarmCookies
       : client.warmCookies;
-  final _QueryEndpoint queryEndpoint = client == null ? ntsQuery : client.query;
+  final _QueryEndpoint queryEndpoint = client == null
+      ? _defaultQuery
+      : client._query;
   return (
     warm: (timeout) => warmEndpoint(
       spec: spec,
@@ -105,13 +243,14 @@ _BoundEndpoints _bindGetTimeEndpoints({
       verificationTime: resolved,
       context: context,
     ),
-    query: (timeout) => queryEndpoint(
+    query: (timeout, attemptLimit) => queryEndpoint(
       spec: spec,
       timeout: timeout,
       dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
       bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
       verificationTime: resolved,
       context: context,
+      attemptLimit: attemptLimit,
     ),
   );
 }
@@ -157,7 +296,7 @@ Future<StrictSyncedTime> _getTimeStrictFor({
 
 Future<NtsSyncedTime> _getTime({
   required Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  required Future<NtsTimeSample> Function(Duration timeout) query,
+  required _BurstQuery query,
 }) async {
   final clock = MonotonicClock.instance;
   final startMicros = clock.nowMicros();
@@ -199,6 +338,7 @@ Future<NtsSyncedTime> _getTime({
   }
 
   final burst = math.min(_kGetTimeMaxBurst, outcome.freshCookies);
+  final pacer = _BurstPacer(outcome.phaseTimings);
   NtsTimeSample? best;
   // Post-`await` monotonic instant (on the shared clock's timeline,
   // relative to `startMicros`) at which the current `best` sample's
@@ -214,11 +354,13 @@ Future<NtsSyncedTime> _getTime({
   final offsets = <int>[];
   Object? lastError;
   StackTrace? lastStack;
-  for (var i = 0; i < burst; i++) {
+  String? kissCode;
+  for (var i = 0; i < burst || pacer.needsRecovery; i++) {
     final left = remaining();
     if (left < _kMinDispatchBudget) break;
     try {
-      final sample = await query(left);
+      final sample = await query(left, pacer.limit);
+      pacer.landed(sample);
       samplesUsed++;
       offsets.add(sample.offsetMicros);
       if (best == null ||
@@ -232,6 +374,10 @@ Future<NtsSyncedTime> _getTime({
       // failure so an all-fail burst rethrows something concrete.
       lastError = err;
       lastStack = stack;
+      if (pacer.endsBurst(err)) {
+        if (err case NtsErrorNtpProtocol(kissCode: final code)) kissCode = code;
+        break;
+      }
     }
   }
 
@@ -292,6 +438,7 @@ Future<NtsSyncedTime> _getTime({
     offsetMicros: best.offsetMicros,
     jitterMicros: stats.jitterMicros,
     errorBoundMicros: stats.errorBoundMicros,
+    kissCode: kissCode,
   );
 }
 
@@ -326,7 +473,7 @@ Future<NtsSyncedTime> _getTime({
 Future<StrictSyncedTime> _getTimeStrict({
   required StrictClockContext context,
   required Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  required Future<NtsTimeSample> Function(Duration timeout) query,
+  required _BurstQuery query,
 }) async {
   TrustBackend? backend;
   StrictReading read(ClockFaultStage stage) =>
@@ -375,13 +522,15 @@ Future<StrictSyncedTime> _getTimeStrict({
   }
 
   final burst = math.min(_kGetTimeMaxBurst, outcome.freshCookies);
+  final pacer = _BurstPacer(outcome.phaseTimings);
   NtsTimeSample? best;
   StrictReading? bestReceipt;
   var samplesUsed = 0;
   final offsets = <int>[];
   Object? lastError;
   StackTrace? lastStack;
-  for (var i = 0; i < burst; i++) {
+  String? kissCode;
+  for (var i = 0; i < burst || pacer.needsRecovery; i++) {
     // This reading is also the attribution floor for the sample the
     // query returns: a stamp below it predates the dispatch and cannot
     // be this query's receipt.
@@ -390,7 +539,7 @@ Future<StrictSyncedTime> _getTimeStrict({
     if (left < _kMinDispatchBudget) break;
     final NtsTimeSample sample;
     try {
-      sample = await query(left);
+      sample = await query(left, pacer.limit);
     } on NtsError catch (err, stack) {
       // An error that resolved a backend is the latest word on which
       // one this call is running against.
@@ -409,6 +558,10 @@ Future<StrictSyncedTime> _getTimeStrict({
       read(ClockFaultStage.awaitResult);
       lastError = err;
       lastStack = stack;
+      if (pacer.endsBurst(err)) {
+        if (err case NtsErrorNtpProtocol(kissCode: final code)) kissCode = code;
+        break;
+      }
       continue;
     }
     // The sample's backend is the one the query actually ran against,
@@ -430,6 +583,7 @@ Future<StrictSyncedTime> _getTimeStrict({
       notAfter: returned,
       trustBackend: backend,
     );
+    pacer.landed(sample);
     samplesUsed++;
     offsets.add(sample.offsetMicros);
     if (best == null ||
@@ -467,6 +621,7 @@ Future<StrictSyncedTime> _getTimeStrict({
     offsetMicros: best.offsetMicros,
     jitterMicros: stats.jitterMicros,
     errorBoundMicros: stats.errorBoundMicros,
+    kissCode: kissCode,
   );
 }
 

@@ -151,18 +151,21 @@ void main() {
         'wire layout', () {
       // The 12.0.0 bridge content hash (before `Option<i64>` became the
       // tagged `Option<VerificationTime>` enum). Versioning the exported
-      // bridge surface (`nts_bridge_abi_v13`) rotates `rustContentHash` so
-      // an old native library is rejected at init instead of silently
-      // misinterpreting the new SSE argument frame.
+      // bridge surface rotates `rustContentHash`, so an old native library
+      // is rejected at init instead of silently misinterpreting the new
+      // SSE argument frame. 13.0 introduced the marker as
+      // `nts_bridge_abi_v13`; 14.0 renamed it to `nts_bridge_abi_v14`.
       const pre13ContentHash = -179750661;
       expect(NtsRustLib.instance.rustContentHash, isNot(pre13ContentHash));
     });
 
-    // The new constructor also changes the dispatch indices. Refuse an
-    // otherwise valid 13.0.0 library before dispatching through that table.
+    // Later releases changed the dispatch indices (13.1) and the layout of
+    // `NtsError.NtpProtocol` (14.0). Refuse an otherwise valid older library
+    // before dispatching through that table or decoding its frames.
     for (final (version, oldHash) in [
       ('pre-13.0', -179750661),
       ('13.0.0', 990882199),
+      ('13.1.0', 1698094137),
     ]) {
       test(
         'NtsRustLib.init() rejects a $version native library',

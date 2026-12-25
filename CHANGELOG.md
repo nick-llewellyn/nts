@@ -9,6 +9,43 @@ tarball.
 
 ### Breaking
 
+- **`ntsGetTime` and `ntsGetTimeStrict` (including the `NtsClient`
+  methods) no longer spend the whole budget on one lost packet.** Each
+  burst query now has its own limit: one second at first, or twice the
+  handshake's round trip if that is longer, doubling after a timeout;
+  then twice the fastest exchange so far, and at least half a second.
+  Losing a packet costs one sample. Before, it ended the burst: the call
+  took the full 8 seconds, and failed if no sample had landed yet. On a
+  path whose round trip varies widely, a reply slower than the limit is
+  now dropped, so `samplesUsed` can be lower than before
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **The burst ends when the server refuses.** It stops as soon as a query
+  fails with a kiss code or a failed authentication tag. If a query has to
+  repeat the handshake, a rejected handshake ends the burst.
+  Handshake-phase timeouts (`dnsTimeout`, `connect`, `tls`, `keRecordIo`)
+  and `NtsError.network` share one suspected-handshake allowance per
+  sample: a timeout gets one full-budget recovery attempt when it is the
+  first such failure since the last sample, and any second such failure
+  (timeout or `Network`, in either order) without a sample in between ends
+  the burst. Samples already taken are used; otherwise that error is
+  thrown. Before, the remaining queries were still sent, and after an
+  `NTSN` or a failed tag each of them ran a new handshake
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **Queries discard invalid UDP packets instead of failing on the first
+  one.** `ntsQuery` and `NtsClient.query` keep waiting for a genuine reply
+  until `timeout` runs out, as RFC 8915 §5.7 requires. Before, any host
+  that could reach the socket could end a query with one packet, and one
+  that could see the request could also make the client drop its session.
+  If no genuine reply arrives, the call still reports why the packet was
+  rejected, but only once the timeout has passed. Malformed wire nonces
+  (such as a wrong-length GCM-SIV nonce) and ciphertexts shorter than the
+  authentication tag now surface as non-refusal `NtsError.ntpProtocol`
+  without dropping the session, rather than `NtsError.authentication`. An
+  unauthenticated stale-cookie notice (`NTSN`) or a failed tag is acted on
+  after half a second; an authenticated `NTSN` now evicts the session
+  immediately (previously it returned an error without dropping the
+  session)
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **On Android, the default trust mode no longer overrides a certificate
   that the platform reports as revoked.** Under
   `TrustMode.platformWithFallback` every `Revoked` result was retried
@@ -25,6 +62,23 @@ tarball.
   `VerificationTime` on Android, still do not check revocation. Other
   trust modes and other platforms are unchanged
   ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
+- **Native ABI change for separately built libraries.** The new
+  `kissCode` field changes the layout of an error that crosses the
+  bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`
+  rejects an older native library with a `StateError`. If you ship
+  `libnts_rust` separately, rebuild it from the matching 14.0 sources and
+  deploy both together
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+
+### Added
+
+- `NtsErrorNtpProtocol.kissCode` holds the server's kiss code (`RATE`,
+  `DENY`, `RSTR`, `NTSN` and others) when it refused the request, and is
+  `null` otherwise. `NtsSyncedTime.kissCode` and
+  `StrictSyncedTime.kissCode` hold it when the refusal came after enough
+  samples to return a time. The README has a new section on refusals and
+  on how long to wait before retrying
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 
 ### Fixed
 

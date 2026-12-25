@@ -1508,13 +1508,20 @@ pub enum NtsError {
     NtpProtocol {
         message: String,
         trust_backend: Option<TrustBackend>,
+        /// Kiss code when the server refused service (RFC 5905 §7.4),
+        /// `None` for every other failure. `NTSN` is not authenticated
+        /// when the server could not read the cookie (RFC 8915 §5.7).
+        kiss_code: Option<String>,
     },
-    /// AEAD seal/open failed (tag mismatch, malformed input).
+    /// AEAD seal/open failed (tag mismatch).
     ///
     /// Reserved for cryptographic-verification failures of the AEAD
     /// primitive itself on a fully negotiated algorithm — i.e. the
     /// `aes_siv` / `aes_gcm_siv` `decrypt` / `encrypt` call returned
-    /// an error against a key derived from the TLS exporter. A
+    /// an error against a key derived from the TLS exporter. Pre-tag
+    /// wire-shape errors (malformed nonce lengths, or ciphertexts
+    /// shorter than the authentication tag) surface as non-refusal
+    /// `NtsError::NtpProtocol` instead and retain the session. A
     /// monitoring rule wired to "tag mismatch" alarms should key on
     /// this variant only.
     ///
@@ -1739,56 +1746,45 @@ impl From<KeFailure> for NtsError {
 }
 
 impl From<NtpError> for NtsError {
-    #[expect(
-        clippy::match_same_arms,
-        reason = "the per-variant arms for `Unsynchronized` / `KissOfDeath` / \
-                  `StaleCookie` are intentionally enumerated rather than \
-                  collapsed via `|` or onto the catch-all `other` arm: each \
-                  is documented as a candidate for promotion into a dedicated \
-                  `NtsError` variant, and an explicit arm makes the future \
-                  split a localised one-line change rather than a hunt \
-                  through the wildcard branch"
-    )]
     fn from(e: NtpError) -> Self {
-        match e {
-            NtpError::Aead(a) => Self::Authentication {
-                message: a.to_string(),
-                trust_backend: None,
-            },
-            // Server-attested "no usable time" signals (RFC 5905 §7.3 LI=3
-            // and §7.4 stratum-0 KoD) reach Dart as `NtpProtocol` with the
-            // diagnostic string preserved verbatim — for KoD this includes
-            // the 4-octet kiss code (`RATE`, `DENY`, `RSTR`, `NTSN`, …) so
-            // callers can inspect the message and back off appropriately.
-            // We list them explicitly so a future split into dedicated
-            // `NtsError` variants is a localised change rather than a hunt
-            // through the catch-all arm.
-            e @ NtpError::Unsynchronized => Self::NtpProtocol {
-                message: e.to_string(),
-                trust_backend: None,
-            },
-            e @ NtpError::KissOfDeath(_) => Self::NtpProtocol {
-                message: e.to_string(),
-                trust_backend: None,
-            },
-            // RFC 8915 §5.7 unauthenticated NTSN with matching UID — a
-            // request-correlated rekey signal that the cached cookie is
-            // no longer valid. The matching UID echoed from the request
-            // is the only authenticity check available (the response
-            // carries no Authenticator), so this is *not* cryptographically
-            // server-attested; it is unauthenticated and guarded only by
-            // UID correlation. Routed through `NtpProtocol` so the
-            // Dart-facing `NtsError` enum stays stable; the eviction-side
-            // effect is handled inside `nts_query` before this conversion
-            // happens (see the `evict_on_rekey_signal` closure).
-            e @ NtpError::StaleCookie => Self::NtpProtocol {
-                message: e.to_string(),
-                trust_backend: None,
-            },
-            other => Self::NtpProtocol {
-                message: other.to_string(),
-                trust_backend: None,
-            },
+        if let NtpError::Aead(a) = &e {
+            match a {
+                AeadError::OpenFailed | AeadError::SealFailed => {
+                    return Self::Authentication {
+                        message: a.to_string(),
+                        trust_backend: None,
+                    };
+                }
+                AeadError::UnsupportedAlgorithm(_) => {
+                    return Self::KeProtocol {
+                        message: a.to_string(),
+                        trust_backend: None,
+                    };
+                }
+                // Pre-tag input-shape failures (such as a malformed wire
+                // nonce length on GCM-SIV) do not evict the session and
+                // must surface as non-refusal `NtpProtocol`, like
+                // `EmptyNonce` and `MalformedAuthenticator`, so callers
+                // (and `_BurstPacer`) do not treat them as terminal tag
+                // mismatches.
+                AeadError::InvalidNonceLength { .. } | AeadError::InvalidKeyLength { .. } => {}
+            }
+        }
+        // Server refusals keep their code as data, so a caller can back
+        // off without parsing `message`. An unauthenticated NTSN carries
+        // it too: the reply echoed the request's Unique Identifier but no
+        // Authenticator, so it is correlated with the request, not
+        // attested by the server. Its eviction side effect is handled in
+        // `nts_query_inner_using` (see `evict_on_rekey_signal`).
+        let kiss_code = match &e {
+            NtpError::KissOfDeath(code) => Some(code.clone()),
+            NtpError::StaleCookie => Some("NTSN".to_owned()),
+            _ => None,
+        };
+        Self::NtpProtocol {
+            message: e.to_string(),
+            trust_backend: None,
+            kiss_code,
         }
     }
 }
@@ -5750,6 +5746,220 @@ fn log_oversized_cookie_drops(response: &crate::nts::ntp::ServerResponse, key: &
     );
 }
 
+/// How long a query keeps listening after a reply that asks for a new
+/// session but is not authenticated: an NTSN notice or a failed tag.
+///
+/// Anyone who saw the request can forge either one, so the genuine reply
+/// may still be on its way (RFC 8915 §5.7 asks a client to wait for a
+/// valid response before it rekeys). A genuine NTSN is unauthenticated
+/// too and nothing follows it, so waiting for the whole deadline would
+/// charge every real key rotation the caller's full timeout.
+///
+/// Half a second covers the round trip to a distant server, but not every
+/// path. On a slower one, such as a satellite link, an observer who forges
+/// a signal early still makes the client drop its session. It cannot make
+/// the client accept a wrong time.
+const REKEY_SIGNAL_GRACE: Duration = Duration::from_millis(500);
+
+/// Winsock's error for a datagram larger than the receive buffer. Unix
+/// truncates such a datagram instead of failing the call.
+const WSAEMSGSIZE: i32 = 10_040;
+
+/// A request on the wire, with everything its reply is checked against.
+struct SentRequest<'a> {
+    clock: &'a SequentialReader,
+    socket: &'a UdpSocket,
+    /// Call-wide anchor and budget; `deadline` is their sum.
+    started: BootInstant,
+    timeout: Duration,
+    deadline: BootInstant,
+    /// Sleep-aware and awake-only readings taken just before the send.
+    sent_at: BootInstant,
+    send_at: AwakeInstant,
+    uid: &'a [u8],
+    transmit_timestamp: u64,
+    s2c_key: &'a AeadKey,
+}
+
+/// An authenticated reply and the stamps taken when it arrived.
+struct VerifiedReply {
+    response: crate::nts::ntp::ServerResponse,
+    rtt_micros: i64,
+    destination_timestamp: u64,
+    receipt: crate::nts::boottime::StrictReading,
+}
+
+/// Why [`SentRequest::receive`] returned without a usable reply.
+enum NoReply {
+    /// A reply arrived and was refused. Kept as [`NtpError`] so the
+    /// caller can tell a rekey signal from any other refusal.
+    Rejected(NtpError),
+    /// No reply was accepted for a local reason: the budget ran out, the
+    /// socket failed, or a clock reading could not be trusted.
+    Failed(NtsError),
+}
+
+impl NoReply {
+    /// Outcome of a receive that ended with `error`. When time ran out
+    /// after something had been discarded, what was discarded says more
+    /// about the cause than a bare timeout does.
+    fn after(error: NtsError, discarded: Option<NtpError>) -> Self {
+        match (error, discarded) {
+            (NtsError::Timeout { .. }, Some(rejection)) => Self::Rejected(rejection),
+            (error, _) => Self::Failed(error),
+        }
+    }
+}
+
+impl From<NtsError> for NoReply {
+    fn from(e: NtsError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl SentRequest<'_> {
+    /// Receive until an authenticated reply arrives or the budget ends.
+    ///
+    /// RFC 8915 §5.7: a packet whose Unique Identifier or authentication
+    /// check fails MUST be discarded without further processing, and so
+    /// must an unprotected response to a protected request. Anything that
+    /// can reach the socket can cause those failures, so none of them may
+    /// end the query while the genuine reply can still arrive. A refusal
+    /// the server authenticated is final.
+    ///
+    /// The stamps belong to the datagram that is accepted: each one is
+    /// stamped on arrival, before it is parsed.
+    fn receive(&self) -> Result<VerifiedReply, NoReply> {
+        let mut buf = [0u8; 2048];
+        let mut listen_for = self.timeout;
+        let mut listen_deadline = self.deadline;
+        let mut discarded: Option<NtpError> = None;
+        loop {
+            // Re-arm the read timeout against the call-wide deadline
+            // before every blocking receive. The bind-time value was
+            // anchored at bind completion, so a slow `send`, a scheduling
+            // delay or an earlier discarded datagram would otherwise let
+            // this `recv` run past the documented single budget. See
+            // `arm_recv_against_call_deadline`.
+            let elapsed = self
+                .clock
+                .elapsed_since(self.started)
+                .map_err(NtsError::clock_fault(ClockFaultStage::Udp, self.clock))?;
+            if let Err(e) = arm_recv_against_call_deadline(self.socket, listen_for, elapsed) {
+                return Err(NoReply::after(e, discarded));
+            }
+            let n = match self.socket.recv(&mut buf) {
+                Ok(n) => n,
+                // A signal, or on Windows an oversized datagram, which no
+                // genuine reply to this request can be.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        || (cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE)) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(NoReply::after(e.into(), discarded)),
+            };
+            let rtt = self.send_at.elapsed();
+            // T4 (destination timestamp, RFC 5905 §8): wall-clock reading
+            // at packet arrival, on the same system clock that produced
+            // T1. Taken immediately after `recv` — before the boottime
+            // stamp below and before parsing/validation — so the
+            // microsecond-sensitive offset/peer-delay arithmetic sees the
+            // least-biased T4; the boottime stamp only feeds
+            // millisecond-scale anchor-lag arithmetic and tolerates the
+            // extra clock-read cost. Same pre-epoch substitute as T1, on
+            // the same reader.
+            let destination_timestamp = system_time_to_ntp64(self.clock)
+                .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, self.clock))?;
+            // Wire-level receipt stamp: taken here, before
+            // parsing/validation and long before the FFI return, so
+            // downstream anchor-lag arithmetic excludes scheduling
+            // latency. A strict reading on the same reader as every other
+            // stamp in this call; a fault here fails the query rather than
+            // returning a sample stamped on the fallback epoch. It doubles
+            // as the closing sleep-aware read of the suspend-in-flight
+            // bracket opened at `sent_at`.
+            let receipt = self
+                .clock
+                .read()
+                .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, self.clock))?;
+            // Socket timeout rounding and wake-up delays can deliver a
+            // packet after either the call deadline or a shortened rekey
+            // grace deadline. Use the same generation-bound stamp, not a
+            // new read.
+            if receipt.micros >= listen_deadline.micros() {
+                return Err(NoReply::after(
+                    NtsError::Timeout {
+                        phase: TimeoutPhase::Ntp,
+                        trust_backend: None,
+                    },
+                    discarded,
+                ));
+            }
+            let rtt_micros = i64::try_from(rtt.as_micros()).unwrap_or(i64::MAX);
+            // Both readings came from `clock` in program order, so the
+            // difference cannot be negative or foreign; `saturating_sub`
+            // only guards the arithmetic. A suspend also covers every
+            // later datagram, so there is nothing left to wait for.
+            let sleep_aware_span_micros = receipt.micros.saturating_sub(self.sent_at.micros());
+            if suspended_in_flight(
+                sleep_aware_span_micros,
+                rtt_micros,
+                SUSPEND_IN_FLIGHT_TOLERANCE_MICROS,
+            ) {
+                return Err(NoReply::Failed(NtsError::ClockFault {
+                    stage: ClockFaultStage::Receipt,
+                    fault: NtsClockFault::SuspendedInFlight {
+                        boottime_micros: sleep_aware_span_micros,
+                        monotonic_micros: rtt_micros,
+                    },
+                    generation: self.clock.generation(),
+                    trust_backend: None,
+                }));
+            }
+            let rejection = match parse_server_response(
+                &buf[..n],
+                self.uid,
+                self.transmit_timestamp,
+                self.s2c_key,
+            ) {
+                Ok(response) => {
+                    return Ok(VerifiedReply {
+                        response,
+                        rtt_micros,
+                        destination_timestamp,
+                        receipt,
+                    })
+                }
+                Err(e) if e.is_authenticated() => return Err(NoReply::Rejected(e)),
+                Err(e) => e,
+            };
+            log::debug!(target: "nts::ntp", "discarded a datagram: {rejection}");
+            // Report the first rejection, except that a rekey signal
+            // outranks the rest because it changes the session. Only the
+            // first signal starts the grace period, so repeating it cannot
+            // hold the query open.
+            if rejection.is_rekey_signal() {
+                if !discarded.as_ref().is_some_and(NtpError::is_rekey_signal) {
+                    let arrived =
+                        Duration::from_micros(receipt.micros.abs_diff(self.started.micros()));
+                    let grace = self.timeout.min(arrived.saturating_add(REKEY_SIGNAL_GRACE));
+                    listen_for = grace;
+                    if let Ok(grace_deadline) = self.started.checked_add(grace) {
+                        if grace_deadline.micros() < listen_deadline.micros() {
+                            listen_deadline = grace_deadline;
+                        }
+                    }
+                    discarded = Some(rejection);
+                }
+            } else if discarded.is_none() {
+                discarded = Some(rejection);
+            }
+        }
+    }
+}
+
 /// `trust_mode` is the caller's [`TrustMode`] policy (the default
 /// singleton uses `PlatformWithFallback`; caller-minted clients use
 /// whatever they were constructed with). `is_default_client` selects
@@ -5803,8 +6013,8 @@ fn nts_query_inner<'a>(
     clippy::too_many_lines,
     reason = "one linear exchange whose ordering is the contract: anchor, \
               checkout, UDP setup, T1 stamp and seal, send re-arm, the \
-              strict send/recv bracket, T4 and the receipt stamp, then \
-              parse, replay guard and deposit. The capture points are \
+              strict send/recv bracket, the receive loop, then replay \
+              guard and deposit. The capture points are \
               documented relative to each other, and splitting the body \
               would hide which reads sit on either side of which syscall"
 )]
@@ -5861,25 +6071,36 @@ where
         crate::nts::trust_state::TRUST_STATE.record_default_backend(ctx.trust_backend.into());
     }
 
-    // Fail-fast recovery: treat either signal as a reason to replace
+    // Fail-fast recovery: treat any rekey signal as a reason to replace
     // the session, not as proof that the server rotated its keys.
     // Draining a stale pool through repeated failures and per-source
     // exponential backoff has stalled recovery for hours downstream.
     //
-    // 1. `NtpError::Aead` — the local C2S seal in
-    //    `build_client_request` or the S2C verify in
-    //    `parse_server_response` failed. This can happen when the
-    //    server rotates its master key.
+    // 1. `NtpError::Aead(AeadError::SealFailed | AeadError::OpenFailed)` —
+    //    the local C2S seal in `build_client_request` or the S2C tag check
+    //    in `parse_server_response` failed. This can happen when the
+    //    server rotates its master key. Pre-tag input errors (such as
+    //    `InvalidNonceLength` on GCM-SIV) are excluded so malformed wire
+    //    packets are discarded without evicting a valid session.
     //
-    // 2. `NtpError::StaleCookie` — RFC 8915 §5.7 NTSN Kiss-of-Death
-    //    with a matching Unique Identifier (UID). A server that cannot
-    //    validate the cookie has no session keys to authenticate NTSN.
-    //    The UID correlates the reply with the request but cannot rule
-    //    out a forged notice from a peer that observed the UID. This
-    //    affects availability only: NTSN never yields a time sample,
-    //    and NTP time responses still require AEAD authentication.
+    // 2. `NtpError::StaleCookie` — RFC 8915 §5.7 unauthenticated NTSN
+    //    Kiss-of-Death with a matching Unique Identifier (UID). A server
+    //    that cannot validate the cookie has no session keys to
+    //    authenticate NTSN. The UID correlates the reply with the request
+    //    but cannot rule out a forged notice from a peer that observed the
+    //    UID. This affects availability only: NTSN never yields a time
+    //    sample, and NTP time responses still require AEAD authentication.
     //
-    // Either signal evicts the generation used by this query. On an
+    // 3. `NtpError::KissOfDeath("NTSN")` — an authenticated NTSN that
+    //    passed the AEAD check. Unlike the two unauthenticated signals
+    //    above, `SentRequest::receive` treats it as final and returns it
+    //    immediately without waiting for `REKEY_SIGNAL_GRACE`, so it
+    //    evicts the session at once.
+    //
+    // Signals 1 (on receive) and 2 are not acted on while a genuine reply
+    // can still arrive; see `SentRequest::receive`.
+    //
+    // Any of these signals evicts the generation used by this query. On an
     // opted-in client, other sessions cached at this KE endpoint before
     // checkout lose cross-floor eligibility but keep their own-policy
     // cookies. A fresh eligible KE can restore cross-floor reuse. This
@@ -5911,7 +6132,7 @@ where
     let attribute_post_handshake =
         |e: NtsError| -> NtsError { e.with_trust_backend(Some(ctx.trust_backend)) };
     let evict_on_rekey_signal = |err: NtpError| -> NtsError {
-        if matches!(&err, NtpError::Aead(_) | NtpError::StaleCookie) {
+        if err.is_rekey_signal() {
             table.evict_session(&key, session_generation, rekey_cutoff);
         }
         attribute_post_handshake(NtsError::from(err))
@@ -6008,7 +6229,7 @@ where
     // `recv_at`), so the sleep-aware span covers the monotonic span
     // and the two differ only by read cost and any preemption between
     // the paired reads on an awake system. The comparison happens
-    // once both spans exist, below.
+    // once both spans exist, in `SentRequest::receive`.
     let sent_at = clock
         .instant()
         .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
@@ -6019,79 +6240,29 @@ where
         .map_err(NtsError::from)
         .map_err(attribute_post_handshake)?;
 
-    // Re-arm the socket's read timeout against the call-wide deadline
-    // before the only blocking syscall on this leg. The bind-time
-    // value written by `bind_connected_udp_using` was anchored at bind
-    // completion; without this re-arm a slow `send` or scheduling
-    // delay between bind and recv lets the AEAD-NTPv4 `recv` block
-    // for that full bind-time budget on top of the time already
-    // spent, overshooting the documented single wall-clock budget on
-    // `timeout_ms`. Short-circuits to `Timeout(Ntp)` if the call-wide
-    // budget is already exhausted by the time we get here. See
-    // `arm_recv_against_call_deadline` for the full rationale.
-    arm_recv_against_call_deadline(&socket, timeout, udp_elapsed()?)
-        .map_err(attribute_post_handshake)?;
-
-    let mut buf = [0u8; 2048];
-    let n = socket
-        .recv(&mut buf)
-        .map_err(NtsError::from)
-        .map_err(attribute_post_handshake)?;
-    let rtt = send_at.elapsed();
-    // T4 (destination timestamp, RFC 5905 §8): wall-clock reading at
-    // packet arrival, on the same system clock that produced T1. Taken
-    // immediately after `recv` — before the boottime stamp below and
-    // before parsing/validation — so the microsecond-sensitive
-    // offset/peer-delay arithmetic sees the least-biased T4; the
-    // boottime stamp only feeds millisecond-scale anchor-lag
-    // arithmetic and tolerates the extra clock-read cost. Same
-    // pre-epoch substitute as T1, on the same reader.
-    let destination_timestamp = system_time_to_ntp64(&clock)
-        .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
-        .map_err(attribute_post_handshake)?;
-    // Wire-level receipt stamp: taken here, before parsing/validation
-    // and long before the FFI return, so downstream anchor-lag
-    // arithmetic excludes scheduling latency. A strict reading on the
-    // same reader as every other stamp in this call; a fault here
-    // fails the query rather than returning a sample stamped on the
-    // fallback epoch. It doubles as the closing sleep-aware read of
-    // the suspend-in-flight bracket opened at `sent_at`.
-    let receipt = clock
-        .read()
-        .map_err(NtsError::clock_fault(ClockFaultStage::Receipt, &clock))
-        .map_err(attribute_post_handshake)?;
-    // Socket timeout rounding and wake-up delays can deliver a packet
-    // after expiry. Use the same generation-bound stamp, not a new read.
-    if receipt.micros >= deadline.micros() {
-        return Err(NtsError::Timeout {
-            phase: TimeoutPhase::Ntp,
-            trust_backend: Some(ctx.trust_backend),
-        });
-    }
-    let recv_boottime_micros = receipt.micros;
-    let rtt_micros = i64::try_from(rtt.as_micros()).unwrap_or(i64::MAX);
-    // Both readings came from `clock` in program order, so the
-    // difference cannot be negative or foreign; `saturating_sub` only
-    // guards the arithmetic.
-    let sleep_aware_span_micros = recv_boottime_micros.saturating_sub(sent_at.micros());
-    if suspended_in_flight(
-        sleep_aware_span_micros,
+    let VerifiedReply {
+        response,
         rtt_micros,
-        SUSPEND_IN_FLIGHT_TOLERANCE_MICROS,
-    ) {
-        return Err(attribute_post_handshake(NtsError::ClockFault {
-            stage: ClockFaultStage::Receipt,
-            fault: NtsClockFault::SuspendedInFlight {
-                boottime_micros: sleep_aware_span_micros,
-                monotonic_micros: rtt_micros,
-            },
-            generation: clock.generation(),
-            trust_backend: None,
-        }));
+        destination_timestamp,
+        receipt,
+    } = SentRequest {
+        clock: &clock,
+        socket: &socket,
+        started,
+        timeout,
+        deadline,
+        sent_at,
+        send_at,
+        uid: &uid,
+        transmit_timestamp,
+        s2c_key: &ctx.s2c_key,
     }
-
-    let response = parse_server_response(&buf[..n], &uid, transmit_timestamp, &ctx.s2c_key)
-        .map_err(evict_on_rekey_signal)?;
+    .receive()
+    .map_err(|e| match e {
+        NoReply::Rejected(e) => evict_on_rekey_signal(e),
+        NoReply::Failed(e) => attribute_post_handshake(e),
+    })?;
+    let recv_boottime_micros = receipt.micros;
 
     // NTS-40 / Finding #2: defense-in-depth replay guard above the
     // AEAD. `parse_server_response` already verified the response
@@ -6120,6 +6291,7 @@ where
                 SEEN_UID_TTL.as_secs()
             ),
             trust_backend: None,
+            kiss_code: None,
         }));
     }
 
@@ -6171,23 +6343,22 @@ where
     })
 }
 
-/// Bridge ABI epoch marker for the 13.0 wire layout (introduced when
-/// `Option<i64>` verification timestamps became the tagged
-/// `Option<VerificationTime>` enum on [`nts_query`],
-/// [`nts_warm_cookies`], [`NtsClient::query`], and
-/// [`NtsClient::warm_cookies`]).
+/// Bridge ABI epoch marker for the 14.0 wire layout, which adds
+/// `kiss_code` to [`NtsError::NtpProtocol`].
 ///
 /// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
-/// function names rather than full parameter layouts, so changing a
-/// parameter type in place left the hash unchanged (`-179750661`),
-/// allowing a pre-13.0 native library to pass `NtsRustLib.init()` and
-/// then misread the enum-tagged SSE frame. Exporting this versioned
-/// symbol rotates the generated `rustContentHash` so `NtsRustLib.init()`
-/// (and `NtsBridge.ensureInitialized()`) rejects any pre-13.0 native
-/// library immediately at initialization time.
+/// function names, not parameter, struct or enum layouts, so a field
+/// added in place leaves the hash unchanged. An older native library
+/// would then pass `NtsRustLib.init()` and send a frame the bindings
+/// misread. Renaming this symbol rotates the generated `rustContentHash`,
+/// so `NtsRustLib.init()` (and `NtsBridge.ensureInitialized()`) rejects
+/// such a library at initialization time. Rename it again whenever a
+/// type that crosses the bridge changes layout and no exported function
+/// is added, removed or renamed. It was first exported in 13.0, when the
+/// verification timestamps became the tagged [`VerificationTime`] enum.
 #[flutter_rust_bridge::frb(sync)]
-pub fn nts_bridge_abi_v13() -> u32 {
-    13
+pub fn nts_bridge_abi_v14() -> u32 {
+    14
 }
 
 /// Force a fresh NTS-KE handshake against `spec` and return the

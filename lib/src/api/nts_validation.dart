@@ -237,12 +237,18 @@ class _WorkerQueueWait {
 // Shared validate -> gate -> convert -> catch scaffolding for the four
 // query/warmCookies entry points. The per-client wrappers also pass the
 // handle used by `call` so it can be checked after bridge admission.
+//
+// `attemptLimit` shortens the budget handed to the native side without
+// shortening the wait for a bridge slot, which stays bounded by `timeout`.
+// `getTime` uses it so that queueing behind other calls does not eat into
+// the time one datagram has to be answered.
 Future<T> _dispatch<T>({
   required NtsServerSpec spec,
   required Duration timeout,
   required ({int dns, int bridge}) caps,
   required VerificationTime? verificationTime,
   required StrictClockContext? context,
+  Duration? attemptLimit,
   required Future<T> Function(
     ffi.NtsServerSpec ffiSpec,
     int ffiTimeoutMs,
@@ -269,7 +275,11 @@ Future<T> _dispatch<T>({
     body: (remainingTimeout) async {
       _WorkerQueueWait? wait;
       try {
-        final ms = _ffiTimeoutMs(remainingTimeout);
+        final callTimeout =
+            attemptLimit != null && attemptLimit < remainingTimeout
+            ? attemptLimit
+            : remainingTimeout;
+        final ms = _ffiTimeoutMs(callTimeout);
         // Hand-written mock APIs have no shared native worker queue.
         if (NtsBridge.state == NtsBridgeState.native) {
           // A client can be disposed while waiting for this slot. FRB
@@ -281,7 +291,7 @@ Future<T> _dispatch<T>({
           }
           wait = _WorkerQueueWait(
             ffi.NtsWorkerBudget(timeoutMs: ms),
-            remainingTimeout,
+            callTimeout,
             expiry.completeError,
           );
         }

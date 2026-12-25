@@ -244,6 +244,80 @@ pub enum NtpError {
     Aead(AeadError),
 }
 
+impl NtpError {
+    /// Whether the reply passed the AEAD check before it was refused, so
+    /// the refusal comes from the server and no better reply will follow.
+    ///
+    /// Everything else can be caused by any sender that reaches the
+    /// socket. The extension-length errors count as unauthenticated even
+    /// though [`parse_server_response`] can also raise them for the
+    /// decrypted fields; the variant does not say which.
+    ///
+    /// No wildcard arm, so a new variant has to be classified here.
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        match self {
+            Self::KissOfDeath(_) | Self::Unsynchronized | Self::OriginTimestampMismatch { .. } => {
+                true
+            }
+            Self::PacketTooShort
+            | Self::TruncatedExtension
+            | Self::InvalidExtensionLength
+            | Self::UnexpectedMode { .. }
+            | Self::UnexpectedVersion { .. }
+            | Self::MissingUniqueIdentifier
+            | Self::UniqueIdentifierMismatch
+            | Self::DuplicateUniqueIdentifier
+            | Self::MissingAuthenticator
+            | Self::AuthenticatorNotLast
+            | Self::MalformedAuthenticator
+            | Self::EmptyNonce
+            | Self::StaleCookie
+            | Self::CookieTooLarge { .. }
+            | Self::PacketTooLarge { .. }
+            | Self::Aead(_) => false,
+        }
+    }
+
+    /// Whether this failure is a reason to replace the cached session: a
+    /// failed AEAD seal/open, or an NTSN notice (RFC 8915 §5.7), which
+    /// normally arrives without authentication as [`Self::StaleCookie`].
+    ///
+    /// Pre-tag AEAD input errors (such as [`AeadError::InvalidNonceLength`]
+    /// on GCM-SIV) are excluded so a malformed wire packet is discarded
+    /// without shortening the receive wait or evicting a valid session.
+    ///
+    /// No wildcard arm, for the same reason as [`Self::is_authenticated`].
+    #[must_use]
+    pub fn is_rekey_signal(&self) -> bool {
+        match self {
+            Self::Aead(AeadError::OpenFailed | AeadError::SealFailed) | Self::StaleCookie => true,
+            Self::KissOfDeath(code) => code == "NTSN",
+            Self::Aead(
+                AeadError::InvalidNonceLength { .. }
+                | AeadError::InvalidKeyLength { .. }
+                | AeadError::UnsupportedAlgorithm(_),
+            )
+            | Self::PacketTooShort
+            | Self::TruncatedExtension
+            | Self::InvalidExtensionLength
+            | Self::UnexpectedMode { .. }
+            | Self::UnexpectedVersion { .. }
+            | Self::MissingUniqueIdentifier
+            | Self::UniqueIdentifierMismatch
+            | Self::DuplicateUniqueIdentifier
+            | Self::MissingAuthenticator
+            | Self::AuthenticatorNotLast
+            | Self::MalformedAuthenticator
+            | Self::EmptyNonce
+            | Self::OriginTimestampMismatch { .. }
+            | Self::Unsynchronized
+            | Self::CookieTooLarge { .. }
+            | Self::PacketTooLarge { .. } => false,
+        }
+    }
+}
+
 impl std::fmt::Display for NtpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -736,6 +810,14 @@ pub fn parse_server_response(
     }
 
     let auth_body = parse_authenticator_body(&extensions[auth_idx].body)?;
+    // Every supported AEAD carries a `TAG_LEN`-byte authentication tag.
+    // Reject shorter ciphertexts here as a malformed packet before
+    // calling `open_packet`, which would report `AeadError::OpenFailed`
+    // and falsely trigger rekey grace and session eviction even though
+    // no tag could be verified.
+    if auth_body.ciphertext.len() < TAG_LEN {
+        return Err(NtpError::MalformedAuthenticator);
+    }
     let aad_end = HEADER_LEN
         + extensions[..auth_idx]
             .iter()

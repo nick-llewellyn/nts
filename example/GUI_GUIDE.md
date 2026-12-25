@@ -217,14 +217,18 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
 - **Legacy clock** (default) — `NtsClient.getTime`, as described above.
   The result is anchored on `MonotonicClock`, which is best effort: it
   names no clock source and can switch to a counter that stops during
-  device sleep without telling you.
+  device sleep without telling you. If the server refused the rest of
+  the burst after earlier samples landed, the `OK` headline appends
+  `kiss=<code>`.
 - **Strict clock** — `NtsClient.getTimeStrict` on a
   `StrictClockContext`, resolved on first use. Every sample must carry
   a receipt stamp from that context's clock. A suspend during a query
   can discard that sample without ending the burst. A failure of the
   clock itself fails the call; there is no fallback. The log adds a row with
   the context's provenance, clock source and generation, and the
-  reference and anchor readings the projected UTC is computed from.
+  reference and anchor readings the projected UTC is computed from
+  (and appends `kiss=<code>` to the `OK` headline on a partial-burst
+  refusal).
 - **Compare clocks** — runs both against the selected server, one after
   the other, then logs one line comparing them at the same instant: the
   difference between the two projected UTC values, then each path's
@@ -233,7 +237,11 @@ The **clock mode** dropdown next to the trust-mode dropdown picks what
   after the strict one and taken at the midpoint, so the order of the
   reads does not skew the difference; the `±` after it is half that
   bracket, rounded up (to a whole microsecond, and again to the displayed
-  precision when shown, so it never understates the bracket). If a
+  precision when shown, so it never understates the bracket). If the
+  legacy leg receives a server refusal kiss code (whether it failed or
+  returned partial samples), the strict leg is skipped rather than
+  querying a refusing server again and the log records
+  `Comparison skipped`. If a
   trust-mode, crypto-policy, or custom-roots
   change replaces the client mid-run, the comparison is abandoned rather
   than mixing results from two clients, and the log names the change.
