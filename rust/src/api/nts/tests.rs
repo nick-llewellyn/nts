@@ -1069,7 +1069,8 @@ fn t1_is_stamped_after_the_udp_bind_on_the_production_path() {
     let result = nts_query_inner_using(
         &table,
         spec,
-        5_000,
+        // The echo is discarded, so the query runs to this deadline.
+        1_500,
         64,
         HandshakePolicy::standard(KeTrustMode::BundledOnly),
         false,
@@ -1902,7 +1903,8 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
         host: host.to_owned(),
         port: server_port,
     };
-    let result = nts_query(spec, 2_000, 64, None);
+    // The reply is discarded, so the query runs to this deadline.
+    let result = nts_query(spec, 1_000, 64, None);
     handler.join().expect("faux server thread panicked");
 
     match result {
@@ -2020,7 +2022,11 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
     // `NtpProtocol` for the Dart-facing diagnostic, but eviction
     // already fired pre-conversion inside `evict_on_rekey_signal`.
     match result {
-        Err(NtsError::NtpProtocol { message: msg, .. }) if msg.contains("NTSN") => {}
+        Err(NtsError::NtpProtocol {
+            message: msg,
+            kiss_code: Some(code),
+            ..
+        }) if msg.contains("NTSN") && code == "NTSN" => {}
         other => panic!("expected NtpProtocol(StaleCookie) for NTSN reply, got {other:?}"),
     }
 
@@ -2029,6 +2035,234 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
         guard.get(&SessionKey::unpinned(&key)).is_none(),
         "RFC 8915 §5.7 NTSN with matching UID must evict the cached session",
     );
+}
+
+/// Loopback exchanges in which the genuine reply is not the first datagram to
+/// arrive (RFC 8915 §5.7: a packet that fails validation is discarded).
+mod receive_loop {
+    use super::*;
+    use crate::nts::ntp::{ext_type, parse_extensions, NtpHeader, HEADER_LEN};
+    use crate::nts::test_helpers::{craft_response_with, craft_unauthenticated_ntsn};
+
+    /// What the server answers with, built from the request's UID and T1.
+    struct Request {
+        uid: Vec<u8>,
+        t1: u64,
+    }
+
+    impl Request {
+        /// Sealed under the all-zero keys of [`make_test_session`].
+        fn genuine(&self) -> Vec<u8> {
+            self.sealed(0, |_| {})
+        }
+
+        fn sealed(&self, key_byte: u8, tweak: impl FnOnce(&mut NtpHeader)) -> Vec<u8> {
+            let key = AeadKey::from_keying_material(aead_ids::AES_SIV_CMAC_256, &[key_byte; 32])
+                .expect("32-byte SIV key");
+            craft_response_with(&self.uid, &[&[7; 64]], &key, &[], |h| {
+                h.origin_timestamp = self.t1;
+                tweak(h);
+            })
+        }
+    }
+
+    struct Outcome {
+        result: Result<NtsTimeSample, NtsError>,
+        session_kept: bool,
+        took: Duration,
+    }
+
+    /// Run one query against a server that sends `replies` in order, pausing
+    /// for each entry's delay first.
+    fn exchange(
+        timeout_ms: u32,
+        replies: impl FnOnce(&Request) -> Vec<(Duration, Vec<u8>)> + Send + 'static,
+    ) -> Outcome {
+        let _shared = crate::nts::boottime::test_sync::shared();
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind server");
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("server read timeout");
+        let port = server.local_addr().expect("server addr").port();
+        let client = NtsClient::new();
+        let key = SessionKey::unpinned(&format!("127.0.0.1:{port}"));
+        let mut session = make_test_session("127.0.0.1", port, next_session_generation());
+        session.jar.put_many([vec![0xEF; 64]]);
+        lock_recover(&client.table.map).insert(key.clone(), session);
+        let handler = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (n, src) = server.recv_from(&mut buf).expect("server recv");
+            let header: [u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().expect("header");
+            let request = Request {
+                uid: parse_extensions(&buf[HEADER_LEN..n])
+                    .expect("request extensions")
+                    .into_iter()
+                    .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
+                    .expect("request UID")
+                    .body,
+                t1: NtpHeader::from_bytes(&header).transmit_timestamp,
+            };
+            for (delay, reply) in replies(&request) {
+                thread::sleep(delay);
+                // The client may have stopped listening by now.
+                let _ = server.send_to(&reply, src);
+            }
+        });
+        let started = Instant::now();
+        let result = client.query(
+            NtsServerSpec {
+                host: "127.0.0.1".to_owned(),
+                port,
+            },
+            timeout_ms,
+            64,
+            None,
+        );
+        let took = started.elapsed();
+        handler.join().expect("server thread");
+        let session_kept = lock_recover(&client.table.map).contains_key(&key);
+        Outcome {
+            result,
+            session_kept,
+            took,
+        }
+    }
+
+    const NOW: Duration = Duration::ZERO;
+
+    #[test]
+    fn a_genuine_reply_wins_over_any_datagram_discarded_before_it() {
+        type Forge = fn(&Request) -> Vec<u8>;
+        let forgeries: [(&str, Forge); 7] = [
+            ("empty", |_| Vec::new()),
+            ("too short", |_| vec![0; 4]),
+            ("oversized", |_| vec![0xFF; 4096]),
+            ("no authenticator", |r| r.genuine()[..84].to_vec()),
+            ("NTSN for another request", |_| {
+                craft_unauthenticated_ntsn(Some(&[0xA5; 32]))
+            }),
+            ("NTSN for this request", |r| {
+                craft_unauthenticated_ntsn(Some(&r.uid))
+            }),
+            ("failed tag", |r| r.sealed(9, |_| {})),
+        ];
+        for (name, forge) in forgeries {
+            let out = exchange(2_000, move |r| vec![(NOW, forge(r)), (NOW, r.genuine())]);
+            let sample = out.result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(sample.fresh_cookies, 1, "{name}");
+            assert!(out.session_kept, "{name} must not evict the session");
+        }
+    }
+
+    #[test]
+    fn the_accepted_reply_supplies_the_round_trip() {
+        let pause = Duration::from_millis(60);
+        let out = exchange(2_000, move |r| {
+            vec![(NOW, vec![0; 4]), (pause, r.genuine())]
+        });
+        let rtt = out.result.expect("genuine reply").round_trip_micros;
+        assert!(rtt >= 60_000, "round trip {rtt} us belongs to the junk");
+    }
+
+    #[test]
+    fn an_unanswered_rekey_signal_evicts_after_the_grace_period() {
+        type Forge = fn(&Request) -> Vec<u8>;
+        let signals: [(Forge, Option<&str>); 2] = [
+            (|r| craft_unauthenticated_ntsn(Some(&r.uid)), Some("NTSN")),
+            (|r| r.sealed(9, |_| {}), None),
+        ];
+        for (forge, code) in signals {
+            // Junk first: the signal must still decide the outcome. Repeats
+            // after it must not extend the wait.
+            let out = exchange(5_000, move |r| {
+                let mut replies = vec![(NOW, vec![0; 4]), (NOW, forge(r))];
+                replies.extend((0..8).map(|_| (Duration::from_millis(100), forge(r))));
+                replies
+            });
+            match (&out.result, code) {
+                (Err(NtsError::NtpProtocol { kiss_code, .. }), Some(code)) => {
+                    assert_eq!(kiss_code.as_deref(), Some(code));
+                }
+                (Err(NtsError::Authentication { .. }), None) => {}
+                (other, _) => panic!("unexpected outcome {other:?}"),
+            }
+            assert!(!out.session_kept, "a rekey signal must evict");
+            assert!(
+                out.took >= REKEY_SIGNAL_GRACE,
+                "gave up after {:?}",
+                out.took
+            );
+            assert!(
+                out.took < REKEY_SIGNAL_GRACE * 3,
+                "waited {:?} of a 5 s budget",
+                out.took
+            );
+        }
+    }
+
+    #[test]
+    fn a_genuine_reply_inside_the_grace_period_keeps_the_session() {
+        let out = exchange(5_000, |r| {
+            vec![
+                (NOW, craft_unauthenticated_ntsn(Some(&r.uid))),
+                (REKEY_SIGNAL_GRACE / 4, r.genuine()),
+            ]
+        });
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        assert!(out.session_kept);
+    }
+
+    #[test]
+    fn an_authenticated_refusal_is_final() {
+        let out = exchange(5_000, |r| {
+            let refusal = r.sealed(0, |h| {
+                h.stratum = 0;
+                h.reference_id = *b"RATE";
+            });
+            vec![(NOW, refusal), (NOW, r.genuine())]
+        });
+        match &out.result {
+            Err(NtsError::NtpProtocol { kiss_code, .. }) => {
+                assert_eq!(kiss_code.as_deref(), Some("RATE"));
+            }
+            other => panic!("expected RATE, got {other:?}"),
+        }
+        assert!(out.session_kept, "RATE says nothing about the keys");
+        assert!(out.took < REKEY_SIGNAL_GRACE, "waited {:?}", out.took);
+    }
+
+    #[test]
+    fn junk_alone_reports_the_rejection_at_the_deadline() {
+        let out = exchange(300, |_| vec![(NOW, vec![0; 4]); 3]);
+        match &out.result {
+            Err(NtsError::NtpProtocol {
+                message, kiss_code, ..
+            }) => {
+                assert!(message.contains("48-byte header"), "{message}");
+                assert_eq!(*kiss_code, None);
+            }
+            other => panic!("expected the rejection, got {other:?}"),
+        }
+        assert!(out.session_kept);
+        assert!(out.took >= Duration::from_millis(290), "{:?}", out.took);
+    }
+
+    #[test]
+    fn silence_is_still_a_timeout() {
+        let out = exchange(200, |_| Vec::new());
+        assert!(
+            matches!(
+                out.result,
+                Err(NtsError::Timeout {
+                    phase: TimeoutPhase::Ntp,
+                    trust_backend: Some(TrustBackend::Platform),
+                })
+            ),
+            "{:?}",
+            out.result
+        );
+        assert!(out.session_kept);
+    }
 }
 
 /// Off-path-attacker guard at the integration layer: an
@@ -2090,7 +2324,8 @@ fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
         host: host.to_owned(),
         port: server_port,
     };
-    let result = nts_query(spec, 2_000, 64, None);
+    // The reply is discarded, so the query runs to this deadline.
+    let result = nts_query(spec, 1_000, 64, None);
     handler.join().expect("faux server thread panicked");
 
     // Wrong-UID NTSN falls through to `MissingAuthenticator` in
@@ -8456,7 +8691,8 @@ fn handshake_completion_deadline_is_per_caller() {
 }
 
 /// One cached-session UDP exchange against a loopback echo. The echoed request
-/// is a client-mode packet, so a receipt the guard accepts fails parsing with
+/// is a client-mode packet, so a receipt the guard accepts fails parsing, the
+/// query goes back to receiving, and once the socket times out it reports that
 /// `NtpProtocol`. The strict clock is a pure function of its read index: it
 /// stays at the anchor until the `expire_from`-th read, then reads
 /// `receipt_us` past it. The echo handler never touches the clock, so it
@@ -8520,10 +8756,11 @@ fn udp_receipt_probe(
 #[test]
 fn udp_completion_deadline_precedes_response_parsing() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    // Calibrate on a clock that never advances: the receipt stamp is then the
-    // last strict read before the parser rejects the echo, and the budget is
-    // still open when the socket re-arms.
-    let (calm, receipt_read) = udp_receipt_probe(0, usize::MAX);
+    // Calibrate on a clock that never advances: the parser rejects the echo and
+    // the query re-arms the socket for the next datagram, so the receipt stamp
+    // is the read before the last one.
+    let (calm, calm_reads) = udp_receipt_probe(0, usize::MAX);
+    let receipt_read = calm_reads - 1;
     assert!(
         matches!(calm, Err(NtsError::NtpProtocol { .. })),
         "{calm:?}"
@@ -8533,8 +8770,10 @@ fn udp_completion_deadline_precedes_response_parsing() {
     for (receipt_us, late) in [(49_999, false), (50_000, true), (50_001, true)] {
         let (result, reads) = udp_receipt_probe(receipt_us, receipt_read);
         assert_eq!(
-            reads, receipt_read,
-            "{receipt_us} us: the receipt read must be the one that moved the clock"
+            reads,
+            receipt_read + usize::from(!late),
+            "{receipt_us} us: the receipt read must be the one that moved the clock, \
+             and only an on-time receipt goes back to receiving"
         );
         if late {
             assert!(

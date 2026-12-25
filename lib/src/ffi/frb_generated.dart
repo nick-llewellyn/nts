@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1698094137;
+  int get rustContentHash => 239973011;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -162,7 +162,7 @@ abstract class NtsRustLibApi extends BaseApi {
 
   PlatformInt64 crateApiNtsNtsBoottimeMicros();
 
-  int crateApiNtsNtsBridgeAbiV13();
+  int crateApiNtsNtsBridgeAbiV14();
 
   NtsClockDescriptor crateApiNtsNtsClockDescriptor();
 
@@ -861,7 +861,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       const TaskConstMeta(debugName: 'nts_boottime_micros', argNames: []);
 
   @override
-  int crateApiNtsNtsBridgeAbiV13() {
+  int crateApiNtsNtsBridgeAbiV14() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
@@ -872,15 +872,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeSuccessData: sse_decode_u_32,
           decodeErrorData: null,
         ),
-        constMeta: kCrateApiNtsNtsBridgeAbiV13ConstMeta,
+        constMeta: kCrateApiNtsNtsBridgeAbiV14ConstMeta,
         argValues: [],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV13ConstMeta =>
-      const TaskConstMeta(debugName: 'nts_bridge_abi_v13', argNames: []);
+  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14ConstMeta =>
+      const TaskConstMeta(debugName: 'nts_bridge_abi_v14', argNames: []);
 
   @override
   NtsClockDescriptor crateApiNtsNtsClockDescriptor() {
@@ -1367,6 +1367,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         return NtsError_NtpProtocol(
           message: dco_decode_String(raw[1]),
           trustBackend: dco_decode_opt_box_autoadd_trust_backend(raw[2]),
+          kissCode: dco_decode_opt_String(raw[3]),
         );
       case 4:
         return NtsError_Authentication(
@@ -1484,6 +1485,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       tlsKeyExchangeGroup: dco_decode_opt_box_autoadd_u_16(arr[4]),
       tlsCipherSuite: dco_decode_opt_box_autoadd_u_16(arr[5]),
     );
+  }
+
+  @protected
+  String? dco_decode_opt_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_String(raw);
   }
 
   @protected
@@ -1904,9 +1911,11 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         final var_trustBackend = sse_decode_opt_box_autoadd_trust_backend(
           deserializer,
         );
+        final var_kissCode = sse_decode_opt_String(deserializer);
         return NtsError_NtpProtocol(
           message: var_message,
           trustBackend: var_trustBackend,
+          kissCode: var_kissCode,
         );
       case 4:
         final var_message = sse_decode_String(deserializer);
@@ -2069,6 +2078,17 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       tlsKeyExchangeGroup: var_tlsKeyExchangeGroup,
       tlsCipherSuite: var_tlsCipherSuite,
     );
+  }
+
+  @protected
+  String? sse_decode_opt_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_String(deserializer));
+    } else {
+      return null;
+    }
   }
 
   @protected
@@ -2527,10 +2547,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       case NtsError_NtpProtocol(
         message: final message,
         trustBackend: final trustBackend,
+        kissCode: final kissCode,
       ):
         sse_encode_i_32(3, serializer);
         sse_encode_String(message, serializer);
         sse_encode_opt_box_autoadd_trust_backend(trustBackend, serializer);
+        sse_encode_opt_String(kissCode, serializer);
       case NtsError_Authentication(
         message: final message,
         trustBackend: final trustBackend,
@@ -2645,6 +2667,16 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     sse_encode_list_prim_u_16_strict(self.keWarnings, serializer);
     sse_encode_opt_box_autoadd_u_16(self.tlsKeyExchangeGroup, serializer);
     sse_encode_opt_box_autoadd_u_16(self.tlsCipherSuite, serializer);
+  }
+
+  @protected
+  void sse_encode_opt_String(String? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_String(self, serializer);
+    }
   }
 
   @protected

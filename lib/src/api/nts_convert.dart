@@ -132,10 +132,15 @@ NtsError _publicError(ffi.NtsError err) => switch (err) {
       message: message,
       trustBackend: _maybePublicTrustBackend(trustBackend),
     ),
-  ffi.NtsError_NtpProtocol(:final message, :final trustBackend) =>
+  ffi.NtsError_NtpProtocol(
+    :final message,
+    :final trustBackend,
+    :final kissCode,
+  ) =>
     NtsError.ntpProtocol(
       message: message,
       trustBackend: _maybePublicTrustBackend(trustBackend),
+      kissCode: kissCode,
     ),
   ffi.NtsError_Authentication(:final message, :final trustBackend) =>
     NtsError.authentication(

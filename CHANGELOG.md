@@ -5,6 +5,51 @@ Entries for `5.2.4` and earlier live in
 which is kept in the repository but excluded from the published
 tarball.
 
+## 14.0
+
+### Breaking
+
+- **`ntsGetTime` and `ntsGetTimeStrict` (including the `NtsClient`
+  methods) no longer spend the whole budget on one lost packet.** Each
+  burst query now has its own limit: one second at first, or twice the
+  handshake's round trip if that is longer, doubling after a timeout;
+  then twice the fastest exchange so far, and at least half a second.
+  Losing a packet costs one sample. Before, it ended the burst: the call
+  took the full 8 seconds, and failed if no sample had landed yet. On a
+  path whose round trip varies widely, a reply slower than the limit is
+  now dropped, so `samplesUsed` can be lower than before
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **The burst ends when the server refuses.** It stops as soon as a query
+  fails with a kiss code, a failed authentication tag, or a repeated
+  handshake that fails. Samples already taken are used; otherwise that
+  error is thrown. Before, the remaining queries were still sent, and
+  after an `NTSN` or a failed tag each of them ran a new handshake
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **Queries discard invalid UDP packets instead of failing on the first
+  one.** `ntsQuery` and `NtsClient.query` keep waiting for a genuine reply
+  until `timeout` runs out, as RFC 8915 §5.7 requires. Before, any host
+  that could reach the socket could end a query with one packet, and one
+  that could see the request could also make the client drop its session.
+  If no genuine reply arrives, the call still reports why the packet was
+  rejected, but only once the timeout has passed. A stale-cookie notice
+  (`NTSN`) or a failed tag is acted on after half a second
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **Native ABI change for separately built libraries.** The new
+  `kissCode` field changes the layout of an error that crosses the
+  bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`
+  rejects an older native library with a `StateError`. If you ship
+  `libnts_rust` separately, rebuild it from the matching 14.0 sources and
+  deploy both together
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+
+### Added
+
+- `NtsErrorNtpProtocol.kissCode` holds the server's kiss code (`RATE`,
+  `DENY`, `RSTR`, `NTSN` and others) when it refused the request, and is
+  `null` otherwise. The README has a new section on refusals and on how
+  long to wait before retrying
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+
 ## 13.1.0
 
 ### Breaking

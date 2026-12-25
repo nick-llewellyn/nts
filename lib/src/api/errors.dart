@@ -193,11 +193,13 @@ sealed class NtsError implements Exception {
     TrustBackend? trustBackend,
   }) = NtsErrorKeProtocol;
 
-  /// NTPv4 packet parsing or extension validation failed. See
-  /// [NtsError.network] for `trustBackend` semantics.
+  /// NTPv4 packet parsing or extension validation failed, or the server
+  /// refused the request. See [NtsError.network] for `trustBackend`
+  /// semantics and [NtsErrorNtpProtocol.kissCode] for refusals.
   const factory NtsError.ntpProtocol({
     required String message,
     TrustBackend? trustBackend,
+    String? kissCode,
   }) = NtsErrorNtpProtocol;
 
   /// AEAD seal/open failed (tag mismatch, malformed input).
@@ -430,29 +432,59 @@ final class NtsErrorKeProtocol extends NtsError {
       : 'NtsError.keProtocol($message, backend: ${trustBackend!.name})';
 }
 
-/// Variant: NTPv4 packet parsing or extension validation failed.
+/// Variant: NTPv4 packet parsing or extension validation failed, or the
+/// server refused the request.
+///
+/// A reply that fails validation no longer ends the call on its own. Since
+/// 14.0 it is discarded and the call keeps waiting for a genuine one, so
+/// this error means none arrived in time. Earlier releases reported the
+/// first reply that failed.
 final class NtsErrorNtpProtocol extends NtsError {
-  /// NTPv4 parse / extension / KoD diagnostic. KoD kiss codes
-  /// (`RATE`, `DENY`, `RSTR`, `NTSN`, ...) are preserved verbatim.
+  /// NTPv4 parse / extension / KoD diagnostic, for people to read. Test
+  /// [kissCode] rather than this text to recognise a refusal.
   final String message;
+
+  /// Kiss code of the server's refusal (RFC 5905 §7.4), or `null` when
+  /// the failure was not a refusal. New in 14.0.
+  ///
+  /// A non-null value asks the client to stop, so do not retry at once:
+  ///
+  /// - `RATE`: query this server less often.
+  /// - `DENY`, `RSTR`: stop using this server.
+  /// - `NTSN`: the server could not read the cookie. The cached session
+  ///   is gone, and the next call runs a new handshake. If the refusal
+  ///   comes straight back, wait before trying again; RFC 8915 §4.2
+  ///   suggests at least 10 seconds, multiplied by 1.5 for each further
+  ///   failure.
+  ///
+  /// Other values are possible. `NTSN` is normally not authenticated,
+  /// because the server has no keys to authenticate it with, so anyone
+  /// who can see the request can forge one. It costs a handshake and
+  /// never produces a time.
+  final String? kissCode;
 
   /// Per-handshake trust-anchor backend resolved before the failure
   /// fired, or `null` if the failure pre-dated config construction.
   final TrustBackend? trustBackend;
 
   /// Construct an `NtpProtocol` variant.
-  const NtsErrorNtpProtocol({required this.message, this.trustBackend})
-    : super._();
+  const NtsErrorNtpProtocol({
+    required this.message,
+    this.trustBackend,
+    this.kissCode,
+  }) : super._();
 
   @override
-  int get hashCode => Object.hash(NtsErrorNtpProtocol, message, trustBackend);
+  int get hashCode =>
+      Object.hash(NtsErrorNtpProtocol, message, trustBackend, kissCode);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is NtsErrorNtpProtocol &&
           message == other.message &&
-          trustBackend == other.trustBackend);
+          trustBackend == other.trustBackend &&
+          kissCode == other.kissCode);
 
   @override
   String toString() => trustBackend == null

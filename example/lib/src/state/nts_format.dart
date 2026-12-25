@@ -1211,11 +1211,10 @@ bool isErrorSeverity(NtsError err) =>
 ///   [NtsErrorAuthentication] only, not [NtsErrorKeProtocol].
 /// - **NTP Kiss-of-Death (KoD) and unsynchronized-server states tunnel
 ///   through [NtsErrorNtpProtocol]**. The 4-octet KoD reference id
-///   (`RATE`, `DENY`, `RSTR`, `NTSN`, …) and the unsynchronised-leap
-///   flag are preserved verbatim in `message`; callers that want to
-///   distinguish "server told me to back off" from "server's clock is
-///   not yet steered" can substring-match the message rather than
-///   needing a dedicated error variant. The CLI / GUI surfaces here
+///   (`RATE`, `DENY`, `RSTR`, `NTSN`, …) is in `kissCode`, which is
+///   null when the server's clock is not yet steered, so callers can
+///   tell "server told me to back off" from that state without reading
+///   `message`. The CLI / GUI surfaces here
 ///   render the message verbatim under the `NtpProtocol:` prefix so a
 ///   reader sees the raw KoD text for free.
 String describeError(NtsError err) => switch (err) {

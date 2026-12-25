@@ -244,6 +244,30 @@ pub enum NtpError {
     Aead(AeadError),
 }
 
+impl NtpError {
+    /// Whether the reply passed the AEAD check before it was refused, so
+    /// the refusal comes from the server and no better reply will follow.
+    ///
+    /// Everything else can be caused by any sender that reaches the
+    /// socket. The extension-length errors count as unauthenticated even
+    /// though [`parse_server_response`] can also raise them for the
+    /// decrypted fields; the variant does not say which.
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        matches!(
+            self,
+            Self::KissOfDeath(_) | Self::Unsynchronized | Self::OriginTimestampMismatch { .. }
+        )
+    }
+
+    /// Whether this failure is a reason to replace the cached session: a
+    /// failed tag, or an NTSN notice (RFC 8915 §5.7).
+    #[must_use]
+    pub fn is_rekey_signal(&self) -> bool {
+        matches!(self, Self::Aead(_) | Self::StaleCookie)
+    }
+}
+
 impl std::fmt::Display for NtpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

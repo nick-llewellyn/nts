@@ -15,8 +15,9 @@ part of 'nts.dart';
 //
 // `_kGetTimeTimeout` is one total budget: a single sleep-aware
 // monotonic clock read before the handshake meters every underlying
-// call (see `clock.dart`), and each call receives only the remaining
-// balance; the budget keeps depleting across device suspend, so a
+// call (see `clock.dart`), and no call receives more than the remaining
+// balance. Each burst query is limited further by `_BurstPacer`, so one
+// lost datagram cannot spend it all. The budget keeps depleting across device suspend, so a
 // mid-call sleep surfaces as `timeout(ntp)` rather than a
 // stalled-then-overrun budget. The lower-level wrappers validate
 // `timeout >= 1ms`, so a balance below that floor is refused here —
@@ -50,7 +51,76 @@ const Duration _kGetTimeTimeout = Duration(milliseconds: 8000);
 // disagree about when the budget is spent.
 const Duration _kMinDispatchBudget = Duration(milliseconds: 1);
 
-// The shape shared by the top-level `ntsWarmCookies` / `ntsQuery`
+// How long the first burst query waits for its reply when the handshake
+// gave no better idea of the path. Generous for one round trip, and small
+// enough that a lost datagram costs one sample rather than the call.
+const Duration _kFirstAttempt = Duration(seconds: 1);
+
+// Shortest wait for a burst query once a sample has landed. Covers
+// scheduling and a jittery radio on paths whose round trip is tiny.
+const Duration _kMinAttempt = Duration(milliseconds: 500);
+
+// Decides how long each burst query may wait for its reply. NTP over UDP
+// has no retransmission, so a query given the whole remaining budget
+// would spend all of it on one lost datagram.
+//
+// Until a sample lands the path is unknown: start from the handshake's
+// own round trip and double after every timeout, so a path slower than
+// the first guess still gets a sample. Afterwards twice the fastest
+// exchange is enough. A slower reply could not win the lowest-delay
+// selection anyway.
+class _BurstPacer {
+  _BurstPacer(PhaseTimings handshake) {
+    // TCP connect and the TLS flight take about one round trip each. The
+    // smaller is the better estimate: a dead address inflates only the
+    // connect time. Both are zero for a caller that shared a handshake.
+    final roundTrip = math.min(
+      handshake.connectMicros,
+      handshake.tlsHandshakeMicros,
+    );
+    limit = _atLeast(_kFirstAttempt, roundTrip * 2);
+  }
+
+  late Duration limit;
+  int? _fastestMicros;
+
+  void landed(NtsTimeSample sample) {
+    // The NTP host can need its own lookup on every query.
+    final cost = sample.roundTripMicros + sample.phaseTimings.dnsMicros;
+    final fastest = _fastestMicros = math.min(_fastestMicros ?? cost, cost);
+    limit = _atLeast(_kMinAttempt, fastest * 2);
+  }
+
+  void failed(NtsError error) {
+    if (_fastestMicros == null && error is NtsErrorTimeout) limit *= 2;
+  }
+
+  static Duration _atLeast(Duration floor, int micros) =>
+      Duration(microseconds: math.max(floor.inMicroseconds, micros));
+}
+
+// Whether [error] must end the burst instead of costing it one sample.
+//
+// A refusal (`kissCode`) asks the client to stop. The rest would make the
+// next query run another NTS-KE handshake, or cannot change within the
+// call. RFC 8915 §5.7 forbids looping quickly between the NTS-KE and NTP
+// servers, and a server whose cookies fail right after a handshake will
+// not accept the next ones either.
+bool _endsBurst(NtsError error) => switch (error) {
+  NtsErrorNtpProtocol(:final kissCode) => kissCode != null,
+  NtsErrorAuthentication() ||
+  NtsErrorKeProtocol() ||
+  NtsErrorNoCookies() ||
+  NtsErrorTrustBackendUnavailable() ||
+  NtsErrorInvalidSpec() ||
+  NtsErrorAbiMismatch() => true,
+  NtsErrorTimeout() ||
+  NtsErrorNetwork() ||
+  NtsErrorClockFault() ||
+  NtsErrorInternal() => false,
+};
+
+// The shape shared by the top-level `ntsWarmCookies` / `_defaultQuery`
 // functions and their `NtsClient` method counterparts, so `_getTimeFor`
 // can select an endpoint pair by tear-off and bind the arguments once.
 typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
@@ -64,16 +134,24 @@ typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
 
 typedef _QueryEndpoint = Future<NtsTimeSample> Function({
   required NtsServerSpec spec,
-  Duration timeout,
-  int dnsConcurrencyCap,
-  int bridgeConcurrencyCap,
-  VerificationTime? verificationTime,
-  StrictClockContext? context,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required VerificationTime? verificationTime,
+  required StrictClockContext? context,
+  Duration? attemptLimit,
 });
+
+// One burst query: `timeout` is what is left of the whole call,
+// `attemptLimit` how long this query may take once it is dispatched.
+typedef _BurstQuery = Future<NtsTimeSample> Function(
+  Duration timeout,
+  Duration attemptLimit,
+);
 
 typedef _BoundEndpoints = ({
   Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  Future<NtsTimeSample> Function(Duration timeout) query,
+  _BurstQuery query,
 });
 
 // Shared preamble and closure binding for the `getTime` entry points.
@@ -95,7 +173,9 @@ _BoundEndpoints _bindGetTimeEndpoints({
   final _WarmEndpoint warmEndpoint = client == null
       ? ntsWarmCookies
       : client.warmCookies;
-  final _QueryEndpoint queryEndpoint = client == null ? ntsQuery : client.query;
+  final _QueryEndpoint queryEndpoint = client == null
+      ? _defaultQuery
+      : client._query;
   return (
     warm: (timeout) => warmEndpoint(
       spec: spec,
@@ -105,13 +185,14 @@ _BoundEndpoints _bindGetTimeEndpoints({
       verificationTime: resolved,
       context: context,
     ),
-    query: (timeout) => queryEndpoint(
+    query: (timeout, attemptLimit) => queryEndpoint(
       spec: spec,
       timeout: timeout,
       dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
       bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
       verificationTime: resolved,
       context: context,
+      attemptLimit: attemptLimit,
     ),
   );
 }
@@ -157,7 +238,7 @@ Future<StrictSyncedTime> _getTimeStrictFor({
 
 Future<NtsSyncedTime> _getTime({
   required Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  required Future<NtsTimeSample> Function(Duration timeout) query,
+  required _BurstQuery query,
 }) async {
   final clock = MonotonicClock.instance;
   final startMicros = clock.nowMicros();
@@ -199,6 +280,7 @@ Future<NtsSyncedTime> _getTime({
   }
 
   final burst = math.min(_kGetTimeMaxBurst, outcome.freshCookies);
+  final pacer = _BurstPacer(outcome.phaseTimings);
   NtsTimeSample? best;
   // Post-`await` monotonic instant (on the shared clock's timeline,
   // relative to `startMicros`) at which the current `best` sample's
@@ -218,7 +300,8 @@ Future<NtsSyncedTime> _getTime({
     final left = remaining();
     if (left < _kMinDispatchBudget) break;
     try {
-      final sample = await query(left);
+      final sample = await query(left, pacer.limit);
+      pacer.landed(sample);
       samplesUsed++;
       offsets.add(sample.offsetMicros);
       if (best == null ||
@@ -232,6 +315,8 @@ Future<NtsSyncedTime> _getTime({
       // failure so an all-fail burst rethrows something concrete.
       lastError = err;
       lastStack = stack;
+      if (_endsBurst(err)) break;
+      pacer.failed(err);
     }
   }
 
@@ -326,7 +411,7 @@ Future<NtsSyncedTime> _getTime({
 Future<StrictSyncedTime> _getTimeStrict({
   required StrictClockContext context,
   required Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  required Future<NtsTimeSample> Function(Duration timeout) query,
+  required _BurstQuery query,
 }) async {
   TrustBackend? backend;
   StrictReading read(ClockFaultStage stage) =>
@@ -375,6 +460,7 @@ Future<StrictSyncedTime> _getTimeStrict({
   }
 
   final burst = math.min(_kGetTimeMaxBurst, outcome.freshCookies);
+  final pacer = _BurstPacer(outcome.phaseTimings);
   NtsTimeSample? best;
   StrictReading? bestReceipt;
   var samplesUsed = 0;
@@ -390,7 +476,7 @@ Future<StrictSyncedTime> _getTimeStrict({
     if (left < _kMinDispatchBudget) break;
     final NtsTimeSample sample;
     try {
-      sample = await query(left);
+      sample = await query(left, pacer.limit);
     } on NtsError catch (err, stack) {
       // An error that resolved a backend is the latest word on which
       // one this call is running against.
@@ -409,6 +495,8 @@ Future<StrictSyncedTime> _getTimeStrict({
       read(ClockFaultStage.awaitResult);
       lastError = err;
       lastStack = stack;
+      if (_endsBurst(err)) break;
+      pacer.failed(err);
       continue;
     }
     // The sample's backend is the one the query actually ran against,
@@ -430,6 +518,7 @@ Future<StrictSyncedTime> _getTimeStrict({
       notAfter: returned,
       trustBackend: backend,
     );
+    pacer.landed(sample);
     samplesUsed++;
     offsets.add(sample.offsetMicros);
     if (best == null ||

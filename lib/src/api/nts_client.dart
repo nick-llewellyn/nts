@@ -250,12 +250,31 @@ class NtsClient {
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
     VerificationTime? verificationTime,
     StrictClockContext? context,
+  }) => _query(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    verificationTime: verificationTime,
+    context: context,
+  );
+
+  // [query] with the per-attempt limit `getTime` needs; see `_dispatch`.
+  Future<NtsTimeSample> _query({
+    required NtsServerSpec spec,
+    required Duration timeout,
+    required int dnsConcurrencyCap,
+    required int bridgeConcurrencyCap,
+    required VerificationTime? verificationTime,
+    required StrictClockContext? context,
+    Duration? attemptLimit,
   }) => _dispatch(
     spec: spec,
     timeout: timeout,
     caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
     verificationTime: verificationTime,
     context: context,
+    attemptLimit: attemptLimit,
     client: _inner,
     call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
         _publicSample(

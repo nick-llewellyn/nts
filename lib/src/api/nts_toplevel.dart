@@ -25,6 +25,20 @@ part of 'nts.dart';
 /// still populate the session cache and serve callers with longer budgets,
 /// even if the caller that started it receives a timeout.
 ///
+/// Starting in 14.0, a UDP packet that fails validation is discarded and
+/// the call keeps waiting for a genuine reply until `timeout` runs out, as
+/// RFC 8915 §5.7 requires. If none arrives, the call reports why the packet
+/// was discarded. Earlier releases failed on the first invalid packet, so
+/// any host that could reach the socket could end the call. Two failures
+/// also replace the cached session: a failed authentication tag, and a
+/// stale-cookie notice (`NTSN`). After either one the call waits half a
+/// second at most before it acts on it. A refusal the server authenticated,
+/// such as `RATE`, ends the call at once.
+///
+/// This call never retries. A lost packet uses up the whole `timeout`, so
+/// give each call a share of your budget when you take several samples. See
+/// [NtsErrorNtpProtocol.kissCode] for when to stop asking a server.
+///
 /// `dnsConcurrencyCap` is a per-call ceiling on the process-wide bounded
 /// DNS resolver: if the global in-flight counter has already reached
 /// this value when the call attempts a lookup, the call short-circuits
@@ -177,12 +191,31 @@ Future<NtsTimeSample> ntsQuery({
   int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
   VerificationTime? verificationTime,
   StrictClockContext? context,
+}) => _defaultQuery(
+  spec: spec,
+  timeout: timeout,
+  dnsConcurrencyCap: dnsConcurrencyCap,
+  bridgeConcurrencyCap: bridgeConcurrencyCap,
+  verificationTime: verificationTime,
+  context: context,
+);
+
+// [ntsQuery] with the per-attempt limit `getTime` needs; see `_dispatch`.
+Future<NtsTimeSample> _defaultQuery({
+  required NtsServerSpec spec,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required VerificationTime? verificationTime,
+  required StrictClockContext? context,
+  Duration? attemptLimit,
 }) => _dispatch(
   spec: spec,
   timeout: timeout,
   caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
   verificationTime: verificationTime,
   context: context,
+  attemptLimit: attemptLimit,
   call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
       _publicSample(
         budget != null
@@ -249,7 +282,7 @@ Future<NtsTimeSample> ntsQuery({
 /// That budget is metered on a **sleep-aware** monotonic clock, so it
 /// keeps depleting while the device is suspended: a call that sleeps
 /// mid-flight resumes with the suspended interval already charged and
-/// may find the budget spent. Each underlying call receives only the
+/// may find the budget spent. No underlying call receives more than the
 /// balance remaining when it dispatches, and a balance that has
 /// fallen below the 1ms floor the lower-level wrappers accept is
 /// **refused rather than rounded up** — the call fails with the
@@ -259,12 +292,28 @@ Future<NtsTimeSample> ntsQuery({
 /// trace, since the handshake that would replace the cached session
 /// for `spec` never runs.
 ///
+/// Since 14.0 each burst query waits only as long as the path warrants:
+/// one second at first, or twice the handshake's own round trip if that is
+/// longer, doubling after a timeout; then twice the fastest exchange so
+/// far, and at least half a second. A lost packet therefore costs one
+/// sample. Earlier releases gave each query the whole remaining budget, so
+/// a lost packet ended the burst and could fail the call after 8 seconds.
+///
 /// The burst tolerates individual [NtsError] failures if **at least
 /// one** sample lands ([NtsSyncedTime.samplesUsed] reports how many
-/// did). When no sample can be produced:
+/// did).
+///
+/// Since 14.0 the burst also ends as soon as the server refuses
+/// ([NtsErrorNtpProtocol.kissCode] is set), a reply fails authentication,
+/// or a query has to repeat the handshake and that fails. Samples already
+/// taken are used. Earlier releases carried on, which could repeat the
+/// handshake for every remaining query. This call does not retry or back
+/// off between calls: if it throws a refusal, wait before calling again.
+///
+/// When no sample can be produced:
 ///
 /// - the warming handshake fails — its [NtsError] propagates as-is;
-/// - every burst query fails — the **last** query's [NtsError]
+/// - no burst query succeeds — the **last** query's [NtsError]
 ///   propagates (with its original stack trace). This includes a
 ///   query that dispatched and then timed out: its own
 ///   [NtsError.timeout] is the error that surfaces, not the
