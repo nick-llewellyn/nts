@@ -186,12 +186,12 @@ String formatTrustBackend(TrustBackend backend) => switch (backend) {
   // `webpki-fallback` (not `platform+hybrid-fallback`) because this
   // variant means the platform verifier *rejected* the chain and the
   // webpki-roots bundle overrode that verdict for one of the curated
-  // fallback-eligible shapes (undetermined revocation status,
-  // R8-stripped AAR classes). The prior label read like "platform plus a
-  // possible hybrid fallback" without saying which actually
-  // authenticated. Single-token form is safe for awk/grep on the
-  // CLI output that bin/nts_cli.dart produces via the same
-  // formatQuerySuccess / formatWarmSuccess helpers.
+  // fallback-eligible shapes (a revocation list that could not be
+  // downloaded, R8-stripped AAR classes). The prior label read like "platform
+  // plus a possible hybrid fallback" without saying which actually
+  // authenticated. Single-token form is safe for awk/grep on the CLI output
+  // that bin/nts_cli.dart produces via the same formatQuerySuccess /
+  // formatWarmSuccess helpers.
   TrustBackend.platformWithHybridFallback => 'webpki-fallback',
   TrustBackend.webpkiRoots => 'webpki-roots',
   TrustBackend.custom => 'custom',

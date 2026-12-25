@@ -40,11 +40,11 @@ use std::sync::OnceLock;
 use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JValue};
 use jni::sys::jboolean;
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::CertificateDer;
 
 use crate::nts::trust_state::TRUST_STATE;
 
-/// What [`leaf_is_revoked`] needs to reach
+/// What [`crl_unavailable_or_clean`] needs to reach
 /// `com.nllewellyn.nts.RevocationCheck` from any thread.
 struct RevocationCheck {
     vm: JavaVM,
@@ -69,11 +69,9 @@ impl RevocationCheck {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        host: &str,
-        ocsp_response: &[u8],
     ) -> jni::errors::Result<bool> {
         self.vm.attach_current_thread_for_scope(|env| {
-            let answer = self.call(env, end_entity, intermediates, host, ocsp_response);
+            let answer = self.call(env, end_entity, intermediates);
             if answer.is_err() {
                 // A pending exception would surface in whatever JNI call
                 // this thread makes next.
@@ -89,8 +87,6 @@ impl RevocationCheck {
         env: &mut Env<'_>,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        host: &str,
-        ocsp_response: &[u8],
     ) -> jni::errors::Result<bool> {
         let chain =
             JObjectArray::<JByteArray>::new(env, intermediates.len() + 1, &JByteArray::null())?;
@@ -98,57 +94,37 @@ impl RevocationCheck {
             let der = env.byte_array_from_slice(cert)?;
             chain.set_element(env, i, &der)?;
         }
-        let host = env.new_string(host)?;
-        let staple = if ocsp_response.is_empty() {
-            JByteArray::null()
-        } else {
-            env.byte_array_from_slice(ocsp_response)?
-        };
         env.call_static_method(
             &self.class,
-            jni_str!("isRevoked"),
-            jni_sig!((byte[][], JString, byte[]) -> jboolean),
-            &[
-                JValue::from(&JObject::from(chain)),
-                JValue::from(&host),
-                JValue::from(&staple),
-            ],
+            jni_str!("isCrlUnavailableOrClean"),
+            jni_sig!((byte[][]) -> jboolean),
+            &[JValue::from(&JObject::from(chain))],
         )?
         .z()
     }
 }
 
-/// Whether Android knows the leaf to be revoked, asked after
-/// `rustls-platform-verifier` reported `Revoked`. Returns `true` when
-/// the question cannot be answered. See
-/// [`crate::nts::hybrid_verifier::RevocationProbe`].
-pub(crate) fn leaf_is_revoked(
+/// Whether the leaf's CRL could not be downloaded, or was and does not
+/// list it. `false` when the question cannot be answered. See
+/// [`crate::nts::hybrid_verifier::CrlProbe`].
+pub(crate) fn crl_unavailable_or_clean(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
-    server_name: &ServerName<'_>,
-    ocsp_response: &[u8],
 ) -> bool {
     let Some(check) = REVOCATION_CHECK.get() else {
         log::warn!(
             target: "nts::android",
             "RevocationCheck is not available; treating the certificate as revoked"
         );
-        return true;
+        return false;
     };
-    check
-        .ask(
-            end_entity,
-            intermediates,
-            &server_name.to_str(),
-            ocsp_response,
-        )
-        .unwrap_or_else(|e| {
-            log::warn!(
-                target: "nts::android",
-                "RevocationCheck failed ({e}); treating the certificate as revoked"
-            );
-            true
-        })
+    check.ask(end_entity, intermediates).unwrap_or_else(|e| {
+        log::warn!(
+            target: "nts::android",
+            "RevocationCheck failed ({e}); treating the certificate as revoked"
+        );
+        false
+    })
 }
 
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
@@ -204,8 +180,8 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
             Ok(()) => {
                 // Before the latch below, so a handshake that sees the
                 // verifier as ready also sees the class. A failure does not
-                // fail the bootstrap: `leaf_is_revoked` then refuses every
-                // `Revoked` verdict instead of retrying it.
+                // fail the bootstrap: without the class every `Revoked`
+                // verdict stands.
                 match RevocationCheck::load(env) {
                     Ok(check) => {
                         let _ = REVOCATION_CHECK.set(check);

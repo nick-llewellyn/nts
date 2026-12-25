@@ -42,7 +42,7 @@
 # platform verifier is final, including those that only mean the CRL could
 # not be downloaded.
 -keep class com.nllewellyn.nts.RevocationCheck {
-    public static boolean isRevoked(byte[][], java.lang.String, byte[]);
+    public static boolean isCrlUnavailableOrClean(byte[][]);
 }
 
 # Our `FlutterPlugin` is loaded reflectively by the host app's

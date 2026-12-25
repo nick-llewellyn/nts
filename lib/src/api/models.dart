@@ -621,10 +621,11 @@ enum TrustBackend {
   /// Android-only: the platform verifier ran first, but its result
   /// was overridden by the `webpki-roots` fallback inside the
   /// hybrid verifier for one of the curated platform-failure shapes
-  /// (Android could not determine the certificate's revocation status, or
-  /// R8 stripped the AAR classes). Since 14.0 a certificate Android knows
-  /// to be revoked is rejected instead. Indicates the platform verifier's view was
-  /// rejected and the static bundle was authoritative for this chain.
+  /// (the certificate's revocation list could not be downloaded, or R8
+  /// stripped the AAR classes). Since 14.0 the fallback no longer
+  /// overrides any other `Revoked` verdict. Indicates the platform
+  /// verifier's view was rejected and the static bundle was
+  /// authoritative for this chain.
   platformWithHybridFallback,
 
   /// [TrustMode.bundledOnly] was selected, or under
@@ -731,6 +732,13 @@ enum TrustMode {
   /// enforce a custom timestamp on intermediates or trust anchors).
   /// Default behaviour.
   ///
+  /// On Android this mode also retries a chain that the platform
+  /// verifier rejected, if R8 stripped the verifier's classes or if the
+  /// certificate names no OCSP responder and its revocation list could
+  /// not be downloaded. The static bundle does not check revocation.
+  /// Since 14.0 every other `Revoked` verdict is final and surfaces as
+  /// [NtsErrorNetwork]; earlier releases retried them all.
+  ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
   /// certificates. If one is present, a TLS-inspection appliance
@@ -759,16 +767,14 @@ enum TrustMode {
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for the two curated fallback-eligible
-  ///    failure shapes (an undetermined revocation status, as for
-  ///    a Let's Encrypt certificate whose CRL could not be
-  ///    downloaded, and R8-stripped
+  ///    failure shapes (a certificate revocation list that could
+  ///    not be downloaded, and R8-stripped
   ///    `org.rustls.platformverifier.*` JNI failures). Both arms
   ///    now propagate the platform verifier's error verbatim. As a
   ///    result, a `platformOnly` Android caller will *never*
   ///    observe [TrustBackend.platformWithHybridFallback]; that
   ///    backend is reachable only via [TrustMode.platformWithFallback]
-  ///    (the historic default), where both fallback arms continue
-  ///    to fire as in 3.0.x.
+  ///    (the default).
   ///
   /// **Security note:** `platformOnly` still consults the platform
   /// trust store and is therefore exposed to TLS-inspection

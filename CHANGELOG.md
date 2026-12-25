@@ -9,15 +9,18 @@ tarball.
 
 ### Breaking
 
-- **On Android, the default trust mode rejects a certificate that Android
-  knows to be revoked.** Under `TrustMode.platformWithFallback` every
-  `Revoked` result was retried against the bundled roots, which do not
-  check revocation, so a revoked server certificate was accepted and
-  reported as `TrustBackend.platformWithHybridFallback`. The key exchange
-  now fails instead. The retry remains for certificates whose status
-  Android could not determine, such as a Let's Encrypt certificate whose
-  revocation list (CRL) could not be downloaded. Other trust modes and
-  other platforms are unchanged
+- **On Android, the default trust mode no longer overrides a certificate
+  that the platform reports as revoked.** Under
+  `TrustMode.platformWithFallback` every `Revoked` result was retried
+  against the bundled roots, which do not check revocation, so a revoked
+  server certificate was accepted and reported as
+  `TrustBackend.platformWithHybridFallback`. The key exchange now fails
+  with `NtsError.network`, which also covers connection failures. One
+  retry remains: when the certificate names no OCSP responder, as with
+  Let's Encrypt, and its revocation list (CRL) could not be downloaded.
+  Handshakes that use the bundled roots from the start, for example with a
+  `VerificationTime` on Android, still do not check revocation. Other
+  trust modes and other platforms are unchanged
   ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
 
 ### Fixed
