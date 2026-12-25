@@ -49,6 +49,39 @@ import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts/src/ffi/frb_generated.dart';
 import 'package:nts/src/ffi/frb_generated.io.dart' show NtsRustLibWire;
 
+/// The variants of [NtsError], with what one of them does to a `getTime`
+/// burst when it is not a refusal.
+enum _ErrorKind {
+  invalidSpec(endsBurst: true),
+  network(endsBurst: false),
+  keProtocol(endsBurst: true),
+  ntpProtocol(endsBurst: false),
+  authentication(endsBurst: true),
+  timeout(endsBurst: false),
+  noCookies(endsBurst: true),
+  trustBackendUnavailable(endsBurst: true),
+  internal(endsBurst: false),
+  abiMismatch(endsBurst: true),
+  clockFault(endsBurst: false);
+
+  const _ErrorKind({required this.endsBurst});
+  final bool endsBurst;
+}
+
+_ErrorKind _errorKind(NtsError error) => switch (error) {
+  NtsErrorInvalidSpec() => _ErrorKind.invalidSpec,
+  NtsErrorNetwork() => _ErrorKind.network,
+  NtsErrorKeProtocol() => _ErrorKind.keProtocol,
+  NtsErrorNtpProtocol() => _ErrorKind.ntpProtocol,
+  NtsErrorAuthentication() => _ErrorKind.authentication,
+  NtsErrorTimeout() => _ErrorKind.timeout,
+  NtsErrorNoCookies() => _ErrorKind.noCookies,
+  NtsErrorTrustBackendUnavailable() => _ErrorKind.trustBackendUnavailable,
+  NtsErrorInternal() => _ErrorKind.internal,
+  NtsErrorAbiMismatch() => _ErrorKind.abiMismatch,
+  NtsErrorClockFault() => _ErrorKind.clockFault,
+};
+
 class _RecordingApi implements NtsRustLibApi {
   int? lastQueryTimeoutMs;
   int? lastQueryDnsCap;
@@ -4080,11 +4113,8 @@ void main() {
         const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         _ffiSample(utcUnixMicros: 5_000_000, roundTripMicros: 2000),
         const ffi.NtsError.network(message: 'eof'),
-        const ffi.NtsError.network(message: 'eof again'),
-        const ffi.NtsError.network(message: 'eof 3'),
-        const ffi.NtsError.network(message: 'eof 4'),
-        const ffi.NtsError.network(message: 'eof 5'),
-        const ffi.NtsError.network(message: 'eof 6'),
+        for (var i = 0; i < 5; i++)
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
       ];
       final synced = await ntsGetTime(spec: spec);
       expect(synced.samplesUsed, 1);
@@ -4099,13 +4129,9 @@ void main() {
         'public twin', () async {
       api.nextWarm = _ffiWarm(8);
       api.queryScript = [
-        const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         const ffi.NtsError.network(message: 'first'),
-        const ffi.NtsError.network(message: 'second'),
-        const ffi.NtsError.network(message: 'third'),
-        const ffi.NtsError.network(message: 'fourth'),
-        const ffi.NtsError.network(message: 'fifth'),
-        const ffi.NtsError.network(message: 'sixth'),
+        for (var i = 0; i < 6; i++)
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         const ffi.NtsError.authentication(message: 'mac stripped'),
       ];
       await expectLater(
@@ -4121,17 +4147,30 @@ void main() {
       expect(api.queryDispatches, 8);
     });
 
-    // The burst shares one set of rules between the legacy and strict
-    // paths, so every case below runs on both.
-    for (final strict in [false, true]) {
-      final path = strict ? 'strict' : 'legacy';
+    // One set of rules serves four entry points, so every case below runs
+    // on each of them.
+    for (final (path, viaClient, strict) in [
+      ('ntsGetTime', false, false),
+      ('ntsGetTimeStrict', false, true),
+      ('NtsClient.getTime', true, false),
+      ('NtsClient.getTimeStrict', true, true),
+    ]) {
+      Future<({int samplesUsed, String? kissCode})> burst() async {
+        final client = viaClient ? NtsClient() : null;
+        if (strict) {
+          final context = StrictClockContext.resolveForTesting();
+          final time = client == null
+              ? await ntsGetTimeStrict(spec: spec, context: context)
+              : await client.getTimeStrict(spec: spec, context: context);
+          return (samplesUsed: time.samplesUsed, kissCode: time.kissCode);
+        }
+        final time = client == null
+            ? await ntsGetTime(spec: spec)
+            : await client.getTime(spec: spec);
+        return (samplesUsed: time.samplesUsed, kissCode: time.kissCode);
+      }
 
-      Future<int> samplesUsed() async => strict
-          ? (await ntsGetTimeStrict(
-              spec: spec,
-              context: StrictClockContext.resolveForTesting(),
-            )).samplesUsed
-          : (await ntsGetTime(spec: spec)).samplesUsed;
+      Future<int> samplesUsed() async => (await burst()).samplesUsed;
 
       // Stamped at return time so the strict path accepts it.
       ffi.NtsTimeSample sample({int rtt = 20_000, int dns = 0}) => _ffiSample(
@@ -4143,11 +4182,16 @@ void main() {
 
       // A query over a path that needs [exchange] to answer. Like the
       // native receive, it gives up only once its whole timeout is spent.
-      ffi.NtsTimeSample answerAfter(Duration exchange) {
+      ffi.NtsTimeSample answerAfter(
+        Duration exchange, {
+        ffi.NtsError otherwise = const ffi.NtsError.timeout(
+          phase: ffi.TimeoutPhase.ntp,
+        ),
+      }) {
         final given = Duration(milliseconds: api.queryTimeouts.last);
         if (given < exchange) {
           api.suspendOffsetMicros += given.inMicroseconds;
-          throw const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp);
+          throw otherwise;
         }
         api.suspendOffsetMicros += exchange.inMicroseconds;
         return sample(rtt: exchange.inMicroseconds);
@@ -4164,7 +4208,7 @@ void main() {
           ];
           final started = api.crateApiNtsNtsBoottimeMicros();
           expect(await samplesUsed(), 7, reason: 'lost #$gap');
-          expect(api.queryDispatches, 8, reason: 'lost #$gap');
+          expect(api.queryTimeouts, hasLength(8), reason: 'lost #$gap');
           expect(
             api.crateApiNtsNtsBoottimeMicros() - started,
             lessThan(1_500_000),
@@ -4176,11 +4220,71 @@ void main() {
       test('a path slower than the first attempt still gets a sample '
           '($path)', () async {
         const slow = Duration(milliseconds: 3500);
-        api.nextWarm = _ffiWarm(8);
-        api.queryScript = [for (var i = 0; i < 8; i++) () => answerAfter(slow)];
-        expect(await samplesUsed(), 1);
-        // 1 s and 2 s are too short; the third attempt is long enough.
-        expect(api.queryTimeouts.take(3), [1000, 2000, 4000]);
+        for (final otherwise in const [
+          ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
+          // Junk arrived first, so the expired wait reports that instead.
+          ffi.NtsError.ntpProtocol(message: 'packet too short'),
+        ]) {
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [
+            for (var i = 0; i < 8; i++)
+              () => answerAfter(slow, otherwise: otherwise),
+          ];
+          expect(await samplesUsed(), 1, reason: '$otherwise');
+          // 1 s and 2 s are too short; the third attempt is long enough.
+          expect(api.queryTimeouts.take(3), [1000, 2000, 4000]);
+        }
+      });
+
+      // Another caller of the same client can use up or drop the session
+      // the warm-up installed. The next query then runs a handshake.
+      test('a repeated handshake gets the whole balance, once '
+          '($path)', () async {
+        const handshake = Duration(milliseconds: 2500);
+        for (final phase in [
+          ffi.TimeoutPhase.connect,
+          ffi.TimeoutPhase.tls,
+          ffi.TimeoutPhase.keRecordIo,
+        ]) {
+          final cutShort = ffi.NtsError.timeout(phase: phase);
+          api.reset();
+          api.nextWarm = _ffiWarm(4);
+          api.queryScript = [
+            sample,
+            () => answerAfter(handshake, otherwise: cutShort),
+            () => answerAfter(handshake, otherwise: cutShort),
+            sample,
+          ];
+          expect(await samplesUsed(), 3, reason: '$phase');
+          expect(api.queryTimeouts[1], 500, reason: '$phase');
+          expect(api.queryTimeouts[2], inInclusiveRange(7400, 7500));
+          expect(api.queryTimeouts[3], 500, reason: '$phase');
+        }
+      });
+
+      test('a second failure that may be a handshake ends the burst '
+          '($path)', () async {
+        const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
+        const network = ffi.NtsError.network(message: 'refused');
+        for (final (first, second) in [
+          (tls, tls),
+          (tls, network),
+          (network, tls),
+          (network, network),
+        ]) {
+          api.reset();
+          api.nextWarm = _ffiWarm(8);
+          api.queryScript = [first, second, for (var i = 0; i < 6; i++) sample];
+          await expectLater(samplesUsed(), throwsA(isA<NtsError>()));
+          expect(api.queryTimeouts, hasLength(2), reason: '$first, $second');
+
+          // A sample in between shows the session works again.
+          api.reset();
+          api.nextWarm = _ffiWarm(5);
+          api.queryScript = [first, sample, second, sample, sample];
+          expect(await samplesUsed(), 3, reason: '$first, $second');
+        }
       });
 
       test('the handshake sets the first attempt, and the fastest exchange '
@@ -4223,63 +4327,97 @@ void main() {
         );
       });
 
-      const refusals = [
-        ffi.NtsError.ntpProtocol(message: 'kod', kissCode: 'RATE'),
-        ffi.NtsError.ntpProtocol(message: 'kod', kissCode: 'DENY'),
-        ffi.NtsError.ntpProtocol(message: 'kod', kissCode: 'NTSN'),
-        ffi.NtsError.authentication(message: 'tag'),
-        ffi.NtsError.keProtocol(message: 'ke'),
-        ffi.NtsError.noCookies(),
-        ffi.NtsError.trustBackendUnavailable('roots'),
-      ];
-
-      test('a refusal ends the burst ($path)', () async {
-        for (final refusal in refusals) {
+      test('a refusal ends the burst and is reported ($path)', () async {
+        for (final code in ['RATE', 'DENY', 'RSTR', 'NTSN']) {
+          final refusal = ffi.NtsError.ntpProtocol(
+            message: 'kod',
+            kissCode: code,
+          );
           api.reset();
           api.nextWarm = _ffiWarm(8);
-          api.queryScript = [
-            () => throw refusal,
-            for (var i = 0; i < 7; i++) sample,
-          ];
-          Object? caught;
-          try {
-            await samplesUsed();
-          } on NtsError catch (e) {
-            caught = e;
-          }
-          expect(caught, isNotNull, reason: '$refusal');
-          expect(api.queryDispatches, 1, reason: '$refusal');
-          if (caught case NtsErrorNtpProtocol(:final kissCode)) {
-            expect(kissCode, (refusal as ffi.NtsError_NtpProtocol).kissCode);
-          }
+          api.queryScript = [refusal, for (var i = 0; i < 7; i++) sample];
+          await expectLater(
+            burst(),
+            throwsA(
+              isA<NtsErrorNtpProtocol>().having(
+                (e) => e.kissCode,
+                'kissCode',
+                code,
+              ),
+            ),
+          );
+          expect(api.queryTimeouts, hasLength(1), reason: code);
 
-          // Samples taken before the refusal are still good.
+          // Samples taken before the refusal are still good, and the
+          // caller still learns that the server refused.
           api.reset();
           api.nextWarm = _ffiWarm(8);
           api.queryScript = [
             sample,
             sample,
-            () => throw refusal,
+            refusal,
             for (var i = 0; i < 5; i++) sample,
           ];
-          expect(await samplesUsed(), 2, reason: '$refusal');
-          expect(api.queryDispatches, 3, reason: '$refusal');
+          expect(await burst(), (samplesUsed: 2, kissCode: code));
+          expect(api.queryTimeouts, hasLength(3), reason: code);
         }
+        api.reset();
+        api.nextWarm = _ffiWarm(1);
+        api.queryScript = [sample];
+        expect(await burst(), (samplesUsed: 1, kissCode: null));
       });
 
-      test('a failure that is not a refusal costs one sample '
+      test('every error either ends the burst or costs one sample '
           '($path)', () async {
-        for (final failure in const [
-          ffi.NtsError.network(message: 'eof'),
-          ffi.NtsError.ntpProtocol(message: 'unsynchronized'),
-          ffi.NtsError.internal('rng'),
-        ]) {
+        // Thrown by the native side. A decode failure stands for the
+        // variant that has no native counterpart.
+        final failures = <Object>[
+          const ffi.NtsError.invalidSpec('spec'),
+          const ffi.NtsError.network(message: 'eof'),
+          const ffi.NtsError.keProtocol(message: 'ke'),
+          const ffi.NtsError.ntpProtocol(message: 'unsynchronized'),
+          const ffi.NtsError.authentication(message: 'tag'),
+          const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
+          const ffi.NtsError.noCookies(),
+          const ffi.NtsError.trustBackendUnavailable('roots'),
+          const ffi.NtsError.internal('rng'),
+          RangeError('decode'),
+          ffi.NtsError.clockFault(
+            stage: ffi.ClockFaultStage.receipt,
+            fault: ffi.NtsClockFault.suspendedInFlight(
+              boottimeMicros: PlatformInt64Util.from(2),
+              monotonicMicros: PlatformInt64Util.from(1),
+            ),
+            generation: PlatformInt64Util.from(api.strictGeneration),
+          ),
+        ];
+        final seen = <_ErrorKind>{};
+        for (final failure in failures) {
           api.reset();
-          api.nextWarm = _ffiWarm(3);
-          api.queryScript = [() => throw failure, sample, sample];
-          expect(await samplesUsed(), 2, reason: '$failure');
-          expect(api.queryDispatches, 3, reason: '$failure');
+          api.nextWarm = _ffiWarm(1);
+          api.queryScript = [failure];
+          late final NtsError error;
+          try {
+            await burst();
+            fail('$failure must surface when it is the only result');
+          } on NtsError catch (e) {
+            error = e;
+          }
+          final kind = _errorKind(error);
+          seen.add(kind);
+
+          api.reset();
+          api.nextWarm = _ffiWarm(4);
+          api.queryScript = [sample, failure, sample, sample];
+          expect(
+            await samplesUsed(),
+            kind.endsBurst ? 1 : 3,
+            reason: '$failure',
+          );
         }
+        // With the exhaustive switch in `_errorKind`, a new variant fails
+        // to compile there and then fails here until it has a case above.
+        expect(seen, _ErrorKind.values.toSet());
       });
 
       test('waiting for a bridge slot does not shorten the attempt '

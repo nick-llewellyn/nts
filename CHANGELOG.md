@@ -20,10 +20,12 @@ tarball.
   now dropped, so `samplesUsed` can be lower than before
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **The burst ends when the server refuses.** It stops as soon as a query
-  fails with a kiss code, a failed authentication tag, or a repeated
-  handshake that fails. Samples already taken are used; otherwise that
-  error is thrown. Before, the remaining queries were still sent, and
-  after an `NTSN` or a failed tag each of them ran a new handshake
+  fails with a kiss code or a failed authentication tag. If a query has to
+  repeat the handshake, a rejected handshake ends the burst and one that
+  times out is tried once more; a second network error without a sample in
+  between ends it too. Samples already taken are used; otherwise that error
+  is thrown. Before, the remaining queries were still sent, and after an
+  `NTSN` or a failed tag each of them ran a new handshake
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 - **Queries discard invalid UDP packets instead of failing on the first
   one.** `ntsQuery` and `NtsClient.query` keep waiting for a genuine reply
@@ -46,8 +48,10 @@ tarball.
 
 - `NtsErrorNtpProtocol.kissCode` holds the server's kiss code (`RATE`,
   `DENY`, `RSTR`, `NTSN` and others) when it refused the request, and is
-  `null` otherwise. The README has a new section on refusals and on how
-  long to wait before retrying
+  `null` otherwise. `NtsSyncedTime.kissCode` and
+  `StrictSyncedTime.kissCode` hold it when the refusal came after enough
+  samples to return a time. The README has a new section on refusals and
+  on how long to wait before retrying
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
 
 ## 13.1.0

@@ -303,12 +303,18 @@ Future<NtsTimeSample> _defaultQuery({
 /// one** sample lands ([NtsSyncedTime.samplesUsed] reports how many
 /// did).
 ///
-/// Since 14.0 the burst also ends as soon as the server refuses
-/// ([NtsErrorNtpProtocol.kissCode] is set), a reply fails authentication,
-/// or a query has to repeat the handshake and that fails. Samples already
-/// taken are used. Earlier releases carried on, which could repeat the
-/// handshake for every remaining query. This call does not retry or back
-/// off between calls: if it throws a refusal, wait before calling again.
+/// Since 14.0 the burst also ends as soon as the server refuses or a
+/// reply fails authentication. If another caller has used up the session,
+/// a query has to repeat the handshake. A handshake the server rejects
+/// ends the burst, and one that times out is tried once more. A second
+/// [NtsError.network] without a sample in between ends it too, because
+/// that can be a handshake as well. Samples already taken are used.
+/// Earlier releases carried on, which could repeat the handshake for every
+/// remaining query.
+///
+/// A refusal is thrown as [NtsErrorNtpProtocol] when no sample landed, and
+/// otherwise reported on [NtsSyncedTime.kissCode]. This call does not back
+/// off between calls, so check both and wait before calling again.
 ///
 /// When no sample can be produced:
 ///

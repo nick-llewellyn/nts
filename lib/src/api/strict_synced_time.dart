@@ -64,6 +64,7 @@ final class StrictSyncedTime {
     this.offsetMicros = 0,
     this.jitterMicros = 0,
     int? errorBoundMicros,
+    this.kissCode,
   }) : _context = context,
        _anchor = anchor,
        _reference = reference,
@@ -111,6 +112,12 @@ final class StrictSyncedTime {
   /// A snapshot: add oscillator drift over [elapsedSinceSync] for a
   /// current figure.
   final int errorBoundMicros;
+
+  /// Kiss code of the refusal that ended the burst early, or `null` when
+  /// the server refused nothing. This time is still good: it uses the
+  /// samples taken before the refusal. Act on the code before the next
+  /// call, as described on `NtsErrorNtpProtocol.kissCode`. New in 14.0.
+  final String? kissCode;
 
   /// Trust-anchor backend that authenticated the winning sample.
   final TrustBackend trustBackend;
@@ -171,5 +178,6 @@ final class StrictSyncedTime {
       'roundTripMicros: $roundTripMicros, samplesUsed: $samplesUsed, '
       'trustBackend: ${trustBackend.name}, offsetMicros: $offsetMicros, '
       'jitterMicros: $jitterMicros, errorBoundMicros: $errorBoundMicros, '
+      'kissCode: $kissCode, '
       'isValid: $isValid)';
 }

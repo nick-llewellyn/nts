@@ -151,9 +151,10 @@ void main() {
         'wire layout', () {
       // The 12.0.0 bridge content hash (before `Option<i64>` became the
       // tagged `Option<VerificationTime>` enum). Versioning the exported
-      // bridge surface (`nts_bridge_abi_v14`, then `_v13`) rotates `rustContentHash` so
-      // an old native library is rejected at init instead of silently
-      // misinterpreting the new SSE argument frame.
+      // bridge surface rotates `rustContentHash`, so an old native library
+      // is rejected at init instead of silently misinterpreting the new
+      // SSE argument frame. 13.0 introduced the marker as
+      // `nts_bridge_abi_v13`; 14.0 renamed it to `nts_bridge_abi_v14`.
       const pre13ContentHash = -179750661;
       expect(NtsRustLib.instance.rustContentHash, isNot(pre13ContentHash));
     });

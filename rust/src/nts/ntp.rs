@@ -252,19 +252,60 @@ impl NtpError {
     /// socket. The extension-length errors count as unauthenticated even
     /// though [`parse_server_response`] can also raise them for the
     /// decrypted fields; the variant does not say which.
+    ///
+    /// No wildcard arm, so a new variant has to be classified here.
     #[must_use]
     pub fn is_authenticated(&self) -> bool {
-        matches!(
-            self,
-            Self::KissOfDeath(_) | Self::Unsynchronized | Self::OriginTimestampMismatch { .. }
-        )
+        match self {
+            Self::KissOfDeath(_) | Self::Unsynchronized | Self::OriginTimestampMismatch { .. } => {
+                true
+            }
+            Self::PacketTooShort
+            | Self::TruncatedExtension
+            | Self::InvalidExtensionLength
+            | Self::UnexpectedMode { .. }
+            | Self::UnexpectedVersion { .. }
+            | Self::MissingUniqueIdentifier
+            | Self::UniqueIdentifierMismatch
+            | Self::DuplicateUniqueIdentifier
+            | Self::MissingAuthenticator
+            | Self::AuthenticatorNotLast
+            | Self::MalformedAuthenticator
+            | Self::EmptyNonce
+            | Self::StaleCookie
+            | Self::CookieTooLarge { .. }
+            | Self::PacketTooLarge { .. }
+            | Self::Aead(_) => false,
+        }
     }
 
     /// Whether this failure is a reason to replace the cached session: a
-    /// failed tag, or an NTSN notice (RFC 8915 §5.7).
+    /// failed tag, or an NTSN notice (RFC 8915 §5.7), which normally
+    /// arrives without authentication as [`Self::StaleCookie`].
+    ///
+    /// No wildcard arm, for the same reason as [`Self::is_authenticated`].
     #[must_use]
     pub fn is_rekey_signal(&self) -> bool {
-        matches!(self, Self::Aead(_) | Self::StaleCookie)
+        match self {
+            Self::Aead(_) | Self::StaleCookie => true,
+            Self::KissOfDeath(code) => code == "NTSN",
+            Self::PacketTooShort
+            | Self::TruncatedExtension
+            | Self::InvalidExtensionLength
+            | Self::UnexpectedMode { .. }
+            | Self::UnexpectedVersion { .. }
+            | Self::MissingUniqueIdentifier
+            | Self::UniqueIdentifierMismatch
+            | Self::DuplicateUniqueIdentifier
+            | Self::MissingAuthenticator
+            | Self::AuthenticatorNotLast
+            | Self::MalformedAuthenticator
+            | Self::EmptyNonce
+            | Self::OriginTimestampMismatch { .. }
+            | Self::Unsynchronized
+            | Self::CookieTooLarge { .. }
+            | Self::PacketTooLarge { .. } => false,
+        }
     }
 }
 

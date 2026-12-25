@@ -5715,8 +5715,12 @@ fn log_oversized_cookie_drops(response: &crate::nts::ntp::ServerResponse, key: &
 /// may still be on its way (RFC 8915 §5.7 asks a client to wait for a
 /// valid response before it rekeys). A genuine NTSN is unauthenticated
 /// too and nothing follows it, so waiting for the whole deadline would
-/// charge every real key rotation the caller's full timeout. Half a
-/// second covers the round trip to a distant server.
+/// charge every real key rotation the caller's full timeout.
+///
+/// Half a second covers the round trip to a distant server, but not every
+/// path. On a slower one, such as a satellite link, an observer who forges
+/// a signal early still makes the client drop its session. It cannot make
+/// the client accept a wrong time.
 const REKEY_SIGNAL_GRACE: Duration = Duration::from_millis(500);
 
 /// Winsock's error for a datagram larger than the receive buffer. Unix

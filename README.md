@@ -433,10 +433,12 @@ call. That part is yours.
 
 - **Give each `ntsQuery` in a burst its own short `timeout`.** A query
   whose packet is lost waits for all of it. `ntsGetTime` starts at one
-  second, doubles that after a timeout, and once a sample has landed
-  allows twice the fastest exchange, with a floor of half a second.
+  second, or twice the handshake's round trip if that is longer. It
+  doubles that after a timeout, and once a sample has landed allows twice
+  the fastest exchange, with a floor of half a second.
 - **Stop when the server refuses.** `NtsErrorNtpProtocol.kissCode` is
-  set when it does. `RATE` means query less often. `DENY` and `RSTR`
+  set when it does. If `ntsGetTime` already had samples, it returns them
+  and sets `kissCode` on the result instead. `RATE` means query less often. `DENY` and `RSTR`
   mean stop using this server. `NTSN` means the server could not read
   the cookie; the session is dropped, and the next call runs a new
   handshake.
@@ -449,8 +451,9 @@ call. That part is yours.
   with its keys have both succeeded.
 
 `NTSN` is not authenticated, because the server has no keys to sign it
-with. Someone who can see your traffic can forge one. That costs you a
-handshake but can never produce a wrong time.
+with. Someone who can see your traffic can forge one. A query ignores it
+if the genuine reply follows within half a second. Otherwise it costs you
+a handshake, but it can never produce a wrong time.
 
 Below `ntsGetTime`, the package stops at protocol primitives by
 design: the right filter (lowest-delay, median, Marzullo across

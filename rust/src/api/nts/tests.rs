@@ -2177,6 +2177,9 @@ mod receive_loop {
             let out = exchange(5_000, move |r| {
                 let mut replies = vec![(NOW, vec![0; 4]), (NOW, forge(r))];
                 replies.extend((0..8).map(|_| (Duration::from_millis(100), forge(r))));
+                // The known limit of the grace period: a genuine reply this
+                // late does not save the session.
+                replies.push((NOW, r.genuine()));
                 replies
             });
             match (&out.result, code) {
@@ -2213,22 +2216,42 @@ mod receive_loop {
     }
 
     #[test]
-    fn an_authenticated_refusal_is_final() {
-        let out = exchange(5_000, |r| {
-            let refusal = r.sealed(0, |h| {
-                h.stratum = 0;
-                h.reference_id = *b"RATE";
+    fn an_authenticated_rejection_is_final() {
+        type Tweak = fn(&mut NtpHeader);
+        let rejections: [(&str, Tweak, Option<&str>); 4] = [
+            (
+                "RATE",
+                |h| {
+                    h.stratum = 0;
+                    h.reference_id = *b"RATE";
+                },
+                Some("RATE"),
+            ),
+            (
+                "authenticated NTSN",
+                |h| {
+                    h.stratum = 0;
+                    h.reference_id = *b"NTSN";
+                },
+                Some("NTSN"),
+            ),
+            ("unsynchronized", |h| h.stratum = 16, None),
+            ("wrong origin timestamp", |h| h.origin_timestamp ^= 1, None),
+        ];
+        for (name, tweak, code) in rejections {
+            let out = exchange(5_000, move |r| {
+                vec![(NOW, r.sealed(0, tweak)), (NOW, r.genuine())]
             });
-            vec![(NOW, refusal), (NOW, r.genuine())]
-        });
-        match &out.result {
-            Err(NtsError::NtpProtocol { kiss_code, .. }) => {
-                assert_eq!(kiss_code.as_deref(), Some("RATE"));
+            match &out.result {
+                Err(NtsError::NtpProtocol { kiss_code, .. }) => {
+                    assert_eq!(kiss_code.as_deref(), code, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
             }
-            other => panic!("expected RATE, got {other:?}"),
+            // Only NTSN says anything about the cookie and its keys.
+            assert_eq!(out.session_kept, code != Some("NTSN"), "{name}");
+            assert!(out.took < REKEY_SIGNAL_GRACE, "{name}: {:?}", out.took);
         }
-        assert!(out.session_kept, "RATE says nothing about the keys");
-        assert!(out.took < REKEY_SIGNAL_GRACE, "waited {:?}", out.took);
     }
 
     #[test]

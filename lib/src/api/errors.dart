@@ -435,10 +435,14 @@ final class NtsErrorKeProtocol extends NtsError {
 /// Variant: NTPv4 packet parsing or extension validation failed, or the
 /// server refused the request.
 ///
-/// A reply that fails validation no longer ends the call on its own. Since
-/// 14.0 it is discarded and the call keeps waiting for a genuine one, so
-/// this error means none arrived in time. Earlier releases reported the
-/// first reply that failed.
+/// Some of these failures come from the server itself: a refusal, a clock
+/// it reports as unsynchronized, or a reply that echoes the wrong request.
+/// They are authenticated, so they are reported as soon as they arrive.
+///
+/// The others come from a packet that did not prove where it came from.
+/// Since 14.0 such a packet is discarded and the call keeps waiting for a
+/// genuine reply, so the error means none arrived in time and describes the
+/// packet that was discarded. Earlier releases reported it at once.
 final class NtsErrorNtpProtocol extends NtsError {
   /// NTPv4 parse / extension / KoD diagnostic, for people to read. Test
   /// [kissCode] rather than this text to recognise a refusal.
