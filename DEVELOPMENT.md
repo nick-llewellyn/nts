@@ -681,7 +681,9 @@ Android builds do not fetch a third-party binary AAR from GitHub:
      commit SHA and date in the XML header comment (and in `NOTICE`).
   2. Update `EXPECTED_DOMAIN_COUNT` and `EXPECTED_DOMAIN_SHA256` in
      `tool/test_android_kgp_gate.sh` to match the refreshed sorted
-     `(domain, includeSubdomains)` set.
+     `(domain, includeSubdomains)` set, update the host-count references
+     in `DEVELOPMENT.md` and `README.md`, and record any added or
+     removed app-wide cleartext destinations in `CHANGELOG.md`.
   3. Run `sh tool/test_android_kgp_gate.sh` and inspect a fresh arm64
      debug APK build.
 

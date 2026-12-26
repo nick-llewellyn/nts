@@ -319,7 +319,7 @@ nsc="$REPO_ROOT/android/src/main/res/xml/network_security_config.xml"
 manifest="$REPO_ROOT/android/src/main/AndroidManifest.xml"
 set +e
 python3 - "$manifest" "$nsc" "$WORK_DIR" >"$out" 2>&1 <<'PY'
-import hashlib, os, re, sys, xml.etree.ElementTree as ET
+import hashlib, os, sys, xml.etree.ElementTree as ET
 
 manifest_path, nsc_path, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -423,19 +423,17 @@ def require_domain(dom_cfg, target_host):
             return child
     raise AssertionError(f"negative test setup failed: missing domain {target_host}")
 
-raw_manifest = open(manifest_path, encoding="utf-8").read()
-stripped_manifest, app_count = re.subn(
-    r"<application\b[^>]*?(?:/>|>.*?</application>)",
-    "",
-    raw_manifest,
-    count=1,
-    flags=re.DOTALL,
-)
-if app_count != 1 or "@xml/network_security_config" not in stripped_manifest:
-    raise AssertionError("negative test setup failed: could not strip <application> while preserving comment")
+# Remove <application> from the parsed manifest and inject a synthetic comment
+# referencing @xml/network_security_config so this test proves comment-only
+# wiring is rejected without depending on the real manifest's comment text.
 neg_no_app = os.path.join(work_dir, "manifest_no_app.xml")
-with open(neg_no_app, "w", encoding="utf-8") as f:
-    f.write(stripped_manifest)
+def strip_app_add_comment(root):
+    root.remove(require_child(root, "application"))
+    root.append(ET.Comment(' android:networkSecurityConfig="@xml/network_security_config" '))
+
+mutate_xml(manifest_path, neg_no_app, strip_app_add_comment)
+if "@xml/network_security_config" not in open(neg_no_app, encoding="utf-8").read():
+    raise AssertionError("negative test setup failed: synthetic comment missing from fixture")
 expect_reject("manifest missing <application> wiring (comment only)", validate_manifest, neg_no_app)
 
 neg_perm = os.path.join(work_dir, "manifest_internet.xml")
@@ -511,7 +509,7 @@ PY
 rc=$?
 set -e
 if [ "$rc" -eq 0 ] && grep -qxF 'XML_POLICY_OK' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 393-domain policy fixture, and 9 negative self-tests"
+  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, pinned domain policy fixture, and 9 negative self-tests"
 else
   fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml validation failed (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
