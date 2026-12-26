@@ -154,7 +154,7 @@ issue rsa_inter root 6 issuer
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
   unknown-crit bad-sig redirect-ok redirect-loop redirect-file \
-  oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf sleep-wait expire-mid-fetch \
+  oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf mixed-sf2 sleep-wait expire-mid-fetch \
   no-crlsign-leaf user-missing client-eku \
   unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
   stall0 stall1 stall2 stall3 stall4 stall5 stall6 stall7 stall8 stall9 stall10 stall11; do
@@ -243,6 +243,29 @@ URI.1 = http://crl.test/dp-overlap-c-503
 EOF
 new_key dp-overlap
 issue dp-overlap intermediate "$serial" dp-overlap
+
+# Multiple DPs carrying scheme/host-casing and default-port variants of the
+# same URL must share one canonical identity in dedup/cache/MAX_URLS.
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[url-variants]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = uv1, uv2, uv3, uv4, uv5, uv6
+[uv1]
+fullname = URI:http://crl.test/fail-503
+[uv2]
+fullname = URI:http://CRL.TEST/fail-503
+[uv3]
+fullname = URI:http://crl.test:80/fail-503
+[uv4]
+fullname = URI:HTTP://Crl.Test:80/fail-503
+[uv5]
+fullname = URI:http://cRl.tEsT/fail-503
+[uv6]
+fullname = URI:http://crl.test/clean
+EOF
+new_key url-variants
+issue url-variants intermediate "$serial" url-variants
 
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
@@ -710,6 +733,15 @@ fun main() {
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
             }
+            path == "mixed-sf2" -> {
+                // Every request takes 300 ms: short callers (120 ms) always
+                // time out, while a long caller (3 s) retrying must NOT get
+                // stuck behind a second short caller's flight.
+                Thread.sleep(300)
+                val body = File("intermediate.crl").readBytes()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
             path == "redirect-ok" -> {
                 exchange.responseHeaders.add("Location", "/clean")
                 exchange.sendResponseHeaders(302, -1)
@@ -894,6 +926,14 @@ fun main() {
     expect("overlapping DPs second check hits cached mirror B", RevocationCheck.RESULT_OK, checkRev("dp-overlap").code)
     expect("overlapping DPs cache hit sent no extra HTTP for B", ovBBefore + 1, hits["dp-overlap-b"]?.get())
 
+    // Scheme/host casing and default-port variants share one canonical URL
+    // identity, so 5 variants of fail-503 send only 1 HTTP request and do not
+    // exhaust MAX_URLS before reaching clean.
+    RevocationCheck.clearCacheForTesting()
+    val uvFailBefore = hits["fail-503"]?.get() ?: 0
+    expect("URL casing/port variants collapse to one canonical fetch", RevocationCheck.RESULT_OK, checkRev("url-variants").code)
+    expect("URL casing/port variants hit fail-503 only once", uvFailBefore + 1, hits["fail-503"]?.get())
+
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")
     expect("unknown critical CRL entry extension rejects unrevoked leaf", RevocationCheck.RESULT_UNAVAILABLE, entryCritRes.code)
@@ -918,6 +958,23 @@ fun main() {
     tLong.join()
     expect("mixed-deadline short caller times out", RevocationCheck.RESULT_TIMED_OUT, shortResult)
     expect("mixed-deadline long caller still succeeds", RevocationCheck.RESULT_OK, longResult)
+
+    // Successive shorter-budget shared flights: two consecutive 120 ms callers
+    // must not force a concurrent 3 s caller to time out prematurely.
+    var short1Res = -1
+    var short2Res = -1
+    var long2Res = -1
+    val tS1 = thread { short1Res = checkRev("mixed-sf2", timeoutMs = 120L).code }
+    Thread.sleep(25)
+    val tL2 = thread { long2Res = checkRev("mixed-sf2", timeoutMs = 3_000L).code }
+    Thread.sleep(105)
+    val tS2 = thread { short2Res = checkRev("mixed-sf2", timeoutMs = 120L).code }
+    tS1.join()
+    tS2.join()
+    tL2.join()
+    expect("successive short flight 1 times out", RevocationCheck.RESULT_TIMED_OUT, short1Res)
+    expect("successive short flight 2 times out", RevocationCheck.RESULT_TIMED_OUT, short2Res)
+    expect("long caller succeeds despite successive short flights", RevocationCheck.RESULT_OK, long2Res)
 
     // 6. Trickle-feed & slow-drip bounded by total deadline.
     val trickleStart = System.nanoTime()

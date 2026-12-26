@@ -275,6 +275,8 @@ internal object RevocationCheck {
         val cancelled: AtomicBoolean,
         val waiters: AtomicInteger,
         val maxDeadlineMs: AtomicLong,
+        val socketDeadlineMs: Long,
+        val shared: Boolean,
     ) {
         lateinit var task: FutureTask<FetchOutcome>
     }
@@ -767,14 +769,22 @@ internal object RevocationCheck {
         nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): FetchOutcome {
-        // At most two passes: if we joined a shorter-deadline caller's in-flight
-        // fetch that timed out while we still have budget remaining, start one
-        // fresh fetch with our own remaining deadline.
+        // Attempt 0 coalesces onto any in-flight fetch to avoid thundering
+        // herds. If a shorter-budget shared flight times out while this caller
+        // still has budget remaining, attempt 1 refuses any flight whose socket
+        // was armed with a shorter deadline, guaranteeing this caller gets a
+        // socket armed with its own remaining deadline even if another
+        // short-budget caller starts a new shared flight in the meantime.
         for (attempt in 0 until 2) {
             if (isExpired(deadlineMs)) {
                 return FetchOutcome.TimedOut("CRL download timed out before start")
             }
-            val flight = acquireInFlight(url, nowMsProvider, deadlineMs)
+            val flight = acquireInFlight(
+                url = url,
+                nowMsProvider = nowMsProvider,
+                deadlineMs = deadlineMs,
+                allowShorterFlight = (attempt == 0),
+            )
             val outcome = waitOnInFlight(url, flight, deadlineMs)
             if (outcome is FetchOutcome.TimedOut && !isExpired(deadlineMs) && attempt == 0) {
                 continue
@@ -788,33 +798,47 @@ internal object RevocationCheck {
         url: String,
         nowMsProvider: () -> Long,
         deadlineMs: Long,
+        allowShorterFlight: Boolean,
     ): InFlightFetch {
         var started: InFlightFetch? = null
         val flight = synchronized(inFlightLock) {
             val existing = inFlight[url]
-            if (existing != null && !existing.cancelled.get()) {
+            if (existing != null &&
+                !existing.cancelled.get() &&
+                (allowShorterFlight || existing.socketDeadlineMs >= deadlineMs)
+            ) {
                 existing.waiters.incrementAndGet()
                 bumpMaxDeadline(existing.maxDeadlineMs, deadlineMs)
                 existing
             } else {
+                // If an active shorter-budget shared flight is still running
+                // for other waiters, leave it registered and run a dedicated
+                // flight armed with our own deadline instead of clobbering it.
+                val registerShared = existing == null || existing.cancelled.get()
                 val created = InFlightFetch(
                     activeConn = AtomicReference(null),
                     cancelled = AtomicBoolean(false),
                     waiters = AtomicInteger(1),
                     maxDeadlineMs = AtomicLong(deadlineMs),
+                    socketDeadlineMs = deadlineMs,
+                    shared = registerShared,
                 )
                 created.task = FutureTask(Callable {
                     try {
                         downloadAndParseCrl(url, nowMsProvider, created)
                     } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlight[url] === created) {
-                                inFlight.remove(url)
+                        if (registerShared) {
+                            synchronized(inFlightLock) {
+                                if (inFlight[url] === created) {
+                                    inFlight.remove(url)
+                                }
                             }
                         }
                     }
                 })
-                inFlight[url] = created
+                if (registerShared) {
+                    inFlight[url] = created
+                }
                 started = created
                 created
             }
@@ -871,7 +895,7 @@ internal object RevocationCheck {
         synchronized(inFlightLock) {
             if (flight.waiters.decrementAndGet() <= 0) {
                 flight.cancelled.set(true)
-                if (inFlight[url] === flight) {
+                if (flight.shared && inFlight[url] === flight) {
                     inFlight.remove(url)
                 }
                 shouldAbort = true
@@ -1550,11 +1574,15 @@ internal object RevocationCheck {
                     val norm = normalizeUri(uri) ?: continue
                     normalizedNames.add(norm)
                     if (!seenInDp.add(norm)) continue
+                    // Always store the canonical normalized URL so cache,
+                    // singleflight, per-call dedup, and MAX_URLS all share one
+                    // consistent URL identity regardless of scheme/host casing
+                    // or explicit default ports.
                     if (norm in admittedUrls) {
-                        fetchUrls.add(uri)
+                        fetchUrls.add(norm)
                     } else if (admittedUrls.size < MAX_URLS) {
                         admittedUrls.add(norm)
-                        fetchUrls.add(uri)
+                        fetchUrls.add(norm)
                     }
                 }
                 if (fetchUrls.isNotEmpty()) {
