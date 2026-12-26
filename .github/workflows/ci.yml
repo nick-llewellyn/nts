@@ -1074,11 +1074,21 @@ jobs:
             --defined-only "$apk" > "$RUNNER_TEMP/nts-apk-classes.txt"
           for cls in com.nllewellyn.nts.NtsPlugin com.nllewellyn.nts.PlatformInit \
                      com.nllewellyn.nts.AndroidCertVerifier \
-                     com.nllewellyn.nts.RevocationCheck \
-                     org.rustls.platformverifier.CertificateVerifier; do
+                     com.nllewellyn.nts.RevocationCheck; do
             awk -v cls="$cls" '$NF == cls { found=1 } END { exit !found }' \
               "$RUNNER_TEMP/nts-apk-classes.txt" || {
                 echo "Missing class in $apk: $cls" >&2
                 exit 1
               }
           done
+          if awk '$NF == "org.rustls.platformverifier.CertificateVerifier" { found=1 } END { exit !found }' \
+            "$RUNNER_TEMP/nts-apk-classes.txt"; then
+            echo "Unexpected rustls-platform-verifier AAR class in $apk" >&2
+            exit 1
+          fi
+          unzip -t "$apk" res/xml/network_security_config.xml
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" \
+            | grep -q 'android:networkSecurityConfig=' || {
+              echo "Missing android:networkSecurityConfig in $apk manifest" >&2
+              exit 1
+            }

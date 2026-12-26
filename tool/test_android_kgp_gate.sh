@@ -16,15 +16,13 @@
 # The matrix only configures the module (`:nts:tasks`); compiling would
 # pull in the Flutter embedding, which is the host app's to provide.
 # Configuring never resolves dependencies, so two further checks resolve
-# the module's runtime classpath and assert that the
-# rustls-platform-verifier AAR it declares -- at the version in
-# `rust/Cargo.lock` -- downloads from the repository the module injects,
-# and from settings alone under the `RepositoriesMode.PREFER_SETTINGS`
-# recipe documented in android/build.gradle.kts.
+# the module's runtime classpath with only `google()` and `mavenCentral()`
+# (under both `RepositoriesMode.FAIL_ON_PROJECT_REPOS` and Flutter's
+# `allprojects` layout) and assert that no `rustls-platform-verifier` AAR
+# is pulled in and that the bundled `network_security_config.xml` is valid.
 #
 # Requires: a JDK, an Android SDK (ANDROID_HOME or ANDROID_SDK_ROOT),
-# network access to github.com (where upstream hosts the AAR), and
-# Gradle -- either the example app's wrapper, if a local Flutter build
+# and Gradle -- either the example app's wrapper, if a local Flutter build
 # has materialised it, or `gradle` on PATH.
 #
 # Run locally:  sh tool/test_android_kgp_gate.sh
@@ -110,18 +108,6 @@ if [ -z "$SDK_DIR" ]; then
   echo "ERROR: set ANDROID_HOME or ANDROID_SDK_ROOT to an Android SDK" >&2
   exit 1
 fi
-VERIFIER_VERSION=$(awk '$0 == "name = \"rustls-platform-verifier-android\"" { f = 1; next }
-  f && /^version = / { gsub(/"/, "", $3); print $3; exit }' "$REPO_ROOT/rust/Cargo.lock")
-[ -n "$VERIFIER_VERSION" ] || {
-  echo "ERROR: rustls-platform-verifier-android not found in $REPO_ROOT/rust/Cargo.lock" >&2
-  exit 1
-}
-VERIFIER_MAVEN_URL=$(awk 'f { gsub(/[ "]/, ""); print; exit }
-  $0 == "val rustlsPlatformVerifierMavenUrl =" { f = 1 }' "$REPO_ROOT/android/build.gradle.kts")
-[ -n "$VERIFIER_MAVEN_URL" ] || {
-  echo "ERROR: rustlsPlatformVerifierMavenUrl not found in $REPO_ROOT/android/build.gradle.kts" >&2
-  exit 1
-}
 
 # Match the example's AGP, Kotlin classpath pin and Gradle wrapper.
 AGP_VERSION=$(sed -n 's/.*id("com.android.application") version "\([^"]*\)".*/\1/p' \
@@ -164,10 +150,23 @@ printf 'sdk.dir=%s\n' "$SDK_DIR" > "$WORK_DIR/local.properties"
 
 # The example declares KGP on the classpath without applying it. Also
 # cover built-in hosts that rely only on the Kotlin version in AGP.
+# Enforce RepositoriesMode.FAIL_ON_PROJECT_REPOS here so any accidental
+# project-level repository added to android/build.gradle.kts fails every leg.
 write_settings() {
   kgp_declaration=''
   if [ "$1" = pinned ]; then
     kgp_declaration="    id(\"org.jetbrains.kotlin.android\") version \"$KGP_VERSION\" apply false"
+  fi
+  repo_mode=${2:-fail_on_project}
+  repo_block=''
+  if [ "$repo_mode" = fail_on_project ]; then
+    repo_block='dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}'
   fi
   cat > "$WORK_DIR/settings.gradle.kts" <<EOF
 pluginManagement {
@@ -177,6 +176,8 @@ pluginManagement {
         gradlePluginPortal()
     }
 }
+
+$repo_block
 
 plugins {
     id("com.android.library") version "$AGP_VERSION" apply false
@@ -193,11 +194,14 @@ gradle.projectsEvaluated {
     val applied = nts.plugins.hasPlugin("org.jetbrains.kotlin.android")
     println("NTS_PROBE kgp=\$applied")
 
-    // Resolving the runtime classpath downloads the AAR, which
-    // configuring alone never does.
+    // Resolving the runtime classpath proves :nts needs no third-party
+    // Maven repo and pulls no rustls-platform-verifier AAR.
     val runtime = nts.configurations.getByName("releaseRuntimeClasspath")
-    nts.tasks.register("ntsProbeVerifierAar") {
-        doLast { runtime.files.forEach { println("NTS_PROBE artifact=\${it.name}") } }
+    nts.tasks.register("ntsProbeRuntimeClasspath") {
+        doLast {
+            runtime.files.forEach { println("NTS_PROBE artifact=\${it.name}") }
+            println("NTS_PROBE classpath_resolved=true")
+        }
     }
 }
 EOF
@@ -267,55 +271,60 @@ probe false false ok     true
 probe false true  ok     false
 
 echo
-echo "=== rustls-platform-verifier AAR resolution ==="
+echo "=== Runtime classpath under RepositoriesMode.FAIL_ON_PROJECT_REPOS ==="
 cat > "$WORK_DIR/gradle.properties" <<EOF
 android.useAndroidX=true
 android.newDsl=false
 android.builtInKotlin=false
 EOF
 out="$WORK_DIR/out.txt"
-expected="rustls-platform-verifier-$VERIFIER_VERSION.aar"
 set +e
-run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
+run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
 rc=$?
 set -e
-if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves $expected"
+if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
+  && ! grep -qF 'rustls-platform-verifier' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under FAIL_ON_PROJECT_REPOS without verifier AAR"
 else
-  fail=$((fail + 1)); echo "  FAIL: expected to resolve $expected (rc=$rc)" >&2
+  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under FAIL_ON_PROJECT_REPOS (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
 fi
 
 echo
-echo "=== AAR resolution under RepositoriesMode.PREFER_SETTINGS ==="
-# Gradle ignores the module's project-level repositories in this mode,
-# so the AAR must resolve from the settings declaration alone. The
-# warning Gradle logs for each ignored repository confirms the mode
-# took effect.
-cat >> "$WORK_DIR/settings.gradle.kts" <<EOF
-
-dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+echo "=== Runtime classpath under Flutter allprojects repositories ==="
+write_settings pinned allprojects
+cat > "$WORK_DIR/build.gradle.kts" <<'EOF'
+allprojects {
     repositories {
         google()
         mavenCentral()
-        maven {
-            url = uri("$VERIFIER_MAVEN_URL")
-            content { includeGroup("org.rustls") }
-        }
     }
 }
 EOF
 set +e
-run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
+run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
 rc=$?
 set -e
-if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out" \
-  && grep -qF 'prefer settings repositories over project repositories' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves $expected from settings repositories"
+if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
+  && ! grep -qF 'rustls-platform-verifier' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under allprojects without verifier AAR"
 else
-  fail=$((fail + 1)); echo "  FAIL: expected to resolve $expected from settings repositories (rc=$rc)" >&2
+  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under allprojects (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
+fi
+
+echo
+echo "=== Bundled network_security_config.xml check ==="
+nsc="$REPO_ROOT/android/src/main/res/xml/network_security_config.xml"
+manifest="$REPO_ROOT/android/src/main/AndroidManifest.xml"
+if [ -f "$nsc" ] \
+  && grep -qF 'cleartextTrafficPermitted="false"' "$nsc" \
+  && grep -qF 'cleartextTrafficPermitted="true"' "$nsc" \
+  && grep -qF 'android:networkSecurityConfig="@xml/network_security_config"' "$manifest" \
+  && ! grep -qF 'android.permission.INTERNET' "$manifest"; then
+  pass=$((pass + 1)); echo "  PASS: bundled network_security_config.xml wired in AndroidManifest.xml (no INTERNET merge)"
+else
+  fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml invariant failed" >&2
 fi
 
 echo

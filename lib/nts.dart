@@ -6,7 +6,7 @@
 ///
 /// 1. **Native platform bootstrap** — captures the platform-specific
 ///    handles (e.g. the Android `JavaVM` + application `Context` for
-///    `rustls-platform-verifier`) so TLS 1.3 can validate against the
+///    `AndroidCertVerifier`) so TLS 1.3 can validate against the
 ///    system trust store. On Android this happens automatically: the
 ///    bundled `NtsPlugin` runs from `GeneratedPluginRegistrant` before
 ///    Dart `main()`, so consumers do nothing. iOS/macOS/Linux/Windows
@@ -42,7 +42,7 @@ library;
 // loads the bundled Rust dylib via the Native Assets pipeline and binds
 // the FRB v2 dispatch table on the calling isolate. The Android
 // `NtsPlugin` does *not* subsume this step -- it only handles the JNI
-// handle capture for `rustls-platform-verifier`, which is a separate
+// handle capture for `AndroidCertVerifier`, which is a separate
 // concern that runs on the platform thread before Dart `main()` starts.
 //
 // The entrypoint is exported for callers that need to drive it

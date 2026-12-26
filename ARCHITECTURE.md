@@ -1428,7 +1428,8 @@ State tracking lives in `rust/src/nts/trust_state.rs`. Diagnostic
 counters use `Relaxed` atomics, while `android_platform_init_succeeded`
 uses `Release` on store and `Acquire` on the Android TLS-config gate so
 `build_tls_config_inner` establishes a happens-before edge with
-`rustls_platform_verifier::android::init_with_env`. The snapshot itself
+`PlatformInit.nativeInit` (which populates the `AndroidCertVerifier` JNI
+bridge). The snapshot itself
 is intended for human / dashboard consumption, not for cross-thread
 synchronisation; reads are wait-free.
 

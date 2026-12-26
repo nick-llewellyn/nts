@@ -87,7 +87,7 @@ object PlatformInit {
                 Log.e(
                     TAG,
                     "Could not load libnts_rust.so or link nativeInit; " +
-                        "rustls-platform-verifier will not be initialized. " +
+                        "AndroidCertVerifier will not be initialized. " +
                         "Handshake behaviour then depends on TrustMode: " +
                         "platformWithFallback falls back to webpki-roots, " +
                         "platformOnly surfaces NtsError.trustBackendUnavailable.",
@@ -98,7 +98,7 @@ object PlatformInit {
             if (!ok) {
                 Log.w(
                     TAG,
-                    "rustls-platform-verifier nativeInit returned false; " +
+                    "AndroidCertVerifier nativeInit returned false; " +
                         "verifier may be unusable on this attempt. " +
                         "Handshake behaviour then depends on TrustMode: " +
                         "platformWithFallback falls back to webpki-roots, " +

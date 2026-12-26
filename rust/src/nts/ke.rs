@@ -1966,8 +1966,8 @@ where
             false,
         ));
     }
-    // Android's `rustls-platform-verifier` checks only the end-entity leaf
-    // against the supplied `UnixTime` (`endEntity.checkValidity`); full-chain
+    // Android's `AndroidCertVerifier` checks only the end-entity leaf
+    // against the supplied `UnixTime` (`leaf.checkValidity`); full-chain
     // `X509TrustManagerExtensions.checkServerTrusted` has no timestamp
     // parameter and validates intermediates and trust anchors against the
     // device clock. With a rolled-back RTC, that can accept a chain whose

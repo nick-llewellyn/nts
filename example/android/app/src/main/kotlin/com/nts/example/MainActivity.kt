@@ -7,7 +7,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 
-// `rustls-platform-verifier` is initialised automatically before this
+// `AndroidCertVerifier` is initialised automatically before this
 // activity starts by `com.nllewellyn.nts.NtsPlugin.onAttachedToEngine`,
 // invoked from `GeneratedPluginRegistrant.registerWith` ahead of Dart
 // `main()`. No manual bootstrap is needed in the host app.
