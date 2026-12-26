@@ -2692,6 +2692,90 @@ mod error_translation {
         }
     }
 
+    /// Every `rustls::Error` wrapped by `rustls::Stream` (certificate
+    /// rejections, TLS alerts, record decryption / framing violations,
+    /// `FailedToGetCurrentTime`) must unwrap into `KeError::Tls` (and
+    /// reach Dart as `NtsError::KeProtocol`), while plain socket I/O
+    /// failures stay `KeError::Io` (`NtsError::Network`).
+    #[test]
+    fn phase_io_to_ke_unwraps_rustls_errors_into_ke_error_tls() {
+        use rustls::{AlertDescription, CertificateError, Error as TlsError};
+        use std::io::ErrorKind;
+
+        let tls_errors: [(&str, TlsError); 10] = [
+            (
+                "UnknownIssuer",
+                TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
+            ),
+            (
+                "Expired",
+                TlsError::InvalidCertificate(CertificateError::Expired),
+            ),
+            (
+                "NotValidYet",
+                TlsError::InvalidCertificate(CertificateError::NotValidYet),
+            ),
+            (
+                "NotValidForName",
+                TlsError::InvalidCertificate(CertificateError::NotValidForName),
+            ),
+            (
+                "Revoked",
+                TlsError::InvalidCertificate(CertificateError::Revoked),
+            ),
+            (
+                "HandshakeFailure",
+                TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+            ),
+            (
+                "ProtocolVersion",
+                TlsError::AlertReceived(AlertDescription::ProtocolVersion),
+            ),
+            ("DecryptError", TlsError::DecryptError),
+            ("NoApplicationProtocol", TlsError::NoApplicationProtocol),
+            ("FailedToGetCurrentTime", TlsError::FailedToGetCurrentTime),
+        ];
+
+        for phase in [KeTimeoutPhase::Tls, KeTimeoutPhase::KeRecordIo] {
+            for (label, tls_err) in &tls_errors {
+                let expected = tls_err.to_string();
+                let wrapped = std::io::Error::new(ErrorKind::InvalidData, tls_err.clone());
+                let ke = phase_io_to_ke(wrapped, phase);
+                assert!(
+                    matches!(&ke, KeError::Tls(inner) if inner.to_string() == expected),
+                    "{phase:?} / {label}: expected KeError::Tls",
+                );
+                match crate::api::nts::NtsError::from(ke) {
+                    crate::api::nts::NtsError::KeProtocol { message, .. } => {
+                        assert_eq!(message, format!("TLS: {expected}"));
+                    }
+                    _ => panic!("{phase:?} / {label}: expected NtsError::KeProtocol"),
+                }
+            }
+
+            for kind in [
+                ErrorKind::UnexpectedEof,
+                ErrorKind::ConnectionReset,
+                ErrorKind::ConnectionRefused,
+                ErrorKind::BrokenPipe,
+            ] {
+                let raw = std::io::Error::new(kind, "socket failure");
+                let ke = phase_io_to_ke(raw, phase);
+                assert!(
+                    matches!(&ke, KeError::Io(io) if io.kind() == kind),
+                    "{phase:?} + {kind:?} -> {ke:?}; expected KeError::Io",
+                );
+                assert!(
+                    matches!(
+                        crate::api::nts::NtsError::from(ke),
+                        crate::api::nts::NtsError::Network { .. }
+                    ),
+                    "{phase:?} + {kind:?} must map to NtsError::Network",
+                );
+            }
+        }
+    }
+
     /// Unwraps the `KeError::Io` message or fails the test.
     fn io_message(err: KeError) -> (std::io::ErrorKind, String) {
         match err {
@@ -2702,10 +2786,12 @@ mod error_translation {
 
     /// Under `StrictPostQuantum` a server that cannot do ML-KEM / a
     /// 256-bit suite either hangs up after the ClientHello or sends a
-    /// `handshake_failure` / `insufficient_security` alert. Both used
-    /// to surface as bare transport text; they must now say the server
-    /// does not support the policy, keep the `io::ErrorKind` (so the
-    /// public mapping stays `Network`), and keep the original text.
+    /// `handshake_failure` / `insufficient_security` alert. A bare close
+    /// stays `KeError::Io` (same `ErrorKind` -> `NtsError::Network`, with
+    /// hedged wording because a transient drop looks identical); an
+    /// explicit alert becomes `KeError::StrictPolicyUnsupported`
+    /// (`NtsError::KeProtocol`, stated plainly) and keeps the original
+    /// alert text.
     #[test]
     fn tls_phase_io_to_ke_labels_strict_pq_refusals() {
         use rustls::{AlertDescription, Error as TlsError};
@@ -2742,18 +2828,18 @@ mod error_translation {
             );
         }
 
-        // An alert is an explicit refusal and is stated plainly.
+        // An alert is an explicit refusal: stated plainly and surfaced as
+        // `KeError::StrictPolicyUnsupported` -> `NtsError::KeProtocol`.
         for alert in [
             AlertDescription::HandshakeFailure,
             AlertDescription::InsufficientSecurity,
         ] {
             let raw = std::io::Error::new(ErrorKind::InvalidData, TlsError::AlertReceived(alert));
-            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
-                raw,
-                KeCryptoPolicy::StrictPostQuantum,
-                true,
-            ));
-            assert_eq!(got_kind, ErrorKind::InvalidData);
+            let ke = tls_phase_io_to_ke(raw, KeCryptoPolicy::StrictPostQuantum, true);
+            let msg = match &ke {
+                KeError::StrictPolicyUnsupported(m) => m.clone(),
+                other => panic!("{alert:?}: expected StrictPolicyUnsupported, got {other:?}"),
+            };
             assert!(
                 msg.starts_with("server does not appear to ")
                     && msg.contains(STRICT_PQ_MARKER)
@@ -2765,6 +2851,12 @@ mod error_translation {
                 !msg.contains("transient"),
                 "{alert:?}: an alert is not a transient drop: {msg:?}",
             );
+            match crate::api::nts::NtsError::from(ke) {
+                crate::api::nts::NtsError::KeProtocol { message, .. } => {
+                    assert_eq!(message, msg);
+                }
+                other => panic!("{alert:?}: expected NtsError::KeProtocol, got {other:?}"),
+            }
         }
     }
 
@@ -2772,7 +2864,7 @@ mod error_translation {
     /// finished the TLS handshake. A reset or alert there happens after
     /// the ML-KEM group and 256-bit suite were accepted, so it must not be
     /// reported as the server not supporting the strict policy; it keeps
-    /// the original transport text.
+    /// its own variant and original text.
     #[test]
     fn tls_phase_io_to_ke_keeps_strict_failures_after_handshake_completes() {
         use rustls::{AlertDescription, Error as TlsError};
@@ -2798,15 +2890,10 @@ mod error_translation {
             ErrorKind::InvalidData,
             TlsError::AlertReceived(AlertDescription::HandshakeFailure),
         );
-        let (_, msg) = io_message(tls_phase_io_to_ke(
-            alert,
-            KeCryptoPolicy::StrictPostQuantum,
-            false,
-        ));
-        assert!(
-            !msg.contains(STRICT_PQ_MARKER),
-            "alert after handshake must keep its text, got {msg:?}",
-        );
+        match tls_phase_io_to_ke(alert, KeCryptoPolicy::StrictPostQuantum, false) {
+            KeError::Tls(TlsError::AlertReceived(AlertDescription::HandshakeFailure)) => {}
+            other => panic!("alert after handshake must stay KeError::Tls, got {other:?}"),
+        }
     }
 
     /// Under `StrictPostQuantum`, a server that passes the ML-KEM handshake
@@ -2897,15 +2984,14 @@ mod error_translation {
             std::io::ErrorKind::InvalidData,
             rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
         );
-        let (_, msg) = io_message(tls_phase_io_to_ke(
-            alert,
-            KeCryptoPolicy::StrictPostQuantum,
-            true,
-        ));
-        assert_eq!(
-            msg,
-            include_str!("testdata/strict_pq_alert_refusal.txt").trim_end(),
-        );
+        let ke = tls_phase_io_to_ke(alert, KeCryptoPolicy::StrictPostQuantum, true);
+        let expected = include_str!("testdata/strict_pq_alert_refusal.txt").trim_end();
+        match crate::api::nts::NtsError::from(ke) {
+            crate::api::nts::NtsError::KeProtocol { message, .. } => {
+                assert_eq!(message, expected);
+            }
+            other => panic!("expected NtsError::KeProtocol, got {other:?}"),
+        }
     }
 
     /// The AEAD re-labelling is narrow: the standard policy, an AEAD ID we
@@ -2947,7 +3033,7 @@ mod error_translation {
         use rustls::{AlertDescription, CertificateError, Error as TlsError};
         use std::io::ErrorKind;
 
-        // Standard policy: same EOF, no policy wording.
+        // Standard policy: same EOF and alert, no policy wording.
         let eof = std::io::Error::new(ErrorKind::UnexpectedEof, "eof");
         let (_, msg) = io_message(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard, true));
         assert_eq!(msg, "eof");
@@ -2955,8 +3041,10 @@ mod error_translation {
             ErrorKind::InvalidData,
             TlsError::AlertReceived(AlertDescription::HandshakeFailure),
         );
-        let (_, msg) = io_message(tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard, true));
-        assert!(!msg.contains(STRICT_PQ_MARKER), "{msg:?}");
+        match tls_phase_io_to_ke(alert, KeCryptoPolicy::Standard, true) {
+            KeError::Tls(TlsError::AlertReceived(AlertDescription::HandshakeFailure)) => {}
+            other => panic!("Standard alert must stay KeError::Tls, got {other:?}"),
+        }
 
         // Strict policy: timeouts keep their phase tag.
         for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
@@ -2986,18 +3074,25 @@ mod error_translation {
         ] {
             let unrelated_alert =
                 std::io::Error::new(ErrorKind::InvalidData, TlsError::AlertReceived(description));
-            let (_, msg) = io_message(tls_phase_io_to_ke(
-                unrelated_alert,
-                KeCryptoPolicy::StrictPostQuantum,
-                true,
-            ));
-            assert!(!msg.contains(STRICT_PQ_MARKER), "{description:?}: {msg:?}");
+            match tls_phase_io_to_ke(unrelated_alert, KeCryptoPolicy::StrictPostQuantum, true) {
+                KeError::Tls(TlsError::AlertReceived(got)) if got == description => {}
+                other => panic!("{description:?}: expected KeError::Tls, got {other:?}"),
+            }
         }
         let unknown_issuer = std::io::Error::new(
             ErrorKind::InvalidData,
             TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
         );
         let ke = tls_phase_io_to_ke(unknown_issuer, KeCryptoPolicy::StrictPostQuantum, true);
+        assert!(
+            matches!(
+                ke,
+                KeError::Tls(TlsError::InvalidCertificate(
+                    CertificateError::UnknownIssuer
+                ))
+            ),
+            "UnknownIssuer must unwrap to KeError::Tls, got {ke:?}",
+        );
         assert!(
             ke.is_unknown_issuer_error(),
             "UnknownIssuer must still be detectable, got {ke:?}",
@@ -4248,20 +4343,24 @@ pub(crate) mod loopback_preferred_aeads {
         let bad_req = make_loopback_ke_request(bad_port, decode_hex(TEST_CA_DER_HEX));
         let err = perform_handshake(&bad_req, &clock)
             .expect_err("ML-DSA-44 chain must be rejected under unrelated CA");
-        let is_unknown_issuer = match &err.error {
-            KeError::Io(io_err) => matches!(
-                io_err
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
-                Some(rustls::Error::InvalidCertificate(
+        assert!(
+            matches!(
+                err.error,
+                KeError::Tls(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::UnknownIssuer
                 ))
             ),
-            _ => false,
-        };
+            "expected KeError::Tls(UnknownIssuer) on mismatched CA, got {err:?}",
+        );
         assert!(
-            is_unknown_issuer,
-            "expected UnknownIssuer on mismatched CA, got {err:?}",
+            matches!(
+                crate::api::nts::NtsError::from(err),
+                crate::api::nts::NtsError::KeProtocol {
+                    trust_backend: Some(crate::api::nts::TrustBackend::Custom),
+                    ..
+                }
+            ),
+            "UnknownIssuer must surface as NtsError::KeProtocol",
         );
         reject_server.join().expect("reject server thread");
     }
@@ -4624,16 +4723,17 @@ pub(crate) mod loopback_preferred_aeads {
         let err = perform_handshake(&req, &clock)
             .expect_err("StrictPostQuantum must reject classical-only X25519 server");
         assert!(
-            matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
-            "expected TLS handshake failure, got {err:?}",
+            matches!(err.error, KeError::StrictPolicyUnsupported(_)),
+            "expected KeError::StrictPolicyUnsupported, got {err:?}",
         );
         assert_strict_pq_unsupported_message(err, StrictPqRefusal::Alert);
         server_thread.join().expect("reject server thread");
     }
 
     /// Fails the test unless `err`, converted exactly as the API
-    /// boundary does, is `NtsError::Network` carrying the strict-PQ
-    /// diagnostic in the wording for `expected`.
+    /// boundary does, carries the strict-PQ diagnostic in the expected
+    /// variant (`NtsError::KeProtocol` for an explicit alert,
+    /// `NtsError::Network` for a bare close) and wording.
     ///
     /// The two wordings differ on purpose: a TLS alert is an explicit
     /// refusal and is stated plainly, while a bare close is hedged because a
@@ -4643,24 +4743,33 @@ pub(crate) mod loopback_preferred_aeads {
     /// each wording is pinned here as literals, independent of the
     /// constants the production code builds it from.
     fn assert_strict_pq_unsupported_message(err: KeFailure, expected: StrictPqRefusal) {
-        let message = match crate::api::nts::NtsError::from(err) {
-            crate::api::nts::NtsError::Network { message, .. } => message,
-            other => panic!("expected NtsError::Network, got {other:?}"),
-        };
+        let converted = crate::api::nts::NtsError::from(err);
         match expected {
-            StrictPqRefusal::Alert => assert!(
-                message.starts_with(
-                    "server does not appear to support the strict post-quantum policy"
-                ) && message.contains("it rejected the TLS handshake (received fatal alert: ")
-                    && !message.contains("transient network drop"),
-                "expected the firm alert wording, got {message}",
-            ),
-            StrictPqRefusal::Closed => assert!(
-                message.starts_with("server may not support the strict post-quantum policy")
-                    && message.contains("it closed the connection during the TLS handshake")
-                    && message.contains("transient network drop"),
-                "expected the hedged close wording, got {message}",
-            ),
+            StrictPqRefusal::Alert => {
+                let message = match converted {
+                    crate::api::nts::NtsError::KeProtocol { message, .. } => message,
+                    other => panic!("expected NtsError::KeProtocol, got {other:?}"),
+                };
+                assert!(
+                    message.starts_with(
+                        "server does not appear to support the strict post-quantum policy"
+                    ) && message.contains("it rejected the TLS handshake (received fatal alert: ")
+                        && !message.contains("transient network drop"),
+                    "expected the firm alert wording, got {message}",
+                );
+            }
+            StrictPqRefusal::Closed => {
+                let message = match converted {
+                    crate::api::nts::NtsError::Network { message, .. } => message,
+                    other => panic!("expected NtsError::Network, got {other:?}"),
+                };
+                assert!(
+                    message.starts_with("server may not support the strict post-quantum policy")
+                        && message.contains("it closed the connection during the TLS handshake")
+                        && message.contains("transient network drop"),
+                    "expected the hedged close wording, got {message}",
+                );
+            }
         }
     }
 
@@ -4866,16 +4975,23 @@ pub(crate) mod loopback_preferred_aeads {
 
         // Wrapped the way `rustls::Stream` hands it to the caller.
         let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, tls_error);
-        let (_, msg) = io_parts(tls_stream_io_to_ke(
-            &client,
-            wrapped,
-            KeCryptoPolicy::StrictPostQuantum,
-        ));
+        let ke = tls_stream_io_to_ke(&client, wrapped, KeCryptoPolicy::StrictPostQuantum);
+        let msg = match &ke {
+            KeError::StrictPolicyUnsupported(m) => m.clone(),
+            other => panic!("expected KeError::StrictPolicyUnsupported, got {other:?}"),
+        };
         assert!(
             msg.starts_with("server does not appear to support the strict post-quantum policy")
                 && msg.contains("it rejected the TLS handshake")
                 && !msg.contains("transient network drop"),
             "expected the firm alert wording, got {msg}",
+        );
+        assert!(
+            matches!(
+                crate::api::nts::NtsError::from(ke),
+                crate::api::nts::NtsError::KeProtocol { .. }
+            ),
+            "explicit strict-PQ alert must map to NtsError::KeProtocol",
         );
     }
 
@@ -5158,15 +5274,19 @@ pub(crate) mod loopback_preferred_aeads {
         assert!(
             matches!(
                 &expired_err.error,
-                KeError::Io(io) if matches!(
-                    io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
-                    Some(rustls::Error::InvalidCertificate(
-                        rustls::CertificateError::Expired
-                            | rustls::CertificateError::ExpiredContext { .. }
-                    ))
-                )
+                KeError::Tls(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired
+                        | rustls::CertificateError::ExpiredContext { .. }
+                ))
             ),
-            "expected Expired TLS error, got {expired_err:?}",
+            "expected KeError::Tls(Expired), got {expired_err:?}",
+        );
+        assert!(
+            matches!(
+                crate::api::nts::NtsError::from(expired_err),
+                crate::api::nts::NtsError::KeProtocol { .. }
+            ),
+            "Expired must surface as NtsError::KeProtocol",
         );
 
         // 4. Unpinned (`None`) on pre-1970 clock fails cleanly with FailedToGetCurrentTime (no panic).
@@ -5175,12 +5295,16 @@ pub(crate) mod loopback_preferred_aeads {
         assert!(
             matches!(
                 &unpinned_err.error,
-                KeError::Io(io) if matches!(
-                    io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
-                    Some(rustls::Error::FailedToGetCurrentTime)
-                )
+                KeError::Tls(rustls::Error::FailedToGetCurrentTime)
             ),
-            "expected FailedToGetCurrentTime, got {unpinned_err:?}",
+            "expected KeError::Tls(FailedToGetCurrentTime), got {unpinned_err:?}",
+        );
+        assert!(
+            matches!(
+                crate::api::nts::NtsError::from(unpinned_err),
+                crate::api::nts::NtsError::KeProtocol { .. }
+            ),
+            "FailedToGetCurrentTime must surface as NtsError::KeProtocol",
         );
     }
 
@@ -5200,8 +5324,8 @@ pub(crate) mod loopback_preferred_aeads {
         let err = perform_handshake(&req, &clock)
             .expect_err("StrictPostQuantum must reject TLS_AES_128_GCM_SHA256-only server");
         assert!(
-            matches!(err.error, KeError::Io(_) | KeError::Tls(_)),
-            "expected TLS handshake failure, got {err:?}",
+            matches!(err.error, KeError::StrictPolicyUnsupported(_)),
+            "expected KeError::StrictPolicyUnsupported, got {err:?}",
         );
         assert_strict_pq_unsupported_message(err, StrictPqRefusal::Alert);
         server_thread.join().expect("reject server thread");
@@ -5284,5 +5408,197 @@ pub(crate) mod loopback_preferred_aeads {
             matches!(err.error, KeError::MissingAead),
             "expected KeError::MissingAead, got {err:?}",
         );
+    }
+
+    /// End-to-end loopback regression for `nts-lge4.5`: a `NotValidYet`
+    /// certificate rejection from the bundled verifier must unwrap into
+    /// `KeError::Tls` and reach callers as `NtsError::KeProtocol` with
+    /// `trust_backend` attached — never as `NtsError::Network`.
+    #[test]
+    fn loopback_not_valid_yet_cert_surfaces_as_ke_protocol() {
+        use rustls::{CertificateError, Error};
+
+        let clock = SequentialReader::bind();
+        let (port, server) = spawn_reject_ke_server();
+        let mut req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        req.verification_time_override = Some(VerificationTimePolicy::Exact(
+            UnixTime::since_unix_epoch(Duration::from_secs(1_009_843_200)), // 2002-01-01
+        ));
+        let err = perform_handshake(&req, &clock)
+            .expect_err("2026 leaf must be rejected as NotValidYet at 2002-01-01");
+        assert!(
+            matches!(
+                err.error,
+                KeError::Tls(Error::InvalidCertificate(
+                    CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. }
+                ))
+            ),
+            "expected KeError::Tls(NotValidYet), got {err:?}",
+        );
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::KeProtocol {
+                message,
+                trust_backend,
+            } => {
+                assert!(message.starts_with("TLS: "), "{message}");
+                assert!(message.contains("not valid yet"), "{message}");
+                assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+            }
+            other => panic!("NotValidYet must map to NtsError::KeProtocol, got {other:?}"),
+        }
+        server.join().expect("not-valid-yet loopback server");
+    }
+
+    /// End-to-end loopback regression for `nts-lge4.5`: a `Revoked`
+    /// certificate rejection (such as Android's platform verifier
+    /// returns) must unwrap into `KeError::Tls` and reach callers as
+    /// `NtsError::KeProtocol` with `trust_backend` attached.
+    #[test]
+    fn loopback_revoked_cert_surfaces_as_ke_protocol() {
+        use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+        use rustls::pki_types::CertificateDer;
+        use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+
+        #[derive(Debug)]
+        struct RevokedVerifier(Vec<SignatureScheme>);
+        impl ServerCertVerifier for RevokedVerifier {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Err(Error::InvalidCertificate(CertificateError::Revoked))
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("TLS 1.3 only")
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                unreachable!("certificate rejected before CertificateVerify")
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.0.clone()
+            }
+        }
+
+        let clock = SequentialReader::bind();
+        let (port, server) = spawn_reject_ke_server();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let err = perform_handshake_with_tls_builder(&req, &clock, |_, cp, _| {
+            let provider = cp.crypto_provider();
+            let schemes = provider
+                .signature_verification_algorithms
+                .supported_schemes();
+            let mut config =
+                client_config_builder(provider, Arc::new(PreEpochSafeTimeProvider::new(false)))
+                    .map_err(KeError::from)?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(RevokedVerifier(schemes)))
+                    .with_no_client_auth();
+            config.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+            Ok(TlsConfigBuild {
+                config: Arc::new(config),
+                initial_backend: KeTrustBackend::Platform,
+                fallback_due_to_uninit_android_jni: false,
+                #[cfg(target_os = "android")]
+                hybrid: None,
+            })
+        })
+        .expect_err("Revoked verdict must fail loopback TLS handshake");
+        assert!(
+            matches!(
+                err.error,
+                KeError::Tls(Error::InvalidCertificate(CertificateError::Revoked))
+            ),
+            "expected KeError::Tls(Revoked), got {err:?}",
+        );
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::KeProtocol {
+                message,
+                trust_backend,
+            } => {
+                assert!(message.starts_with("TLS: "), "{message}");
+                assert!(message.contains("Revoked"), "{message}");
+                assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Platform));
+            }
+            other => panic!("Revoked must map to NtsError::KeProtocol, got {other:?}"),
+        }
+        server.join().expect("revoked loopback server");
+    }
+
+    /// End-to-end loopback regression for `read_to_end_capped`: once the
+    /// TLS 1.3 handshake and ALPN check have succeeded, a post-handshake
+    /// TLS record failure (here a corrupt encrypted application-data
+    /// record triggering `rustls::Error::DecryptError`) flows through
+    /// `rustls::Stream::read` -> `phase_io_to_ke(e, KeRecordIo)` and must
+    /// unwrap into `KeError::Tls` -> `NtsError::KeProtocol` with the
+    /// resolved `trust_backend` attached.
+    #[test]
+    fn loopback_post_handshake_tls_record_failure_surfaces_as_ke_protocol() {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            {
+                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_buf = [0u8; 64];
+                let n = stream.read(&mut req_buf).expect("read KE request");
+                assert!(n > 0, "expected non-empty NTS-KE request");
+            }
+            // Handshake and client request write have finished; inject a
+            // corrupt TLS 1.3 application-data record directly on the
+            // socket so `read_to_end_capped` hits `DecryptError`.
+            let mut corrupt_record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            corrupt_record.extend_from_slice(&[0xAA; 32]);
+            tcp.write_all(&corrupt_record)
+                .expect("write corrupt record");
+            let _ = tcp.flush();
+        });
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let err = perform_handshake(&req, &clock)
+            .expect_err("corrupt post-handshake TLS record must fail handshake");
+        assert!(
+            matches!(err.error, KeError::Tls(rustls::Error::DecryptError)),
+            "expected KeError::Tls(DecryptError), got {err:?}",
+        );
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::KeProtocol {
+                message,
+                trust_backend,
+            } => {
+                assert!(message.starts_with("TLS: "), "{message}");
+                assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+            }
+            other => panic!("corrupt TLS record must map to NtsError::KeProtocol, got {other:?}"),
+        }
+        server.join().expect("corrupt-record loopback server");
     }
 }

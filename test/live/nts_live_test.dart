@@ -505,9 +505,9 @@ void main() {
       // certificate validity as not-yet-valid at that exact UNIX timestamp
       // (proving tag 0 decodes as Exact rather than AtLeast, since
       // AtLeast(2002) succeeds against the live clock below). Retry any
-      // transient transport error that is not a certificate diagnostic so
-      // unrelated network weather cannot falsely pass the negative probe.
-      Future<NtsErrorNetwork> expectCertFailure(
+      // transient transport error so unrelated network weather cannot
+      // falsely fail the negative probe.
+      Future<NtsErrorKeProtocol> expectCertFailure(
         String label,
         Future<NtsTimeSample> Function() op,
       ) async {
@@ -515,9 +515,13 @@ void main() {
         for (var attempt = 1; ; attempt++) {
           try {
             await op();
-            fail('$label: expected certificate-validity NtsErrorNetwork');
-          } on NtsErrorNetwork catch (e) {
+            fail('$label: expected certificate-validity NtsErrorKeProtocol');
+          } on NtsErrorKeProtocol catch (e) {
             if (e.message.contains('invalid peer certificate')) return e;
+            fail(
+              '$label: expected certificate failure, got protocol error: $e',
+            );
+          } on NtsErrorNetwork catch (e) {
             if (attempt >= attempts) {
               fail(
                 '$label: expected certificate failure, got transport '

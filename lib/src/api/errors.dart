@@ -177,16 +177,32 @@ sealed class NtsError implements Exception {
   const factory NtsError.invalidSpec({required String message}) =
       NtsErrorInvalidSpec;
 
-  /// TCP/UDP I/O error or connection failure. `trustBackend` carries
-  /// the per-handshake trust-anchor backend resolved before the
-  /// failure fired (when the failure happened post-`build_tls_config`),
-  /// or `null` when the failure pre-dated config construction.
+  /// Plain TCP/UDP I/O error or connection failure (DNS lookup
+  /// failure, connection refused, reset, or bare close without a TLS
+  /// alert).
+  ///
+  /// Since 14.0, TLS certificate rejections, TLS alerts, post-handshake
+  /// TLS record errors, and TLS-time errors (`FailedToGetCurrentTime`)
+  /// surface as [NtsError.keProtocol] rather than [NtsError.network]
+  /// (earlier releases routed them here). `trustBackend` carries the
+  /// per-handshake trust-anchor backend resolved before the failure
+  /// fired (when the failure happened post-`build_tls_config`), or
+  /// `null` when the failure pre-dated config construction.
   const factory NtsError.network({
     required String message,
     TrustBackend? trustBackend,
   }) = NtsErrorNetwork;
 
-  /// TLS handshake or NTS-KE record exchange failed. See
+  /// TLS handshake or NTS-KE record exchange failed.
+  ///
+  /// Since 14.0, this variant covers all TLS certificate rejections
+  /// (untrusted issuer, expired, not yet valid, name mismatch,
+  /// revoked), TLS alerts (including `handshake_failure` and
+  /// `insufficient_security` refusals under
+  /// [CryptoPolicy.strictPostQuantum]), post-handshake TLS record
+  /// errors, and TLS-time errors (`FailedToGetCurrentTime`), in
+  /// addition to NTS-KE record violations. Earlier releases surfaced
+  /// those TLS stream failures as [NtsError.network]. See
   /// [NtsError.network] for `trustBackend` semantics.
   const factory NtsError.keProtocol({
     required String message,
@@ -378,7 +394,13 @@ final class NtsErrorInvalidSpec extends NtsError {
   String toString() => 'NtsError.invalidSpec($message)';
 }
 
-/// Variant: TCP/UDP I/O error or connection failure.
+/// Variant: plain TCP/UDP I/O error or connection failure.
+///
+/// Covers socket and transport failures (DNS lookup failure, connection
+/// refused, reset, or bare close without a TLS alert). Since 14.0, TLS
+/// certificate rejections, TLS alerts, post-handshake TLS record errors,
+/// and TLS-time errors surface as [NtsErrorKeProtocol] instead (earlier
+/// releases routed them here).
 final class NtsErrorNetwork extends NtsError {
   /// Diagnostic from the underlying `io::Error`.
   final String message;
@@ -407,6 +429,12 @@ final class NtsErrorNetwork extends NtsError {
 }
 
 /// Variant: TLS handshake or NTS-KE record exchange failed.
+///
+/// Since 14.0, includes TLS certificate rejections, TLS alerts
+/// (including `handshake_failure` and `insufficient_security` refusals
+/// under `CryptoPolicy.strictPostQuantum`), post-handshake TLS record
+/// errors, and TLS-time errors (`FailedToGetCurrentTime`), which
+/// earlier releases surfaced as [NtsErrorNetwork].
 final class NtsErrorKeProtocol extends NtsError {
   /// TLS / NTS-KE record diagnostic.
   final String message;

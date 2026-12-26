@@ -227,7 +227,7 @@ void main() {
           );
           expect(errors.single['event'], 'error');
           expect(errors.single['host'], 'time.cloudflare.com');
-          expect(errors.single['error_type'], 'Network');
+          expect(errors.single['error_type'], 'KeProtocol');
           expect(errors.single['message'], contains('HandshakeFailure'));
           for (final event in [...info, ...errors]) {
             expect(event['simulated'], isTrue);

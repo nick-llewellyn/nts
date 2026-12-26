@@ -6586,8 +6586,14 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
         )
         .expect_err("StrictPostQuantum warm_cookies must reject classical-only server");
     assert!(
-        matches!(err, NtsError::Network { .. }),
-        "expected NtsError::Network on TLS KEX rejection, got {err:?}",
+        matches!(
+            &err,
+            NtsError::KeProtocol {
+                message,
+                trust_backend: Some(TrustBackend::Custom),
+            } if message.contains("support the strict post-quantum policy")
+        ),
+        "expected NtsError::KeProtocol on TLS KEX rejection, got {err:?}",
     );
     warm_server.join().expect("warm reject server");
 
@@ -6609,8 +6615,14 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
         )
         .expect_err("StrictPostQuantum empty-cache query must reject classical-only server");
     assert!(
-        matches!(err, NtsError::Network { .. }),
-        "expected NtsError::Network on TLS KEX rejection, got {err:?}",
+        matches!(
+            &err,
+            NtsError::KeProtocol {
+                message,
+                trust_backend: Some(TrustBackend::Custom),
+            } if message.contains("support the strict post-quantum policy")
+        ),
+        "expected NtsError::KeProtocol on TLS KEX rejection, got {err:?}",
     );
     query_server.join().expect("query reject server");
 
@@ -6674,8 +6686,14 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
         )
         .expect_err("StrictPostQuantum warm_cookies must reject AES-128-only TLS server");
     assert!(
-        matches!(err, NtsError::Network { .. }),
-        "expected NtsError::Network on TLS cipher rejection, got {err:?}",
+        matches!(
+            &err,
+            NtsError::KeProtocol {
+                message,
+                trust_backend: Some(TrustBackend::Custom),
+            } if message.contains("support the strict post-quantum policy")
+        ),
+        "expected NtsError::KeProtocol on TLS cipher rejection, got {err:?}",
     );
     warm_server.join().expect("warm AES-128 reject server");
 
@@ -6696,8 +6714,14 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
         )
         .expect_err("StrictPostQuantum empty-cache query must reject AES-128-only TLS server");
     assert!(
-        matches!(err, NtsError::Network { .. }),
-        "expected NtsError::Network on TLS cipher rejection, got {err:?}",
+        matches!(
+            &err,
+            NtsError::KeProtocol {
+                message,
+                trust_backend: Some(TrustBackend::Custom),
+            } if message.contains("support the strict post-quantum policy")
+        ),
+        "expected NtsError::KeProtocol on TLS cipher rejection, got {err:?}",
     );
     query_server.join().expect("query AES-128 reject server");
 }
@@ -8113,11 +8137,10 @@ fn unknown_issuer_ke_failure(
     backend: crate::nts::ke::KeTrustBackend,
     due_to_uninit_android_jni: bool,
 ) -> KeFailure {
-    let io_err = std::io::Error::other(rustls::Error::InvalidCertificate(
-        rustls::CertificateError::UnknownIssuer,
-    ));
     KeFailure::with_backend_and_uninit_jni(
-        KeError::Io(io_err),
+        KeError::Tls(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        )),
         Some(backend),
         due_to_uninit_android_jni,
     )
@@ -8137,19 +8160,19 @@ fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_err
         None,
         false,
     );
-    let io_cert_uninit = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, true);
-    let io_cert_post = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, false);
-    let tls_cert_uninit = KeFailure::with_backend_and_uninit_jni(
-        KeError::Tls(rustls::Error::InvalidCertificate(
+    let io_cert_uninit = KeFailure::with_backend_and_uninit_jni(
+        KeError::Io(std::io::Error::other(rustls::Error::InvalidCertificate(
             rustls::CertificateError::UnknownIssuer,
-        )),
+        ))),
         Some(KeTrustBackend::WebpkiRoots),
         true,
     );
+    let io_cert_post = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, false);
+    let tls_cert_uninit = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, true);
     let expired = KeFailure::with_backend_and_uninit_jni(
-        KeError::Io(std::io::Error::other(rustls::Error::InvalidCertificate(
+        KeError::Tls(rustls::Error::InvalidCertificate(
             rustls::CertificateError::Expired,
-        ))),
+        )),
         Some(KeTrustBackend::WebpkiRoots),
         true,
     );
@@ -8304,8 +8327,8 @@ fn checkout_post_init_waiter_retries_after_pre_init_leader_error() {
         let clock = SequentialReader::bind();
         let pre_hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
             assert!(pre_handle.wait_release(Duration::from_secs(5)).is_ok());
-            // Exercise the real `KeError::Io(InvalidCertificate(UnknownIssuer))` ->
-            // `NtsError::Network` conversion path via `classify_ke_failure`.
+            // Exercise the real `KeError::Tls(InvalidCertificate(UnknownIssuer))` ->
+            // `NtsError::KeProtocol` conversion path via `classify_ke_failure`.
             Err(classify_ke_failure(
                 &KeTrustMode::PlatformWithFallback,
                 unknown_issuer_ke_failure(crate::nts::ke::KeTrustBackend::WebpkiRoots, true),
@@ -8336,7 +8359,7 @@ fn checkout_post_init_waiter_retries_after_pre_init_leader_error() {
 
     assert!(matches!(
         leader.join().expect("leader thread"),
-        Err(NtsError::Network {
+        Err(NtsError::KeProtocol {
             trust_backend: Some(TrustBackend::WebpkiRoots),
             ..
         })
@@ -8431,7 +8454,7 @@ fn warm_cookies_post_init_waiter_retries_after_pre_init_webpki_or_error() {
         if leader_fails {
             assert!(matches!(
                 leader_res,
-                Err(NtsError::Network {
+                Err(NtsError::KeProtocol {
                     trust_backend: Some(TrustBackend::WebpkiRoots),
                     ..
                 })
@@ -9971,7 +9994,7 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
         assert_eq!(slot_err.retry_on_android_platform_init, uninit_jni);
         assert!(matches!(
             slot_err.error,
-            NtsError::Network {
+            NtsError::KeProtocol {
                 trust_backend: Some(TrustBackend::WebpkiRoots),
                 ..
             }
