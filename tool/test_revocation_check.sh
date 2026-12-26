@@ -80,6 +80,16 @@ issuingDistributionPoint = critical, @idp_mirror_sect
 [idp_mirror_sect]
 fullname = URI:http://crl.test/dp-mirror-a-503
 onlyuser = TRUE
+[crl_idp_overlap_c]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_overlap_c
+[ext_idp_overlap_c]
+issuingDistributionPoint = critical, @idp_overlap_c_sect
+[idp_overlap_c_sect]
+fullname = URI:http://crl.test/dp-overlap-c-503
+onlyuser = TRUE
 [crl_unknown_crit]
 database = index.txt
 default_md = sha256
@@ -211,6 +221,29 @@ EOF
 new_key dp-two-shards
 issue dp-two-shards intermediate "$serial" dp-two-shards
 
+# Overlapping DistributionPoints: DP1=[dp-overlap-a-503, dp-overlap-b] and
+# DP2=[dp-overlap-b, dp-overlap-c-503]. Mirror B serves a CRL whose IDP names
+# ONLY dp-overlap-c-503 (valid under DP2's scope even though B also appeared
+# in DP1).
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[dp-overlap]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = dp_ov1_sect, dp_ov2_sect
+[dp_ov1_sect]
+fullname = @dp_ov1_uris
+[dp_ov1_uris]
+URI.0 = http://crl.test/dp-overlap-a-503
+URI.1 = http://crl.test/dp-overlap-b
+[dp_ov2_sect]
+fullname = @dp_ov2_uris
+[dp_ov2_uris]
+URI.0 = http://crl.test/dp-overlap-b
+URI.1 = http://crl.test/dp-overlap-c-503
+EOF
+new_key dp-overlap
+issue dp-overlap intermediate "$serial" dp-overlap
+
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -314,6 +347,8 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_ca_only -keyfile intermediate.ke
   -cert intermediate.pem -out idp_ca_only.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_idp_mirror -keyfile intermediate.key \
   -cert intermediate.pem -out idp_mirror.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_overlap_c -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_overlap_c.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
 
@@ -687,7 +722,8 @@ fun main() {
                 exchange.responseHeaders.add("Location", "file:///etc/hosts")
                 exchange.sendResponseHeaders(302, -1)
             }
-            path == "fail-503" || path == "dp-mirror-a-503" -> {
+            path == "fail-503" || path == "dp-mirror-a-503" ||
+                path == "dp-overlap-a-503" || path == "dp-overlap-c-503" -> {
                 exchange.sendResponseHeaders(503, -1)
             }
             path == "entry-crit" -> {
@@ -764,6 +800,7 @@ fun main() {
                     "idp-wrong" -> "idp_wrong.crl"
                     "idp-ca-only" -> "idp_ca_only.crl"
                     "dp-mirror-b" -> "idp_mirror.crl"
+                    "dp-overlap-b" -> "idp_overlap_c.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
                     "unknown-revoked" -> "unknown_inter.crl"
@@ -848,6 +885,15 @@ fun main() {
     expect("same-DP mirror failover fetched mirror B", mirrorBBefore + 1, hits["dp-mirror-b"]?.get())
     expect("distinct-DP shard does not match another DP's IDP name", RevocationCheck.RESULT_UNAVAILABLE, checkRev("dp-two-shards").code)
 
+    // Overlapping DPs sharing mirror B: DP1=[A(503), B], DP2=[B, C(503)],
+    // where B's CRL IDP names C -> must match under DP2 without fetching B twice.
+    RevocationCheck.clearCacheForTesting()
+    val ovBBefore = hits["dp-overlap-b"]?.get() ?: 0
+    expect("overlapping DPs retain shared mirror in DP2 scope", RevocationCheck.RESULT_OK, checkRev("dp-overlap").code)
+    expect("overlapping DPs fetched shared mirror B exactly once", ovBBefore + 1, hits["dp-overlap-b"]?.get())
+    expect("overlapping DPs second check hits cached mirror B", RevocationCheck.RESULT_OK, checkRev("dp-overlap").code)
+    expect("overlapping DPs cache hit sent no extra HTTP for B", ovBBefore + 1, hits["dp-overlap-b"]?.get())
+
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")
     expect("unknown critical CRL entry extension rejects unrevoked leaf", RevocationCheck.RESULT_UNAVAILABLE, entryCritRes.code)
@@ -908,14 +954,14 @@ fun main() {
     expect("stapled OCSP corrupt bytes rejected", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = byteArrayOf(1, 2, 3, 4)).code)
     expect("stapled OCSP made zero live HTTP requests", true, hits.keys.none { it.startsWith("staple-leaf") })
     try {
-        RevocationCheck.stapleVerifyHookForTesting = { Thread.sleep(300) }
+        RevocationCheck.ocspVerifyHookForTesting = { Thread.sleep(300) }
         val stapleTimeoutStart = System.nanoTime()
         val stapleTimeoutRes = checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 120L)
         val stapleTimeoutMs = (System.nanoTime() - stapleTimeoutStart) / 1_000_000L
         expect("slow stapled OCSP bounded by deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, stapleTimeoutRes.code)
         expect("slow stapled OCSP returned near deadline ($stapleTimeoutMs ms)", true, stapleTimeoutMs in 80..260)
     } finally {
-        RevocationCheck.stapleVerifyHookForTesting = null
+        RevocationCheck.ocspVerifyHookForTesting = null
     }
 
     // 8. Live OCSP-only & CRL-to-OCSP fallback (direct POST on isolated OCSP pool).
@@ -923,6 +969,16 @@ fun main() {
     expect("live OCSP-only good", RevocationCheck.RESULT_OK, checkRev("ocsp-good").code)
     expect("live OCSP-only revoked", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-revoked").code)
     expect("live OCSP used HTTP POST", true, ocspPostCount.get() >= postBefore + 2)
+    try {
+        RevocationCheck.ocspVerifyHookForTesting = { Thread.sleep(350) }
+        val liveValStart = System.nanoTime()
+        val liveValRes = checkRev("ocsp-good", timeoutMs = 150L)
+        val liveValMs = (System.nanoTime() - liveValStart) / 1_000_000L
+        expect("slow live OCSP validation bounded by deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, liveValRes.code)
+        expect("slow live OCSP validation returned near deadline ($liveValMs ms)", true, liveValMs in 100..300)
+    } finally {
+        RevocationCheck.ocspVerifyHookForTesting = null
+    }
 
     val fail503BeforeBoth = hits["fail-503"]?.get() ?: 0
     expect("CRL unavailable falls back to reachable OCSP (good)", RevocationCheck.RESULT_OK, checkRev("both-crl-fail-ocsp-good").code)

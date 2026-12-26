@@ -54,7 +54,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error, OtherError, PeerIncompatible, SignatureScheme};
 
 use crate::nts::hybrid_verifier::{
-    parse_android_verifier_response, DeadlineBudget, VerifierTimedOut, NATIVE_VERIFIER_JNI_MARKER,
+    map_bridge_jni_error, parse_android_verifier_response, DeadlineBudget, VerifierTimedOut,
+    NATIVE_VERIFIER_JNI_MARKER,
 };
 use crate::nts::trust_state::TRUST_STATE;
 
@@ -302,45 +303,6 @@ impl ServerCertVerifier for AndroidPlatformVerifier {
     }
 }
 
-/// Returns `true` only when `err` represents a JNI bridge or symbol
-/// availability failure (missing/unlinked class or method, detached/unavailable
-/// JVM, or unsupported JNI version). Java exceptions thrown while running
-/// `AndroidCertVerifier` (`JavaException`, `ExceptionInInitializer`,
-/// `CaughtJavaException`), null return values, and argument/type mismatches
-/// return `false` so they fail closed without triggering `HybridVerifier`'s
-/// `webpki-roots` fallback.
-fn is_jni_availability_error(err: &jni::errors::Error) -> bool {
-    use jni::errors::{Error as JniErr, JniError};
-    matches!(
-        err,
-        JniErr::UninitializedJavaVM
-            | JniErr::ClassNotFound { .. }
-            | JniErr::NoClassDefFound { .. }
-            | JniErr::ClassFormatError
-            | JniErr::ClassCircularityError
-            | JniErr::LinkageError { .. }
-            | JniErr::MethodNotFound { .. }
-            | JniErr::NoSuchMethod(_)
-            | JniErr::FieldNotFound { .. }
-            | JniErr::EnvMethodNotFound(_)
-            | JniErr::UnsupportedVersion
-            | JniErr::JniCall(
-                JniError::Unknown
-                    | JniError::ThreadDetached
-                    | JniError::WrongVersion
-                    | JniError::Other(_),
-            )
-    )
-}
-
-fn map_bridge_jni_error(err: jni::errors::Error) -> Error {
-    if is_jni_availability_error(&err) {
-        Error::General(format!("{NATIVE_VERIFIER_JNI_MARKER}: {err}"))
-    } else {
-        Error::General(format!("Android certificate verifier failed: {err}"))
-    }
-}
-
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
 ///
 /// Returns `true` when `com.nllewellyn.nts.AndroidCertVerifier` was resolved
@@ -398,53 +360,4 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
         }
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jni::errors::{Error as JniErr, JniError};
-
-    #[test]
-    fn jni_availability_errors_are_marked_for_fallback() {
-        let availability = [
-            JniErr::UninitializedJavaVM,
-            JniErr::ClassNotFound {
-                name: "com.nllewellyn.nts.AndroidCertVerifier".to_owned(),
-            },
-            JniErr::NoSuchMethod("verifyCertificateChain".to_owned()),
-            JniErr::MethodNotFound {
-                name: "verifyCertificateChain".to_owned(),
-                sig: "()Ljava/lang/String;".to_owned(),
-            },
-            JniErr::JniCall(JniError::ThreadDetached),
-        ];
-        for err in availability {
-            assert!(is_jni_availability_error(&err));
-            let mapped = map_bridge_jni_error(err);
-            assert!(
-                matches!(mapped, Error::General(ref msg) if msg.contains(NATIVE_VERIFIER_JNI_MARKER))
-            );
-        }
-    }
-
-    #[test]
-    fn java_exceptions_and_null_returns_fail_closed_without_marker() {
-        let non_availability = [
-            JniErr::JavaException,
-            JniErr::ExceptionInInitializer { exception: None },
-            JniErr::NullPtr("verifyCertificateChain result"),
-            JniErr::WrongObjectType,
-            JniErr::JniCall(JniError::InvalidArguments),
-            JniErr::JniCall(JniError::NoMemory),
-            JniErr::SecurityViolation,
-        ];
-        for err in non_availability {
-            assert!(!is_jni_availability_error(&err));
-            let mapped = map_bridge_jni_error(err);
-            assert!(
-                matches!(mapped, Error::General(ref msg) if !msg.contains(NATIVE_VERIFIER_JNI_MARKER))
-            );
-        }
-    }
 }

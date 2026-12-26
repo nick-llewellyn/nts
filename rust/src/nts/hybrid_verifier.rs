@@ -171,6 +171,54 @@ impl DeadlineBudget {
     }
 }
 
+/// Returns `true` only when `err` represents a JNI bridge or symbol
+/// availability failure (missing/unlinked class or method, detached/unavailable
+/// JVM, or unsupported JNI version). Java exceptions thrown while running
+/// `AndroidCertVerifier` (`JavaException`, `ExceptionInInitializer`,
+/// `CaughtJavaException`), null return values, and argument/type mismatches
+/// return `false` so they fail closed without triggering [`HybridVerifier`]'s
+/// `webpki-roots` fallback.
+///
+/// Compiled on Android and host tests (`#[cfg(any(target_os = "android", test))]`)
+/// so the host Rust test suite and coverage gate execute these classifications
+/// directly.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn is_jni_availability_error(err: &jni::errors::Error) -> bool {
+    use jni::errors::{Error as JniErr, JniError};
+    matches!(
+        err,
+        JniErr::UninitializedJavaVM
+            | JniErr::ClassNotFound { .. }
+            | JniErr::NoClassDefFound { .. }
+            | JniErr::ClassFormatError
+            | JniErr::ClassCircularityError
+            | JniErr::LinkageError { .. }
+            | JniErr::MethodNotFound { .. }
+            | JniErr::NoSuchMethod(_)
+            | JniErr::FieldNotFound { .. }
+            | JniErr::EnvMethodNotFound(_)
+            | JniErr::UnsupportedVersion
+            | JniErr::JniCall(
+                JniError::Unknown
+                    | JniError::ThreadDetached
+                    | JniError::WrongVersion
+                    | JniError::Other(_),
+            )
+    )
+}
+
+/// Maps a JNI error from calling `AndroidCertVerifier` to a `rustls::Error`,
+/// attaching [`NATIVE_VERIFIER_JNI_MARKER`] only for availability/linkage
+/// failures so Java exceptions fail closed in both trust modes.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn map_bridge_jni_error(err: jni::errors::Error) -> Error {
+    if is_jni_availability_error(&err) {
+        Error::General(format!("{NATIVE_VERIFIER_JNI_MARKER}: {err}"))
+    } else {
+        Error::General(format!("Android certificate verifier failed: {err}"))
+    }
+}
+
 /// Parses the `"<code>"` / `"<code>:<diagnostic>"` result returned by
 /// `com.nllewellyn.nts.AndroidCertVerifier.verifyCertificateChain` into the
 /// matching `rustls` verdict.
@@ -1181,6 +1229,52 @@ mod tests {
         assert_eq!(verifier.fallback_count(), 1);
         let trust_state_after = TRUST_STATE.snapshot().android_hybrid_fallback_count;
         assert!(trust_state_after > trust_state_before);
+    }
+
+    #[test]
+    fn jni_availability_errors_are_marked_for_fallback() {
+        use jni::errors::{Error as JniErr, JniError};
+        let availability = [
+            JniErr::UninitializedJavaVM,
+            JniErr::ClassNotFound {
+                name: "com.nllewellyn.nts.AndroidCertVerifier".to_owned(),
+            },
+            JniErr::NoSuchMethod("verifyCertificateChain".to_owned()),
+            JniErr::MethodNotFound {
+                name: "verifyCertificateChain".to_owned(),
+                sig: "()Ljava/lang/String;".to_owned(),
+            },
+            JniErr::JniCall(JniError::ThreadDetached),
+            JniErr::JniCall(JniError::WrongVersion),
+        ];
+        for err in availability {
+            assert!(is_jni_availability_error(&err));
+            let mapped = map_bridge_jni_error(err);
+            assert!(
+                matches!(mapped, Error::General(ref msg) if msg.contains(NATIVE_VERIFIER_JNI_MARKER))
+            );
+        }
+    }
+
+    #[test]
+    fn java_exceptions_and_null_returns_fail_closed_without_marker() {
+        use jni::errors::{Error as JniErr, JniError};
+        let non_availability = [
+            JniErr::JavaException,
+            JniErr::ExceptionInInitializer { exception: None },
+            JniErr::NullPtr("verifyCertificateChain result"),
+            JniErr::WrongObjectType,
+            JniErr::JniCall(JniError::InvalidArguments),
+            JniErr::JniCall(JniError::NoMemory),
+            JniErr::SecurityViolation,
+        ];
+        for err in non_availability {
+            assert!(!is_jni_availability_error(&err));
+            let mapped = map_bridge_jni_error(err);
+            assert!(
+                matches!(mapped, Error::General(ref msg) if !msg.contains(NATIVE_VERIFIER_JNI_MARKER))
+            );
+        }
     }
 
     /// Pins every status code emitted by `AndroidCertVerifier.verifyCertificateChain`.

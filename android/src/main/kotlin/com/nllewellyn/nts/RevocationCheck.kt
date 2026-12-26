@@ -197,9 +197,9 @@ internal object RevocationCheck {
     @Volatile
     internal var monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
-    /** Package-internal hook for JVM tests to simulate slow stapled OCSP validation. */
+    /** Package-internal hook for JVM tests to simulate slow OCSP validation. */
     @Volatile
-    internal var stapleVerifyHookForTesting: (() -> Unit)? = null
+    internal var ocspVerifyHookForTesting: (() -> Unit)? = null
 
     // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
     // the plugin stays compatible with `minSdk = 24` (Android 7.x).
@@ -356,12 +356,13 @@ internal object RevocationCheck {
         val effectiveNowMs: () -> Long = { advanceNowMs(nowMs, startClockMs) }
 
         if (ocspResponse != null && ocspResponse.isNotEmpty()) {
-            return verifyStapledOcspWithDeadline(
+            return verifyOcspResponseWithDeadline(
                 leaf = leaf,
                 issuer = issuer,
                 ocspResponse = ocspResponse,
                 nowMsProvider = effectiveNowMs,
                 deadlineMs = deadlineMs,
+                isStapled = true,
             )
         }
 
@@ -396,24 +397,26 @@ internal object RevocationCheck {
         return Result.unavailable("certificate has no HTTP(S) CRL distribution point or OCSP responder")
     }
 
-    private fun verifyStapledOcspWithDeadline(
+    private fun verifyOcspResponseWithDeadline(
         leaf: X509Certificate,
         issuer: X509Certificate,
         ocspResponse: ByteArray,
         nowMsProvider: () -> Long,
         deadlineMs: Long,
+        isStapled: Boolean,
     ): Result {
+        val label = if (isStapled) "stapled OCSP" else "OCSP"
         if (isExpired(deadlineMs)) {
-            return Result.timedOut("deadline expired before stapled OCSP validation")
+            return Result.timedOut("deadline expired before $label validation")
         }
         val task = FutureTask(Callable {
-            stapleVerifyHookForTesting?.invoke()
+            ocspVerifyHookForTesting?.invoke()
             verifyOcspResponseBytes(
                 leaf = leaf,
                 issuer = issuer,
                 ocspResponse = ocspResponse,
                 nowMs = nowMsProvider(),
-                isStapled = true,
+                isStapled = isStapled,
             )
         })
         ocspThreads.execute(task)
@@ -423,13 +426,13 @@ internal object RevocationCheck {
                 if (left <= 0L) {
                     task.cancel(true)
                     ocspThreads.remove(task)
-                    return Result.timedOut("stapled OCSP validation timed out")
+                    return Result.timedOut("$label validation timed out")
                 }
                 val slice = left.coerceAtMost(5_000L)
                 try {
                     val verdict = task.get(slice, TimeUnit.MILLISECONDS)
                     if (verdict.code != RESULT_REVOKED && isExpired(deadlineMs)) {
-                        return Result.timedOut("stapled OCSP validation timed out")
+                        return Result.timedOut("$label validation timed out")
                     }
                     return verdict
                 } catch (_: TimeoutException) {
@@ -441,11 +444,12 @@ internal object RevocationCheck {
             Thread.currentThread().interrupt()
             task.cancel(true)
             ocspThreads.remove(task)
-            return Result.timedOut("stapled OCSP validation interrupted")
+            return Result.timedOut("$label validation interrupted")
         } catch (e: ExecutionException) {
-            return Result.revoked("stapled OCSP validation failed: ${e.cause?.message ?: e}")
+            val detail = "$label validation failed: ${e.cause?.message ?: e}"
+            return if (isStapled) Result.revoked(detail) else Result.unavailable(detail)
         } catch (_: java.util.concurrent.CancellationException) {
-            return Result.timedOut("stapled OCSP validation cancelled")
+            return Result.timedOut("$label validation cancelled")
         }
     }
 
@@ -507,20 +511,15 @@ internal object RevocationCheck {
             }
             when (val fetched = fetchLiveOcspBytes(url, requestDer, deadlineMs)) {
                 is BytesOutcome.Ok -> {
-                    val verdict = verifyOcspResponseBytes(
+                    val verdict = verifyOcspResponseWithDeadline(
                         leaf = leaf,
                         issuer = issuer,
                         ocspResponse = fetched.bytes,
-                        nowMs = nowMsProvider(),
+                        nowMsProvider = nowMsProvider,
+                        deadlineMs = deadlineMs,
                         isStapled = false,
                     )
-                    if (verdict.code == RESULT_REVOKED) {
-                        return verdict
-                    }
-                    if (isExpired(deadlineMs)) {
-                        return Result.timedOut("deadline expired during OCSP verification")
-                    }
-                    if (verdict.code == RESULT_OK) {
+                    if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_TIMED_OUT || verdict.code == RESULT_OK) {
                         return verdict
                     }
                     lastUnavailable = verdict.message ?: lastUnavailable
@@ -637,17 +636,35 @@ internal object RevocationCheck {
                 if (verdict.code == RESULT_OK) {
                     return verdict
                 }
-                evictCachedCrl(dpUrl, cached)
+                // Evict only when the cached entry itself is no longer valid;
+                // an IDP/issuer mismatch for one DP may still match a later DP
+                // that shares the same mirror URL.
+                if (checkNow > cached.nextUpdateMs ||
+                    verdict.message?.contains("signature verification failed") == true
+                ) {
+                    evictCachedCrl(dpUrl, cached)
+                }
             }
         }
 
+        // Track URLs already fetched during this call so two distribution
+        // points sharing a mirror URL reuse the fetched CRL without a duplicate
+        // HTTP round trip while validating against each DP's own name set.
+        val fetchedThisCall = HashMap<String, FetchOutcome>()
         var lastUnavailable = "no CRL could be retrieved"
         for (dp in crlDps) {
             for (dpUrl in dp.urls) {
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired during CRL check")
                 }
-                when (val fetched = fetchCrlSingleflight(dpUrl, nowMsProvider, deadlineMs)) {
+                val fetched = fetchedThisCall[dpUrl] ?: run {
+                    val res = fetchCrlSingleflight(dpUrl, nowMsProvider, deadlineMs)
+                    if (res !is FetchOutcome.TimedOut) {
+                        fetchedThisCall[dpUrl] = res
+                    }
+                    res
+                }
+                when (fetched) {
                     is FetchOutcome.Loaded -> {
                         // Re-evaluate freshness against the post-fetch clock so
                         // a CRL whose nextUpdate passed mid-download is neither
@@ -1483,8 +1500,11 @@ internal object RevocationCheck {
         if (seq.tag != 0x30 || seq.nextOffset != octets.valueEnd) return emptyList()
 
         val result = ArrayList<CrlDistributionPoint>()
-        val seenUrlsGlobal = HashSet<String>()
-        var totalUrls = 0
+        // Bound the number of *distinct* URLs admitted across all distribution
+        // points to MAX_URLS, while retaining any already-admitted URL inside
+        // every distribution point that names it so overlapping mirrors keep
+        // each DP's fullName scope intact.
+        val admittedUrls = HashSet<String>()
         var pos = seq.valueStart
         while (pos < seq.valueEnd) {
             val dp = readDerTlv(extBytes, pos, seq.valueEnd) ?: return emptyList()
@@ -1519,15 +1539,19 @@ internal object RevocationCheck {
                     0xA2 -> hasCrlIssuer = true
                 }
             }
-            if (!hasReasons && !hasCrlIssuer && dpUris.isNotEmpty() && totalUrls < MAX_URLS) {
+            if (!hasReasons && !hasCrlIssuer && dpUris.isNotEmpty()) {
                 val normalizedNames = HashSet<String>()
+                val seenInDp = HashSet<String>()
                 val fetchUrls = ArrayList<String>()
                 for (uri in dpUris) {
                     val norm = normalizeUri(uri) ?: continue
                     normalizedNames.add(norm)
-                    if (totalUrls < MAX_URLS && seenUrlsGlobal.add(norm)) {
+                    if (!seenInDp.add(norm)) continue
+                    if (norm in admittedUrls) {
                         fetchUrls.add(uri)
-                        totalUrls++
+                    } else if (admittedUrls.size < MAX_URLS) {
+                        admittedUrls.add(norm)
+                        fetchUrls.add(uri)
                     }
                 }
                 if (fetchUrls.isNotEmpty()) {
