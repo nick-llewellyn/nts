@@ -130,15 +130,17 @@ webpki-roots = "1.0"
 # caveat the crate's own docstring flags.
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
-# Android-only: JNI handles for bootstrapping `rustls-platform-verifier`'s
-# Java glue layer. The verifier delegates X.509 chain validation to the
-# Android system's `X509TrustManager`, which requires the Rust side to call
-# `rustls_platform_verifier::android::init_with_env(&mut JNIEnv, JObject)`
-# from a JNI entry point exactly once before the first TLS handshake. The
-# Kotlin caller for that entry point ships inside the `nts` Flutter plugin's
-# Android library module (`android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt`);
-# see `src/android_init.rs` for the Rust counterpart.
+# Android-only: JNI handles for calling `com.nllewellyn.nts.AndroidCertVerifier`
+# from Rust during TLS verification, initialized once from
+# `com.nllewellyn.nts.PlatformInit.nativeInit` inside the Android plugin module
+# (`android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt`); see
+# `src/android_init.rs` for the Rust counterpart.
 [target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", default-features = false }
+
+[dev-dependencies]
+# Host unit tests for `nts::hybrid_verifier::is_jni_availability_error` and
+# `map_bridge_jni_error` (production builds still link `jni` only on Android).
 jni = { version = "0.22", default-features = false }
 
 # iOS-only: subscriber stack that pipes `tracing` events and `log::*!`

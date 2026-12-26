@@ -4,17 +4,17 @@ import android.content.Context
 import android.util.Log
 
 /**
- * Android-side bootstrap for `rustls-platform-verifier`.
+ * Android-side JNI bootstrap for [AndroidCertVerifier].
  *
- * The Rust crate cannot reach the system `X509TrustManager` until it has
- * captured a `JavaVM` handle and an `android.content.Context`. The Rust
- * counterpart (`rust/src/android_init.rs`) exports a single
- * JNI symbol — mangled for `com.nllewellyn.nts.PlatformInit` — that
- * takes the application context and feeds it to
- * `rustls_platform_verifier::android::init_with_env`. Once that call
- * returns, the platform verifier is wired up for the rest of the process'
- * lifetime and `nts_query` can complete its TLS 1.3 handshake on TCP/4460
- * against `time.cloudflare.com`, `nts.netnod.se`, etc.
+ * The Rust crate cannot reach Android's Conscrypt `X509TrustManagerExtensions`
+ * or [AndroidCertVerifier] until it has captured a `JavaVM` handle and
+ * resolved the verifier class through the application `Context`'s class
+ * loader. The Rust counterpart (`rust/src/android_init.rs`) exports a single
+ * JNI symbol — mangled for `com.nllewellyn.nts.PlatformInit` — that takes the
+ * application context and populates the process-wide verifier bridge. Once
+ * that call returns `true`, the Android platform verifier is wired up for the
+ * rest of the process' lifetime and `nts_query` can complete its TLS 1.3
+ * handshake on TCP/4460 against `time.cloudflare.com`, `nts.netnod.se`, etc.
  *
  * In the standard Flutter integration path consumers do not need to call
  * [init] themselves: [NtsPlugin.onAttachedToEngine] does it

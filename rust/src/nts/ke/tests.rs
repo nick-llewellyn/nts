@@ -2158,6 +2158,136 @@ mod deadline {
         });
     }
 
+    #[test]
+    fn phase_io_to_ke_maps_verifier_timed_out_to_phase_timeout() {
+        let make_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::Other(rustls::OtherError(Arc::new(VerifierTimedOut))),
+            )
+        };
+        assert!(matches!(
+            phase_io_to_ke(make_err(), KeTimeoutPhase::Tls),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+        assert!(matches!(
+            tls_phase_io_to_ke(make_err(), KeCryptoPolicy::Standard, true),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+        assert!(matches!(
+            tls_phase_io_to_ke(make_err(), KeCryptoPolicy::StrictPostQuantum, true),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+    }
+
+    #[test]
+    fn transport_updates_verifier_budget_before_and_after_read() {
+        use crate::nts::hybrid_verifier::{DEADLINE_EXPIRED_MS, DEADLINE_UNBOUNDED_MS};
+        with_socket_budget(|d, tcp, mut peer, elapsed| {
+            let budget = Arc::new(DeadlineBudget::unbounded());
+            assert_eq!(budget.deadline_boottime_ms(), DEADLINE_UNBOUNDED_MS);
+            let mut transport =
+                DeadlineTransport::new(tcp, Some(d)).with_verifier_budget(Some(budget.clone()));
+            peer.write_all(b"x").unwrap();
+            let mut byte = [0u8; 1];
+            transport.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+            // Anchored at 100 s + 500 ms = 100_500 ms absolute CLOCK_BOOTTIME.
+            assert_eq!(budget.deadline_boottime_ms(), 100_500);
+
+            elapsed.set(450);
+            peer.write_all(b"y").unwrap();
+            transport.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"y");
+            // Still the same absolute deadline, never a re-anchored duration.
+            assert_eq!(budget.deadline_boottime_ms(), 100_500);
+
+            elapsed.set(500);
+            let err = transport.read_exact(&mut byte).unwrap_err();
+            assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
+            assert!(matches!(
+                phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+            ));
+        });
+    }
+
+    #[test]
+    fn transport_post_read_refresh_detects_expiry_and_clock_fault() {
+        use crate::nts::boottime::{test_sync, with_raw_override, ClockFault, RawSample};
+        use crate::nts::hybrid_verifier::DEADLINE_EXPIRED_MS;
+        let _exclusive = test_sync::exclusive();
+
+        // Case 1: budget expires between `arm()` and `refresh_verifier_budget_after_read()`.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(b"z").unwrap();
+            let mut script = [0i64, 100, 500].into_iter();
+            with_raw_override(
+                move || {
+                    let ms = script.next().unwrap();
+                    Ok(RawSample::Linux {
+                        sec: 100,
+                        nsec: ms * 1_000_000,
+                    })
+                },
+                || {
+                    let clock = SequentialReader::bind();
+                    let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                    let budget = Arc::new(DeadlineBudget::unbounded());
+                    let mut transport = DeadlineTransport::new(tcp, Some(&d))
+                        .with_verifier_budget(Some(budget.clone()));
+                    let mut byte = [0u8; 1];
+                    let err = transport.read(&mut byte).unwrap_err();
+                    assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
+                    assert!(matches!(
+                        phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                        KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+                    ));
+                },
+            );
+        }
+
+        // Case 2: strict clock faults during `refresh_verifier_budget_after_read()`.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(b"q").unwrap();
+            let mut script = [
+                Ok(RawSample::Linux { sec: 200, nsec: 0 }),
+                Ok(RawSample::Linux {
+                    sec: 200,
+                    nsec: 100_000_000,
+                }),
+                Err(ClockFault::SyscallFailed { errno: 22 }),
+            ]
+            .into_iter();
+            with_raw_override(
+                move || script.next().unwrap(),
+                || {
+                    let clock = SequentialReader::bind();
+                    let expected_gen = clock.generation();
+                    let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                    let budget = Arc::new(DeadlineBudget::unbounded());
+                    let mut transport =
+                        DeadlineTransport::new(tcp, Some(&d)).with_verifier_budget(Some(budget));
+                    let mut byte = [0u8; 1];
+                    let err = transport.read(&mut byte).unwrap_err();
+                    assert!(matches!(
+                        phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                        KeError::ClockFault {
+                            fault: ClockFault::SyscallFailed { errno: 22 },
+                            generation,
+                        } if generation == expected_gen
+                    ));
+                },
+            );
+        }
+    }
+
     /// Run `test` against a `DeadlineTransport` whose strict clock steps back
     /// right after the deadline is anchored, so the first transport operation
     /// fails with a typed `KeError::ClockFault` wrapped in an `io::Error`.
@@ -4439,15 +4569,15 @@ pub(crate) mod loopback_preferred_aeads {
     }
 
     fn assert_hybrid_fallback_uses_explicit_provider() {
-        use crate::nts::hybrid_verifier::HybridVerifier;
+        use crate::nts::hybrid_verifier::{HybridVerifier, RevocationUnavailableError};
         use rustls::client::danger::{
             HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
         };
-        use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+        use rustls::{CertificateError, DigitallySignedStruct, Error, OtherError, SignatureScheme};
 
         #[derive(Debug)]
-        struct AlwaysRevokedPlatform;
-        impl ServerCertVerifier for AlwaysRevokedPlatform {
+        struct AlwaysRevocationUnavailablePlatform;
+        impl ServerCertVerifier for AlwaysRevocationUnavailablePlatform {
             fn verify_server_cert(
                 &self,
                 _end_entity: &CertificateDer<'_>,
@@ -4456,7 +4586,11 @@ pub(crate) mod loopback_preferred_aeads {
                 _ocsp_response: &[u8],
                 _now: UnixTime,
             ) -> Result<ServerCertVerified, Error> {
-                Err(Error::InvalidCertificate(CertificateError::Revoked))
+                Err(Error::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(RevocationUnavailableError(
+                        "synthetic CRL unavailable".to_owned(),
+                    ))),
+                )))
             }
             fn verify_tls12_signature(
                 &self,
@@ -4481,7 +4615,7 @@ pub(crate) mod loopback_preferred_aeads {
 
         let hybrid = HybridVerifier::with_platform(
             KeTrustMode::PlatformWithFallback,
-            Arc::new(AlwaysRevokedPlatform),
+            Arc::new(AlwaysRevocationUnavailablePlatform),
         );
         let leaf = CertificateDer::from(TEST_MLDSA44_LEAF_DER);
         let name = ServerName::try_from("127.0.0.1").expect("valid IP server name");
@@ -4493,7 +4627,7 @@ pub(crate) mod loopback_preferred_aeads {
         let _ = hybrid.verify_server_cert(&leaf, &[], &name, &[], now);
         let fallback_schemes = hybrid
             .fallback_verify_schemes()
-            .expect("Revoked verdict must initialize real HybridVerifier fallback");
+            .expect("RevocationUnavailableError must initialize real HybridVerifier fallback");
         for pq_scheme in [
             SignatureScheme::ML_DSA_44,
             SignatureScheme::ML_DSA_65,

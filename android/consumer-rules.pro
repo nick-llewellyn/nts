@@ -38,11 +38,12 @@
 }
 
 # Called only over JNI, from `rust/src/android_init.rs`, so R8 sees no
-# reference to it. Without the class every `Revoked` verdict from the
-# platform verifier is final, including those that only mean the CRL could
-# not be downloaded.
--keep class com.nllewellyn.nts.RevocationCheck {
-    public static boolean isCrlUnavailableOrClean(byte[][]);
+# reference to it. Keep the class and its static verifier entry point so
+# release builds can perform Android platform certificate and Conscrypt
+# CRL revocation checks.
+-keep class com.nllewellyn.nts.AndroidCertVerifier {
+    public static boolean isAvailable();
+    public static java.lang.String verifyCertificateChain(java.lang.String, byte[], long, long, byte[][]);
 }
 
 # Our `FlutterPlugin` is loaded reflectively by the host app's

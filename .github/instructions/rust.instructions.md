@@ -59,10 +59,12 @@ Never place a secret value in a log line, panic message, or error
 them is this repository's most repeated documentation defect.
 
 1. **Build-time** — the trust-mode match in `nts/ke.rs`. If
-   *constructing* the platform verifier fails, `platformWithFallback`
-   falls back to bundled webpki roots for the whole connection.
-   `platformOnly` treats the same failure as fatal and raises
-   `TrustBackendUnavailable`.
+   *constructing* the platform verifier fails — or on Android when
+   `PlatformInit.nativeInit` has not succeeded (including a stripped
+   `AndroidCertVerifier` class or unavailable `AndroidCAStore`) —
+   `platformWithFallback` falls back to bundled webpki roots for the
+   whole connection (`TrustBackend::WebpkiRoots`). `platformOnly` treats
+   the same failure as fatal and raises `TrustBackendUnavailable`.
 
 2. **Per-chain** — `nts/hybrid_verifier.rs`, **Android-only** in
    production: `ke.rs` instantiates `HybridVerifier` under
@@ -70,15 +72,19 @@ them is this repository's most repeated documentation defect.
    platform verifier with no per-chain retry. On Android the platform
    verifier was built successfully, but an individual chain verdict
    falls back to webpki. Under `PlatformWithFallback` exactly two
-   verdicts are retried: an unconfirmed `CertificateError::Revoked`, and
-   `Error::General` carrying the `rustls-platform-verifier` JNI-failure
-   marker. The first applies only if the leaf names no OCSP responder, no
-   OCSP response was stapled, and `android_init::crl_unavailable_or_clean`
-   finds that the CRL could not be downloaded or does not list the leaf.
-   Any other `Revoked`, or a check that cannot run, is final. Every other category
-   (`Expired`, `UnknownIssuer`, `BadEncoding`, other `General` errors)
-   propagates verbatim. Under `PlatformOnly` neither retry runs and
-   `Revoked` propagates unchanged.
+   verdicts are retried: `CertificateError::Other` carrying
+   `RevocationUnavailableError` (the revocation check could not obtain
+   a valid CRL or OCSP answer before the call deadline — e.g. blocked
+   cleartext CRL, unreachable OCSP responder, or endpoint-less
+   system-rooted leaf), and `Error::General` carrying
+   `NATIVE_VERIFIER_JNI_MARKER` (post-bootstrap JNI availability or
+   linkage failure; Java exceptions thrown by the verifier are excluded
+   and fail closed). Confirmed `CertificateError::Revoked` and
+   `VerifierTimedOut` (deadline expiry, mapped to `TimeoutPhase::Tls`),
+   along with every other category (`Expired`, `UnknownIssuer`,
+   `BadEncoding`, other `General` errors), are **always final** and
+   propagate verbatim in both modes. Under `PlatformOnly` neither retry
+   runs and every platform error propagates unchanged.
 
 Any change here needs that two-verdict retry set preserved exactly, and
 any prose describing fallback needs to say which path it means.

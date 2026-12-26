@@ -9,7 +9,7 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin
  * application's `Context` as soon as the plugin is registered. That happens
  * inside `GeneratedPluginRegistrant.registerWith(...)` -- which the
  * Flutter embedding calls before the Dart isolate's `main()` runs --
- * meaning consumers see `rustls-platform-verifier` already wired up by the
+ * meaning consumers see the Android platform verifier already wired up by the
  * time their first `nts_query` call lands.
  *
  * This plugin contributes no `MethodChannel`, `EventChannel`, or other
