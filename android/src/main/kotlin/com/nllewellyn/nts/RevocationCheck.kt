@@ -850,7 +850,7 @@ internal object RevocationCheck {
                 // Evict only when the cached entry itself is no longer valid;
                 // an IDP/issuer mismatch for one DP may still match a later DP
                 // that shares the same mirror URL.
-                if (nowMsProvider() > cached.nextUpdateMs ||
+                if (nowMsProvider() >= cached.nextUpdateMs ||
                     verdict.message?.contains("signature verification failed") == true
                 ) {
                     evictCachedCrl(dpUrl, cached)
@@ -892,7 +892,7 @@ internal object RevocationCheck {
                             return Result.timedOut("deadline expired during CRL validation")
                         }
                         if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_OK) {
-                            if (nowMsProvider() <= fetched.entry.nextUpdateMs &&
+                            if (nowMsProvider() < fetched.entry.nextUpdateMs &&
                                 fetched.entry.cacheExpiresAtMs > monotonicClockMs()
                             ) {
                                 putCachedCrl(dpUrl, fetched.entry)
@@ -934,7 +934,7 @@ internal object RevocationCheck {
         if (cached.thisUpdateMs > initialNowMs + THIS_UPDATE_CLOCK_SKEW_MS) {
             return Result.unavailable("CRL thisUpdate is in the future")
         }
-        if (initialNowMs > cached.nextUpdateMs) {
+        if (initialNowMs >= cached.nextUpdateMs) {
             return Result.unavailable("CRL nextUpdate has passed")
         }
         val idp = cached.idp
@@ -969,7 +969,7 @@ internal object RevocationCheck {
         if (isRevoked) {
             return Result.revoked("certificate serial is listed in CRL")
         }
-        if (nowMsProvider() > cached.nextUpdateMs) {
+        if (nowMsProvider() >= cached.nextUpdateMs) {
             return Result.unavailable("CRL nextUpdate has passed")
         }
         return Result.OK
@@ -1527,7 +1527,7 @@ internal object RevocationCheck {
         val nowBootMs = monotonicClockMs()
         synchronized(cacheLock) {
             val entry = crlCache[url] ?: return null
-            if (nowBootMs >= entry.cacheExpiresAtMs || nowMs > entry.nextUpdateMs) {
+            if (nowBootMs >= entry.cacheExpiresAtMs || nowMs >= entry.nextUpdateMs) {
                 crlCache.remove(url)
                 crlCacheBytes = (crlCacheBytes - entry.sizeBytes).coerceAtLeast(0)
                 return null

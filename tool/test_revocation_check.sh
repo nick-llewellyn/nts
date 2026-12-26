@@ -1629,6 +1629,34 @@ fun main() {
     expect("fetched CRL expiring during validation was not cached", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
     expect("recovery after validation-expiry refetched from HTTP", cleanHitsAfterFetchExpiry + 1, hits["clean"]?.get())
 
+    // Exclusive nextUpdate boundary: at exact nowMs == nextUpdate.time, both
+    // cached and freshly fetched CRLs must be rejected (and never cached),
+    // while just before nextUpdate remains valid.
+    expect("CRL valid just before nextUpdate", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = interCrl.nextUpdate.time - 1_000L).code)
+    val cleanHitsBeforeExactCached = hits["clean"]?.get() ?: 0
+    val exactCachedRes = checkRev("clean", nowMs = interCrl.nextUpdate.time)
+    expect("cached CRL rejected at exact nextUpdate boundary", RevocationCheck.RESULT_UNAVAILABLE, exactCachedRes.code)
+    expect("cached CRL exact nextUpdate reason mentions nextUpdate", true, exactCachedRes.message?.contains("nextUpdate") == true)
+    expect("cached CRL exact nextUpdate evicted cache and retried fetch", cleanHitsBeforeExactCached + 1, hits["clean"]?.get())
+
+    RevocationCheck.clearCacheForTesting()
+    val cleanHitsBeforeExactFetch = hits["clean"]?.get() ?: 0
+    val exactFetchRes = checkRev("clean", nowMs = interCrl.nextUpdate.time)
+    expect("freshly fetched CRL rejected at exact nextUpdate boundary", RevocationCheck.RESULT_UNAVAILABLE, exactFetchRes.code)
+    expect("freshly fetched CRL exact nextUpdate reason mentions nextUpdate", true, exactFetchRes.message?.contains("nextUpdate") == true)
+    expect("freshly fetched CRL exact nextUpdate fetched once", cleanHitsBeforeExactFetch + 1, hits["clean"]?.get())
+    val cleanHitsAfterExactFetch = hits["clean"]?.get() ?: 0
+    expect("CRL rejected at exact nextUpdate was not cached", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
+    expect("recovery after exact nextUpdate refetched from HTTP", cleanHitsAfterExactFetch + 1, hits["clean"]?.get())
+
+    try {
+        RevocationCheck.crlValidateHookForTesting = { SystemClock.offsetMs += 100L }
+        val exactDuringValRes = checkRev("clean", nowMs = interCrl.nextUpdate.time - 100L, timeoutMs = 5_000L)
+        expect("CRL reaching exact nextUpdate during validation rejected", RevocationCheck.RESULT_UNAVAILABLE, exactDuringValRes.code)
+    } finally {
+        RevocationCheck.crlValidateHookForTesting = null
+    }
+
     // 7. Stapled OCSP (good, revoked, stale, corrupt) with ZERO network traffic.
     val stapleGood = File("staple_good.der").readBytes()
     val stapleRevoked = File("staple_revoked.der").readBytes()
@@ -2049,6 +2077,89 @@ fun main() {
     } finally {
         RevocationCheck.crlPostDownloadHookForTesting = null
     }
+
+    // Non-interruptible chain-validation worker isolation & hard resource cap:
+    // 1) 8 stuck workers that ignore interrupts must time out cleanly without
+    //    starving subsequent healthy handshakes (overflow threads 9..16 handle
+    //    live work immediately).
+    // 2) Blocking all 16 workers triggers fail-closed pool-exhaustion timeout
+    //    immediately and recovers cleanly once the stuck workers exit.
+    val chainStuck8Entered = CountDownLatch(8)
+    val releaseChainStuck8 = CountDownLatch(1)
+    val chainStuck8Outcomes = Collections.synchronizedList(mutableListOf<String>())
+    try {
+        ChainResolver.onCheckServerTrusted = {
+            chainStuck8Entered.countDown()
+            val end = System.nanoTime() + 3_000_000_000L
+            while (releaseChainStuck8.count > 0 && System.nanoTime() < end) {
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                    // Simulate non-interruptible Conscrypt work ignoring interrupt.
+                }
+            }
+        }
+        val callers8 = (0 until 8).map {
+            thread { chainStuck8Outcomes += verifyAndroid("clean", "intermediate", timeoutMs = 100L) }
+        }
+        expect("8 non-interruptible chain workers entered", true, chainStuck8Entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        callers8.forEach { it.join() }
+        ChainResolver.onCheckServerTrusted = null
+        expect("all 8 non-interruptible chain checks timed out -> 9", true, chainStuck8Outcomes.size == 8 && chainStuck8Outcomes.all { it.startsWith("9:") })
+        expect("8 abandoned chain workers accounted while blocked", 8, AndroidCertVerifier.abandonedChainWorkersForTesting())
+        expect("healthy handshake still succeeds while 8 non-interruptible workers are blocked -> 0", "0", verifyAndroid("clean", "intermediate", timeoutMs = 1_500L))
+        expect("chain verify thread count stays <= 16", true, countThreads("nts-chain-verify") <= AndroidCertVerifier.MAX_CHAIN_VERIFY_THREADS)
+    } finally {
+        ChainResolver.onCheckServerTrusted = null
+        releaseChainStuck8.countDown()
+    }
+    val waitRecover8End = System.nanoTime() + 2_000_000_000L
+    while (AndroidCertVerifier.abandonedChainWorkersForTesting() > 0 && System.nanoTime() < waitRecover8End) {
+        Thread.sleep(10)
+    }
+    expect("abandoned chain worker count returns to 0 after release", 0, AndroidCertVerifier.abandonedChainWorkersForTesting())
+
+    val chainStuck16Entered = CountDownLatch(AndroidCertVerifier.MAX_CHAIN_VERIFY_THREADS)
+    val releaseChainStuck16 = CountDownLatch(1)
+    try {
+        ChainResolver.onCheckServerTrusted = {
+            chainStuck16Entered.countDown()
+            val end = System.nanoTime() + 3_000_000_000L
+            while (releaseChainStuck16.count > 0 && System.nanoTime() < end) {
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
+        // Saturate 8 live + 8 overflow threads in two waves of 8.
+        val wave1 = (0 until 8).map {
+            thread { verifyAndroid("clean", "intermediate", timeoutMs = 100L) }
+        }
+        wave1.forEach { it.join() }
+        val wave2 = (0 until 8).map {
+            thread { verifyAndroid("clean", "intermediate", timeoutMs = 100L) }
+        }
+        expect("all 16 chain workers entered", true, chainStuck16Entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        wave2.forEach { it.join() }
+        ChainResolver.onCheckServerTrusted = null
+        expect("16 abandoned chain workers accounted at hard ceiling", AndroidCertVerifier.MAX_CHAIN_VERIFY_THREADS, AndroidCertVerifier.abandonedChainWorkersForTesting())
+        val exhaustStart = System.nanoTime()
+        val exhaustRes = verifyAndroid("clean", "intermediate", timeoutMs = 2_000L)
+        val exhaustMs = (System.nanoTime() - exhaustStart) / 1_000_000L
+        expect("exhausted chain pool fails closed with timeout -> 9 ($exhaustRes)", true, exhaustRes.startsWith("9:") && exhaustRes.contains("pool exhausted"))
+        expect("exhausted chain pool fails fast ($exhaustMs ms)", true, exhaustMs < 200)
+        expect("thread count never exceeds hard cap of 16", true, countThreads("nts-chain-verify") <= AndroidCertVerifier.MAX_CHAIN_VERIFY_THREADS)
+    } finally {
+        ChainResolver.onCheckServerTrusted = null
+        releaseChainStuck16.countDown()
+    }
+    val waitRecover16End = System.nanoTime() + 2_000_000_000L
+    while (AndroidCertVerifier.abandonedChainWorkersForTesting() > 0 && System.nanoTime() < waitRecover16End) {
+        Thread.sleep(10)
+    }
+    expect("abandoned chain worker count returns to 0 after full exhaustion", 0, AndroidCertVerifier.abandonedChainWorkersForTesting())
+    expect("healthy handshake succeeds after chain pool recovery -> 0", "0", verifyAndroid("clean", "intermediate", timeoutMs = 2_000L))
 
     // 11. Burst of 12 stalled checks exceeds MAX_CRL_THREADS=8; all time out cleanly within budget.
     stalled.set(0)

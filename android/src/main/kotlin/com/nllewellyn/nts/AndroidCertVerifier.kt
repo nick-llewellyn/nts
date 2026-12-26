@@ -21,10 +21,12 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -51,8 +53,14 @@ internal object AndroidCertVerifier {
     private const val TAG = "nts.AndroidCertVerifier"
     private const val OID_KEY_USAGE = "2.5.29.15"
     private const val OID_EKU_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
-    private const val MAX_CHAIN_VERIFY_THREADS = 8
+    private const val MAX_LIVE_CHAIN_VERIFICATIONS = 8
+    private const val MAX_ABANDONED_CHAIN_WORKERS = 8
+    internal const val MAX_CHAIN_VERIFY_THREADS =
+        MAX_LIVE_CHAIN_VERIFICATIONS + MAX_ABANDONED_CHAIN_WORKERS
     private const val MAX_CHAIN_VERIFY_QUEUE = 64
+    private const val CHAIN_STATE_RUNNING = 0
+    private const val CHAIN_STATE_COMPLETED = 1
+    private const val CHAIN_STATE_ABANDONED = 2
 
     // Status codes shared with `rust/src/nts/hybrid_verifier.rs`
     // (`parse_android_verifier_response`). Keep both sides in sync.
@@ -93,10 +101,29 @@ internal object AndroidCertVerifier {
     private val systemAnchorCache: MutableSet<AnchorKey> = ConcurrentHashMap.newKeySet()
 
     /**
+     * Live concurrency gate for synchronous chain verifications. Normal bursts
+     * run at most [MAX_LIVE_CHAIN_VERIFICATIONS] (8) concurrent checks while
+     * [chainVerifyThreads] reserves [MAX_ABANDONED_CHAIN_WORKERS] (8) overflow
+     * threads (16 total, hard-capped) so non-interruptible timed-out
+     * `checkServerTrusted` calls cannot starve subsequent healthy handshakes.
+     */
+    private val liveChainPermits = Semaphore(MAX_LIVE_CHAIN_VERIFICATIONS, true)
+    private val waitingChainCallers = AtomicInteger(0)
+    private val abandonedChainWorkers = AtomicInteger(0)
+
+    internal fun abandonedChainWorkersForTesting(): Int = abandonedChainWorkers.get()
+
+    /**
      * Dedicated bounded worker pool for Conscrypt's synchronous
-     * [X509TrustManagerExtensions.checkServerTrusted] call so chain building
-     * and validation honor the caller's suspend-inclusive deadline without
-     * blocking the JNI/handshake thread past expiry.
+     * [X509TrustManagerExtensions.checkServerTrusted] call (local chain
+     * building and signature validation; no network I/O). Because Java/Android
+     * cannot forcibly kill a non-interruptible worker thread, timed-out
+     * in-flight tasks release their live permit and are accounted in
+     * [abandonedChainWorkers]: up to [MAX_ABANDONED_CHAIN_WORKERS] stuck
+     * workers are isolated without starving healthy calls, calls fail closed
+     * with [CODE_TIMED_OUT] once all [MAX_CHAIN_VERIFY_THREADS] threads are
+     * occupied, and capacity recovers automatically as workers finish (idle
+     * threads exit after 10 s via `allowCoreThreadTimeOut`).
      */
     private val chainVerifyThreads = ThreadPoolExecutor(
         MAX_CHAIN_VERIFY_THREADS,
@@ -337,7 +364,8 @@ internal object AndroidCertVerifier {
     /**
      * Runs [X509TrustManagerExtensions.checkServerTrusted] on the bounded
      * [chainVerifyThreads] pool so synchronous chain validation honours the
-     * caller's suspend-inclusive [deadlineMs].
+     * caller's suspend-inclusive [deadlineMs] while isolating non-terminating
+     * timed-out workers up to [MAX_CHAIN_VERIFY_THREADS].
      */
     private fun checkServerTrustedWithDeadline(
         trustManager: X509TrustManagerExtensions,
@@ -351,9 +379,57 @@ internal object AndroidCertVerifier {
                 format(CODE_TIMED_OUT, "deadline expired before chain validation"),
             )
         }
-        val cancelled = AtomicBoolean(false)
-        val task = FutureTask(Callable<ChainCheckOutcome> {
-            try {
+        if (abandonedChainWorkers.get() >= MAX_CHAIN_VERIFY_THREADS) {
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation worker pool exhausted"),
+            )
+        }
+        if (waitingChainCallers.incrementAndGet() > MAX_CHAIN_VERIFY_QUEUE) {
+            waitingChainCallers.decrementAndGet()
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation worker queue saturated"),
+            )
+        }
+        var acquiredPermit = false
+        try {
+            while (!acquiredPermit) {
+                val left = RevocationCheck.remainingMs(deadlineMs)
+                if (left <= 0L) {
+                    return ChainCheckOutcome.Rejected(
+                        format(CODE_TIMED_OUT, "chain validation timed out"),
+                    )
+                }
+                if (abandonedChainWorkers.get() >= MAX_CHAIN_VERIFY_THREADS) {
+                    return ChainCheckOutcome.Rejected(
+                        format(CODE_TIMED_OUT, "chain validation worker pool exhausted"),
+                    )
+                }
+                val slice = left.coerceAtMost(5_000L)
+                acquiredPermit = liveChainPermits.tryAcquire(slice, TimeUnit.MILLISECONDS)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation interrupted"),
+            )
+        } finally {
+            waitingChainCallers.decrementAndGet()
+        }
+
+        try {
+            if (RevocationCheck.isExpired(deadlineMs)) {
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_TIMED_OUT, "deadline expired before chain validation"),
+                )
+            }
+            if (abandonedChainWorkers.get() >= MAX_CHAIN_VERIFY_THREADS) {
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_TIMED_OUT, "chain validation worker pool exhausted"),
+                )
+            }
+            val cancelled = AtomicBoolean(false)
+            val state = AtomicInteger(CHAIN_STATE_RUNNING)
+            val task = FutureTask(Callable<ChainCheckOutcome> {
                 if (cancelled.get() || RevocationCheck.isExpired(deadlineMs)) {
                     return@Callable ChainCheckOutcome.Rejected(
                         format(CODE_TIMED_OUT, "deadline expired before chain validation"),
@@ -365,63 +441,79 @@ internal object AndroidCertVerifier {
                     return@Callable ChainCheckOutcome.Rejected(classifyChainException(e))
                 }
                 ChainCheckOutcome.Trusted(verified)
-            } finally {
-                Thread.interrupted()
-            }
-        })
-        try {
-            chainVerifyThreads.execute(task)
-        } catch (_: RejectedExecutionException) {
-            return ChainCheckOutcome.Rejected(
-                format(CODE_TIMED_OUT, "chain validation worker queue saturated"),
-            )
-        }
-        try {
-            while (true) {
-                val left = RevocationCheck.remainingMs(deadlineMs)
-                if (left <= 0L) {
-                    cancelled.set(true)
-                    task.cancel(true)
-                    chainVerifyThreads.remove(task)
-                    return ChainCheckOutcome.Rejected(
-                        format(CODE_TIMED_OUT, "chain validation timed out"),
-                    )
-                }
-                val slice = left.coerceAtMost(5_000L)
+            })
+            val wrapper = Runnable {
                 try {
-                    val outcome = task.get(slice, TimeUnit.MILLISECONDS)
-                    if (RevocationCheck.isExpired(deadlineMs)) {
-                        return ChainCheckOutcome.Rejected(
-                            format(CODE_TIMED_OUT, "deadline expired during chain validation"),
-                        )
+                    task.run()
+                } finally {
+                    if (!state.compareAndSet(CHAIN_STATE_RUNNING, CHAIN_STATE_COMPLETED)) {
+                        abandonedChainWorkers.decrementAndGet()
                     }
-                    return outcome
-                } catch (_: TimeoutException) {
-                    // Loop and re-check remainingMs(deadlineMs) against the
-                    // suspend-inclusive clock.
+                    Thread.interrupted()
                 }
             }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            cancelled.set(true)
-            task.cancel(true)
-            chainVerifyThreads.remove(task)
-            return ChainCheckOutcome.Rejected(
-                format(CODE_TIMED_OUT, "chain validation interrupted"),
-            )
-        } catch (e: ExecutionException) {
-            if (RevocationCheck.isExpired(deadlineMs)) {
+            try {
+                chainVerifyThreads.execute(wrapper)
+            } catch (_: RejectedExecutionException) {
                 return ChainCheckOutcome.Rejected(
-                    format(CODE_TIMED_OUT, "deadline expired during chain validation"),
+                    format(CODE_TIMED_OUT, "chain validation worker queue saturated"),
                 )
             }
-            return ChainCheckOutcome.Rejected(
-                format(CODE_UNKNOWN_CERT, e.cause?.message ?: e.toString()),
-            )
-        } catch (_: CancellationException) {
-            return ChainCheckOutcome.Rejected(
-                format(CODE_TIMED_OUT, "chain validation cancelled"),
-            )
+            fun abandonTask() {
+                cancelled.set(true)
+                task.cancel(true)
+                if (!chainVerifyThreads.remove(wrapper)) {
+                    abandonedChainWorkers.incrementAndGet()
+                    if (!state.compareAndSet(CHAIN_STATE_RUNNING, CHAIN_STATE_ABANDONED)) {
+                        abandonedChainWorkers.decrementAndGet()
+                    }
+                }
+            }
+            try {
+                while (true) {
+                    val left = RevocationCheck.remainingMs(deadlineMs)
+                    if (left <= 0L) {
+                        abandonTask()
+                        return ChainCheckOutcome.Rejected(
+                            format(CODE_TIMED_OUT, "chain validation timed out"),
+                        )
+                    }
+                    val slice = left.coerceAtMost(5_000L)
+                    try {
+                        val outcome = task.get(slice, TimeUnit.MILLISECONDS)
+                        if (RevocationCheck.isExpired(deadlineMs)) {
+                            return ChainCheckOutcome.Rejected(
+                                format(CODE_TIMED_OUT, "deadline expired during chain validation"),
+                            )
+                        }
+                        return outcome
+                    } catch (_: TimeoutException) {
+                        // Loop and re-check remainingMs(deadlineMs) against the
+                        // suspend-inclusive clock.
+                    }
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                abandonTask()
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_TIMED_OUT, "chain validation interrupted"),
+                )
+            } catch (e: ExecutionException) {
+                if (RevocationCheck.isExpired(deadlineMs)) {
+                    return ChainCheckOutcome.Rejected(
+                        format(CODE_TIMED_OUT, "deadline expired during chain validation"),
+                    )
+                }
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_UNKNOWN_CERT, e.cause?.message ?: e.toString()),
+                )
+            } catch (_: CancellationException) {
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_TIMED_OUT, "chain validation cancelled"),
+                )
+            }
+        } finally {
+            liveChainPermits.release()
         }
     }
 
