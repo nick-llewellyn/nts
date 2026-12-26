@@ -1766,18 +1766,37 @@ internal object RevocationCheck {
             pos = name.nextOffset
             when (name.tag) {
                 0x86 -> {
-                    val raw = String(
-                        bytes,
-                        name.valueStart,
-                        name.valueEnd - name.valueStart,
-                        StandardCharsets.US_ASCII,
-                    )
-                    val httpNorm = normalizeUri(raw)
-                    if (httpNorm != null) {
-                        httpUrlsOut?.add(httpNorm)
-                        scopeNamesOut.add("uri:$httpNorm")
+                    val raw = readIa5String(bytes, name.valueStart, name.valueEnd)
+                    if (raw != null) {
+                        val httpNorm = normalizeUri(raw)
+                        if (httpNorm != null) {
+                            httpUrlsOut?.add(httpNorm)
+                            scopeNamesOut.add("uri:$httpNorm")
+                        } else {
+                            normalizeScopeUri(raw)?.let { scopeNamesOut.add("uri:$it") }
+                        }
                     } else {
-                        normalizeScopeUri(raw)?.let { scopeNamesOut.add("uri:$it") }
+                        scopeNamesOut.add(
+                            encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd),
+                        )
+                    }
+                }
+                0x81 -> {
+                    // RFC 5280 §7.5 `rfc822Name [1]`: local-part is
+                    // case-sensitive; domain is ASCII case-insensitive.
+                    val raw = readIa5String(bytes, name.valueStart, name.valueEnd)
+                    if (raw != null) {
+                        val at = raw.lastIndexOf('@')
+                        val normalized = if (at in 1 until raw.length - 1) {
+                            raw.substring(0, at + 1) + raw.substring(at + 1).lowercase(Locale.ROOT)
+                        } else {
+                            raw
+                        }
+                        scopeNamesOut.add("rfc822:$normalized")
+                    } else {
+                        scopeNamesOut.add(
+                            encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd),
+                        )
                     }
                 }
                 0xA4 -> {
@@ -1795,13 +1814,14 @@ internal object RevocationCheck {
                 }
                 0x82 -> {
                     // RFC 5280 §4.2.1.6 `dNSName [2]`: ASCII case-insensitive.
-                    val dns = String(
-                        bytes,
-                        name.valueStart,
-                        name.valueEnd - name.valueStart,
-                        StandardCharsets.US_ASCII,
-                    ).lowercase(Locale.ROOT)
-                    scopeNamesOut.add("dns:$dns")
+                    val raw = readIa5String(bytes, name.valueStart, name.valueEnd)
+                    if (raw != null) {
+                        scopeNamesOut.add("dns:${raw.lowercase(Locale.ROOT)}")
+                    } else {
+                        scopeNamesOut.add(
+                            encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd),
+                        )
+                    }
                 }
                 else -> {
                     // Preserve any other GeneralName in the scope set for
@@ -1814,6 +1834,13 @@ internal object RevocationCheck {
             }
         }
         return true
+    }
+
+    private fun readIa5String(bytes: ByteArray, start: Int, end: Int): String? {
+        for (i in start until end) {
+            if ((bytes[i].toInt() and 0x80) != 0) return null
+        }
+        return String(bytes, start, end - start, StandardCharsets.US_ASCII)
     }
 
     private fun encodeGeneralNameKey(tag: Int, bytes: ByteArray, start: Int, end: Int): String {

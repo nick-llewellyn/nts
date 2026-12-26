@@ -122,6 +122,16 @@ issuingDistributionPoint = critical, @idp_ftp_userinfo_sect
 [idp_ftp_userinfo_sect]
 fullname = URI:ftp://partition-b@crl.test/userinfo-ftp
 onlyuser = TRUE
+[crl_idp_rfc822]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_rfc822
+[ext_idp_rfc822]
+issuingDistributionPoint = critical, @idp_rfc822_sect
+[idp_rfc822_sect]
+fullname = email:Status@ca.test
+onlyuser = TRUE
 [crl_unknown_crit]
 database = index.txt
 default_md = sha256
@@ -385,6 +395,40 @@ EOF
 new_key userinfo-ftp-match
 issue userinfo-ftp-match intermediate "$serial" userinfo-ftp-match
 
+# Mixed HTTP + rfc822Name DP: domain case is ASCII case-insensitive per
+# RFC 5280 §7.5 (Status@CA.TEST matches Status@ca.test), while local-part
+# case is preserved (status@ca.test must NOT match Status@ca.test).
+for leaf in mixed-rfc822-clean mixed-rfc822-revoked; do
+  serial=$((serial + 1))
+  [ "$leaf" != mixed-rfc822-revoked ] || mixed_rfc822_revoked_serial=$(printf '%X' "$serial")
+  cat >> ca.cnf <<EOF
+[$leaf]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = ${leaf}_sect
+[${leaf}_sect]
+fullname = @${leaf}_names
+[${leaf}_names]
+URI.0 = http://crl.test/mixed-rfc822
+email.0 = Status@CA.TEST
+EOF
+  new_key "$leaf"
+  issue "$leaf" intermediate "$serial" "$leaf"
+done
+
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[mixed-rfc822-local-mismatch]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = mixed_rfc822_local_mismatch_sect
+[mixed_rfc822_local_mismatch_sect]
+fullname = @mixed_rfc822_local_mismatch_names
+[mixed_rfc822_local_mismatch_names]
+URI.0 = http://crl.test/mixed-rfc822
+email.0 = status@ca.test
+EOF
+new_key mixed-rfc822-local-mismatch
+issue mixed-rfc822-local-mismatch intermediate "$serial" mixed-rfc822-local-mismatch
+
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -529,6 +573,7 @@ V	491231235959Z		$staple_serial	unknown	/CN=staple-leaf
 V	491231235959Z		$both_good_serial	unknown	/CN=both-crl-fail-ocsp-good
 R	491231235959Z	240101000000Z	$both_revoked_serial	unknown	/CN=both-crl-fail-ocsp-revoked
 R	491231235959Z	240101000000Z	$mixed_ldap_revoked_serial	unknown	/CN=mixed-ldap-revoked
+R	491231235959Z	240101000000Z	$mixed_rfc822_revoked_serial	unknown	/CN=mixed-rfc822-revoked
 R	491231235959Z	240101000000Z	$ca_leaf_revoked_serial	unknown	/CN=ca-leaf-ca-crl-revoked
 EOF
 cat > equiv_index.txt <<EOF
@@ -563,6 +608,8 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_http_userinfo -keyfile intermedi
   -cert intermediate.pem -out idp_http_userinfo.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_idp_ftp_userinfo -keyfile intermediate.key \
   -cert intermediate.pem -out idp_ftp_userinfo.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_rfc822 -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_rfc822.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
 
@@ -1131,6 +1178,7 @@ fun main() {
                     "mixed-ldap" -> "idp_ldap.crl"
                     "userinfo-http" -> "idp_http_userinfo.crl"
                     "userinfo-ftp" -> "idp_ftp_userinfo.crl"
+                    "mixed-rfc822" -> "idp_rfc822.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
                     "unknown-revoked" -> "unknown_inter.crl"
@@ -1253,6 +1301,12 @@ fun main() {
     expect("normalizeUri preserves distinct fragments", false, RevocationCheck.normalizeUri("http://crl.test/list#part-a") == RevocationCheck.normalizeUri("http://crl.test/list#part-b"))
     expect("normalizeUri preserves userinfo", "http://partition-a@crl.test/list", RevocationCheck.normalizeUri("http://partition-a@CRL.TEST:80/list"))
     expect("normalizeScopeUri preserves FTP userinfo", "ftp://partition-a@crl.test/list", RevocationCheck.normalizeScopeUri("ftp://partition-a@CRL.TEST:21/list"))
+
+    // Mixed HTTP + rfc822Name DP matches domain case-insensitively (RFC 5280 §7.5)
+    // while keeping local-part case-sensitive.
+    expect("mixed HTTP/rfc822Name domain-case match (clean)", RevocationCheck.RESULT_OK, checkRev("mixed-rfc822-clean").code)
+    expect("mixed HTTP/rfc822Name domain-case match (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("mixed-rfc822-revoked").code)
+    expect("mixed HTTP/rfc822Name local-part case mismatch rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("mixed-rfc822-local-mismatch").code)
 
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")
