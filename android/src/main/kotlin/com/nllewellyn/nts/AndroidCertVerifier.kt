@@ -13,7 +13,18 @@ import java.security.cert.CertificateNotYetValidException
 import java.security.cert.CertificateParsingException
 import java.security.cert.X509Certificate
 import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -38,8 +49,9 @@ import javax.net.ssl.X509TrustManager
  */
 internal object AndroidCertVerifier {
     private const val TAG = "nts.AndroidCertVerifier"
-    private const val AUTH_TYPE = "RSA"
     private const val OID_EKU_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
+    private const val MAX_CHAIN_VERIFY_THREADS = 8
+    private const val MAX_CHAIN_VERIFY_QUEUE = 64
 
     // Status codes shared with `rust/src/nts/hybrid_verifier.rs`
     // (`parse_android_verifier_response`). Keep both sides in sync.
@@ -81,6 +93,40 @@ internal object AndroidCertVerifier {
     }
 
     private val systemAnchorCache: MutableSet<AnchorKey> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Dedicated bounded worker pool for Conscrypt's synchronous
+     * [X509TrustManagerExtensions.checkServerTrusted] call so chain building
+     * and validation honor the caller's suspend-inclusive deadline without
+     * blocking the JNI/handshake thread past expiry.
+     */
+    private val chainVerifyThreads = ThreadPoolExecutor(
+        MAX_CHAIN_VERIFY_THREADS,
+        MAX_CHAIN_VERIFY_THREADS,
+        10L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(MAX_CHAIN_VERIFY_QUEUE),
+    ) { task -> Thread(task, "nts-chain-verify").apply { isDaemon = true } }
+        .apply { allowCoreThreadTimeOut(true) }
+
+    private sealed class ChainCheckOutcome {
+        class Trusted(val chain: List<X509Certificate>) : ChainCheckOutcome()
+        class Rejected(val response: String) : ChainCheckOutcome()
+    }
+
+    /**
+     * Derives the TLS 1.3 authentication type for
+     * [X509TrustManagerExtensions.checkServerTrusted] from [leaf]'s public-key
+     * algorithm instead of hard-coding `"RSA"` (static RSA key exchange does
+     * not exist in TLS 1.3, and `ECDHE_RSA` / `ECDHE_ECDSA` / `GENERIC` match
+     * both Conscrypt and OpenJDK `KeyUsage` rules).
+     */
+    internal fun authTypeForLeaf(leaf: X509Certificate): String =
+        when (leaf.publicKey.algorithm.uppercase(Locale.ROOT)) {
+            "RSA", "RSASSA-PSS" -> "ECDHE_RSA"
+            "EC", "ECDSA" -> "ECDHE_ECDSA"
+            else -> "GENERIC"
+        }
 
     private val systemKeyStore: KeyStore? by lazy {
         try {
@@ -197,10 +243,18 @@ internal object AndroidCertVerifier {
             return format(CODE_TIMED_OUT, "deadline expired before chain validation")
         }
 
-        val verifiedChain = try {
-            trustManager.checkServerTrusted(certs.toTypedArray(), AUTH_TYPE, host)
-        } catch (e: CertificateException) {
-            return classifyChainException(e)
+        val authType = authTypeForLeaf(leaf)
+        val verifiedChain = when (
+            val chainOutcome = checkServerTrustedWithDeadline(
+                trustManager = trustManager,
+                certs = certs.toTypedArray(),
+                authType = authType,
+                host = host,
+                deadlineMs = deadlineMs,
+            )
+        ) {
+            is ChainCheckOutcome.Trusted -> chainOutcome.chain
+            is ChainCheckOutcome.Rejected -> return chainOutcome.response
         }
         if (verifiedChain.isEmpty() || !verifiedChain[0].encoded.contentEquals(leaf.encoded)) {
             return format(CODE_UNKNOWN_CERT, "trust manager returned unexpected chain")
@@ -264,6 +318,87 @@ internal object AndroidCertVerifier {
      * MDM-added certificate. System anchors and any unclassified anchor return
      * `false` so revocation checking is never bypassed on lookup failure.
      */
+    private fun checkServerTrustedWithDeadline(
+        trustManager: X509TrustManagerExtensions,
+        certs: Array<X509Certificate>,
+        authType: String,
+        host: String,
+        deadlineMs: Long,
+    ): ChainCheckOutcome {
+        if (RevocationCheck.isExpired(deadlineMs)) {
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "deadline expired before chain validation"),
+            )
+        }
+        val cancelled = AtomicBoolean(false)
+        val task = FutureTask(Callable<ChainCheckOutcome> {
+            try {
+                if (cancelled.get() || RevocationCheck.isExpired(deadlineMs)) {
+                    return@Callable ChainCheckOutcome.Rejected(
+                        format(CODE_TIMED_OUT, "deadline expired before chain validation"),
+                    )
+                }
+                val verified = try {
+                    trustManager.checkServerTrusted(certs, authType, host)
+                } catch (e: CertificateException) {
+                    return@Callable ChainCheckOutcome.Rejected(classifyChainException(e))
+                }
+                ChainCheckOutcome.Trusted(verified)
+            } finally {
+                Thread.interrupted()
+            }
+        })
+        try {
+            chainVerifyThreads.execute(task)
+        } catch (_: RejectedExecutionException) {
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation worker queue saturated"),
+            )
+        }
+        try {
+            while (true) {
+                val left = RevocationCheck.remainingMs(deadlineMs)
+                if (left <= 0L) {
+                    cancelled.set(true)
+                    task.cancel(true)
+                    chainVerifyThreads.remove(task)
+                    return ChainCheckOutcome.Rejected(
+                        format(CODE_TIMED_OUT, "chain validation timed out"),
+                    )
+                }
+                val slice = left.coerceAtMost(5_000L)
+                try {
+                    val outcome = task.get(slice, TimeUnit.MILLISECONDS)
+                    if (RevocationCheck.isExpired(deadlineMs)) {
+                        return ChainCheckOutcome.Rejected(
+                            format(CODE_TIMED_OUT, "deadline expired during chain validation"),
+                        )
+                    }
+                    return outcome
+                } catch (_: TimeoutException) {
+                    // Loop and re-check remainingMs(deadlineMs) against the
+                    // suspend-inclusive clock.
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            cancelled.set(true)
+            task.cancel(true)
+            chainVerifyThreads.remove(task)
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation interrupted"),
+            )
+        } catch (e: ExecutionException) {
+            return ChainCheckOutcome.Rejected(
+                format(CODE_UNKNOWN_CERT, e.cause?.message ?: e.toString()),
+            )
+        } catch (_: CancellationException) {
+            return ChainCheckOutcome.Rejected(
+                format(CODE_TIMED_OUT, "chain validation cancelled"),
+            )
+        }
+    }
+
     private fun isKnownUserRoot(
         trustManager: X509TrustManagerExtensions,
         keyStore: KeyStore,

@@ -192,6 +192,18 @@ issue unknown_inter unknown_root 5 issuer
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_inter.key 2>/dev/null
 issue rsa_inter root 6 issuer
 
+# RSA leaf with digitalSignature-only KeyUsage (typical TLS 1.3 RSA leaf)
+# to verify authType derivation selects ECDHE_RSA rather than static RSA.
+cat >> ca.cnf <<'EOF'
+[rsa-leaf]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/clean
+EOF
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa-leaf.key 2>/dev/null
+issue rsa-leaf intermediate 99 rsa-leaf
+
 # Leaf certificates with CRL distribution points.
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
@@ -712,9 +724,15 @@ class X509TrustManagerExtensions(private val tm: X509TrustManager) {
         authType: String,
         host: String,
     ): List<X509Certificate> {
+        ChainResolver.lastAuthType = authType
         val delay = ChainResolver.chainDelayMs
         if (delay > 0L) {
-            Thread.sleep(delay)
+            try {
+                Thread.sleep(delay)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CertificateException("chain validation interrupted")
+            }
         }
         tm.checkServerTrusted(chain, authType)
         return ChainResolver.resolve(chain)
@@ -729,6 +747,7 @@ object ChainResolver {
     var userRoot: X509Certificate? = null
     var unknownRoot: X509Certificate? = null
     @Volatile var chainDelayMs: Long = 0L
+    @Volatile var lastAuthType: String? = null
 
     fun isUserRoot(cert: X509Certificate): Boolean =
         userRoot?.encoded?.contentEquals(cert.encoded) == true
@@ -1782,7 +1801,10 @@ fun main() {
 
     // 10. AndroidCertVerifier end-to-end checks (including unknown anchor fail-closed & shared deadline).
     RevocationCheck.clearCacheForTesting()
-    expect("AndroidCertVerifier clean chain -> 0", "0", verifyAndroid("clean", "intermediate"))
+    expect("AndroidCertVerifier clean ECDSA chain -> 0", "0", verifyAndroid("clean", "intermediate"))
+    expect("AndroidCertVerifier derived ECDHE_ECDSA authType for EC leaf", "ECDHE_ECDSA", ChainResolver.lastAuthType)
+    expect("AndroidCertVerifier clean RSA digitalSignature-only leaf -> 0", "0", verifyAndroid("rsa-leaf", "intermediate"))
+    expect("AndroidCertVerifier derived ECDHE_RSA authType for RSA leaf", "ECDHE_RSA", ChainResolver.lastAuthType)
     expect("AndroidCertVerifier revoked chain -> 5", true, verifyAndroid("revoked", "intermediate").startsWith("5:"))
     expect("AndroidCertVerifier unavailable CRL -> 8", true, verifyAndroid("missing", "intermediate").startsWith("8:"))
     expect("AndroidCertVerifier stalled CRL -> 9", true, verifyAndroid("stall0", "intermediate", timeoutMs = 300L).startsWith("9:"))
@@ -1830,14 +1852,23 @@ fun main() {
     expect("resolveAbsoluteDeadlineMs preserves boot instant 0 as absolute (not unbounded)", 0L, RevocationCheck.resolveAbsoluteDeadlineMs(0L, startClockMs = 0L))
 
     try {
-        ChainResolver.chainDelayMs = 250L
+        ChainResolver.chainDelayMs = 500L
+        val slowChainStart = System.nanoTime()
+        val slowChainRes = verifyAndroid("clean", "intermediate", timeoutMs = 150L)
+        val slowChainMs = (System.nanoTime() - slowChainStart) / 1_000_000L
         expect(
             "AndroidCertVerifier slow chain validation exhausts shared deadline -> 9",
             true,
-            verifyAndroid("clean", "intermediate", timeoutMs = 150L).startsWith("9:"),
+            slowChainRes.startsWith("9:"),
+        )
+        expect(
+            "AndroidCertVerifier slow chain validation returns near deadline without blocking for 500ms ($slowChainMs ms)",
+            true,
+            slowChainMs in 100..280,
         )
         // CRL expiring during chain validation (with call budget still remaining)
         // must be rejected against the advanced timestamp rather than stale entry nowMs.
+        ChainResolver.chainDelayMs = 250L
         RevocationCheck.clearCacheForTesting()
         val chainExpireNow = interCrl.nextUpdate.time - 100L
         val chainExpireRes = verifyAndroid("clean", "intermediate", nowMs = chainExpireNow, timeoutMs = 3_000L)
