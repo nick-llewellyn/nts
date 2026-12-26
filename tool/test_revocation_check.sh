@@ -195,7 +195,7 @@ issue rsa_inter root 6 issuer
 # Leaf certificates with CRL distribution points.
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
-  unknown-crit bad-sig redirect-ok redirect-loop redirect-file \
+  unknown-crit bad-sig reversed-dates equal-dates redirect-ok redirect-loop redirect-file \
   oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf mixed-sf2 sleep-wait expire-mid-fetch \
   no-crlsign-leaf user-missing client-eku \
   unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
@@ -936,6 +936,36 @@ fun buildDirNameIdpCrl(issuer: X509Certificate, pk8Der: ByteArray): ByteArray {
     return derTlv(0x30, tbs + sigAlgId + sigBits)
 }
 
+fun buildCustomDatesCrl(
+    issuer: X509Certificate,
+    pk8Der: ByteArray,
+    thisUpdateOffsetMs: Long,
+    nextUpdateOffsetMs: Long,
+): ByteArray {
+    val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    val now = System.currentTimeMillis()
+    val thisUpd = fmt.format(Date(now + thisUpdateOffsetMs)).toByteArray(Charsets.US_ASCII)
+    val nextUpd = fmt.format(Date(now + nextUpdateOffsetMs)).toByteArray(Charsets.US_ASCII)
+    val sigAlgId = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x04, 0x03, 0x02)))
+    val tbs = derTlv(
+        0x30,
+        derTlv(0x02, byteArrayOf(0x01)) + // v2
+            sigAlgId +
+            issuer.subjectX500Principal.encoded +
+            derTlv(0x17, thisUpd) +
+            derTlv(0x17, nextUpd),
+    )
+    val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pk8Der))
+    val sig = Signature.getInstance("SHA256withECDSA").apply {
+        initSign(priv)
+        update(tbs)
+    }.sign()
+    val sigBits = derTlv(0x03, byteArrayOf(0x00) + sig)
+    return derTlv(0x30, tbs + sigAlgId + sigBits)
+}
+
 fun main() {
     Thread.setDefaultUncaughtExceptionHandler { _, e ->
         System.err.println("FAIL: ${e.stackTraceToString()}")
@@ -952,6 +982,18 @@ fun main() {
 
     val critEntryCrlDer = buildCriticalEntryExtCrl(cert("intermediate"), File("intermediate.pk8").readBytes())
     val dirNameIdpCrlDer = buildDirNameIdpCrl(cert("intermediate"), File("intermediate.pk8").readBytes())
+    val reversedDatesCrlDer = buildCustomDatesCrl(
+        cert("intermediate"),
+        File("intermediate.pk8").readBytes(),
+        thisUpdateOffsetMs = 10L * 60_000L,
+        nextUpdateOffsetMs = 5L * 60_000L,
+    )
+    val equalDatesCrlDer = buildCustomDatesCrl(
+        cert("intermediate"),
+        File("intermediate.pk8").readBytes(),
+        thisUpdateOffsetMs = 5L * 60_000L,
+        nextUpdateOffsetMs = 5L * 60_000L,
+    )
 
     val hits = ConcurrentHashMap<String, AtomicInteger>()
     val stalled = AtomicInteger()
@@ -1063,6 +1105,14 @@ fun main() {
             path == "dir-equiv" -> {
                 exchange.sendResponseHeaders(200, dirNameIdpCrlDer.size.toLong())
                 exchange.responseBody.use { it.write(dirNameIdpCrlDer) }
+            }
+            path == "reversed-dates" -> {
+                exchange.sendResponseHeaders(200, reversedDatesCrlDer.size.toLong())
+                exchange.responseBody.use { it.write(reversedDatesCrlDer) }
+            }
+            path == "equal-dates" -> {
+                exchange.sendResponseHeaders(200, equalDatesCrlDer.size.toLong())
+                exchange.responseBody.use { it.write(equalDatesCrlDer) }
             }
             path == "oversized-hdr" -> {
                 val bigLen = (RevocationCheck.MAX_CRL_BYTES + 1).toLong()
@@ -1247,6 +1297,16 @@ fun main() {
     expect("expired CRL rejected (nowMs past nextUpdate)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", nowMs = now + 10L * 86_400_000L).code)
     expect("thisUpdate within 15m skew accepted", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now - 5L * 60_000L).code)
     expect("thisUpdate >15m in future rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", nowMs = now - 30L * 60_000L).code)
+    val reversedRes = checkRev("reversed-dates")
+    expect("reversed CRL dates (nextUpdate < thisUpdate) rejected", RevocationCheck.RESULT_UNAVAILABLE, reversedRes.code)
+    expect("reversed CRL dates reason mentions ordering", true, reversedRes.message?.contains("nextUpdate must be after thisUpdate") == true)
+    expect("reversed CRL dates not cached", RevocationCheck.RESULT_UNAVAILABLE, checkRev("reversed-dates").code)
+    expect("reversed CRL dates refetched", 2, hits["reversed-dates"]?.get())
+    val equalRes = checkRev("equal-dates")
+    expect("equal CRL dates (nextUpdate == thisUpdate) rejected", RevocationCheck.RESULT_UNAVAILABLE, equalRes.code)
+    expect("equal CRL dates reason mentions ordering", true, equalRes.message?.contains("nextUpdate must be after thisUpdate") == true)
+    expect("equal CRL dates not cached", RevocationCheck.RESULT_UNAVAILABLE, checkRev("equal-dates").code)
+    expect("equal CRL dates refetched", 2, hits["equal-dates"]?.get())
     expect("critical IDP matching leaf DP (clean)", RevocationCheck.RESULT_OK, checkRev("idp-clean").code)
     expect("critical IDP matching leaf DP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("idp-revoked").code)
     expect("critical IDP wrong shard blocked (partition substitution)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-wrong").code)

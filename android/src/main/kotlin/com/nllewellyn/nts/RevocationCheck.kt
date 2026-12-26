@@ -143,6 +143,7 @@ internal object RevocationCheck {
 
     private const val OID_CRL_DISTRIBUTION_POINTS = "2.5.29.31"
     private const val OID_ISSUING_DISTRIBUTION_POINT = "2.5.29.28"
+    private const val OID_DELTA_CRL_INDICATOR = "2.5.29.27"
     private const val OID_CRL_NUMBER = "2.5.29.20"
     private const val OID_AUTHORITY_KEY_IDENTIFIER = "2.5.29.35"
     private const val OID_AUTHORITY_INFO_ACCESS = "1.3.6.1.5.5.7.1.1"
@@ -1027,6 +1028,12 @@ internal object RevocationCheck {
             ?: return FetchOutcome.Unavailable("CRL missing thisUpdate")
         val nextUpdate = crl.nextUpdate
             ?: return FetchOutcome.Unavailable("CRL missing nextUpdate")
+        if (nextUpdate.time <= thisUpdate.time) {
+            return FetchOutcome.Unavailable("CRL nextUpdate must be after thisUpdate")
+        }
+        if (crl.getExtensionValue(OID_DELTA_CRL_INDICATOR) != null) {
+            return FetchOutcome.Unavailable("delta CRLs are not supported")
+        }
 
         val criticalOids = crl.criticalExtensionOIDs
         if (criticalOids != null) {
