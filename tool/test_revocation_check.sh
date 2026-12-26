@@ -29,7 +29,7 @@ default_ca = crl
 [crl]
 database = index.txt
 default_md = sha256
-default_crl_days = 2
+default_crl_days = 1
 [crl_rsa]
 database = rsa_index.txt
 default_md = sha256
@@ -1053,6 +1053,16 @@ fun main() {
             "AndroidCertVerifier slow chain validation exhausts shared deadline -> 9",
             true,
             verifyAndroid("clean", "intermediate", timeoutMs = 150L).startsWith("9:"),
+        )
+        // CRL expiring during chain validation (with call budget still remaining)
+        // must be rejected against the advanced timestamp rather than stale entry nowMs.
+        RevocationCheck.clearCacheForTesting()
+        val chainExpireNow = interCrl.nextUpdate.time - 100L
+        val chainExpireRes = verifyAndroid("clean", "intermediate", nowMs = chainExpireNow, timeoutMs = 3_000L)
+        expect(
+            "AndroidCertVerifier rejects CRL expiring during chain validation -> 8 ($chainExpireRes)",
+            true,
+            chainExpireRes.startsWith("8:") && chainExpireRes.contains("nextUpdate"),
         )
     } finally {
         ChainResolver.chainDelayMs = 0L

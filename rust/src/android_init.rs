@@ -177,7 +177,12 @@ impl AndroidVerifierBridge {
             JObjectArray::<JByteArray>::new(env, intermediates.len() + 1, &JByteArray::null())?;
         for (i, cert) in std::iter::once(end_entity).chain(intermediates).enumerate() {
             let der = env.byte_array_from_slice(cert)?;
-            chain.set_element(env, i, &der)?;
+            let set_res = chain.set_element(env, i, &der);
+            // Delete the temporary byte-array local ref on each iteration so a
+            // peer sending hundreds of malformed intermediates cannot exhaust
+            // Android API 24/25's 512-entry JNI local-reference table.
+            env.delete_local_ref(der);
+            set_res?;
         }
         let raw = env
             .call_static_method(

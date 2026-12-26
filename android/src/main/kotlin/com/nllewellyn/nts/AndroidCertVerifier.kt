@@ -138,7 +138,8 @@ internal object AndroidCertVerifier {
         timeoutMs: Long,
         chain: Array<ByteArray>,
     ): String {
-        val deadlineMs = RevocationCheck.computeDeadlineMs(timeoutMs)
+        val startClockMs = RevocationCheck.monotonicClockMs()
+        val deadlineMs = RevocationCheck.computeDeadlineMs(timeoutMs, startClockMs)
 
         if (chain.isEmpty()) {
             return format(CODE_INVALID_ENCODING, "empty certificate chain")
@@ -220,11 +221,12 @@ internal object AndroidCertVerifier {
         }
         val issuer = if (verifiedChain.size >= 2) verifiedChain[1] else verifiedChain[0]
 
+        val revNowMs = RevocationCheck.advanceNowMs(nowMs, startClockMs)
         val revResult = RevocationCheck.checkRevocationWithDeadline(
             leaf = leaf,
             issuer = issuer,
             ocspResponse = ocspResponse,
-            nowMs = nowMs,
+            nowMs = revNowMs,
             deadlineMs = deadlineMs,
         )
         return when (revResult.code) {

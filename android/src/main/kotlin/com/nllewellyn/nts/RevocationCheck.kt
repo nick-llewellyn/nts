@@ -294,10 +294,13 @@ internal object RevocationCheck {
         }
     }
 
-    internal fun computeDeadlineMs(timeoutMs: Long): Long {
+    internal fun computeDeadlineMs(
+        timeoutMs: Long,
+        startClockMs: Long = monotonicClockMs(),
+    ): Long {
         val budgetMs = (if (timeoutMs > 0L) timeoutMs else DEFAULT_TIMEOUT_MS)
             .coerceAtMost(MAX_TIMEOUT_MS)
-        return monotonicClockMs() + budgetMs
+        return startClockMs + budgetMs
     }
 
     internal fun remainingMs(deadlineMs: Long): Long {
@@ -307,7 +310,7 @@ internal object RevocationCheck {
 
     internal fun isExpired(deadlineMs: Long): Boolean = remainingMs(deadlineMs) <= 0L
 
-    private fun advanceNowMs(baseNowMs: Long, startClockMs: Long): Long {
+    internal fun advanceNowMs(baseNowMs: Long, startClockMs: Long): Long {
         val elapsed = (monotonicClockMs() - startClockMs).coerceAtLeast(0L)
         return if (Long.MAX_VALUE - elapsed < baseNowMs) Long.MAX_VALUE else baseNowMs + elapsed
     }
