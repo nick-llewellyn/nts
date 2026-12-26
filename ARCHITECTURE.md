@@ -1278,24 +1278,30 @@ checks DER framing and hostname/SAN matching in Rust
 `AndroidCertVerifier` anchors one suspend-inclusive deadline at entry
 (`SystemClock.elapsedRealtime`, matching Rust's `Deadline` across deep
 sleep), delegates chain building and trust-anchor validation to
-Conscrypt's `X509TrustManagerExtensions.checkServerTrusted` (honouring
-system and user/MDM roots via `AndroidCAStore`), enforces leaf validity,
-`id-kp-serverAuth` EKU, and `digitalSignature` KeyUsage (when present),
-and checks revocation against the same remaining deadline without
-calling OpenJDK's `CertPathValidator` CRL path (which routes every CRL
-through `X509Factory.intern(X509CRL)` under a process-wide static
-synchronized lock and expands multi-megabyte CRLs into hundreds of
-megabytes of Java heap):
+Conscrypt's `X509TrustManagerExtensions.checkServerTrusted` initialized
+directly with `AndroidCAStore` (honouring all system and user/MDM roots
+in `AndroidCAStore`, matching upstream `rustls-platform-verifier`;
+`android:networkSecurityConfig` cleartext rules govern `HttpURLConnection`
+CRL/OCSP fetches, while `<trust-anchors>` overrides in
+`networkSecurityConfig` are not applied to `AndroidCertVerifier`),
+enforces leaf validity, `id-kp-serverAuth` EKU, and `digitalSignature`
+KeyUsage (when present), and checks revocation against the same
+remaining deadline without calling OpenJDK's `CertPathValidator` CRL
+path (which routes every CRL through `X509Factory.intern(X509CRL)`
+under a process-wide static synchronized lock and expands
+multi-megabyte CRLs into hundreds of megabytes of Java heap):
 
 - **Positively identified user/MDM roots without a stapled OCSP
   response** (`isUserAddedCertificate` or `user:` keystore alias) skip
   revocation checks. System anchors and any unclassified anchor
   conservatively check revocation (fail closed).
-- **Stapled OCSP responses** are verified via `PKIXRevocationChecker`
-  with `NO_FALLBACK` on a single-leaf `CertPath` (no `SOFT_FAIL`, no
-  network I/O, no CRL fallback; `ONLY_END_ENTITY` is omitted so
-  CA-flagged TLS leaves are checked too). A revoked, stale, or invalid
-  staple is final (`NtsError.keProtocol`).
+- **Stapled OCSP responses** are verified via Android's
+  `PKIXRevocationChecker` / `CertPathValidator` with `NO_FALLBACK` on a
+  single-leaf `CertPath` (no `SOFT_FAIL`, no network I/O, no CRL
+  fallback; `ONLY_END_ENTITY` is omitted so CA-flagged TLS leaves are
+  checked too). Any revoked, stale, mismatched, `UNKNOWN`, or invalid
+  staple returns `CertificateError::Revoked` and is final
+  (`NtsError.keProtocol` in both trust modes).
 - **Unstapled leaves with HTTP(S) CRL distribution points** download
   CRLs over `HttpURLConnection` bounded by the shared suspend-inclusive
   deadline (from `ke.rs::DeadlineTransport` via `DeadlineBudget`),
@@ -1315,16 +1321,20 @@ megabytes of Java heap):
   reporting unavailable.
 - **Unstapled leaves with HTTP(S) OCSP responders** (either OCSP-only
   leaves or CRL-to-OCSP fallback) issue cancellable, deadline-bounded
-  RFC 6960 HTTP `POST` requests on a dedicated OCSP worker pool
-  (isolated from the CRL pool so OCSP stalls cannot starve CRL checks)
-  and verify the returned DER bytes via zero-network
-  `PKIXRevocationChecker` (`NO_FALLBACK`, no `SOFT_FAIL`, single-leaf
-  `CertPath`).
-- **System-rooted leaves with neither an HTTP(S) CRL distribution point
-  nor an HTTP(S) OCSP responder** (endpoint-less certificates) return
-  `RevocationUnavailableError` (rejected as `NtsError.keProtocol` under
-  `platformOnly`; retried against `webpki-roots` under
-  `platformWithFallback`).
+  RFC 6960 §4.1.1 HTTP `POST` requests (SHA-1 `CertID`, no OCSP nonce)
+  on a dedicated OCSP worker pool (isolated from the CRL pool so OCSP
+  stalls cannot starve CRL checks) and verify the returned DER bytes via
+  zero-network `PKIXRevocationChecker` (`NO_FALLBACK`, no `SOFT_FAIL`,
+  single-leaf `CertPath`, using the platform `CertPathValidator`'s
+  built-in clock-skew handling). Only `BasicReason.REVOKED` is final
+  (`CertificateError::Revoked`); unreachable responders and stale,
+  `UNKNOWN`, or invalid live responses yield
+  `RevocationUnavailableError` (matching invalid/expired CRLs).
+- **System-rooted or unclassified-anchor leaves with neither an HTTP(S)
+  CRL distribution point nor an HTTP(S) OCSP responder** (endpoint-less
+  certificates) return `RevocationUnavailableError` (rejected as
+  `NtsError.keProtocol` under `platformOnly`; retried against
+  `webpki-roots` under `platformWithFallback`).
 
 The JNI boundary returns explicit status codes so `HybridVerifier` does
 not have to guess from an opaque `Revoked` error:
@@ -1338,13 +1348,14 @@ not have to guess from an opaque `Revoked` error:
 - **Unavailable revocation before the deadline**
   (`RevocationUnavailableError`, e.g. cleartext HTTP blocked by a host
   app's `android:networkSecurityConfig`, HTTP 4xx/5xx, CRL over 16 MiB,
-  invalid/expired CRL, unreachable OCSP responder, or an endpoint-less
-  system-rooted leaf) propagates verbatim as `NtsError.keProtocol` under
-  `platformOnly`, and under `platformWithFallback` retries against
-  `webpki-roots` (reporting `TrustBackend.platformWithHybridFallback`
-  and logging at `WARN`). Post-bootstrap JNI availability/linkage
-  failures (excluding Java exceptions thrown inside the verifier, which
-  fail closed) use the same `TrustMode`-gated fallback.
+  invalid/expired CRL, unreachable or stale/invalid live OCSP response,
+  or an endpoint-less system-rooted/unclassified leaf) propagates
+  verbatim as `NtsError.keProtocol` under `platformOnly`, and under
+  `platformWithFallback` retries against `webpki-roots` (reporting
+  `TrustBackend.platformWithHybridFallback` and logging at `WARN`).
+  Post-bootstrap JNI availability/linkage failures (excluding Java
+  exceptions thrown inside the verifier, which fail closed) use the same
+  `TrustMode`-gated fallback.
 
 An attacker who can immediately break CRL and OCSP downloads (without
 causing a timeout) can still cause `platformWithFallback` to fall back

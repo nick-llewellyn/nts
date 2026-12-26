@@ -82,15 +82,12 @@ internal object AndroidCertVerifier {
         }
 
     private class AnchorKey(
-        private val subjectDer: ByteArray,
-        private val spkiDer: ByteArray,
+        private val encodedDer: ByteArray,
     ) {
-        private val hash: Int = 31 * subjectDer.contentHashCode() + spkiDer.contentHashCode()
+        private val hash: Int = encodedDer.contentHashCode()
         override fun hashCode(): Int = hash
         override fun equals(other: Any?): Boolean =
-            other is AnchorKey &&
-                subjectDer.contentEquals(other.subjectDer) &&
-                spkiDer.contentEquals(other.spkiDer)
+            other is AnchorKey && encodedDer.contentEquals(other.encodedDer)
     }
 
     private val systemAnchorCache: MutableSet<AnchorKey> = ConcurrentHashMap.newKeySet()
@@ -338,9 +335,9 @@ internal object AndroidCertVerifier {
     }
 
     /**
-     * Returns `true` only when [root] is positively identified as a user- or
-     * MDM-added certificate. System anchors and any unclassified anchor return
-     * `false` so revocation checking is never bypassed on lookup failure.
+     * Runs [X509TrustManagerExtensions.checkServerTrusted] on the bounded
+     * [chainVerifyThreads] pool so synchronous chain validation honours the
+     * caller's suspend-inclusive [deadlineMs].
      */
     private fun checkServerTrustedWithDeadline(
         trustManager: X509TrustManagerExtensions,
@@ -428,6 +425,11 @@ internal object AndroidCertVerifier {
         }
     }
 
+    /**
+     * Returns `true` only when [root] is positively identified as a user- or
+     * MDM-added certificate. System anchors and any unclassified anchor return
+     * `false` so revocation checking is never bypassed on lookup failure.
+     */
     private fun isKnownUserRoot(
         trustManager: X509TrustManagerExtensions,
         keyStore: KeyStore,
@@ -436,7 +438,7 @@ internal object AndroidCertVerifier {
         if (trustManager.isUserAddedCertificate(root)) {
             return true
         }
-        val key = AnchorKey(root.subjectX500Principal.encoded, root.publicKey.encoded)
+        val key = AnchorKey(root.encoded)
         if (key in systemAnchorCache) {
             return false
         }
