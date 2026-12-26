@@ -149,6 +149,10 @@ keyUsage = critical,keyCertSign
 basicConstraints = CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,OCSPSigning
+[direct_leaf]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
 EOF
 
 new_key() { openssl ecparam -name prime256v1 -genkey -noout -out "$1.key"; }
@@ -168,6 +172,14 @@ openssl req -x509 -new -config ca.cnf -extensions issuer -key root.key \
 new_key user_root
 openssl req -x509 -new -config ca.cnf -extensions issuer -key user_root.key \
   -subj /CN=user-root -days 5 -sha256 -out user_root.pem
+
+new_key direct_user_leaf
+openssl req -x509 -new -config ca.cnf -extensions direct_leaf -key direct_user_leaf.key \
+  -subj /CN=direct-user-leaf -days 5 -sha256 -out direct_user_leaf.pem
+
+new_key direct_sys_leaf
+openssl req -x509 -new -config ca.cnf -extensions direct_leaf -key direct_sys_leaf.key \
+  -subj /CN=direct-sys-leaf -days 5 -sha256 -out direct_sys_leaf.pem
 
 new_key other_ca
 openssl req -x509 -new -config ca.cnf -extensions issuer -key other_ca.key \
@@ -193,16 +205,40 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_inter.key 
 issue rsa_inter root 6 issuer
 
 # RSA leaf with digitalSignature-only KeyUsage (typical TLS 1.3 RSA leaf)
-# to verify authType derivation selects ECDHE_RSA rather than static RSA.
+# to verify authType derivation selects ECDHE_RSA rather than static RSA,
+# plus dual TLS 1.2/1.3 RSA leaf and negative KeyUsage leaves (RSA
+# keyEncipherment-only and EC keyAgreement-only) that must be rejected for
+# TLS 1.3 even with serverAuth EKU and a valid chain/CRL.
 cat >> ca.cnf <<'EOF'
 [rsa-leaf]
 basicConstraints = CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
 crlDistributionPoints = URI:http://crl.test/clean
+[rsa-dual-ku]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/clean
+[key-enc-only]
+basicConstraints = CA:FALSE
+keyUsage = critical, keyEncipherment
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/clean
+[ec-key-agree-only]
+basicConstraints = CA:FALSE
+keyUsage = critical, keyAgreement
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/clean
 EOF
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa-leaf.key 2>/dev/null
 issue rsa-leaf intermediate 99 rsa-leaf
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa-dual-ku.key 2>/dev/null
+issue rsa-dual-ku intermediate 98 rsa-dual-ku
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out key-enc-only.key 2>/dev/null
+issue key-enc-only intermediate 97 key-enc-only
+new_key ec-key-agree-only
+issue ec-key-agree-only intermediate 96 ec-key-agree-only
 
 # Leaf certificates with CRL distribution points.
 serial=100
@@ -725,6 +761,7 @@ class X509TrustManagerExtensions(private val tm: X509TrustManager) {
         host: String,
     ): List<X509Certificate> {
         ChainResolver.lastAuthType = authType
+        ChainResolver.onCheckServerTrusted?.invoke()
         val delay = ChainResolver.chainDelayMs
         if (delay > 0L) {
             try {
@@ -746,16 +783,20 @@ object ChainResolver {
     var systemRoot: X509Certificate? = null
     var userRoot: X509Certificate? = null
     var unknownRoot: X509Certificate? = null
+    var directUserLeaf: X509Certificate? = null
+    var directSysLeaf: X509Certificate? = null
     @Volatile var chainDelayMs: Long = 0L
     @Volatile var lastAuthType: String? = null
+    @Volatile var onCheckServerTrusted: (() -> Unit)? = null
 
     fun isUserRoot(cert: X509Certificate): Boolean =
-        userRoot?.encoded?.contentEquals(cert.encoded) == true
+        userRoot?.encoded?.contentEquals(cert.encoded) == true ||
+            directUserLeaf?.encoded?.contentEquals(cert.encoded) == true
 
     fun resolve(chain: Array<X509Certificate>): List<X509Certificate> {
         val out = chain.toMutableList()
         val last = out.last()
-        val anchors = listOfNotNull(systemRoot, userRoot, unknownRoot)
+        val anchors = listOfNotNull(systemRoot, userRoot, unknownRoot, directUserLeaf, directSysLeaf)
         for (anchor in anchors) {
             if (last.encoded.contentEquals(anchor.encoded)) return out
             if (last.issuerX500Principal == anchor.subjectX500Principal) {
@@ -814,10 +855,14 @@ class FakeAndroidCAStore : KeyStoreSpi() {
     private val sysRoot = cert("root")
     private val usrRoot = cert("user_root")
     private val unkRoot = cert("unknown_root")
+    private val directUsr = cert("direct_user_leaf")
+    private val directSys = cert("direct_sys_leaf")
     private val entries = mapOf(
         "system:root.0" to sysRoot,
         "user:user_root.0" to usrRoot,
         "unclassified:unknown.0" to unkRoot,
+        "user:direct_user_leaf.0" to directUsr,
+        "system:direct_sys_leaf.0" to directSys,
     )
     override fun engineAliases(): Enumeration<String> = Collections.enumeration(entries.keys)
     override fun engineContainsAlias(alias: String) = alias in entries
@@ -1060,6 +1105,8 @@ fun main() {
     ChainResolver.systemRoot = cert("root")
     ChainResolver.userRoot = cert("user_root")
     ChainResolver.unknownRoot = cert("unknown_root")
+    ChainResolver.directUserLeaf = cert("direct_user_leaf")
+    ChainResolver.directSysLeaf = cert("direct_sys_leaf")
     Security.addProvider(FakeRootsProvider())
 
     // Trigger AndroidCertVerifier init (wires SystemClock.elapsedRealtime) and
@@ -1805,12 +1852,22 @@ fun main() {
     expect("AndroidCertVerifier derived ECDHE_ECDSA authType for EC leaf", "ECDHE_ECDSA", ChainResolver.lastAuthType)
     expect("AndroidCertVerifier clean RSA digitalSignature-only leaf -> 0", "0", verifyAndroid("rsa-leaf", "intermediate"))
     expect("AndroidCertVerifier derived ECDHE_RSA authType for RSA leaf", "ECDHE_RSA", ChainResolver.lastAuthType)
+    expect("AndroidCertVerifier clean RSA dual digitalSignature+keyEncipherment leaf -> 0", "0", verifyAndroid("rsa-dual-ku", "intermediate"))
+    RevocationCheck.clearCacheForTesting()
+    val cleanHitsBeforeKeyUsage = hits["clean"]?.get() ?: 0
+    val keyEncOnlyRes = verifyAndroid("key-enc-only", "intermediate")
+    expect("AndroidCertVerifier RSA keyEncipherment-only leaf rejected -> 7", true, keyEncOnlyRes.startsWith("7:") && keyEncOnlyRes.contains("digitalSignature"))
+    val ecKeyAgreeRes = verifyAndroid("ec-key-agree-only", "intermediate")
+    expect("AndroidCertVerifier EC keyAgreement-only leaf rejected -> 7", true, ecKeyAgreeRes.startsWith("7:") && ecKeyAgreeRes.contains("digitalSignature"))
+    val caOnlyLeafRes = verifyAndroid("root")
+    expect("AndroidCertVerifier CA cert without digitalSignature rejected as leaf -> 7", true, caOnlyLeafRes.startsWith("7:") && caOnlyLeafRes.contains("digitalSignature"))
+    expect("KeyUsage rejection short-circuits before CRL HTTP fetch", cleanHitsBeforeKeyUsage, hits["clean"]?.get() ?: 0)
     expect("AndroidCertVerifier revoked chain -> 5", true, verifyAndroid("revoked", "intermediate").startsWith("5:"))
     expect("AndroidCertVerifier unavailable CRL -> 8", true, verifyAndroid("missing", "intermediate").startsWith("8:"))
     expect("AndroidCertVerifier stalled CRL -> 9", true, verifyAndroid("stall0", "intermediate", timeoutMs = 300L).startsWith("9:"))
     expect("AndroidCertVerifier user root skips unstapled revocation -> 0", "0", verifyAndroid("user-missing", "user_inter"))
-    expect("AndroidCertVerifier directly trusted user root skips unstapled revocation -> 0", "0", verifyAndroid("user_root"))
-    expect("AndroidCertVerifier directly trusted system root fails closed without issuer -> 8", true, verifyAndroid("root").startsWith("8:"))
+    expect("AndroidCertVerifier directly trusted user leaf skips unstapled revocation -> 0", "0", verifyAndroid("direct_user_leaf"))
+    expect("AndroidCertVerifier directly trusted system leaf fails closed without issuer -> 8", true, verifyAndroid("direct_sys_leaf").startsWith("8:"))
     expect("AndroidCertVerifier unclassified root still checks revocation -> 5", true, verifyAndroid("unknown-revoked", "unknown_inter").startsWith("5:"))
     expect("AndroidCertVerifier user root still rejects bad staple -> 5", true, verifyAndroid("user-missing", "user_inter", ocsp = byteArrayOf(1, 2, 3, 4)).startsWith("5:"))
     expect("AndroidCertVerifier system root rejects revoked staple -> 5", true, verifyAndroid("staple-leaf", "intermediate", ocsp = stapleRevoked).startsWith("5:"))
@@ -1879,6 +1936,118 @@ fun main() {
         )
     } finally {
         ChainResolver.chainDelayMs = 0L
+    }
+
+    // Exceptional worker completion (ExecutionException) observed after the
+    // caller's deadline must classify as TIMED_OUT (never a cert error or
+    // REVOCATION_UNAVAILABLE that could trigger hybrid fallback), while
+    // pre-expiry exceptions retain their normal error classification.
+    try {
+        ChainResolver.onCheckServerTrusted = { throw RuntimeException("simulated chain worker crash") }
+        expect(
+            "AndroidCertVerifier chain ExecutionException before deadline -> 4",
+            true,
+            verifyAndroid("clean", "intermediate", timeoutMs = 5_000L).startsWith("4:"),
+        )
+        ChainResolver.onCheckServerTrusted = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated chain worker crash after expiry")
+        }
+        expect(
+            "AndroidCertVerifier chain ExecutionException after deadline -> 9",
+            true,
+            verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
+        )
+    } finally {
+        ChainResolver.onCheckServerTrusted = null
+    }
+
+    try {
+        RevocationCheck.ocspVerifyHookForTesting = { throw RuntimeException("simulated ocsp verify crash") }
+        expect(
+            "stapled OCSP verify ExecutionException before deadline -> revoked",
+            RevocationCheck.RESULT_REVOKED,
+            checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 5_000L).code,
+        )
+        expect(
+            "live OCSP verify ExecutionException before deadline -> unavailable",
+            RevocationCheck.RESULT_UNAVAILABLE,
+            checkRev("ocsp-good", timeoutMs = 5_000L).code,
+        )
+        RevocationCheck.ocspVerifyHookForTesting = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated ocsp verify crash after expiry")
+        }
+        expect(
+            "stapled OCSP verify ExecutionException after deadline -> timed out",
+            RevocationCheck.RESULT_TIMED_OUT,
+            checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 1_000L).code,
+        )
+        expect(
+            "live OCSP verify ExecutionException after deadline -> timed out",
+            RevocationCheck.RESULT_TIMED_OUT,
+            checkRev("ocsp-good", timeoutMs = 1_000L).code,
+        )
+        expect(
+            "AndroidCertVerifier stapled OCSP verify ExecutionException after deadline -> 9",
+            true,
+            verifyAndroid("staple-leaf", "intermediate", ocsp = stapleGood, timeoutMs = 1_000L).startsWith("9:"),
+        )
+    } finally {
+        RevocationCheck.ocspVerifyHookForTesting = null
+    }
+
+    try {
+        RevocationCheck.ocspFetchHookForTesting = { throw RuntimeException("simulated ocsp fetch crash") }
+        expect(
+            "live OCSP fetch ExecutionException before deadline -> unavailable",
+            RevocationCheck.RESULT_UNAVAILABLE,
+            checkRev("ocsp-good", timeoutMs = 5_000L).code,
+        )
+        RevocationCheck.ocspFetchHookForTesting = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated ocsp fetch crash after expiry")
+        }
+        expect(
+            "live OCSP fetch ExecutionException after deadline -> timed out",
+            RevocationCheck.RESULT_TIMED_OUT,
+            checkRev("ocsp-good", timeoutMs = 1_000L).code,
+        )
+        expect(
+            "AndroidCertVerifier live OCSP fetch ExecutionException after deadline -> 9",
+            true,
+            verifyAndroid("ocsp-good", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
+        )
+    } finally {
+        RevocationCheck.ocspFetchHookForTesting = null
+    }
+
+    try {
+        RevocationCheck.clearCacheForTesting()
+        RevocationCheck.crlPostDownloadHookForTesting = { throw RuntimeException("simulated crl worker crash") }
+        expect(
+            "CRL worker ExecutionException before deadline -> unavailable",
+            RevocationCheck.RESULT_UNAVAILABLE,
+            checkRev("clean", timeoutMs = 5_000L).code,
+        )
+        RevocationCheck.clearCacheForTesting()
+        RevocationCheck.crlPostDownloadHookForTesting = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated crl worker crash after expiry")
+        }
+        expect(
+            "CRL worker ExecutionException after deadline -> timed out",
+            RevocationCheck.RESULT_TIMED_OUT,
+            checkRev("clean", timeoutMs = 1_000L).code,
+        )
+        RevocationCheck.clearCacheForTesting()
+        expect(
+            "AndroidCertVerifier CRL worker ExecutionException after deadline -> 9",
+            true,
+            verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
+        )
+    } finally {
+        RevocationCheck.crlPostDownloadHookForTesting = null
     }
 
     // 11. Burst of 12 stalled checks exceeds MAX_CRL_THREADS=8; all time out cleanly within budget.

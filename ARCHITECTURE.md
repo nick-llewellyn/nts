@@ -1279,12 +1279,13 @@ checks DER framing and hostname/SAN matching in Rust
 (`SystemClock.elapsedRealtime`, matching Rust's `Deadline` across deep
 sleep), delegates chain building and trust-anchor validation to
 Conscrypt's `X509TrustManagerExtensions.checkServerTrusted` (honouring
-system and user/MDM roots via `AndroidCAStore`), enforces leaf validity
-and `id-kp-serverAuth` EKU, and checks revocation against the same
-remaining deadline without calling OpenJDK's `CertPathValidator` CRL
-path (which routes every CRL through `X509Factory.intern(X509CRL)`
-under a process-wide static synchronized lock and expands
-multi-megabyte CRLs into hundreds of megabytes of Java heap):
+system and user/MDM roots via `AndroidCAStore`), enforces leaf validity,
+`id-kp-serverAuth` EKU, and `digitalSignature` KeyUsage (when present),
+and checks revocation against the same remaining deadline without
+calling OpenJDK's `CertPathValidator` CRL path (which routes every CRL
+through `X509Factory.intern(X509CRL)` under a process-wide static
+synchronized lock and expands multi-megabyte CRLs into hundreds of
+megabytes of Java heap):
 
 - **Positively identified user/MDM roots without a stapled OCSP
   response** (`isUserAddedCertificate` or `user:` keystore alias) skip

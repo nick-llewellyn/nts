@@ -235,6 +235,10 @@ internal object RevocationCheck {
     @Volatile
     internal var ocspVerifyHookForTesting: (() -> Unit)? = null
 
+    /** Package-internal hook for JVM tests to simulate live OCSP fetch faults. */
+    @Volatile
+    internal var ocspFetchHookForTesting: ((String) -> Unit)? = null
+
     /** Package-internal hook for JVM tests to simulate post-download CRL delay. */
     @Volatile
     internal var crlPostDownloadHookForTesting: ((String) -> Unit)? = null
@@ -615,6 +619,9 @@ internal object RevocationCheck {
             ocspVerifyThreads.remove(task)
             return Result.timedOut("$label validation interrupted")
         } catch (e: ExecutionException) {
+            if (isExpired(deadlineMs)) {
+                return Result.timedOut("$label validation timed out")
+            }
             val detail = "$label validation failed: ${e.cause?.message ?: e}"
             return if (isStapled) Result.revoked(detail) else Result.unavailable(detail)
         } catch (_: java.util.concurrent.CancellationException) {
@@ -709,6 +716,9 @@ internal object RevocationCheck {
                 is BytesOutcome.Unavailable -> lastUnavailable = fetched.reason
             }
         }
+        if (isExpired(deadlineMs)) {
+            return Result.timedOut("deadline expired during OCSP check")
+        }
         return Result.unavailable(lastUnavailable)
     }
 
@@ -725,6 +735,10 @@ internal object RevocationCheck {
         val cancelled = AtomicBoolean(false)
         val task = FutureTask(Callable {
             try {
+                if (cancelled.get() || isExpired(deadlineMs)) {
+                    return@Callable BytesOutcome.TimedOut("OCSP request timed out before start")
+                }
+                ocspFetchHookForTesting?.invoke(url)
                 if (cancelled.get() || isExpired(deadlineMs)) {
                     return@Callable BytesOutcome.TimedOut("OCSP request timed out before start")
                 }
@@ -775,6 +789,9 @@ internal object RevocationCheck {
             abortConnectionTask(task, ocspThreads, cancelled, activeConn)
             return BytesOutcome.TimedOut("OCSP request interrupted")
         } catch (e: ExecutionException) {
+            if (isExpired(deadlineMs)) {
+                return BytesOutcome.TimedOut("OCSP request timed out")
+            }
             return BytesOutcome.Unavailable("OCSP request failed: ${e.cause?.message ?: e}")
         } catch (_: java.util.concurrent.CancellationException) {
             return BytesOutcome.TimedOut("OCSP request cancelled")
@@ -894,6 +911,9 @@ internal object RevocationCheck {
             }
         }
 
+        if (isExpired(deadlineMs)) {
+            return Result.timedOut("deadline expired during CRL check")
+        }
         return Result.unavailable(lastUnavailable)
     }
 
@@ -1087,6 +1107,9 @@ internal object RevocationCheck {
             releaseWaiter(url, flight)
             return FetchOutcome.TimedOut("CRL download interrupted")
         } catch (e: ExecutionException) {
+            if (isExpired(deadlineMs)) {
+                return FetchOutcome.TimedOut("CRL download timed out")
+            }
             return FetchOutcome.Unavailable("CRL download failed: ${e.cause?.message ?: e}")
         } catch (_: java.util.concurrent.CancellationException) {
             return FetchOutcome.TimedOut("CRL download cancelled")
@@ -1381,6 +1404,9 @@ internal object RevocationCheck {
                 URI(currentUrl).toURL().openConnection() as? HttpURLConnection
                     ?: return BytesOutcome.Unavailable("$label URL is not HTTP(S)")
             } catch (e: Exception) {
+                if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
+                    return BytesOutcome.TimedOut("$label request timed out")
+                }
                 return BytesOutcome.Unavailable("$label URL open failed: ${e.message ?: e}")
             }
             activeConn.set(conn)
@@ -1466,6 +1492,9 @@ internal object RevocationCheck {
                 }
                 return BytesOutcome.Unavailable("$label download failed: ${e.message ?: e}")
             } catch (e: SecurityException) {
+                if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
+                    return BytesOutcome.TimedOut("$label download timed out")
+                }
                 return BytesOutcome.Unavailable("$label download blocked: ${e.message ?: e}")
             } finally {
                 activeConn.compareAndSet(conn, null)

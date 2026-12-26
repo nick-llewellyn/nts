@@ -34,13 +34,13 @@ import javax.net.ssl.X509TrustManager
  *
  * Delegates chain building and trust-anchor validation to Android's Conscrypt
  * [X509TrustManagerExtensions.checkServerTrusted] (fast, honours both system
- * and user/MDM roots via `AndroidCAStore`), checks leaf validity and
- * `id-kp-serverAuth` EKU, skips unstapled revocation checks only for
- * positively identified user/MDM roots (checking revocation conservatively for
- * system and unclassified anchors), and delegates revocation checking to
- * [RevocationCheck] (Conscrypt `OpenSSLX509CRL` + deadline-bounded HTTP fetch,
- * avoiding OpenJDK's `X509Factory.intern(X509CRL)` heap blowup and global
- * lock).
+ * and user/MDM roots via `AndroidCAStore`), checks leaf validity,
+ * `id-kp-serverAuth` EKU, and `digitalSignature` KeyUsage (when present),
+ * skips unstapled revocation checks only for positively identified user/MDM
+ * roots (checking revocation conservatively for system and unclassified
+ * anchors), and delegates revocation checking to [RevocationCheck] (Conscrypt
+ * `OpenSSLX509CRL` + deadline-bounded HTTP fetch, avoiding OpenJDK's
+ * `X509Factory.intern(X509CRL)` heap blowup and global lock).
  *
  * Hostname/SAN matching is performed on the Rust side via
  * `rustls::client::verify_server_name` before invoking this class, because
@@ -49,6 +49,7 @@ import javax.net.ssl.X509TrustManager
  */
 internal object AndroidCertVerifier {
     private const val TAG = "nts.AndroidCertVerifier"
+    private const val OID_KEY_USAGE = "2.5.29.15"
     private const val OID_EKU_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
     private const val MAX_CHAIN_VERIFY_THREADS = 8
     private const val MAX_CHAIN_VERIFY_QUEUE = 64
@@ -118,8 +119,10 @@ internal object AndroidCertVerifier {
      * Derives the TLS 1.3 authentication type for
      * [X509TrustManagerExtensions.checkServerTrusted] from [leaf]'s public-key
      * algorithm instead of hard-coding `"RSA"` (static RSA key exchange does
-     * not exist in TLS 1.3, and `ECDHE_RSA` / `ECDHE_ECDSA` / `GENERIC` match
-     * both Conscrypt and OpenJDK `KeyUsage` rules).
+     * not exist in TLS 1.3). Leaf `digitalSignature` KeyUsage is also enforced
+     * explicitly in [verifyCertificateChain] because Conscrypt's
+     * `checkServerTrusted` installs an EKU checker rather than a TLS leaf
+     * KeyUsage check.
      */
     internal fun authTypeForLeaf(leaf: X509Certificate): String =
         when (leaf.publicKey.algorithm.uppercase(Locale.ROOT)) {
@@ -232,6 +235,27 @@ internal object AndroidCertVerifier {
         }
         if (ekus != null && OID_EKU_SERVER_AUTH !in ekus) {
             return format(CODE_INVALID_EXTENSION, "certificate EKU does not allow serverAuth")
+        }
+
+        // TLS 1.3 authenticates the server by signing CertificateVerify
+        // (RFC 8446 §4.4.3). Conscrypt's TrustManagerImpl checks EKU but not
+        // leaf KeyUsage, and rustls's signature verifier does not inspect
+        // KeyUsage either, so enforce digitalSignature (bit 0, RFC 5280
+        // §4.2.1.3) whenever the leaf carries a KeyUsage extension.
+        val hasKeyUsageExt = leaf.getExtensionValue(OID_KEY_USAGE) != null
+        val keyUsage = try {
+            leaf.keyUsage
+        } catch (_: RuntimeException) {
+            return format(CODE_INVALID_EXTENSION, "invalid KeyUsage extension")
+        }
+        if (hasKeyUsageExt && keyUsage == null) {
+            return format(CODE_INVALID_EXTENSION, "unparsable KeyUsage extension")
+        }
+        if (keyUsage != null && (keyUsage.isEmpty() || !keyUsage[0])) {
+            return format(
+                CODE_INVALID_EXTENSION,
+                "certificate KeyUsage does not allow digitalSignature",
+            )
         }
 
         val trustManager = systemTrustManager
@@ -389,6 +413,11 @@ internal object AndroidCertVerifier {
                 format(CODE_TIMED_OUT, "chain validation interrupted"),
             )
         } catch (e: ExecutionException) {
+            if (RevocationCheck.isExpired(deadlineMs)) {
+                return ChainCheckOutcome.Rejected(
+                    format(CODE_TIMED_OUT, "deadline expired during chain validation"),
+                )
+            }
             return ChainCheckOutcome.Rejected(
                 format(CODE_UNKNOWN_CERT, e.cause?.message ?: e.toString()),
             )
