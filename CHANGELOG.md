@@ -62,7 +62,26 @@ tarball.
   connection refused, resets, and bare closes without an alert —
   including under `strictPostQuantum`) remain `NtsError.network`.
   `MockNtsApi` and `nts_cli --mock` now throw `NtsError.keProtocol` for
-  simulated strict post-quantum alert refusals to match.
+  simulated strict post-quantum alert refusals to match
+  ([#533](https://github.com/nick-llewellyn/nts/pull/533)).
+
+  **Caller impact / migration:**
+  - Retry loops that catch `NtsError.network` no longer retry TLS
+    certificate rejections, TLS alerts, post-handshake TLS record
+    errors, or TLS-time errors; handle `NtsError.keProtocol` explicitly,
+    and check the local clock, trust roots (`TrustMode` /
+    `customRoots`), and `CryptoPolicy` before treating a `keProtocol`
+    failure as a server fault.
+  - `ntsGetTime` and `ntsGetTimeStrict` bursts now stop immediately on
+    these TLS failures rather than spending the suspected-handshake
+    retry allowance reserved for `NtsError.network`.
+  - Non-strict-PQ TLS error messages now begin with `TLS: ` (substring
+    checks such as `invalid peer certificate` continue to match;
+    exact-string comparisons do not).
+  - The example CLI and probe tools now log these failures at `ERROR`
+    level with `error_type: "KeProtocol"` (instead of `WARN` /
+    `Network`), and `nts_health` classifies them as `nonConforming`
+    (instead of `notReplying`).
 - **On Android, the default trust mode no longer overrides a certificate
   that the platform reports as revoked.** Under
   `TrustMode.platformWithFallback` every `Revoked` result was retried

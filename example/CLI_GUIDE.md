@@ -434,7 +434,8 @@ full-chain verifier, while OS-level OCSP or revocation caching remains
 OS-dependent. On Apple platform modes (`platform-with-fallback` and
 `platform-only`), effective times before `2001-01-01T00:00:00Z` fail in
 `rustls-platform-verifier` (`FailedToGetCurrentTime`, surfaced as a
-network error) without construction-time fallback; on Windows platform
+`KeProtocol` error at `ERROR` level) without construction-time
+fallback; on Windows platform
 modes, effective times after `2185-07-21T23:34:33Z` fail closed before
 reaching the OS verifier to avoid an upstream `u64` `FILETIME` overflow
 (use `--trust-mode bundled-only` or `--trust-mode custom` for dates
@@ -546,10 +547,15 @@ Common variants:
   not the server (see [DNS pool line](#dns-pool-line-nts_dns_pool)).
 - `NoCookies` (warn) — the server reported no available cookies for the
   request, often after a cold start.
-- `Authentication` / `KeProtocol` / `NtpProtocol` (error) — the server
-  responded but the response did not pass the cryptographic or protocol
-  checks. These usually indicate a misconfigured or non-conforming
-  server.
+- `Authentication` / `KeProtocol` / `NtpProtocol` (error) — the peer
+  responded, or local TLS verification failed, without passing the
+  cryptographic, certificate, or protocol checks. `KeProtocol` covers
+  NTS-KE record violations as well as TLS certificate rejections,
+  TLS-time errors (such as Apple's pre-2001 `FailedToGetCurrentTime` or
+  a pre-1970 system clock), and `strict-post-quantum` handshake alerts;
+  check the local clock, trust roots (`--trust-mode` /
+  `--custom-roots`), and `--crypto-policy` before treating a
+  `KeProtocol` error as a server fault.
 
 ### Trust backend mismatch
 

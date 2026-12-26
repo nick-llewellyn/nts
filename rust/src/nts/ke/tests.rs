@@ -2702,35 +2702,54 @@ mod error_translation {
         use rustls::{AlertDescription, CertificateError, Error as TlsError};
         use std::io::ErrorKind;
 
-        let tls_errors = [
-            TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
-            TlsError::InvalidCertificate(CertificateError::Expired),
-            TlsError::InvalidCertificate(CertificateError::NotValidYet),
-            TlsError::InvalidCertificate(CertificateError::NotValidForName),
-            TlsError::InvalidCertificate(CertificateError::Revoked),
-            TlsError::AlertReceived(AlertDescription::HandshakeFailure),
-            TlsError::AlertReceived(AlertDescription::ProtocolVersion),
-            TlsError::DecryptError,
-            TlsError::NoApplicationProtocol,
-            TlsError::FailedToGetCurrentTime,
+        let tls_errors: [(&str, TlsError); 10] = [
+            (
+                "UnknownIssuer",
+                TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
+            ),
+            (
+                "Expired",
+                TlsError::InvalidCertificate(CertificateError::Expired),
+            ),
+            (
+                "NotValidYet",
+                TlsError::InvalidCertificate(CertificateError::NotValidYet),
+            ),
+            (
+                "NotValidForName",
+                TlsError::InvalidCertificate(CertificateError::NotValidForName),
+            ),
+            (
+                "Revoked",
+                TlsError::InvalidCertificate(CertificateError::Revoked),
+            ),
+            (
+                "HandshakeFailure",
+                TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+            ),
+            (
+                "ProtocolVersion",
+                TlsError::AlertReceived(AlertDescription::ProtocolVersion),
+            ),
+            ("DecryptError", TlsError::DecryptError),
+            ("NoApplicationProtocol", TlsError::NoApplicationProtocol),
+            ("FailedToGetCurrentTime", TlsError::FailedToGetCurrentTime),
         ];
 
         for phase in [KeTimeoutPhase::Tls, KeTimeoutPhase::KeRecordIo] {
-            for tls_err in &tls_errors {
+            for (label, tls_err) in &tls_errors {
                 let expected = tls_err.to_string();
                 let wrapped = std::io::Error::new(ErrorKind::InvalidData, tls_err.clone());
                 let ke = phase_io_to_ke(wrapped, phase);
                 assert!(
                     matches!(&ke, KeError::Tls(inner) if inner.to_string() == expected),
-                    "{phase:?} + {tls_err:?} -> {ke:?}; expected KeError::Tls",
+                    "{phase:?} / {label}: expected KeError::Tls",
                 );
                 match crate::api::nts::NtsError::from(ke) {
                     crate::api::nts::NtsError::KeProtocol { message, .. } => {
                         assert_eq!(message, format!("TLS: {expected}"));
                     }
-                    other => panic!(
-                        "{phase:?} + {tls_err:?} -> {other:?}; expected NtsError::KeProtocol",
-                    ),
+                    _ => panic!("{phase:?} / {label}: expected NtsError::KeProtocol"),
                 }
             }
 
@@ -5517,5 +5536,69 @@ pub(crate) mod loopback_preferred_aeads {
             other => panic!("Revoked must map to NtsError::KeProtocol, got {other:?}"),
         }
         server.join().expect("revoked loopback server");
+    }
+
+    /// End-to-end loopback regression for `read_to_end_capped`: once the
+    /// TLS 1.3 handshake and ALPN check have succeeded, a post-handshake
+    /// TLS record failure (here a corrupt encrypted application-data
+    /// record triggering `rustls::Error::DecryptError`) flows through
+    /// `rustls::Stream::read` -> `phase_io_to_ke(e, KeRecordIo)` and must
+    /// unwrap into `KeError::Tls` -> `NtsError::KeProtocol` with the
+    /// resolved `trust_backend` attached.
+    #[test]
+    fn loopback_post_handshake_tls_record_failure_surfaces_as_ke_protocol() {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            {
+                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_buf = [0u8; 64];
+                let n = stream.read(&mut req_buf).expect("read KE request");
+                assert!(n > 0, "expected non-empty NTS-KE request");
+            }
+            // Handshake and client request write have finished; inject a
+            // corrupt TLS 1.3 application-data record directly on the
+            // socket so `read_to_end_capped` hits `DecryptError`.
+            let mut corrupt_record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            corrupt_record.extend_from_slice(&[0xAA; 32]);
+            tcp.write_all(&corrupt_record)
+                .expect("write corrupt record");
+            let _ = tcp.flush();
+        });
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let err = perform_handshake(&req, &clock)
+            .expect_err("corrupt post-handshake TLS record must fail handshake");
+        assert!(
+            matches!(err.error, KeError::Tls(rustls::Error::DecryptError)),
+            "expected KeError::Tls(DecryptError), got {err:?}",
+        );
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::KeProtocol {
+                message,
+                trust_backend,
+            } => {
+                assert!(message.starts_with("TLS: "), "{message}");
+                assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+            }
+            other => panic!("corrupt TLS record must map to NtsError::KeProtocol, got {other:?}"),
+        }
+        server.join().expect("corrupt-record loopback server");
     }
 }

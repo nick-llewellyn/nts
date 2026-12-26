@@ -927,7 +927,8 @@ enum CryptoPolicy {
 ///   ([TrustMode.platformWithFallback] and [TrustMode.platformOnly]),
 ///   upstream `rustls-platform-verifier` rejects effective times before
 ///   `2001-01-01T00:00:00Z` with `FailedToGetCurrentTime` (surfaced as
-///   [NtsError.keProtocol]) before OS chain evaluation, with no
+///   [NtsError.keProtocol] since 14.0; [NtsError.network] in 13.x)
+///   before OS chain evaluation, with no
 ///   construction-time fallback — so an `exact` instant before 2001 (or
 ///   an `atLeast` floor before 2001 on a pre-2001 clock) passes
 ///   argument validation but fails in both platform modes; use
@@ -954,11 +955,11 @@ enum CryptoPolicy {
 /// clamp to Unix epoch `0` so [VerificationTime.exact] /
 /// [VerificationTime.atLeast] still run; with `null`, pre-epoch readings
 /// fail cleanly with a TLS time error (surfaced as
-/// [NtsError.keProtocol]) instead of panicking. Neither policy disables
-/// certificate, hostname or signature checks. On Android, the verifier
-/// and trusted roots can change as described above; use
-/// [TrustMode.custom] with the private CA if a time override must work
-/// with a private chain.
+/// [NtsError.keProtocol] since 14.0; [NtsError.network] in 13.x)
+/// instead of panicking. Neither policy disables certificate, hostname
+/// or signature checks. On Android, the verifier and trusted roots can
+/// change as described above; use [TrustMode.custom] with the private
+/// CA if a time override must work with a private chain.
 ///
 /// **Default session-cache and singleflight isolation:** cached sessions and
 /// in-flight singleflight handshakes are partitioned by exact
