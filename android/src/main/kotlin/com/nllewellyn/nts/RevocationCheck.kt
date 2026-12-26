@@ -197,8 +197,16 @@ internal object RevocationCheck {
     @Volatile
     internal var monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
+    /** Package-internal hook for JVM tests to simulate slow stapled OCSP validation. */
+    @Volatile
+    internal var stapleVerifyHookForTesting: (() -> Unit)? = null
+
+    // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
+    // the plugin stays compatible with `minSdk = 24` (Android 7.x).
     private val certFactory: ThreadLocal<CertificateFactory> =
-        ThreadLocal.withInitial { CertificateFactory.getInstance("X.509") }
+        object : ThreadLocal<CertificateFactory>() {
+            override fun initialValue(): CertificateFactory = CertificateFactory.getInstance("X.509")
+        }
 
     private val crlThreads = ThreadPoolExecutor(
         MAX_CRL_THREADS,
@@ -230,10 +238,16 @@ internal object RevocationCheck {
                 spkiDer.contentEquals(other.spkiDer)
     }
 
+    internal data class CrlDistributionPoint(
+        val urls: List<String>,
+        val normalizedNames: Set<String>,
+    )
+
     internal data class ParsedIdp(
         val hasDistributionPoint: Boolean,
         val hasRelativeDp: Boolean,
         val fullNameUris: Set<String>,
+        val onlyContainsUserCerts: Boolean,
         val onlyContainsCACerts: Boolean,
         val onlyContainsAttributeCerts: Boolean,
         val indirectCrl: Boolean,
@@ -330,24 +344,20 @@ internal object RevocationCheck {
         }
 
         if (ocspResponse != null && ocspResponse.isNotEmpty()) {
-            val stapleResult = verifyOcspResponseBytes(
+            return verifyStapledOcspWithDeadline(
                 leaf = leaf,
                 issuer = issuer,
                 ocspResponse = ocspResponse,
                 nowMs = nowMs,
-                isStapled = true,
+                deadlineMs = deadlineMs,
             )
-            if (stapleResult.code != RESULT_REVOKED && isExpired(deadlineMs)) {
-                return Result.timedOut("deadline expired during stapled OCSP validation")
-            }
-            return stapleResult
         }
 
-        val crlUrls = extractCrlUrls(leaf)
+        val crlDps = extractCrlDistributionPoints(leaf)
         val ocspUrls = extractOcspUrls(leaf)
 
-        if (crlUrls.isNotEmpty()) {
-            val crlResult = checkCrlUrls(leaf, issuer, crlUrls, nowMs, deadlineMs)
+        if (crlDps.isNotEmpty()) {
+            val crlResult = checkCrlDistributionPoints(leaf, issuer, crlDps, nowMs, deadlineMs)
             if (crlResult.code != RESULT_UNAVAILABLE) {
                 return crlResult
             }
@@ -372,6 +382,59 @@ internal object RevocationCheck {
         }
 
         return Result.unavailable("certificate has no HTTP(S) CRL distribution point or OCSP responder")
+    }
+
+    private fun verifyStapledOcspWithDeadline(
+        leaf: X509Certificate,
+        issuer: X509Certificate,
+        ocspResponse: ByteArray,
+        nowMs: Long,
+        deadlineMs: Long,
+    ): Result {
+        if (isExpired(deadlineMs)) {
+            return Result.timedOut("deadline expired before stapled OCSP validation")
+        }
+        val task = FutureTask(Callable {
+            stapleVerifyHookForTesting?.invoke()
+            verifyOcspResponseBytes(
+                leaf = leaf,
+                issuer = issuer,
+                ocspResponse = ocspResponse,
+                nowMs = nowMs,
+                isStapled = true,
+            )
+        })
+        ocspThreads.execute(task)
+        try {
+            while (true) {
+                val left = remainingMs(deadlineMs)
+                if (left <= 0L) {
+                    task.cancel(true)
+                    ocspThreads.remove(task)
+                    return Result.timedOut("stapled OCSP validation timed out")
+                }
+                val slice = left.coerceAtMost(5_000L)
+                try {
+                    val verdict = task.get(slice, TimeUnit.MILLISECONDS)
+                    if (verdict.code != RESULT_REVOKED && isExpired(deadlineMs)) {
+                        return Result.timedOut("stapled OCSP validation timed out")
+                    }
+                    return verdict
+                } catch (_: TimeoutException) {
+                    // Loop and re-check remainingMs(deadlineMs) against the
+                    // suspend-inclusive clock.
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            task.cancel(true)
+            ocspThreads.remove(task)
+            return Result.timedOut("stapled OCSP validation interrupted")
+        } catch (e: ExecutionException) {
+            return Result.revoked("stapled OCSP validation failed: ${e.cause?.message ?: e}")
+        } catch (_: java.util.concurrent.CancellationException) {
+            return Result.timedOut("stapled OCSP validation cancelled")
+        }
     }
 
     private fun verifyOcspResponseBytes(
@@ -531,10 +594,10 @@ internal object RevocationCheck {
         }
     }
 
-    private fun checkCrlUrls(
+    private fun checkCrlDistributionPoints(
         leaf: X509Certificate,
         issuer: X509Certificate,
-        crlUrls: List<String>,
+        crlDps: List<CrlDistributionPoint>,
         nowMs: Long,
         deadlineMs: Long,
     ): Result {
@@ -545,54 +608,64 @@ internal object RevocationCheck {
         }
 
         // Fast path: check cached entries across all candidate URLs before any network I/O.
-        for (dpUrl in crlUrls) {
-            if (isExpired(deadlineMs)) {
-                return Result.timedOut("deadline expired before cached CRL check")
+        for (dp in crlDps) {
+            for (dpUrl in dp.urls) {
+                if (isExpired(deadlineMs)) {
+                    return Result.timedOut("deadline expired before cached CRL check")
+                }
+                val cached = getCachedCrl(dpUrl, nowMs) ?: continue
+                val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, nowMs)
+                if (verdict.code == RESULT_REVOKED) {
+                    return verdict
+                }
+                if (isExpired(deadlineMs)) {
+                    return Result.timedOut("deadline expired during cached CRL validation")
+                }
+                if (verdict.code == RESULT_OK) {
+                    return verdict
+                }
+                evictCachedCrl(dpUrl, cached)
             }
-            val cached = getCachedCrl(dpUrl, nowMs) ?: continue
-            val verdict = validateAndCheckCrl(cached, leaf, issuer, dpUrl, nowMs)
-            if (verdict.code == RESULT_REVOKED) {
-                return verdict
-            }
-            if (isExpired(deadlineMs)) {
-                return Result.timedOut("deadline expired during cached CRL validation")
-            }
-            if (verdict.code == RESULT_OK) {
-                return verdict
-            }
-            evictCachedCrl(dpUrl, cached)
         }
 
         var lastUnavailable = "no CRL could be retrieved"
-        for (dpUrl in crlUrls) {
-            if (isExpired(deadlineMs)) {
-                return Result.timedOut("deadline expired during CRL check")
-            }
-            when (val fetched = fetchCrlSingleflight(dpUrl, nowMs, deadlineMs)) {
-                is FetchOutcome.Loaded -> {
-                    val verdict = validateAndCheckCrl(fetched.entry, leaf, issuer, dpUrl, nowMs)
-                    if (verdict.code == RESULT_REVOKED) {
-                        if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
-                            putCachedCrl(dpUrl, fetched.entry)
-                        }
-                        return verdict
-                    }
-                    if (isExpired(deadlineMs)) {
-                        return Result.timedOut("deadline expired during CRL validation")
-                    }
-                    if (verdict.code == RESULT_OK) {
-                        if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
-                            putCachedCrl(dpUrl, fetched.entry)
-                        }
-                        return verdict
-                    }
-                    lastUnavailable = verdict.message ?: lastUnavailable
+        for (dp in crlDps) {
+            for (dpUrl in dp.urls) {
+                if (isExpired(deadlineMs)) {
+                    return Result.timedOut("deadline expired during CRL check")
                 }
-                is FetchOutcome.TimedOut -> {
-                    return Result.timedOut(fetched.reason)
-                }
-                is FetchOutcome.Unavailable -> {
-                    lastUnavailable = fetched.reason
+                when (val fetched = fetchCrlSingleflight(dpUrl, nowMs, deadlineMs)) {
+                    is FetchOutcome.Loaded -> {
+                        val verdict = validateAndCheckCrl(
+                            fetched.entry,
+                            leaf,
+                            issuer,
+                            dp.normalizedNames,
+                            nowMs,
+                        )
+                        if (verdict.code == RESULT_REVOKED) {
+                            if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
+                                putCachedCrl(dpUrl, fetched.entry)
+                            }
+                            return verdict
+                        }
+                        if (isExpired(deadlineMs)) {
+                            return Result.timedOut("deadline expired during CRL validation")
+                        }
+                        if (verdict.code == RESULT_OK) {
+                            if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
+                                putCachedCrl(dpUrl, fetched.entry)
+                            }
+                            return verdict
+                        }
+                        lastUnavailable = verdict.message ?: lastUnavailable
+                    }
+                    is FetchOutcome.TimedOut -> {
+                        return Result.timedOut(fetched.reason)
+                    }
+                    is FetchOutcome.Unavailable -> {
+                        lastUnavailable = fetched.reason
+                    }
                 }
             }
         }
@@ -604,7 +677,7 @@ internal object RevocationCheck {
         cached: CachedCrl,
         leaf: X509Certificate,
         issuer: X509Certificate,
-        dpUrl: String,
+        dpNormalizedNames: Set<String>,
         nowMs: Long,
     ): Result {
         val crl = cached.crl
@@ -620,9 +693,15 @@ internal object RevocationCheck {
             return Result.unavailable("CRL nextUpdate has passed")
         }
         val idp = cached.idp
-        if (idp != null && idp.hasDistributionPoint) {
-            val normalizedDp = normalizeUri(dpUrl)
-            if (normalizedDp == null || normalizedDp !in idp.fullNameUris) {
+        if (idp != null) {
+            if (idp.onlyContainsUserCerts && leaf.basicConstraints >= 0) {
+                return Result.unavailable(
+                    "CRL IssuingDistributionPoint only covers end-entity certificates",
+                )
+            }
+            if (idp.hasDistributionPoint &&
+                dpNormalizedNames.none { it in idp.fullNameUris }
+            ) {
                 return Result.unavailable("CRL IssuingDistributionPoint does not match leaf DP")
             }
         }
@@ -809,6 +888,26 @@ internal object RevocationCheck {
                     return FetchOutcome.Unavailable("CRL carries unsupported critical extension $oid")
                 }
             }
+        }
+
+        // RFC 5280 §5.3: if any revoked-certificate entry carries an
+        // unrecognized critical CRL entry extension, the CRL MUST NOT be used
+        // to determine any certificate's revocation status. Scan raw DER bytes
+        // in place so we never materialize every entry into Java heap objects.
+        val derBytes = if (bytes.isNotEmpty() &&
+            bytes[0].toInt() == 0x30 &&
+            readDerTlv(bytes, 0, bytes.size)?.nextOffset == bytes.size
+        ) {
+            bytes
+        } else {
+            try {
+                crl.encoded
+            } catch (e: Exception) {
+                return FetchOutcome.Unavailable("CRL DER encoding unavailable: ${e.message ?: e}")
+            }
+        }
+        if (hasUnsupportedCriticalEntryExtension(derBytes)) {
+            return FetchOutcome.Unavailable("CRL carries unsupported critical entry extension")
         }
 
         val idpBytes = crl.getExtensionValue(OID_ISSUING_DISTRIBUTION_POINT)
@@ -1254,22 +1353,113 @@ internal object RevocationCheck {
     }
 
     /**
-     * Extracts eligible HTTP(S) CRL distribution point URLs from [cert]'s
-     * `2.5.29.31` extension. Skips partial-reason (`reasons`) and indirect
-     * (`cRLIssuer`) distribution points per RFC 5280 §6.3.3.
+     * Scans a DER-encoded `CertificateList` (`TBSCertList.revokedCertificates`)
+     * in place with zero per-entry object allocation, returning `true` if any
+     * revoked-certificate entry carries a critical CRL entry extension (or if
+     * the DER structure is malformed). Per RFC 5280 §5.3, no standard entry
+     * extension on a direct CRL may be marked critical (`certificateIssuer` is
+     * only for indirect CRLs, which are already rejected), so any critical
+     * entry extension invalidates the entire CRL for every certificate.
      */
-    internal fun extractCrlUrls(cert: X509Certificate): List<String> {
-        val extBytes = cert.getExtensionValue(OID_CRL_DISTRIBUTION_POINTS) ?: return emptyList()
-        return extractCrlUrlsFromExtension(extBytes)
+    internal fun hasUnsupportedCriticalEntryExtension(der: ByteArray): Boolean {
+        val outer = readDerTlv(der, 0, der.size) ?: return true
+        if (outer.tag != 0x30 || outer.nextOffset != der.size) return true
+        val tbs = readDerTlv(der, outer.valueStart, outer.valueEnd) ?: return true
+        if (tbs.tag != 0x30) return true
+
+        var pos = tbs.valueStart
+        val limit = tbs.valueEnd
+
+        // Optional version (INTEGER 0x02)
+        var field = readDerTlv(der, pos, limit) ?: return true
+        if (field.tag == 0x02) {
+            pos = field.nextOffset
+            field = readDerTlv(der, pos, limit) ?: return true
+        }
+        // signature (AlgorithmIdentifier SEQUENCE 0x30)
+        if (field.tag != 0x30) return true
+        pos = field.nextOffset
+        // issuer (Name SEQUENCE 0x30)
+        field = readDerTlv(der, pos, limit) ?: return true
+        if (field.tag != 0x30) return true
+        pos = field.nextOffset
+        // thisUpdate (UTCTime 0x17 or GeneralizedTime 0x18)
+        field = readDerTlv(der, pos, limit) ?: return true
+        if (field.tag != 0x17 && field.tag != 0x18) return true
+        pos = field.nextOffset
+        if (pos >= limit) return false
+
+        // Optional nextUpdate (UTCTime 0x17 or GeneralizedTime 0x18)
+        field = readDerTlv(der, pos, limit) ?: return true
+        if (field.tag == 0x17 || field.tag == 0x18) {
+            pos = field.nextOffset
+            if (pos >= limit) return false
+            field = readDerTlv(der, pos, limit) ?: return true
+        }
+
+        // Optional revokedCertificates (SEQUENCE OF SEQUENCE)
+        if (field.tag != 0x30) {
+            // Reached crlExtensions [0] (0xA0) with no revokedCertificates.
+            return false
+        }
+        var entryPos = field.valueStart
+        val revokedEnd = field.valueEnd
+        while (entryPos < revokedEnd) {
+            val entry = readDerTlv(der, entryPos, revokedEnd) ?: return true
+            if (entry.tag != 0x30) return true
+            entryPos = entry.nextOffset
+
+            val serial = readDerTlv(der, entry.valueStart, entry.valueEnd) ?: return true
+            if (serial.tag != 0x02) return true
+            val revDate = readDerTlv(der, serial.nextOffset, entry.valueEnd) ?: return true
+            if (revDate.tag != 0x17 && revDate.tag != 0x18) return true
+            if (revDate.nextOffset == entry.valueEnd) continue
+
+            val exts = readDerTlv(der, revDate.nextOffset, entry.valueEnd) ?: return true
+            if (exts.tag != 0x30 || exts.nextOffset != entry.valueEnd) return true
+            var extPos = exts.valueStart
+            while (extPos < exts.valueEnd) {
+                val ext = readDerTlv(der, extPos, exts.valueEnd) ?: return true
+                if (ext.tag != 0x30) return true
+                extPos = ext.nextOffset
+
+                val oid = readDerTlv(der, ext.valueStart, ext.valueEnd) ?: return true
+                if (oid.tag != 0x06) return true
+                val next = readDerTlv(der, oid.nextOffset, ext.valueEnd) ?: return true
+                if (next.tag == 0x01) {
+                    val critical = readDerBoolean(der, next.valueStart, next.valueEnd) ?: return true
+                    if (critical) return true
+                }
+            }
+        }
+        return false
     }
 
-    internal fun extractCrlUrlsFromExtension(extBytes: ByteArray): List<String> {
+    /**
+     * Extracts eligible HTTP(S) CRL distribution point entries from [cert]'s
+     * `2.5.29.31` extension, preserving each distribution point's fullName URI
+     * set for RFC 5280 §6.3.3 `IssuingDistributionPoint` matching without
+     * merging distinct distribution points. Skips partial-reason (`reasons`)
+     * and indirect (`cRLIssuer`) distribution points.
+     */
+    internal fun extractCrlDistributionPoints(cert: X509Certificate): List<CrlDistributionPoint> {
+        val extBytes = cert.getExtensionValue(OID_CRL_DISTRIBUTION_POINTS) ?: return emptyList()
+        return extractCrlDistributionPointsFromExtension(extBytes)
+    }
+
+    internal fun extractCrlUrls(cert: X509Certificate): List<String> =
+        extractCrlDistributionPoints(cert).flatMap { it.urls }
+
+    internal fun extractCrlDistributionPointsFromExtension(
+        extBytes: ByteArray,
+    ): List<CrlDistributionPoint> {
         val octets = unwrapOctetString(extBytes) ?: return emptyList()
         val seq = readDerTlv(extBytes, octets.valueStart, octets.valueEnd) ?: return emptyList()
         if (seq.tag != 0x30 || seq.nextOffset != octets.valueEnd) return emptyList()
 
-        val urls = ArrayList<String>()
-        val seenNormalized = HashSet<String>()
+        val result = ArrayList<CrlDistributionPoint>()
+        val seenUrlsGlobal = HashSet<String>()
+        var totalUrls = 0
         var pos = seq.valueStart
         while (pos < seq.valueEnd) {
             val dp = readDerTlv(extBytes, pos, seq.valueEnd) ?: return emptyList()
@@ -1304,17 +1494,23 @@ internal object RevocationCheck {
                     0xA2 -> hasCrlIssuer = true
                 }
             }
-            if (!hasReasons && !hasCrlIssuer && urls.size < MAX_URLS) {
+            if (!hasReasons && !hasCrlIssuer && dpUris.isNotEmpty() && totalUrls < MAX_URLS) {
+                val normalizedNames = HashSet<String>()
+                val fetchUrls = ArrayList<String>()
                 for (uri in dpUris) {
                     val norm = normalizeUri(uri) ?: continue
-                    if (seenNormalized.add(norm)) {
-                        urls.add(uri)
-                        if (urls.size >= MAX_URLS) break
+                    normalizedNames.add(norm)
+                    if (totalUrls < MAX_URLS && seenUrlsGlobal.add(norm)) {
+                        fetchUrls.add(uri)
+                        totalUrls++
                     }
+                }
+                if (fetchUrls.isNotEmpty()) {
+                    result.add(CrlDistributionPoint(fetchUrls, normalizedNames))
                 }
             }
         }
-        return urls
+        return result
     }
 
     internal fun parseIssuingDistributionPoint(extBytes: ByteArray): ParsedIdp? {
@@ -1325,6 +1521,7 @@ internal object RevocationCheck {
         var hasDistributionPoint = false
         var hasRelativeDp = false
         val fullNameUris = HashSet<String>()
+        var onlyContainsUserCerts = false
         var onlyContainsCACerts = false
         var onlyContainsAttributeCerts = false
         var indirectCrl = false
@@ -1360,9 +1557,8 @@ internal object RevocationCheck {
                     }
                 }
                 0x81 -> {
-                    if (readDerBoolean(extBytes, field.valueStart, field.valueEnd) == null) {
-                        return null
-                    }
+                    onlyContainsUserCerts = readDerBoolean(extBytes, field.valueStart, field.valueEnd)
+                        ?: return null
                 }
                 0x82 -> {
                     onlyContainsCACerts = readDerBoolean(extBytes, field.valueStart, field.valueEnd)
@@ -1384,6 +1580,7 @@ internal object RevocationCheck {
             hasDistributionPoint = hasDistributionPoint,
             hasRelativeDp = hasRelativeDp,
             fullNameUris = fullNameUris,
+            onlyContainsUserCerts = onlyContainsUserCerts,
             onlyContainsCACerts = onlyContainsCACerts,
             onlyContainsAttributeCerts = onlyContainsAttributeCerts,
             indirectCrl = indirectCrl,

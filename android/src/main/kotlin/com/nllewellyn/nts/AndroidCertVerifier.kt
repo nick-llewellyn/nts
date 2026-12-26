@@ -61,8 +61,12 @@ internal object AndroidCertVerifier {
         RevocationCheck.monotonicClockMs = { SystemClock.elapsedRealtime() }
     }
 
+    // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
+    // the plugin stays compatible with `minSdk = 24` (Android 7.x).
     private val certFactory: ThreadLocal<CertificateFactory> =
-        ThreadLocal.withInitial { CertificateFactory.getInstance("X.509") }
+        object : ThreadLocal<CertificateFactory>() {
+            override fun initialValue(): CertificateFactory = CertificateFactory.getInstance("X.509")
+        }
 
     private class AnchorKey(
         private val subjectDer: ByteArray,

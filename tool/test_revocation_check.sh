@@ -70,6 +70,16 @@ crl_extensions = ext_idp_ca_only
 issuingDistributionPoint = critical, @idp_ca_only_sect
 [idp_ca_only_sect]
 onlyCA = TRUE
+[crl_idp_mirror]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_mirror
+[ext_idp_mirror]
+issuingDistributionPoint = critical, @idp_mirror_sect
+[idp_mirror_sect]
+fullname = URI:http://crl.test/dp-mirror-a-503
+onlyuser = TRUE
 [crl_unknown_crit]
 database = index.txt
 default_md = sha256
@@ -169,6 +179,60 @@ EOF
 new_key failover
 issue failover intermediate "$serial" failover
 
+# Single DistributionPoint with two mirror URIs [dp-mirror-a-503, dp-mirror-b]
+# where the CRL's IDP names ONLY dp-mirror-a-503 (valid per RFC 5280 §6.3.3).
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[dp-mirror-failover]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = dp_mirror_one_sect
+[dp_mirror_one_sect]
+fullname = @dp_mirror_uris
+[dp_mirror_uris]
+URI.0 = http://crl.test/dp-mirror-a-503
+URI.1 = http://crl.test/dp-mirror-b
+EOF
+new_key dp-mirror-failover
+issue dp-mirror-failover intermediate "$serial" dp-mirror-failover
+
+# Two DISTINCT DistributionPoints (DP1=[dp-mirror-a-503], DP2=[dp-mirror-b]):
+# CRL fetched from DP2 has IDP naming only dp-mirror-a-503, which MUST NOT
+# match across distinct distribution points.
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[dp-two-shards]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = dp_shard1_sect, dp_shard2_sect
+[dp_shard1_sect]
+fullname = URI:http://crl.test/dp-mirror-a-503
+[dp_shard2_sect]
+fullname = URI:http://crl.test/dp-mirror-b
+EOF
+new_key dp-two-shards
+issue dp-two-shards intermediate "$serial" dp-two-shards
+
+# CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[ca-leaf-user-crl]
+basicConstraints = critical, CA:TRUE
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/idp-clean
+EOF
+new_key ca-leaf-user-crl
+issue ca-leaf-user-crl intermediate "$serial" ca-leaf-user-crl
+
+# Clean leaf pointing at a CRL carrying an unknown critical entry extension
+# on an unrelated revoked serial (must reject for every leaf per RFC 5280 §5.3).
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[entry-crit]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/entry-crit
+EOF
+new_key entry-crit
+issue entry-crit intermediate "$serial" entry-crit
+
 # Indirect / reason-restricted DP leaf (must be skipped -> unavailable).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -248,8 +312,15 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_wrong -keyfile intermediate.key 
   -cert intermediate.pem -out idp_wrong.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_idp_ca_only -keyfile intermediate.key \
   -cert intermediate.pem -out idp_ca_only.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_mirror -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_mirror.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
+
+# Build a cryptographically valid DER CRL signed by intermediate.key whose
+# revoked entry (serial 0x9999, distinct from clean leaf) carries an unknown
+# critical CRL entry extension (OID 1.2.3.4.5.6.8).
+openssl pkcs8 -topk8 -nocrypt -in intermediate.key -outform DER -out intermediate.pk8 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown -keyfile unknown_inter.key \
   -cert unknown_inter.pem -out unknown_inter.crl 2>/dev/null
 
@@ -364,15 +435,21 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.security.Key
+import java.security.KeyFactory
 import java.security.KeyStoreSpi
 import java.security.Provider
 import java.security.Security
+import java.security.Signature
 import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
+import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Enumeration
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -452,6 +529,58 @@ fun verifyAndroid(
 
 fun countThreads(name: String) = Thread.getAllStackTraces().keys.count { it.name == name }
 
+fun derTlv(tag: Int, value: ByteArray): ByteArray {
+    val len = value.size
+    val lenBytes = when {
+        len < 0x80 -> byteArrayOf(len.toByte())
+        len <= 0xFF -> byteArrayOf(0x81.toByte(), len.toByte())
+        else -> byteArrayOf(0x82.toByte(), (len ushr 8).toByte(), len.toByte())
+    }
+    return byteArrayOf(tag.toByte()) + lenBytes + value
+}
+
+fun buildCriticalEntryExtCrl(issuer: X509Certificate, pk8Der: ByteArray): ByteArray {
+    val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    val now = System.currentTimeMillis()
+    val thisUpd = fmt.format(Date(now - 60_000L)).toByteArray(Charsets.US_ASCII)
+    val nextUpd = fmt.format(Date(now + 24L * 3_600_000L)).toByteArray(Charsets.US_ASCII)
+    val revDate = fmt.format(Date(now - 120_000L)).toByteArray(Charsets.US_ASCII)
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+    val sigAlgId = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x04, 0x03, 0x02)))
+    // Unknown critical entry extension OID 1.2.3.4.5.6.8
+    val critExt = derTlv(
+        0x30,
+        derTlv(0x06, byteArrayOf(0x2a, 0x03, 0x04, 0x05, 0x06, 0x08)) +
+            derTlv(0x01, byteArrayOf(0xff.toByte())) +
+            derTlv(0x04, derTlv(0x0c, "crit".toByteArray(Charsets.UTF_8))),
+    )
+    // Revoked entry for unrelated serial 0x9999 with critical entry extension.
+    val revokedEntry = derTlv(
+        0x30,
+        derTlv(0x02, byteArrayOf(0x00, 0x99.toByte(), 0x99.toByte())) +
+            derTlv(0x17, revDate) +
+            derTlv(0x30, critExt),
+    )
+    val tbs = derTlv(
+        0x30,
+        derTlv(0x02, byteArrayOf(0x01)) + // v2
+            sigAlgId +
+            issuer.subjectX500Principal.encoded +
+            derTlv(0x17, thisUpd) +
+            derTlv(0x17, nextUpd) +
+            derTlv(0x30, revokedEntry),
+    )
+    val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pk8Der))
+    val sig = Signature.getInstance("SHA256withECDSA").apply {
+        initSign(priv)
+        update(tbs)
+    }.sign()
+    val sigBits = derTlv(0x03, byteArrayOf(0x00) + sig)
+    return derTlv(0x30, tbs + sigAlgId + sigBits)
+}
+
 fun main() {
     Thread.setDefaultUncaughtExceptionHandler { _, e ->
         System.err.println("FAIL: ${e.stackTraceToString()}")
@@ -465,6 +594,8 @@ fun main() {
     // Trigger AndroidCertVerifier init (wires SystemClock.elapsedRealtime) and
     // verify bootstrap readiness.
     expect("AndroidCertVerifier.isAvailable()", true, AndroidCertVerifier.isAvailable())
+
+    val critEntryCrlDer = buildCriticalEntryExtCrl(cert("intermediate"), File("intermediate.pk8").readBytes())
 
     val hits = ConcurrentHashMap<String, AtomicInteger>()
     val stalled = AtomicInteger()
@@ -533,8 +664,12 @@ fun main() {
                 exchange.responseHeaders.add("Location", "file:///etc/hosts")
                 exchange.sendResponseHeaders(302, -1)
             }
-            path == "fail-503" -> {
+            path == "fail-503" || path == "dp-mirror-a-503" -> {
                 exchange.sendResponseHeaders(503, -1)
+            }
+            path == "entry-crit" -> {
+                exchange.sendResponseHeaders(200, critEntryCrlDer.size.toLong())
+                exchange.responseBody.use { it.write(critEntryCrlDer) }
             }
             path == "oversized-hdr" -> {
                 val bigLen = (RevocationCheck.MAX_CRL_BYTES + 1).toLong()
@@ -605,6 +740,7 @@ fun main() {
                     "idp-clean", "idp-revoked" -> "idp_match.crl"
                     "idp-wrong" -> "idp_wrong.crl"
                     "idp-ca-only" -> "idp_ca_only.crl"
+                    "dp-mirror-b" -> "idp_mirror.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
                     "unknown-revoked" -> "unknown_inter.crl"
@@ -677,7 +813,22 @@ fun main() {
     expect("critical IDP matching leaf DP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("idp-revoked").code)
     expect("critical IDP wrong shard blocked (partition substitution)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-wrong").code)
     expect("critical IDP onlyContainsCACerts rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-ca-only").code)
+    expect("critical IDP onlyContainsUserCerts rejects CA leaf", RevocationCheck.RESULT_UNAVAILABLE, checkRev("ca-leaf-user-crl").code)
+
+    // Per-DP fullName intersection: same DP [A(503), B] matches IDP=[A],
+    // while distinct DPs DP1=[A(503)] + DP2=[B] must NOT match across shards.
+    RevocationCheck.clearCacheForTesting()
+    val mirrorABefore = hits["dp-mirror-a-503"]?.get() ?: 0
+    val mirrorBBefore = hits["dp-mirror-b"]?.get() ?: 0
+    expect("same-DP mirror failover matches IDP naming failed mirror A", RevocationCheck.RESULT_OK, checkRev("dp-mirror-failover").code)
+    expect("same-DP mirror failover tried mirror A first", mirrorABefore + 1, hits["dp-mirror-a-503"]?.get())
+    expect("same-DP mirror failover fetched mirror B", mirrorBBefore + 1, hits["dp-mirror-b"]?.get())
+    expect("distinct-DP shard does not match another DP's IDP name", RevocationCheck.RESULT_UNAVAILABLE, checkRev("dp-two-shards").code)
+
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
+    val entryCritRes = checkRev("entry-crit")
+    expect("unknown critical CRL entry extension rejects unrevoked leaf", RevocationCheck.RESULT_UNAVAILABLE, entryCritRes.code)
+    expect("unknown critical entry ext reason mentions entry extension", true, entryCritRes.message?.contains("critical entry extension") == true)
     expect("reason-restricted leaf DP skipped", RevocationCheck.RESULT_UNAVAILABLE, checkRev("reasons-dp").code)
     expect("cert with no CRL and no OCSP", RevocationCheck.RESULT_UNAVAILABLE, checkRev("no-rev-info").code)
 
@@ -714,6 +865,16 @@ fun main() {
     expect("stapled OCSP stale", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = stapleGood, nowMs = now + 24L * 3_600_000L).code)
     expect("stapled OCSP corrupt bytes rejected", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = byteArrayOf(1, 2, 3, 4)).code)
     expect("stapled OCSP made zero live HTTP requests", true, hits.keys.none { it.startsWith("staple-leaf") })
+    try {
+        RevocationCheck.stapleVerifyHookForTesting = { Thread.sleep(300) }
+        val stapleTimeoutStart = System.nanoTime()
+        val stapleTimeoutRes = checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 120L)
+        val stapleTimeoutMs = (System.nanoTime() - stapleTimeoutStart) / 1_000_000L
+        expect("slow stapled OCSP bounded by deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, stapleTimeoutRes.code)
+        expect("slow stapled OCSP returned near deadline ($stapleTimeoutMs ms)", true, stapleTimeoutMs in 80..260)
+    } finally {
+        RevocationCheck.stapleVerifyHookForTesting = null
+    }
 
     // 8. Live OCSP-only & CRL-to-OCSP fallback (direct POST on isolated OCSP pool).
     val postBefore = ocspPostCount.get()
