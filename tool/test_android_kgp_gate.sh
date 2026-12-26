@@ -16,15 +16,13 @@
 # The matrix only configures the module (`:nts:tasks`); compiling would
 # pull in the Flutter embedding, which is the host app's to provide.
 # Configuring never resolves dependencies, so two further checks resolve
-# the module's runtime classpath and assert that the
-# rustls-platform-verifier AAR it declares -- at the version in
-# `rust/Cargo.lock` -- downloads from the repository the module injects,
-# and from settings alone under the `RepositoriesMode.PREFER_SETTINGS`
-# recipe documented in android/build.gradle.kts.
+# the module's runtime classpath with only `google()` and `mavenCentral()`
+# (under both `RepositoriesMode.FAIL_ON_PROJECT_REPOS` and Flutter's
+# `allprojects` layout) and assert that no `rustls-platform-verifier` AAR
+# is pulled in and that the bundled `network_security_config.xml` is valid.
 #
 # Requires: a JDK, an Android SDK (ANDROID_HOME or ANDROID_SDK_ROOT),
-# network access to github.com (where upstream hosts the AAR), and
-# Gradle -- either the example app's wrapper, if a local Flutter build
+# and Gradle -- either the example app's wrapper, if a local Flutter build
 # has materialised it, or `gradle` on PATH.
 #
 # Run locally:  sh tool/test_android_kgp_gate.sh
@@ -110,18 +108,6 @@ if [ -z "$SDK_DIR" ]; then
   echo "ERROR: set ANDROID_HOME or ANDROID_SDK_ROOT to an Android SDK" >&2
   exit 1
 fi
-VERIFIER_VERSION=$(awk '$0 == "name = \"rustls-platform-verifier-android\"" { f = 1; next }
-  f && /^version = / { gsub(/"/, "", $3); print $3; exit }' "$REPO_ROOT/rust/Cargo.lock")
-[ -n "$VERIFIER_VERSION" ] || {
-  echo "ERROR: rustls-platform-verifier-android not found in $REPO_ROOT/rust/Cargo.lock" >&2
-  exit 1
-}
-VERIFIER_MAVEN_URL=$(awk 'f { gsub(/[ "]/, ""); print; exit }
-  $0 == "val rustlsPlatformVerifierMavenUrl =" { f = 1 }' "$REPO_ROOT/android/build.gradle.kts")
-[ -n "$VERIFIER_MAVEN_URL" ] || {
-  echo "ERROR: rustlsPlatformVerifierMavenUrl not found in $REPO_ROOT/android/build.gradle.kts" >&2
-  exit 1
-}
 
 # Match the example's AGP, Kotlin classpath pin and Gradle wrapper.
 AGP_VERSION=$(sed -n 's/.*id("com.android.application") version "\([^"]*\)".*/\1/p' \
@@ -164,10 +150,23 @@ printf 'sdk.dir=%s\n' "$SDK_DIR" > "$WORK_DIR/local.properties"
 
 # The example declares KGP on the classpath without applying it. Also
 # cover built-in hosts that rely only on the Kotlin version in AGP.
+# Enforce RepositoriesMode.FAIL_ON_PROJECT_REPOS here so any accidental
+# project-level repository added to android/build.gradle.kts fails every leg.
 write_settings() {
   kgp_declaration=''
   if [ "$1" = pinned ]; then
     kgp_declaration="    id(\"org.jetbrains.kotlin.android\") version \"$KGP_VERSION\" apply false"
+  fi
+  repo_mode=${2:-fail_on_project}
+  repo_block=''
+  if [ "$repo_mode" = fail_on_project ]; then
+    repo_block='dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}'
   fi
   cat > "$WORK_DIR/settings.gradle.kts" <<EOF
 pluginManagement {
@@ -177,6 +176,8 @@ pluginManagement {
         gradlePluginPortal()
     }
 }
+
+$repo_block
 
 plugins {
     id("com.android.library") version "$AGP_VERSION" apply false
@@ -193,11 +194,14 @@ gradle.projectsEvaluated {
     val applied = nts.plugins.hasPlugin("org.jetbrains.kotlin.android")
     println("NTS_PROBE kgp=\$applied")
 
-    // Resolving the runtime classpath downloads the AAR, which
-    // configuring alone never does.
+    // Resolving the runtime classpath proves :nts needs no third-party
+    // Maven repo and pulls no rustls-platform-verifier AAR.
     val runtime = nts.configurations.getByName("releaseRuntimeClasspath")
-    nts.tasks.register("ntsProbeVerifierAar") {
-        doLast { runtime.files.forEach { println("NTS_PROBE artifact=\${it.name}") } }
+    nts.tasks.register("ntsProbeRuntimeClasspath") {
+        doLast {
+            runtime.files.forEach { println("NTS_PROBE artifact=\${it.name}") }
+            println("NTS_PROBE classpath_resolved=true")
+        }
     }
 }
 EOF
@@ -267,54 +271,175 @@ probe false false ok     true
 probe false true  ok     false
 
 echo
-echo "=== rustls-platform-verifier AAR resolution ==="
+echo "=== Runtime classpath under RepositoriesMode.FAIL_ON_PROJECT_REPOS ==="
 cat > "$WORK_DIR/gradle.properties" <<EOF
 android.useAndroidX=true
 android.newDsl=false
 android.builtInKotlin=false
 EOF
 out="$WORK_DIR/out.txt"
-expected="rustls-platform-verifier-$VERIFIER_VERSION.aar"
 set +e
-run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
+run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
 rc=$?
 set -e
-if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves $expected"
+if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
+  && ! grep -qF 'rustls-platform-verifier' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under FAIL_ON_PROJECT_REPOS without verifier AAR"
 else
-  fail=$((fail + 1)); echo "  FAIL: expected to resolve $expected (rc=$rc)" >&2
+  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under FAIL_ON_PROJECT_REPOS (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
 fi
 
 echo
-echo "=== AAR resolution under RepositoriesMode.PREFER_SETTINGS ==="
-# Gradle ignores the module's project-level repositories in this mode,
-# so the AAR must resolve from the settings declaration alone. The
-# warning Gradle logs for each ignored repository confirms the mode
-# took effect.
-cat >> "$WORK_DIR/settings.gradle.kts" <<EOF
-
-dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+echo "=== Runtime classpath under Flutter allprojects repositories ==="
+write_settings pinned allprojects
+cat > "$WORK_DIR/build.gradle.kts" <<'EOF'
+allprojects {
     repositories {
         google()
         mavenCentral()
-        maven {
-            url = uri("$VERIFIER_MAVEN_URL")
-            content { includeGroup("org.rustls") }
-        }
     }
 }
 EOF
 set +e
-run_gradle :nts:ntsProbeVerifierAar >"$out" 2>&1
+run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
 rc=$?
 set -e
-if [ "$rc" -eq 0 ] && grep -qxF "NTS_PROBE artifact=$expected" "$out" \
-  && grep -qF 'prefer settings repositories over project repositories' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves $expected from settings repositories"
+if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
+  && ! grep -qF 'rustls-platform-verifier' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under allprojects without verifier AAR"
 else
-  fail=$((fail + 1)); echo "  FAIL: expected to resolve $expected from settings repositories (rc=$rc)" >&2
+  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under allprojects (rc=$rc)" >&2
+  sed 's/^/    | /' "$out" >&2
+fi
+
+echo
+echo "=== Bundled network_security_config.xml XML & negative-test check ==="
+nsc="$REPO_ROOT/android/src/main/res/xml/network_security_config.xml"
+manifest="$REPO_ROOT/android/src/main/AndroidManifest.xml"
+set +e
+python3 - "$manifest" "$nsc" "$WORK_DIR" >"$out" 2>&1 <<'PY'
+import hashlib, os, sys, xml.etree.ElementTree as ET
+
+manifest_path, nsc_path, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+EXPECTED_DOMAIN_COUNT = 382
+EXPECTED_DOMAIN_SHA256 = "b240b8685d9cff6be3106b6ae66b89a1c94432c031f3b0c00e7525f52ff50fa5"
+REQUIRED_SPOT_DOMAINS = (
+    "c.pki.goog",
+    "crl.ssl.com",
+    "crl3.digicert.com",
+    "e384-dvtlsca2026-crl.e-szigno.hu",
+    "x1.c.lencr.org",
+)
+
+def validate_manifest(path):
+    root = ET.parse(path).getroot()
+    if root.tag != "manifest":
+        raise ValueError(f"expected <manifest> root, got <{root.tag}>")
+    perms = list(root.iter("uses-permission"))
+    if perms:
+        raise ValueError(f"plugin manifest must not declare uses-permission: {[p.attrib for p in perms]}")
+    apps = root.findall("application")
+    if len(apps) != 1:
+        raise ValueError(f"expected 1 <application> element, got {len(apps)}")
+    cfg = apps[0].attrib.get(f"{ANDROID_NS}networkSecurityConfig")
+    if cfg != "@xml/network_security_config":
+        raise ValueError(f"unexpected android:networkSecurityConfig={cfg!r}")
+
+def validate_nsc(path):
+    root = ET.parse(path).getroot()
+    if root.tag != "network-security-config":
+        raise ValueError(f"expected <network-security-config>, got <{root.tag}>")
+    base_cfgs = root.findall("base-config")
+    if len(base_cfgs) != 1 or base_cfgs[0].attrib.get("cleartextTrafficPermitted") != "false":
+        raise ValueError("expected exactly one <base-config cleartextTrafficPermitted=\"false\"/>")
+    dom_cfgs = root.findall("domain-config")
+    if len(dom_cfgs) != 1 or dom_cfgs[0].attrib.get("cleartextTrafficPermitted") != "true":
+        raise ValueError("expected exactly one <domain-config cleartextTrafficPermitted=\"true\">")
+    entries = []
+    for child in dom_cfgs[0]:
+        if child.tag != "domain":
+            raise ValueError(f"unexpected element <{child.tag}> inside <domain-config>")
+        host = (child.text or "").strip()
+        inc = child.attrib.get("includeSubdomains")
+        if not host or host != host.lower() or inc != "true":
+            raise ValueError(f"invalid domain entry host={host!r} includeSubdomains={inc!r}")
+        entries.append((host, inc))
+    if entries != sorted(entries) or len(entries) != len(set(entries)):
+        raise ValueError("domain entries must be strictly sorted and unique")
+    if len(entries) != EXPECTED_DOMAIN_COUNT:
+        raise ValueError(f"expected {EXPECTED_DOMAIN_COUNT} domains, got {len(entries)}")
+    hosts = {h for h, _ in entries}
+    for req in REQUIRED_SPOT_DOMAINS:
+        if req not in hosts:
+            raise ValueError(f"missing required CRL host {req}")
+    digest = hashlib.sha256(
+        ("\n".join(f"{h}:{inc}" for h, inc in entries) + "\n").encode("utf-8")
+    ).hexdigest()
+    if digest != EXPECTED_DOMAIN_SHA256:
+        raise ValueError(f"domain fixture sha256 mismatch: got {digest}")
+
+def expect_reject(label, fn, path):
+    try:
+        fn(path)
+    except ValueError:
+        return
+    raise AssertionError(f"negative test failed: {label} was unexpectedly accepted")
+
+# 1. Validate real repository files.
+validate_manifest(manifest_path)
+validate_nsc(nsc_path)
+
+# 2. Negative self-tests proving comments or stripped policies cannot slip past.
+raw_manifest = open(manifest_path, encoding="utf-8").read()
+raw_nsc = open(nsc_path, encoding="utf-8").read()
+
+neg_no_app = os.path.join(work_dir, "manifest_no_app.xml")
+with open(neg_no_app, "w", encoding="utf-8") as f:
+    # Remove real <application .../> while leaving the comment mentioning @xml/network_security_config.
+    start = raw_manifest.index("<application")
+    end = raw_manifest.index("/>", start) + 2
+    f.write(raw_manifest[:start] + raw_manifest[end:])
+expect_reject("manifest missing <application> wiring (comment only)", validate_manifest, neg_no_app)
+
+neg_perm = os.path.join(work_dir, "manifest_internet.xml")
+with open(neg_perm, "w", encoding="utf-8") as f:
+    f.write(raw_manifest.replace(
+        "<application",
+        '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
+        1,
+    ))
+expect_reject("manifest declaring INTERNET permission", validate_manifest, neg_perm)
+
+neg_base = os.path.join(work_dir, "nsc_base_true.xml")
+with open(neg_base, "w", encoding="utf-8") as f:
+    f.write(raw_nsc.replace('cleartextTrafficPermitted="false"', 'cleartextTrafficPermitted="true"', 1))
+expect_reject("base-config permitting cleartext", validate_nsc, neg_base)
+
+neg_drop = os.path.join(work_dir, "nsc_missing_domain.xml")
+with open(neg_drop, "w", encoding="utf-8") as f:
+    f.write(raw_nsc.replace('    <domain includeSubdomains="true">x1.c.lencr.org</domain>\n', "", 1))
+expect_reject("removed domain entry", validate_nsc, neg_drop)
+
+neg_sub = os.path.join(work_dir, "nsc_no_subdomains.xml")
+with open(neg_sub, "w", encoding="utf-8") as f:
+    f.write(raw_nsc.replace('includeSubdomains="true">x1.c.lencr.org', 'includeSubdomains="false">x1.c.lencr.org', 1))
+expect_reject("includeSubdomains=false", validate_nsc, neg_sub)
+
+neg_no_domcfg = os.path.join(work_dir, "nsc_no_domain_config.xml")
+with open(neg_no_domcfg, "w", encoding="utf-8") as f:
+    f.write('<?xml version="1.0" encoding="utf-8"?>\n<network-security-config><base-config cleartextTrafficPermitted="false"/></network-security-config>\n')
+expect_reject("missing domain-config", validate_nsc, neg_no_domcfg)
+
+print("XML_POLICY_OK")
+PY
+rc=$?
+set -e
+if [ "$rc" -eq 0 ] && grep -qxF 'XML_POLICY_OK' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 382-domain policy fixture, and 6 negative self-tests"
+else
+  fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml validation failed (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
 fi
 

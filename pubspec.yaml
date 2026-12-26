@@ -106,7 +106,7 @@ dev_dependencies:
 # bundles:
 #
 #   * `com.nllewellyn.nts.NtsPlugin` -- a `FlutterPlugin` that
-#     auto-initialises `rustls-platform-verifier` against the Android system
+#     auto-initialises the Android verifier bridge against the system
 #     trust store from `onAttachedToEngine`. Consumers do nothing beyond
 #     adding `nts` to their `pubspec.yaml`; `GeneratedPluginRegistrant`
 #     wires the call up before `main()` runs.
@@ -114,13 +114,17 @@ dev_dependencies:
 #     the symbol exported from `rust/src/android_init.rs`. Also exposes a
 #     public `static init(Context)` for hosts that bypass the standard
 #     `FlutterActivity` lifecycle (e.g. add-to-app embeddings).
-#   * `consumer-rules.pro` -- ProGuard / R8 keep rules covering both the
-#     companion AAR (`org.rustls.platformverifier.**`) and our own JNI
-#     class. Auto-merged into the host app's shrinker config.
-#   * `build.gradle.kts` -- adds upstream's GitHub-hosted Maven repo for
-#     the companion AAR to the host build and reads the AAR version from
-#     `rust/Cargo.lock`, so it always matches the
-#     `rustls-platform-verifier-android` crate Cargo resolves.
+#   * `com.nllewellyn.nts.AndroidCertVerifier` / `RevocationCheck` --
+#     Conscrypt-backed TLS chain and deadline-bounded CRL/OCSP revocation
+#     verifier invoked over JNI from Rust.
+#   * `res/xml/network_security_config.xml` -- CCADB CRL cleartext HTTP
+#     allow-list merged via `AndroidManifest.xml`.
+#   * `consumer-rules.pro` -- ProGuard / R8 keep rules covering our JNI
+#     bootstrap, verifier, and plugin classes. Auto-merged into the host
+#     app's shrinker config.
+#   * `build.gradle.kts` -- declares no external dependencies or
+#     project-level repositories, so the module configures cleanly under
+#     `allprojects`, `PREFER_SETTINGS`, and `FAIL_ON_PROJECT_REPOS`.
 #
 # Native code (the FRB-generated dylib `libnts_rust.so`) continues to be
 # delivered via the Native Assets pipeline (`hook/build.dart`); the plugin

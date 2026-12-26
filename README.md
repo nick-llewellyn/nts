@@ -161,26 +161,33 @@ per-platform bootstrap code. See "Initialization has two layers"
 below for the rationale.
 
 On Android the native bootstrap is automatic via the bundled
-`NtsPlugin` on the default Flutter/Gradle setup. The plugin adds
-upstream's GitHub-hosted Maven repository for the
-`rustls-platform-verifier` companion AAR (group `org.rustls`) to the
-host build, so the first Android build needs network access to
-github.com, or a mirror of that repository. The one exception:
-hosts that declare their repositories in `settings.gradle.kts` under
-`RepositoriesMode.PREFER_SETTINGS` (not the `flutter create` default)
-must add that repository there, because Gradle then ignores the
-plugin's project-level one; the rationale comment in this package's
-`android/build.gradle.kts` documents the full recipe.
-`RepositoriesMode.FAIL_ON_PROJECT_REPOS` is not supported: Gradle
-rejects the project-level repositories that both this plugin and the
-Flutter Gradle Plugin declare.
+`NtsPlugin` on the default Flutter/Gradle setup. The `:nts` plugin
+module declares no external Gradle dependencies and no project-level
+repositories, so it requires no custom Maven entry and works offline
+once standard Flutter/Android dependencies are cached. Stock Flutter
+builds still fail under `RepositoriesMode.FAIL_ON_PROJECT_REPOS`
+because the Flutter Gradle Plugin itself declares a project-level
+engine repository (even though `:nts` supports that mode). Under
+`RepositoriesMode.PREFER_SETTINGS`, Gradle ignores Flutter's
+project-level declaration, so `settings.gradle.kts` must declare
+`google()`, `mavenCentral()`, and the Flutter engine repository
+(`https://storage.googleapis.com/download.flutter.io` or a mirror); no
+repository entry is needed for `:nts`.
 
-The AAR's manifest is merged into your app's. It adds the `INTERNET`
-permission and sets `android:networkSecurityConfig` to a config that
-permits cleartext HTTP only to the certificate revocation list (CRL)
-hosts upstream lists, so revocation checks can download CRLs. If your
-app sets its own `android:networkSecurityConfig`, the manifest merge
-fails until you add `tools:replace="android:networkSecurityConfig"` to
+The plugin's manifest is merged into your app's. It sets
+`android:networkSecurityConfig="@xml/network_security_config"` to a
+bundled config (`android/src/main/res/xml/network_security_config.xml`)
+that keeps cleartext traffic disabled by default and permits cleartext
+HTTP only to the CCADB certificate revocation list (CRL) hosts, so
+revocation checks can download CRLs on Android 9+. The plugin does
+**not** merge `android.permission.INTERNET` — declare
+`<uses-permission android:name="android.permission.INTERNET" />` in your
+app's own `android/app/src/main/AndroidManifest.xml` for release builds
+(Flutter's debug and profile manifests include it automatically; an app
+missing `INTERNET` still builds and installs cleanly and fails only at
+runtime in release builds with network errors such as `NtsError.network`).
+If your app sets its own `android:networkSecurityConfig`, the manifest
+merge fails until you add `tools:replace="android:networkSecurityConfig"` to
 your `<application>` element. Your config then applies instead: unless
 it permits cleartext HTTP to those hosts, CRL downloads are blocked and
 revocation status cannot be checked before the call deadline. The same
@@ -199,7 +206,7 @@ use it. If `AndroidCertVerifier` is stripped by R8 or `AndroidCAStore`
 is unavailable during bootstrap, `platformWithFallback` downgrades at
 build time (`TrustBackend.webpkiRoots`) and `platformOnly` raises
 `NtsError.trustBackendUnavailable`. A config of your own named
-`network_security_config.xml` replaces upstream's without a merge
+`network_security_config.xml` replaces the plugin's without a merge
 conflict.
 
 Web and WebAssembly are unsupported: NTS-KE needs a raw TCP socket
@@ -272,17 +279,14 @@ what your host code needs to do.
 
 1. **Native platform bootstrap** (Android only, automatic). On Android
    the bundled `NtsPlugin` captures the `JavaVM` + application
-   `Context` that `rustls-platform-verifier` needs to reach the system
+   `Context` that `AndroidCertVerifier` needs to reach the system
    `X509TrustManager`. It runs from `GeneratedPluginRegistrant` before
    Dart `main()` executes, so adding `nts` to your `pubspec.yaml` is
    enough — there is no `MainActivity` shim, JNI symbol, or
-   `app/build.gradle.kts` Maven entry to maintain on the default
-   Flutter/Gradle setup. (The `PREFER_SETTINGS` exception
-   described under "Platform support" above is the one deviation
-   from this.) iOS, macOS, Linux, and Windows have no equivalent
-   step. Hosts that bypass the standard Flutter
-   activity lifecycle (custom embeddings, isolates spawned ahead of
-   plugin registration, integration tests driving the dylib directly)
+   `app/build.gradle.kts` Maven entry to maintain. iOS, macOS, Linux,
+   and Windows have no equivalent step. Hosts that bypass the standard
+   Flutter activity lifecycle (custom embeddings, isolates spawned ahead
+   of plugin registration, integration tests driving the dylib directly)
    can call `com.nllewellyn.nts.PlatformInit.init(context)` from
    Kotlin directly; see the KDoc on that class.
 
@@ -1160,7 +1164,7 @@ certificate rotation.** Use `warmCookies` for a fresh key exchange.
 
 | Symbol | Purpose |
 |--------|---------|
-| `NtsBridge.ensureInitialized({externalLibrary, handler, forceSameCodegenVersion})` | **Recommended bootstrap.** Load the native dylib and wire the FRB v2 dispatch table on the calling isolate, or complete immediately when that is already done. Await before any other call, on every platform; safe to call repeatedly and concurrently, so it can live in a shared bootstrap path. Arguments configure the first initialization only. (Android-side `rustls-platform-verifier` JNI bootstrap is handled separately by the bundled `NtsPlugin` before `main()`; see "Initialization has two layers" above.) |
+| `NtsBridge.ensureInitialized({externalLibrary, handler, forceSameCodegenVersion})` | **Recommended bootstrap.** Load the native dylib and wire the FRB v2 dispatch table on the calling isolate, or complete immediately when that is already done. Await before any other call, on every platform; safe to call repeatedly and concurrently, so it can live in a shared bootstrap path. Arguments configure the first initialization only. (Android-side `AndroidCertVerifier` JNI bootstrap is handled separately by the bundled `NtsPlugin` before `main()`; see "Initialization has two layers" above.) |
 | `NtsBridge.state` | Which of `NtsBridgeState.uninitialized` / `.mock` / `.native` the bridge holds on this isolate. The split is *structural*, on the installed API's type, not by initialization route or by who supplied it: `.native` means a generated FFI dispatch implementation (a `BaseApiImpl`) is installed, so calls cross into the Rust core — including when a caller passed that generated implementation to `NtsRustLib.initMock()`. `.mock` means the installed API is not one, in practice a hand-written double. |
 | `NtsBridge.dispose()` | Release the bridge's Dart-side resources, or do nothing when it was never initialized. Optional — the bridge is torn down with the process. It *is* a de-init: `NtsBridge.state` reads `.uninitialized` afterwards, and a later `NtsBridge.ensureInitialized()` runs a fresh attempt. New in 13.0: calls still awaiting bridge admission fail without dispatching, a legacy call with a `StateError` and a strict call (one given a `context`) with `NtsError.clockFault` at `ClockFaultStage.admission`; in 12.x and earlier they stayed parked and could hang. Calls already dispatched keep their slots until they return. |
 | `NtsRustLib.init()` | Raw generated entrypoint, for callers that must supply their own `api:` or otherwise drive it directly. Rejects a call made while the entrypoint holds state, throwing a `StateError`; either `NtsBridge.dispose()` or the raw `NtsRustLib.dispose()` clears that state, so a call after disposal succeeds. Prefer `NtsBridge.ensureInitialized()`. |
