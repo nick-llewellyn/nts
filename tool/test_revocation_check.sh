@@ -1451,9 +1451,51 @@ fun main() {
         val stapleTimeoutMs = (System.nanoTime() - stapleTimeoutStart) / 1_000_000L
         expect("slow stapled OCSP bounded by deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, stapleTimeoutRes.code)
         expect("slow stapled OCSP returned near deadline ($stapleTimeoutMs ms)", true, stapleTimeoutMs in 80..260)
+
+        // Revoked stapled OCSP whose validation outlives the deadline must
+        // report TIMED_OUT rather than leaking REVOKED past the call budget.
+        val revStapleTimeoutRes = checkRev("staple-leaf", ocsp = stapleRevoked, timeoutMs = 120L)
+        expect("slow revoked stapled OCSP returns timed out (not revoked)", RevocationCheck.RESULT_TIMED_OUT, revStapleTimeoutRes.code)
     } finally {
         RevocationCheck.ocspVerifyHookForTesting = null
     }
+
+    // Revoked CRL (both cached and freshly fetched) whose validation crosses
+    // the call deadline must report TIMED_OUT rather than REVOKED.
+    expect("prime revoked CRL in cache", RevocationCheck.RESULT_REVOKED, checkRev("revoked").code)
+    try {
+        RevocationCheck.crlValidateHookForTesting = { SystemClock.offsetMs += 2_000L }
+        expect("cached revoked CRL crossing deadline returns timed out", RevocationCheck.RESULT_TIMED_OUT, checkRev("revoked", timeoutMs = 500L).code)
+        RevocationCheck.clearCacheForTesting()
+        expect("fetched revoked CRL crossing deadline returns timed out", RevocationCheck.RESULT_TIMED_OUT, checkRev("revoked", timeoutMs = 500L).code)
+    } finally {
+        RevocationCheck.crlValidateHookForTesting = null
+    }
+
+    // Post-download CRL parse cancellation: when the caller times out after
+    // the HTTP body arrives, abortConnectionTask interrupts the worker and
+    // downloadAndParseCrl aborts before decode/caching.
+    RevocationCheck.clearCacheForTesting()
+    val cleanBeforeCancelParse = hits["clean"]?.get() ?: 0
+    val parseInterrupted = AtomicInteger()
+    try {
+        RevocationCheck.crlPostDownloadHookForTesting = {
+            try {
+                Thread.sleep(400)
+            } catch (_: InterruptedException) {
+                parseInterrupted.incrementAndGet()
+                Thread.currentThread().interrupt()
+            }
+        }
+        val cancelParseRes = checkRev("clean", timeoutMs = 100L)
+        expect("CRL timing out post-download returns timed out", RevocationCheck.RESULT_TIMED_OUT, cancelParseRes.code)
+        Thread.sleep(60)
+        expect("post-download CRL worker was interrupted on cancel", 1, parseInterrupted.get())
+    } finally {
+        RevocationCheck.crlPostDownloadHookForTesting = null
+    }
+    expect("cancelled CRL parse was not cached and refetches cleanly", RevocationCheck.RESULT_OK, checkRev("clean").code)
+    expect("post-cancel CRL recovery fetched HTTP again", cleanBeforeCancelParse + 2, hits["clean"]?.get())
 
     // 8. Live OCSP-only & CRL-to-OCSP fallback (direct POST on isolated OCSP pool).
     val postBefore = ocspPostCount.get()
@@ -1498,8 +1540,44 @@ fun main() {
     expect("CRL unavailable falls back to reachable OCSP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("both-crl-fail-ocsp-revoked").code)
     expect("CRL unavailable + stalled OCSP times out", RevocationCheck.RESULT_TIMED_OUT, checkRev("both-crl-fail-ocsp-stall", timeoutMs = 350L).code)
 
+    // 4 non-interruptible slow OCSP validations that time out must NOT block
+    // immediate healthy stapled or live OCSP checks (separate ocspVerifyThreads
+    // with overflow capacity, isolated from HTTP ocspThreads).
+    val slowVerifyEntered = CountDownLatch(4)
+    val releaseSlowVerify = CountDownLatch(1)
+    val slowVerifyOutcomes = Collections.synchronizedList(mutableListOf<Int>())
+    val slowVerifyThreads = try {
+        RevocationCheck.ocspVerifyHookForTesting = {
+            slowVerifyEntered.countDown()
+            val end = System.nanoTime() + 400_000_000L
+            while (releaseSlowVerify.count > 0 && System.nanoTime() < end) {
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                    // Simulate non-interruptible PKIX work ignoring interrupt.
+                }
+            }
+        }
+        val callers = (0 until 4).map {
+            thread { slowVerifyOutcomes += checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 90L).code }
+        }
+        slowVerifyEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        callers.forEach { it.join() }
+        RevocationCheck.ocspVerifyHookForTesting = null
+        // All 4 timed-out workers are still running; healthy stapled + live OCSP must still succeed immediately.
+        expect("healthy stapled OCSP succeeds while 4 timed-out validations are busy", RevocationCheck.RESULT_OK, checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 500L).code)
+        expect("healthy live OCSP succeeds while 4 timed-out validations are busy", RevocationCheck.RESULT_OK, checkRev("ocsp-good", timeoutMs = 1_500L).code)
+        expect("at most 8 OCSP verify threads active", true, countThreads("nts-ocsp-verify") <= 8)
+        callers
+    } finally {
+        RevocationCheck.ocspVerifyHookForTesting = null
+        releaseSlowVerify.countDown()
+    }
+    expect("all 4 non-interruptible slow OCSP checks timed out", List(4) { RevocationCheck.RESULT_TIMED_OUT }, slowVerifyOutcomes.toList())
+    slowVerifyThreads.forEach { it.join() }
+
     // 6 concurrent stalled OCSP requests exceed MAX_OCSP_THREADS=4 but must NOT
-    // starve an unrelated fresh CRL fetch on the separate CRL pool.
+    // starve an unrelated fresh CRL fetch or a stapled OCSP check.
     RevocationCheck.clearCacheForTesting()
     val cleanBeforeOcspBurst = hits["clean"]?.get() ?: 0
     val ocspBurstOutcomes = Collections.synchronizedList(mutableListOf<Int>())
@@ -1509,9 +1587,11 @@ fun main() {
     }
     Thread.sleep(80)
     val crlDuringOcspStall = checkRev("clean", timeoutMs = 1_500L)
+    val stapleDuringOcspStall = checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 500L)
     ocspBurstThreads.forEach { it.join() }
     val ocspBurstMs = (System.nanoTime() - ocspBurstStart) / 1_000_000L
     expect("CRL fetch succeeds while OCSP pool is saturated", RevocationCheck.RESULT_OK, crlDuringOcspStall.code)
+    expect("stapled OCSP succeeds while HTTP OCSP pool is saturated", RevocationCheck.RESULT_OK, stapleDuringOcspStall.code)
     expect("CRL fetch during OCSP stall sent fresh HTTP", cleanBeforeOcspBurst + 1, hits["clean"]?.get())
     expect("all 6 stalled OCSP checks time out", List(6) { RevocationCheck.RESULT_TIMED_OUT }, ocspBurstOutcomes.toList())
     expect("stalled OCSP burst bounded ($ocspBurstMs ms)", true, ocspBurstMs in 350..1_800)

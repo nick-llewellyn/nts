@@ -138,8 +138,20 @@ internal object RevocationCheck {
     /** Maximum concurrent worker threads for CRL downloads. */
     private const val MAX_CRL_THREADS = 8
 
-    /** Dedicated worker pool for live OCSP requests so OCSP stalls cannot starve CRLs. */
+    /** Dedicated worker pool for live HTTP OCSP requests so OCSP stalls cannot starve CRLs. */
     private const val MAX_OCSP_THREADS = 4
+
+    /**
+     * Dedicated worker pool for offline OCSP PKIX validation, isolated from
+     * live HTTP OCSP fetches ([ocspThreads]) so non-interruptible PKIX work
+     * cannot exhaust the HTTP OCSP pool and timed-out validations leave fresh
+     * workers available for healthy OCSP checks while still capping thread count.
+     */
+    private const val MAX_OCSP_VERIFY_THREADS = 8
+
+    private const val ENTRY_SCAN_OK = 0
+    private const val ENTRY_SCAN_UNSUPPORTED = 1
+    private const val ENTRY_SCAN_ABORTED = 2
 
     private const val OID_CRL_DISTRIBUTION_POINTS = "2.5.29.31"
     private const val OID_ISSUING_DISTRIBUTION_POINT = "2.5.29.28"
@@ -206,6 +218,14 @@ internal object RevocationCheck {
     @Volatile
     internal var ocspVerifyHookForTesting: (() -> Unit)? = null
 
+    /** Package-internal hook for JVM tests to simulate post-download CRL delay. */
+    @Volatile
+    internal var crlPostDownloadHookForTesting: ((String) -> Unit)? = null
+
+    /** Package-internal hook for JVM tests to observe CRL parse cancellation. */
+    @Volatile
+    internal var crlValidateHookForTesting: (() -> Unit)? = null
+
     // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
     // the plugin stays compatible with `minSdk = 24` (Android 7.x).
     private val certFactory: ThreadLocal<CertificateFactory> =
@@ -229,6 +249,15 @@ internal object RevocationCheck {
         TimeUnit.SECONDS,
         LinkedBlockingQueue(),
     ) { task -> Thread(task, "nts-ocsp-check").apply { isDaemon = true } }
+        .apply { allowCoreThreadTimeOut(true) }
+
+    private val ocspVerifyThreads = ThreadPoolExecutor(
+        MAX_OCSP_VERIFY_THREADS,
+        MAX_OCSP_VERIFY_THREADS,
+        10L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { task -> Thread(task, "nts-ocsp-verify").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
     private class IssuerKey(
@@ -482,29 +511,43 @@ internal object RevocationCheck {
         if (isExpired(deadlineMs)) {
             return Result.timedOut("deadline expired before $label validation")
         }
+        val cancelled = AtomicBoolean(false)
         val task = FutureTask(Callable {
-            ocspVerifyHookForTesting?.invoke()
-            verifyOcspResponseBytes(
-                leaf = leaf,
-                issuer = issuer,
-                ocspResponse = ocspResponse,
-                nowMs = nowMsProvider(),
-                isStapled = isStapled,
-            )
+            try {
+                if (cancelled.get() || isExpired(deadlineMs)) {
+                    return@Callable Result.timedOut("deadline expired before $label validation")
+                }
+                ocspVerifyHookForTesting?.invoke()
+                if (cancelled.get() || isExpired(deadlineMs)) {
+                    return@Callable Result.timedOut("$label validation timed out")
+                }
+                verifyOcspResponseBytes(
+                    leaf = leaf,
+                    issuer = issuer,
+                    ocspResponse = ocspResponse,
+                    nowMs = nowMsProvider(),
+                    isStapled = isStapled,
+                )
+            } finally {
+                // Clear any interrupt status left by task.cancel(true) before
+                // returning the worker thread to the pool.
+                Thread.interrupted()
+            }
         })
-        ocspThreads.execute(task)
+        ocspVerifyThreads.execute(task)
         try {
             while (true) {
                 val left = remainingMs(deadlineMs)
                 if (left <= 0L) {
+                    cancelled.set(true)
                     task.cancel(true)
-                    ocspThreads.remove(task)
+                    ocspVerifyThreads.remove(task)
                     return Result.timedOut("$label validation timed out")
                 }
                 val slice = left.coerceAtMost(5_000L)
                 try {
                     val verdict = task.get(slice, TimeUnit.MILLISECONDS)
-                    if (verdict.code != RESULT_REVOKED && isExpired(deadlineMs)) {
+                    if (isExpired(deadlineMs)) {
                         return Result.timedOut("$label validation timed out")
                     }
                     return verdict
@@ -515,8 +558,9 @@ internal object RevocationCheck {
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            cancelled.set(true)
             task.cancel(true)
-            ocspThreads.remove(task)
+            ocspVerifyThreads.remove(task)
             return Result.timedOut("$label validation interrupted")
         } catch (e: ExecutionException) {
             val detail = "$label validation failed: ${e.cause?.message ?: e}"
@@ -626,18 +670,25 @@ internal object RevocationCheck {
         val activeConn = AtomicReference<HttpURLConnection?>(null)
         val cancelled = AtomicBoolean(false)
         val task = FutureTask(Callable {
-            executeHttpRequest(
-                initialUrl = url,
-                method = "POST",
-                requestBody = requestDer,
-                contentType = "application/ocsp-request",
-                accept = "application/ocsp-response",
-                maxBytes = MAX_OCSP_BYTES,
-                activeConn = activeConn,
-                cancelled = cancelled,
-                deadlineMsProvider = { deadlineMs },
-                label = "OCSP",
-            )
+            try {
+                if (cancelled.get() || isExpired(deadlineMs)) {
+                    return@Callable BytesOutcome.TimedOut("OCSP request timed out before start")
+                }
+                executeHttpRequest(
+                    initialUrl = url,
+                    method = "POST",
+                    requestBody = requestDer,
+                    contentType = "application/ocsp-request",
+                    accept = "application/ocsp-response",
+                    maxBytes = MAX_OCSP_BYTES,
+                    activeConn = activeConn,
+                    cancelled = cancelled,
+                    deadlineMsProvider = { deadlineMs },
+                    label = "OCSP",
+                )
+            } finally {
+                Thread.interrupted()
+            }
         })
         ocspThreads.execute(task)
         try {
@@ -679,7 +730,7 @@ internal object RevocationCheck {
         activeConn: AtomicReference<HttpURLConnection?>,
     ) {
         cancelled.set(true)
-        task.cancel(false)
+        task.cancel(true)
         pool.remove(task)
         try {
             activeConn.getAndSet(null)?.disconnect()
@@ -687,6 +738,11 @@ internal object RevocationCheck {
             // Best-effort socket close so the worker unblocks quickly.
         }
     }
+
+    private fun isFlightAborted(flight: InFlightFetch): Boolean =
+        flight.cancelled.get() ||
+            isExpired(flight.maxDeadlineMs.get()) ||
+            Thread.currentThread().isInterrupted
 
     private fun checkCrlDistributionPoints(
         leaf: X509Certificate,
@@ -710,13 +766,10 @@ internal object RevocationCheck {
                 val checkNow = nowMsProvider()
                 val cached = getCachedCrl(dpUrl, checkNow) ?: continue
                 val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, checkNow)
-                if (verdict.code == RESULT_REVOKED) {
-                    return verdict
-                }
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired during cached CRL validation")
                 }
-                if (verdict.code == RESULT_OK) {
+                if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_OK) {
                     return verdict
                 }
                 // Evict only when the cached entry itself is no longer valid;
@@ -760,18 +813,10 @@ internal object RevocationCheck {
                             dp.normalizedNames,
                             postFetchNow,
                         )
-                        if (verdict.code == RESULT_REVOKED) {
-                            if (postFetchNow <= fetched.entry.nextUpdateMs &&
-                                fetched.entry.cacheExpiresAtMs > monotonicClockMs()
-                            ) {
-                                putCachedCrl(dpUrl, fetched.entry)
-                            }
-                            return verdict
-                        }
                         if (isExpired(deadlineMs)) {
                             return Result.timedOut("deadline expired during CRL validation")
                         }
-                        if (verdict.code == RESULT_OK) {
+                        if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_OK) {
                             if (postFetchNow <= fetched.entry.nextUpdateMs &&
                                 fetched.entry.cacheExpiresAtMs > monotonicClockMs()
                             ) {
@@ -801,6 +846,7 @@ internal object RevocationCheck {
         dpNormalizedNames: Set<String>,
         nowMs: Long,
     ): Result {
+        crlValidateHookForTesting?.invoke()
         val crl = cached.crl
         if (crl.issuerX500Principal != issuer.subjectX500Principal ||
             crl.issuerX500Principal != leaf.issuerX500Principal
@@ -917,6 +963,7 @@ internal object RevocationCheck {
                                 }
                             }
                         }
+                        Thread.interrupted()
                     }
                 })
                 if (registerShared) {
@@ -994,6 +1041,9 @@ internal object RevocationCheck {
         nowMsProvider: () -> Long,
         flight: InFlightFetch,
     ): FetchOutcome {
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL download timed out before start")
+        }
         val bytesOutcome = executeHttpRequest(
             initialUrl = initialUrl,
             method = "GET",
@@ -1012,10 +1062,19 @@ internal object RevocationCheck {
             is BytesOutcome.TimedOut -> return FetchOutcome.TimedOut(bytesOutcome.reason)
         }
 
+        crlPostDownloadHookForTesting?.invoke(initialUrl)
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out before decode")
+        }
+
         val crl = try {
             certFactory.get().generateCRL(ByteArrayInputStream(bytes)) as X509CRL
         } catch (e: Exception) {
             return FetchOutcome.Unavailable("CRL parse failed: ${e.message ?: e}")
+        }
+
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out after decode")
         }
 
         if (!isStrongSignatureAlgorithm(crl)) {
@@ -1044,6 +1103,10 @@ internal object RevocationCheck {
             }
         }
 
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out before entry scan")
+        }
+
         // RFC 5280 §5.3: if any revoked-certificate entry carries an
         // unrecognized critical CRL entry extension, the CRL MUST NOT be used
         // to determine any certificate's revocation status. Scan raw DER bytes
@@ -1060,8 +1123,17 @@ internal object RevocationCheck {
                 return FetchOutcome.Unavailable("CRL DER encoding unavailable: ${e.message ?: e}")
             }
         }
-        if (hasUnsupportedCriticalEntryExtension(derBytes)) {
-            return FetchOutcome.Unavailable("CRL carries unsupported critical entry extension")
+        when (scanCriticalEntryExtensions(derBytes) { isFlightAborted(flight) }) {
+            ENTRY_SCAN_UNSUPPORTED -> {
+                return FetchOutcome.Unavailable("CRL carries unsupported critical entry extension")
+            }
+            ENTRY_SCAN_ABORTED -> {
+                return FetchOutcome.TimedOut("CRL parse timed out during entry scan")
+            }
+        }
+
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out before IDP check")
         }
 
         val idpBytes = crl.getExtensionValue(OID_ISSUING_DISTRIBUTION_POINT)
@@ -1081,10 +1153,18 @@ internal object RevocationCheck {
             null
         }
 
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out before pre-warm")
+        }
+
         // Pre-warm the CRL's internal lookup structure (e.g. BoringSSL's sorted
         // revoked-serial stack) on this owning worker thread before publishing
         // the X509CRL to the cache or concurrent waiters.
         crl.getRevokedCertificate(BigInteger.ZERO)
+
+        if (isFlightAborted(flight)) {
+            return FetchOutcome.TimedOut("CRL parse timed out after pre-warm")
+        }
 
         val nowBootMs = monotonicClockMs()
         val postFetchNowMs = nowMsProvider()
@@ -1521,78 +1601,84 @@ internal object RevocationCheck {
      * only for indirect CRLs, which are already rejected), so any critical
      * entry extension invalidates the entire CRL for every certificate.
      */
-    internal fun hasUnsupportedCriticalEntryExtension(der: ByteArray): Boolean {
-        val outer = readDerTlv(der, 0, der.size) ?: return true
-        if (outer.tag != 0x30 || outer.nextOffset != der.size) return true
-        val tbs = readDerTlv(der, outer.valueStart, outer.valueEnd) ?: return true
-        if (tbs.tag != 0x30) return true
+    internal fun hasUnsupportedCriticalEntryExtension(der: ByteArray): Boolean =
+        scanCriticalEntryExtensions(der) { false } != ENTRY_SCAN_OK
+
+    private fun scanCriticalEntryExtensions(der: ByteArray, isAborted: () -> Boolean): Int {
+        val outer = readDerTlv(der, 0, der.size) ?: return ENTRY_SCAN_UNSUPPORTED
+        if (outer.tag != 0x30 || outer.nextOffset != der.size) return ENTRY_SCAN_UNSUPPORTED
+        val tbs = readDerTlv(der, outer.valueStart, outer.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+        if (tbs.tag != 0x30) return ENTRY_SCAN_UNSUPPORTED
 
         var pos = tbs.valueStart
         val limit = tbs.valueEnd
 
         // Optional version (INTEGER 0x02)
-        var field = readDerTlv(der, pos, limit) ?: return true
+        var field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
         if (field.tag == 0x02) {
             pos = field.nextOffset
-            field = readDerTlv(der, pos, limit) ?: return true
+            field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
         }
         // signature (AlgorithmIdentifier SEQUENCE 0x30)
-        if (field.tag != 0x30) return true
+        if (field.tag != 0x30) return ENTRY_SCAN_UNSUPPORTED
         pos = field.nextOffset
         // issuer (Name SEQUENCE 0x30)
-        field = readDerTlv(der, pos, limit) ?: return true
-        if (field.tag != 0x30) return true
+        field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
+        if (field.tag != 0x30) return ENTRY_SCAN_UNSUPPORTED
         pos = field.nextOffset
         // thisUpdate (UTCTime 0x17 or GeneralizedTime 0x18)
-        field = readDerTlv(der, pos, limit) ?: return true
-        if (field.tag != 0x17 && field.tag != 0x18) return true
+        field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
+        if (field.tag != 0x17 && field.tag != 0x18) return ENTRY_SCAN_UNSUPPORTED
         pos = field.nextOffset
-        if (pos >= limit) return false
+        if (pos >= limit) return ENTRY_SCAN_OK
 
         // Optional nextUpdate (UTCTime 0x17 or GeneralizedTime 0x18)
-        field = readDerTlv(der, pos, limit) ?: return true
+        field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
         if (field.tag == 0x17 || field.tag == 0x18) {
             pos = field.nextOffset
-            if (pos >= limit) return false
-            field = readDerTlv(der, pos, limit) ?: return true
+            if (pos >= limit) return ENTRY_SCAN_OK
+            field = readDerTlv(der, pos, limit) ?: return ENTRY_SCAN_UNSUPPORTED
         }
 
         // Optional revokedCertificates (SEQUENCE OF SEQUENCE)
         if (field.tag != 0x30) {
             // Reached crlExtensions [0] (0xA0) with no revokedCertificates.
-            return false
+            return ENTRY_SCAN_OK
         }
         var entryPos = field.valueStart
         val revokedEnd = field.valueEnd
+        var entryCount = 0
         while (entryPos < revokedEnd) {
-            val entry = readDerTlv(der, entryPos, revokedEnd) ?: return true
-            if (entry.tag != 0x30) return true
+            if ((entryCount++ and 0x3FF) == 0 && isAborted()) return ENTRY_SCAN_ABORTED
+            val entry = readDerTlv(der, entryPos, revokedEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+            if (entry.tag != 0x30) return ENTRY_SCAN_UNSUPPORTED
             entryPos = entry.nextOffset
 
-            val serial = readDerTlv(der, entry.valueStart, entry.valueEnd) ?: return true
-            if (serial.tag != 0x02) return true
-            val revDate = readDerTlv(der, serial.nextOffset, entry.valueEnd) ?: return true
-            if (revDate.tag != 0x17 && revDate.tag != 0x18) return true
+            val serial = readDerTlv(der, entry.valueStart, entry.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+            if (serial.tag != 0x02) return ENTRY_SCAN_UNSUPPORTED
+            val revDate = readDerTlv(der, serial.nextOffset, entry.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+            if (revDate.tag != 0x17 && revDate.tag != 0x18) return ENTRY_SCAN_UNSUPPORTED
             if (revDate.nextOffset == entry.valueEnd) continue
 
-            val exts = readDerTlv(der, revDate.nextOffset, entry.valueEnd) ?: return true
-            if (exts.tag != 0x30 || exts.nextOffset != entry.valueEnd) return true
+            val exts = readDerTlv(der, revDate.nextOffset, entry.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+            if (exts.tag != 0x30 || exts.nextOffset != entry.valueEnd) return ENTRY_SCAN_UNSUPPORTED
             var extPos = exts.valueStart
             while (extPos < exts.valueEnd) {
-                val ext = readDerTlv(der, extPos, exts.valueEnd) ?: return true
-                if (ext.tag != 0x30) return true
+                val ext = readDerTlv(der, extPos, exts.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+                if (ext.tag != 0x30) return ENTRY_SCAN_UNSUPPORTED
                 extPos = ext.nextOffset
 
-                val oid = readDerTlv(der, ext.valueStart, ext.valueEnd) ?: return true
-                if (oid.tag != 0x06) return true
-                val next = readDerTlv(der, oid.nextOffset, ext.valueEnd) ?: return true
+                val oid = readDerTlv(der, ext.valueStart, ext.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
+                if (oid.tag != 0x06) return ENTRY_SCAN_UNSUPPORTED
+                val next = readDerTlv(der, oid.nextOffset, ext.valueEnd) ?: return ENTRY_SCAN_UNSUPPORTED
                 if (next.tag == 0x01) {
-                    val critical = readDerBoolean(der, next.valueStart, next.valueEnd) ?: return true
-                    if (critical) return true
+                    val critical = readDerBoolean(der, next.valueStart, next.valueEnd)
+                        ?: return ENTRY_SCAN_UNSUPPORTED
+                    if (critical) return ENTRY_SCAN_UNSUPPORTED
                 }
             }
         }
-        return false
+        return ENTRY_SCAN_OK
     }
 
     /**
