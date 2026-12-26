@@ -319,7 +319,7 @@ nsc="$REPO_ROOT/android/src/main/res/xml/network_security_config.xml"
 manifest="$REPO_ROOT/android/src/main/AndroidManifest.xml"
 set +e
 python3 - "$manifest" "$nsc" "$WORK_DIR" >"$out" 2>&1 <<'PY'
-import hashlib, os, sys, xml.etree.ElementTree as ET
+import hashlib, os, re, sys, xml.etree.ElementTree as ET
 
 manifest_path, nsc_path, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -401,63 +401,109 @@ validate_manifest(manifest_path)
 validate_nsc(nsc_path)
 
 # 2. Negative self-tests proving comments, stripped policies, or unpinned trust
-#    elements cannot slip past.
-raw_manifest = open(manifest_path, encoding="utf-8").read()
-raw_nsc = open(nsc_path, encoding="utf-8").read()
+#    elements cannot slip past (using parsed-XML mutations where applicable so
+#    harmless XML formatting changes cannot turn mutations into silent no-ops).
+ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+ET.register_namespace("tools", "http://schemas.android.com/tools")
 
+def mutate_xml(src_path, dst_path, mutate_fn):
+    tree = ET.parse(src_path)
+    mutate_fn(tree.getroot())
+    tree.write(dst_path, encoding="utf-8", xml_declaration=True)
+
+def require_child(parent, tag):
+    child = parent.find(tag)
+    if child is None:
+        raise AssertionError(f"negative test setup failed: missing <{tag}>")
+    return child
+
+def require_domain(dom_cfg, target_host):
+    for child in dom_cfg.findall("domain"):
+        if (child.text or "").strip() == target_host:
+            return child
+    raise AssertionError(f"negative test setup failed: missing domain {target_host}")
+
+raw_manifest = open(manifest_path, encoding="utf-8").read()
+stripped_manifest, app_count = re.subn(
+    r"<application\b[^>]*?(?:/>|>.*?</application>)",
+    "",
+    raw_manifest,
+    count=1,
+    flags=re.DOTALL,
+)
+if app_count != 1 or "@xml/network_security_config" not in stripped_manifest:
+    raise AssertionError("negative test setup failed: could not strip <application> while preserving comment")
 neg_no_app = os.path.join(work_dir, "manifest_no_app.xml")
 with open(neg_no_app, "w", encoding="utf-8") as f:
-    # Remove real <application .../> while leaving the comment mentioning @xml/network_security_config.
-    start = raw_manifest.index("<application")
-    end = raw_manifest.index("/>", start) + 2
-    f.write(raw_manifest[:start] + raw_manifest[end:])
+    f.write(stripped_manifest)
 expect_reject("manifest missing <application> wiring (comment only)", validate_manifest, neg_no_app)
 
 neg_perm = os.path.join(work_dir, "manifest_internet.xml")
-with open(neg_perm, "w", encoding="utf-8") as f:
-    f.write(raw_manifest.replace(
-        "<application",
-        '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
-        1,
-    ))
+mutate_xml(
+    manifest_path,
+    neg_perm,
+    lambda root: root.insert(0, ET.Element("uses-permission", {f"{ANDROID_NS}name": "android.permission.INTERNET"})),
+)
 expect_reject("manifest declaring INTERNET permission", validate_manifest, neg_perm)
 
 neg_base = os.path.join(work_dir, "nsc_base_true.xml")
-with open(neg_base, "w", encoding="utf-8") as f:
-    f.write(raw_nsc.replace('cleartextTrafficPermitted="false"', 'cleartextTrafficPermitted="true"', 1))
+mutate_xml(
+    nsc_path,
+    neg_base,
+    lambda root: require_child(root, "base-config").set("cleartextTrafficPermitted", "true"),
+)
 expect_reject("base-config permitting cleartext", validate_nsc, neg_base)
 
+def add_user_trust_anchors(parent):
+    ta = ET.SubElement(parent, "trust-anchors")
+    ET.SubElement(ta, "certificates", {"src": "user"})
+
 neg_trust_anchors = os.path.join(work_dir, "nsc_base_trust_anchors.xml")
-with open(neg_trust_anchors, "w", encoding="utf-8") as f:
-    f.write(raw_nsc.replace(
-        '<base-config cleartextTrafficPermitted="false" />',
-        '<base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="user"/></trust-anchors></base-config>',
-        1,
-    ))
+mutate_xml(
+    nsc_path,
+    neg_trust_anchors,
+    lambda root: add_user_trust_anchors(require_child(root, "base-config")),
+)
 expect_reject("base-config with added <trust-anchors>", validate_nsc, neg_trust_anchors)
 
+neg_dom_trust_anchors = os.path.join(work_dir, "nsc_dom_trust_anchors.xml")
+mutate_xml(
+    nsc_path,
+    neg_dom_trust_anchors,
+    lambda root: add_user_trust_anchors(require_child(root, "domain-config")),
+)
+expect_reject("domain-config with added <trust-anchors>", validate_nsc, neg_dom_trust_anchors)
+
 neg_debug_overrides = os.path.join(work_dir, "nsc_debug_overrides.xml")
-with open(neg_debug_overrides, "w", encoding="utf-8") as f:
-    f.write(raw_nsc.replace(
-        "</network-security-config>",
-        '  <debug-overrides><trust-anchors><certificates src="user"/></trust-anchors></debug-overrides>\n</network-security-config>',
-        1,
-    ))
+mutate_xml(
+    nsc_path,
+    neg_debug_overrides,
+    lambda root: add_user_trust_anchors(ET.SubElement(root, "debug-overrides")),
+)
 expect_reject("top-level <debug-overrides>", validate_nsc, neg_debug_overrides)
 
+def drop_domain(root):
+    dom_cfg = require_child(root, "domain-config")
+    dom_cfg.remove(require_domain(dom_cfg, "x1.c.lencr.org"))
+
 neg_drop = os.path.join(work_dir, "nsc_missing_domain.xml")
-with open(neg_drop, "w", encoding="utf-8") as f:
-    f.write(raw_nsc.replace('    <domain includeSubdomains="true">x1.c.lencr.org</domain>\n', "", 1))
+mutate_xml(nsc_path, neg_drop, drop_domain)
 expect_reject("removed domain entry", validate_nsc, neg_drop)
 
 neg_sub = os.path.join(work_dir, "nsc_no_subdomains.xml")
-with open(neg_sub, "w", encoding="utf-8") as f:
-    f.write(raw_nsc.replace('includeSubdomains="true">x1.c.lencr.org', 'includeSubdomains="false">x1.c.lencr.org', 1))
+mutate_xml(
+    nsc_path,
+    neg_sub,
+    lambda root: require_domain(require_child(root, "domain-config"), "x1.c.lencr.org").set("includeSubdomains", "false"),
+)
 expect_reject("includeSubdomains=false", validate_nsc, neg_sub)
 
 neg_no_domcfg = os.path.join(work_dir, "nsc_no_domain_config.xml")
-with open(neg_no_domcfg, "w", encoding="utf-8") as f:
-    f.write('<?xml version="1.0" encoding="utf-8"?>\n<network-security-config><base-config cleartextTrafficPermitted="false"/></network-security-config>\n')
+mutate_xml(
+    nsc_path,
+    neg_no_domcfg,
+    lambda root: root.remove(require_child(root, "domain-config")),
+)
 expect_reject("missing domain-config", validate_nsc, neg_no_domcfg)
 
 print("XML_POLICY_OK")
@@ -465,7 +511,7 @@ PY
 rc=$?
 set -e
 if [ "$rc" -eq 0 ] && grep -qxF 'XML_POLICY_OK' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 393-domain policy fixture, and 8 negative self-tests"
+  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 393-domain policy fixture, and 9 negative self-tests"
 else
   fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml validation failed (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2

@@ -1134,6 +1134,7 @@ jobs:
 
           def validate_apk_xmltree(tree_str, expected_domains):
             stack = []  # list of (indent, tag)
+            root_seen = False
             root_children = []
             base_clear = None
             dom_clear = None
@@ -1153,8 +1154,9 @@ jobs:
                   stack.pop()
                 parent = stack[-1][1] if stack else None
                 if parent is None:
-                  if tag != "network-security-config":
+                  if root_seen or tag != "network-security-config":
                     raise ValueError(f"unexpected APK root tag <{tag}>")
+                  root_seen = True
                 elif parent == "network-security-config":
                   if tag not in ("base-config", "domain-config"):
                     raise ValueError(f"unexpected top-level APK element <{tag}>")
@@ -1176,15 +1178,15 @@ jobs:
                 attr_name = s[3:].split("=", 1)[0].split("(")[0].strip()
                 attr_val = s.split("=", 1)[1].split("(")[0].strip()
                 if cur_tag == "base-config":
-                  if attr_name != "cleartextTrafficPermitted":
+                  if attr_name != "cleartextTrafficPermitted" or base_clear is not None:
                     raise ValueError(f"unexpected APK <base-config> attribute {attr_name}")
                   base_clear = attr_val
                 elif cur_tag == "domain-config":
-                  if attr_name != "cleartextTrafficPermitted":
+                  if attr_name != "cleartextTrafficPermitted" or dom_clear is not None:
                     raise ValueError(f"unexpected APK <domain-config> attribute {attr_name}")
                   dom_clear = attr_val
                 elif cur_tag == "domain":
-                  if attr_name != "includeSubdomains":
+                  if attr_name != "includeSubdomains" or attr_name in cur_domain_attrs:
                     raise ValueError(f"unexpected APK <domain> attribute {attr_name}")
                   cur_domain_attrs.add(attr_name)
                   cur_domain_inc = attr_val in ("true", "-1", "0xffffffff")
@@ -1215,6 +1217,44 @@ jobs:
               return
             raise AssertionError(f"APK validator negative test failed: {label} was accepted")
 
+          def inject_xmltree_child(tree_text, parent_tag, child_tag):
+            lines = tree_text.splitlines()
+            parent_idx = None
+            parent_indent = None
+            pattern = re.compile(rf"^(\s*)E:\s+{re.escape(parent_tag)}(?:\s|$)")
+            for idx, line in enumerate(lines):
+              m = pattern.match(line)
+              if m:
+                parent_idx = idx
+                parent_indent = len(m.group(1))
+                break
+            if parent_idx is None:
+              raise AssertionError(f"APK negative test setup failed: missing E: {parent_tag}")
+            insert_idx = parent_idx + 1
+            child_elem_indent = None
+            first_child_indent = None
+            while insert_idx < len(lines):
+              cur = lines[insert_idx]
+              if not cur.strip():
+                insert_idx += 1
+                continue
+              cur_indent = len(cur) - len(cur.lstrip(" "))
+              if cur_indent <= parent_indent:
+                break
+              if first_child_indent is None:
+                first_child_indent = cur_indent
+              if cur.lstrip(" ").startswith("E: ") and (child_elem_indent is None or cur_indent < child_elem_indent):
+                child_elem_indent = cur_indent
+              insert_idx += 1
+            child_indent = child_elem_indent if child_elem_indent is not None else (
+              first_child_indent if first_child_indent is not None else parent_indent + 2
+            )
+            lines.insert(insert_idx, f"{' ' * child_indent}E: {child_tag} (line=999)")
+            mutated = "\n".join(lines) + "\n"
+            if mutated == tree_text:
+              raise AssertionError(f"APK negative test setup failed: injecting {child_tag} under {parent_tag} was a no-op")
+            return mutated
+
           manifest_str = open(manifest_xml, encoding="utf-8").read()
           resources_str = open(res_txt, encoding="utf-8").read()
           resolved_file = resolve_manifest_nsc_file(manifest_str, resources_str)
@@ -1227,28 +1267,27 @@ jobs:
           validate_apk_xmltree(tree_str, expected)
 
           # Negative self-tests for APK manifest resolution & xmltree validation.
-          alt_manifest = re.sub(
+          alt_manifest, sub_count = re.subn(
             r'android:networkSecurityConfig="[^"]+"',
             'android:networkSecurityConfig="@ref/0x7f10dead"',
             manifest_str,
             count=1,
           )
+          if sub_count != 1:
+            raise AssertionError("APK negative test setup failed: android:networkSecurityConfig not found in manifest")
           alt_resources = resources_str + "\n    resource 0x7f10dead xml/other_config\n      () (file) res/xml/other_config.xml type=XML\n"
           expect_reject("manifest pointing to different config", lambda: resolve_manifest_nsc_file(alt_manifest, alt_resources))
           expect_reject(
             "APK base-config with trust-anchors",
-            lambda: validate_apk_xmltree(
-              tree_str.replace(
-                "    E: base-config (line=3)\n      A: cleartextTrafficPermitted=false",
-                "    E: base-config (line=3)\n      A: cleartextTrafficPermitted=false\n      E: trust-anchors (line=4)",
-                1,
-              ),
-              expected,
-            ),
+            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "base-config", "trust-anchors"), expected),
+          )
+          expect_reject(
+            "APK domain-config with trust-anchors",
+            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "domain-config", "trust-anchors"), expected),
           )
           expect_reject(
             "APK top-level debug-overrides",
-            lambda: validate_apk_xmltree(tree_str + "\n    E: debug-overrides (line=999)\n", expected),
+            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "network-security-config", "debug-overrides"), expected),
           )
-          print(f"APK policy verified: manifest -> {resolved_file}, {len(expected)} CRL domains match 1:1 (3 negative self-tests passed)")
+          print(f"APK policy verified: manifest -> {resolved_file}, {len(expected)} CRL domains match 1:1 (4 negative self-tests passed)")
           PY

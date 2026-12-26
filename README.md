@@ -178,8 +178,12 @@ The plugin's manifest is merged into your app's. It sets
 `android:networkSecurityConfig="@xml/network_security_config"` to a
 bundled config (`android/src/main/res/xml/network_security_config.xml`)
 that keeps cleartext traffic disabled by default and permits cleartext
-HTTP only to the CCADB certificate revocation list (CRL) hosts, so
-revocation checks can download CRLs on Android 9+. The plugin does
+HTTP app-wide only to the 393 listed CCADB certificate revocation list
+(CRL) hosts and their subdomains (`includeSubdomains="true"`), so
+revocation checks can download CRLs on Android 9+. Because Android's
+`networkSecurityConfig` is app-wide, any code in the consuming app may
+reach those listed hosts over cleartext HTTP unless you replace the
+config. The plugin does
 **not** merge `android.permission.INTERNET` — declare
 `<uses-permission android:name="android.permission.INTERNET" />` in your
 app's own `android/app/src/main/AndroidManifest.xml` for release builds

@@ -128,8 +128,19 @@ tarball.
   is now shipped directly in the plugin under
   `android/src/main/res/xml/network_security_config.xml` and wired in
   `android/src/main/AndroidManifest.xml`, preserving the existing
-  override behaviour. Release Android apps that previously relied on the
-  upstream AAR's manifest to merge `INTERNET` must now declare
+  override behaviour. Compared to the previous AAR's 376-host policy,
+  the bundled allow-list expands to 393 hosts (+17 newly added CCADB
+  CRL hosts, 0 removed) while keeping
+  `<base-config cleartextTrafficPermitted="false" />`. Because Android's
+  `android:networkSecurityConfig` applies app-wide, cleartext HTTP to
+  those 393 listed CRL hosts and their subdomains
+  (`includeSubdomains="true"`) is permitted from any code in the
+  consuming app, not only CRL downloads; review
+  `android/src/main/res/xml/network_security_config.xml` or supply your
+  own config with `tools:replace="android:networkSecurityConfig"` if you
+  need a stricter app-wide policy. Release Android apps that previously
+  relied on the upstream AAR's manifest to merge `INTERNET` must now
+  declare
   `<uses-permission android:name="android.permission.INTERNET" />` in
   their own `android/app/src/main/AndroidManifest.xml` (Flutter debug
   and profile builds already include it). An app missing `INTERNET`
