@@ -454,6 +454,23 @@ EOF
   issue "$leaf" intermediate "$serial" "$leaf"
 done
 
+# CA-flagged TLS leaves with AIA OCSP (verifies OCSP is NOT skipped for CA:TRUE leaves).
+for leaf in ca-leaf-ocsp-good ca-leaf-ocsp-revoked ca-leaf-ocsp-corrupt; do
+  serial=$((serial + 1))
+  case "$leaf" in
+    ca-leaf-ocsp-good) ca_leaf_ocsp_good_serial=$(printf '%X' "$serial") ;;
+    ca-leaf-ocsp-revoked) ca_leaf_ocsp_revoked_serial=$(printf '%X' "$serial") ;;
+  esac
+  cat >> ca.cnf <<EOF
+[$leaf]
+basicConstraints = critical, CA:TRUE
+extendedKeyUsage = serverAuth
+authorityInfoAccess = OCSP;URI:http://crl.test/$leaf
+EOF
+  new_key "$leaf"
+  issue "$leaf" intermediate "$serial" "$leaf"
+done
+
 # Equivalent-DN OCSP issuer pair: `equiv_inter` carries PrintableString
 # "Equiv CA" while leaves issued with `equiv_inter.key` carry UTF8String
 # "equiv  ca" as their issuer DN (same canonical X.500 name, different DER).
@@ -575,6 +592,8 @@ R	491231235959Z	240101000000Z	$both_revoked_serial	unknown	/CN=both-crl-fail-ocs
 R	491231235959Z	240101000000Z	$mixed_ldap_revoked_serial	unknown	/CN=mixed-ldap-revoked
 R	491231235959Z	240101000000Z	$mixed_rfc822_revoked_serial	unknown	/CN=mixed-rfc822-revoked
 R	491231235959Z	240101000000Z	$ca_leaf_revoked_serial	unknown	/CN=ca-leaf-ca-crl-revoked
+V	491231235959Z		$ca_leaf_ocsp_good_serial	unknown	/CN=ca-leaf-ocsp-good
+R	491231235959Z	240101000000Z	$ca_leaf_ocsp_revoked_serial	unknown	/CN=ca-leaf-ocsp-revoked
 EOF
 cat > equiv_index.txt <<EOF
 V	491231235959Z		$ocsp_equiv_good_serial	unknown	/CN=ocsp-equiv-good
@@ -644,6 +663,8 @@ gen_ocsp() {
 gen_ocsp ocsp-good ocsp_good.der index.txt 60
 gen_ocsp ocsp-revoked ocsp_revoked.der index.txt 60
 gen_ocsp staple-leaf staple_good.der index.txt 60
+gen_ocsp ca-leaf-ocsp-good ca_leaf_staple_good.der index.txt 60
+gen_ocsp ca-leaf-ocsp-revoked ca_leaf_staple_revoked.der index.txt 60
 # Revoked staple for staple-leaf using a separate index marking staple_serial revoked.
 printf 'R\t491231235959Z\t240101000000Z\t%s\tunknown\t/CN=staple-leaf\n' \
   "$staple_serial" > index_staple_rev.txt
@@ -1220,9 +1241,17 @@ fun main() {
                     tmpResp.delete()
                 }
             }
+            path == "ca-leaf-ocsp-corrupt" -> {
+                val body = byteArrayOf(1, 2, 3, 4)
+                exchange.responseHeaders.add("Content-Type", "application/ocsp-response")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
             path in setOf(
                 "ocsp-good",
                 "ocsp-revoked",
+                "ca-leaf-ocsp-good",
+                "ca-leaf-ocsp-revoked",
                 "both-crl-fail-ocsp-good",
                 "both-crl-fail-ocsp-revoked",
             ) -> {
@@ -1593,6 +1622,19 @@ fun main() {
     expect("AndroidCertVerifier equiv-DN live OCSP revoked -> 5", true, verifyAndroid("ocsp-equiv-revoked", "equiv_inter").startsWith("5:"))
     expect("AndroidCertVerifier CA-leaf CA-only CRL clean -> 0", "0", verifyAndroid("ca-leaf-ca-crl-clean", "intermediate"))
     expect("AndroidCertVerifier CA-leaf CA-only CRL revoked -> 5", true, verifyAndroid("ca-leaf-ca-crl-revoked", "intermediate").startsWith("5:"))
+
+    // CA-flagged TLS leaves (basicConstraints = CA:TRUE) must NOT bypass
+    // stapled or live OCSP revocation checks.
+    val caStapleGood = File("ca_leaf_staple_good.der").readBytes()
+    val caStapleRevoked = File("ca_leaf_staple_revoked.der").readBytes()
+    expect("CA-leaf live OCSP good", RevocationCheck.RESULT_OK, checkRev("ca-leaf-ocsp-good").code)
+    expect("CA-leaf live OCSP revoked", RevocationCheck.RESULT_REVOKED, checkRev("ca-leaf-ocsp-revoked").code)
+    expect("CA-leaf live OCSP corrupt rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("ca-leaf-ocsp-corrupt").code)
+    expect("CA-leaf stapled OCSP good", RevocationCheck.RESULT_OK, checkRev("ca-leaf-ocsp-good", ocsp = caStapleGood).code)
+    expect("CA-leaf stapled OCSP revoked", RevocationCheck.RESULT_REVOKED, checkRev("ca-leaf-ocsp-revoked", ocsp = caStapleRevoked).code)
+    expect("CA-leaf stapled OCSP corrupt rejected", RevocationCheck.RESULT_REVOKED, checkRev("ca-leaf-ocsp-good", ocsp = byteArrayOf(1, 2, 3, 4)).code)
+    expect("AndroidCertVerifier CA-leaf live OCSP revoked -> 5", true, verifyAndroid("ca-leaf-ocsp-revoked", "intermediate").startsWith("5:"))
+    expect("AndroidCertVerifier CA-leaf stapled OCSP corrupt -> 5", true, verifyAndroid("ca-leaf-ocsp-good", "intermediate", ocsp = byteArrayOf(1, 2, 3, 4)).startsWith("5:"))
     try {
         RevocationCheck.ocspVerifyHookForTesting = { Thread.sleep(350) }
         val liveValStart = System.nanoTime()

@@ -150,7 +150,8 @@ tarball.
   `X509TrustManagerExtensions.checkServerTrusted`, checks hostname/SAN
   matching in Rust before any outbound fetch, skips unstapled revocation
   only for positively identified user/MDM roots, validates stapled OCSP
-  with `PKIXRevocationChecker` (`ONLY_END_ENTITY`, `NO_FALLBACK`),
+  with `PKIXRevocationChecker` (`NO_FALLBACK` on a single-leaf
+  `CertPath`),
   fetches/validates CRLs directly via Conscrypt's `OpenSSLX509CRL` with
   strict RFC 5280 §6.3.3 checks (including RSASSA-PSS parameter
   validation and `IssuingDistributionPoint` matching), a 16 MiB size cap

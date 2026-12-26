@@ -50,8 +50,9 @@ import javax.security.auth.x500.X500Principal
  *
  * Instead:
  * - Stapled OCSP responses are verified via `PKIXRevocationChecker` with
- *   `ONLY_END_ENTITY` and `NO_FALLBACK` (zero network I/O, no CRL fallback,
- *   no `SOFT_FAIL`).
+ *   `NO_FALLBACK` on a single-leaf `CertPath` (zero network I/O, no CRL
+ *   fallback, no `SOFT_FAIL`; `ONLY_END_ENTITY` is omitted so CA-flagged TLS
+ *   leaves are checked rather than skipped).
  * - Unstapled CRL checks download over `HttpURLConnection` with strict
  *   connect, read, and total-deadline timeouts on a suspend-inclusive clock
  *   (`SystemClock.elapsedRealtime` on Android), a 16 MiB size cap (with a
@@ -580,10 +581,12 @@ internal object RevocationCheck {
         return try {
             val validator = CertPathValidator.getInstance("PKIX")
             val checker = validator.revocationChecker as PKIXRevocationChecker
-            // Zero network I/O: ONLY_END_ENTITY + NO_FALLBACK with explicit
-            // ocspResponses checks only the supplied DER response bytes.
+            // Zero network I/O: NO_FALLBACK with explicit ocspResponses checks
+            // only the supplied DER response bytes for `leaf`. Omit
+            // ONLY_END_ENTITY because the CertPath contains only `leaf`, and
+            // ONLY_END_ENTITY skips revocation checking for CA-flagged TLS
+            // leaves (`basicConstraints >= 0`).
             checker.options = EnumSet.of(
-                PKIXRevocationChecker.Option.ONLY_END_ENTITY,
                 PKIXRevocationChecker.Option.NO_FALLBACK,
             )
             checker.ocspResponses = mapOf(leaf to ocspResponse)

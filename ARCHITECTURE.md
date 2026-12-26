@@ -1291,9 +1291,10 @@ multi-megabyte CRLs into hundreds of megabytes of Java heap):
   revocation checks. System anchors and any unclassified anchor
   conservatively check revocation (fail closed).
 - **Stapled OCSP responses** are verified via `PKIXRevocationChecker`
-  with `ONLY_END_ENTITY` and `NO_FALLBACK` (no `SOFT_FAIL`, no network
-  I/O, no CRL fallback). A revoked, stale, or invalid staple is final
-  (`NtsError.keProtocol`).
+  with `NO_FALLBACK` on a single-leaf `CertPath` (no `SOFT_FAIL`, no
+  network I/O, no CRL fallback; `ONLY_END_ENTITY` is omitted so
+  CA-flagged TLS leaves are checked too). A revoked, stale, or invalid
+  staple is final (`NtsError.keProtocol`).
 - **Unstapled leaves with HTTP(S) CRL distribution points** download
   CRLs over `HttpURLConnection` bounded by the shared suspend-inclusive
   deadline (from `ke.rs::DeadlineTransport` via `DeadlineBudget`),
@@ -1316,8 +1317,8 @@ multi-megabyte CRLs into hundreds of megabytes of Java heap):
   RFC 6960 HTTP `POST` requests on a dedicated OCSP worker pool
   (isolated from the CRL pool so OCSP stalls cannot starve CRL checks)
   and verify the returned DER bytes via zero-network
-  `PKIXRevocationChecker` (`ONLY_END_ENTITY`, `NO_FALLBACK`, no
-  `SOFT_FAIL`).
+  `PKIXRevocationChecker` (`NO_FALLBACK`, no `SOFT_FAIL`, single-leaf
+  `CertPath`).
 - **System-rooted leaves with neither an HTTP(S) CRL distribution point
   nor an HTTP(S) OCSP responder** (endpoint-less certificates) return
   `RevocationUnavailableError` (rejected as `NtsError.keProtocol` under
