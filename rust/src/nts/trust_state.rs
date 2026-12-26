@@ -34,8 +34,8 @@
 //! 3. Whether `Java_com_nllewellyn_nts_PlatformInit_nativeInit` has been
 //!    invoked at least once and reported success on Android. The flag
 //!    only flips false → true; once set it stays set for the rest of
-//!    the process lifetime, matching the latched `OnceCell` semantics
-//!    of `rustls_platform_verifier::android::init_with_env`.
+//!    the process lifetime, matching the latched `OnceLock` semantics
+//!    of `ANDROID_VERIFIER` in `rust/src/android_init.rs`.
 //!
 //! 4. Cumulative count of TLS chains the Android
 //!    `crate::nts::hybrid_verifier::HybridVerifier` (Android-only;
@@ -53,8 +53,8 @@
 //! `ProcessTrustState::android_platform_init_succeeded` (Android/test-only;
 //! intra-doc link omitted to keep private-item rustdoc warning-free on
 //! non-Android targets) so Android's `build_tls_config_inner` establishes a
-//! happens-before edge with `rustls_platform_verifier::android::init_with_env`
-//! before invoking the platform verifier.
+//! happens-before edge with `ANDROID_VERIFIER` initialization before
+//! invoking the platform verifier.
 //! Per-counter monotonicity holds (the platform-init flag never
 //! re-clears, every cumulative counter never decreases), but
 //! cross-counter invariants within a single snapshot do not — e.g.
@@ -170,14 +170,13 @@ impl ProcessTrustState {
     /// only ever flips false → true so a second call after a
     /// successful first call is a no-op store. The
     /// `Java_com_nllewellyn_nts_PlatformInit_nativeInit` JNI symbol
-    /// calls this exactly once per successful
-    /// `rustls_platform_verifier::android::init_with_env` call.
+    /// calls this once `ANDROID_VERIFIER` is populated.
     ///
     /// Uses `Release` ordering paired with the `Acquire` load in
     /// `Self::android_platform_init_succeeded` (Android/test-only; intra-doc
     /// link omitted for non-Android private-item rustdoc) so any thread that
     /// observes `true` in `ke.rs::build_tls_config_inner` also observes
-    /// the upstream `OnceCell` initialized by `init_with_env`.
+    /// the initialized `ANDROID_VERIFIER` bridge.
     pub(crate) fn record_android_init_success(&self) {
         self.android_platform_init_succeeded
             .store(true, Ordering::Release);
@@ -186,8 +185,8 @@ impl ProcessTrustState {
     /// Whether the Android JNI bootstrap has completed successfully.
     ///
     /// Uses `Acquire` ordering paired with [`Self::record_android_init_success`]
-    /// so Android's TLS config builder never enters
-    /// `rustls_platform_verifier` before the upstream `OnceCell` is visible.
+    /// so Android's TLS config builder never enters the Android platform
+    /// verifier before `ANDROID_VERIFIER` is visible.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn android_platform_init_succeeded(&self) -> bool {
         self.android_platform_init_succeeded.load(Ordering::Acquire)

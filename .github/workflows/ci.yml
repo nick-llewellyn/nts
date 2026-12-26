@@ -1073,6 +1073,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" dex packages \
             --defined-only "$apk" > "$RUNNER_TEMP/nts-apk-classes.txt"
           for cls in com.nllewellyn.nts.NtsPlugin com.nllewellyn.nts.PlatformInit \
+                     com.nllewellyn.nts.AndroidCertVerifier \
                      com.nllewellyn.nts.RevocationCheck \
                      org.rustls.platformverifier.CertificateVerifier; do
             awk -v cls="$cls" '$NF == cls { found=1 } END { exit !found }' \

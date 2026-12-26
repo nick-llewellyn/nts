@@ -1174,19 +1174,21 @@ that the certificate was accepted.
 
 The four resolutions (`TrustBackend`):
 
-- **`platform`** — `rustls-platform-verifier` ran against the OS
-  trust store, which can include enterprise roots. To trust a private
-  CA independently of OS configuration, use `TrustMode.custom`.
+- **`platform`** — the OS trust store verified the chain (Android's
+  Conscrypt-backed `AndroidCertVerifier` on Android;
+  `rustls-platform-verifier` on iOS, macOS, Windows, and Linux), which
+  can include enterprise roots. To trust a private CA independently of
+  OS configuration, use `TrustMode.custom`.
 - **`platformWithHybridFallback`** — Android-only. The platform
-  verifier ran first and rejected the chain, but the rejection
-  matched a curated platform-failure shape (an unconfirmed `Revoked`
-  verdict, or R8-stripped AAR classes; see "Per-chain fallback on
-  Android" below). The `webpki-roots` static bundle was then consulted and accepted
-  the chain. The decision is made inside `HybridVerifier`
-  (`rust/src/nts/hybrid_verifier.rs`); the curated failure shapes
-  are documented at the call site there. Indicates the platform
-  verifier's view was rejected and the static bundle was
-  authoritative for this chain.
+  verifier ran first and rejected the chain, but the rejection matched
+  a curated platform-failure shape (an unavailable revocation check
+  before the call deadline, or R8-stripped `AndroidCertVerifier` JNI
+  glue; see "Per-chain fallback on Android" below). The `webpki-roots`
+  static bundle was then consulted and accepted the chain. The decision
+  is made inside `HybridVerifier` (`rust/src/nts/hybrid_verifier.rs`);
+  the curated failure shapes are documented at the call site there.
+  Indicates the platform verifier's view was rejected and the static
+  bundle was authoritative for this chain.
 - **`webpkiRoots`** — `TrustMode.bundledOnly` was selected, or under
   `TrustMode.platformWithFallback` either `build_with_native_verifier`
   failed at TLS-config construction time, Android JNI bootstrap had not
@@ -1257,33 +1259,66 @@ construction):
   caller-controlled, so a TLS-inspection appliance without the
   matching private key cannot intercept the exchange.
 
-**Per-chain fallback on Android.** Under `platformWithFallback`,
-`HybridVerifier` retries a chain against `webpki-roots` when the verifier's
-AAR classes were stripped, and for some `Revoked` verdicts.
-`rustls-platform-verifier` reports every failure of Android's revocation
-check as `Revoked`, and `webpki-roots` does not check revocation, so a
-retry is safe only if the verdict does not mean "revoked". Since 14.0 all
-of these must hold:
+**Per-chain fallback and Conscrypt revocation on Android.** On Android,
+`AndroidPlatformVerifier` (`rust/src/android_init.rs`) checks DER
+framing and hostname/SAN matching in Rust (`rustls::client::verify_server_name`)
+before invoking `AndroidCertVerifier` + `RevocationCheck` (Kotlin) over
+JNI. `AndroidCertVerifier` delegates chain building and trust-anchor
+validation to Conscrypt's `X509TrustManagerExtensions.checkServerTrusted`
+(honouring system and user/MDM roots via `AndroidCAStore`), enforces
+leaf validity and `id-kp-serverAuth` EKU, and checks revocation without
+calling OpenJDK's `CertPathValidator` CRL path (which routes every CRL
+through `X509Factory.intern(X509CRL)` under a process-wide static
+synchronized lock and expands multi-megabyte CRLs into hundreds of
+megabytes of Java heap):
 
-- The leaf names no OCSP responder. Android tolerates a responder it
-  cannot reach, so for such a leaf `Revoked` has another cause.
-- The server stapled no OCSP response. Android rejects a stale or badly
-  signed one, and the server chooses what it staples.
-- `RevocationCheck` (Kotlin, reached through `rust/src/android_init.rs`)
-  repeats the certificate revocation list (CRL) check and finds that the
-  CRL could not be downloaded, or that it does not list the certificate.
-  Android caches the first result for 30 seconds. The repeat gets one
-  second, and no answer means no retry. A stalled download cannot be
-  interrupted, so at most four can hold a thread; further checks time out.
+- **User/MDM roots without a stapled OCSP response** skip revocation
+  checks (matching `rustls-platform-verifier`).
+- **Stapled OCSP responses** are verified via `PKIXRevocationChecker`
+  with `ONLY_END_ENTITY` and `NO_FALLBACK` (no `SOFT_FAIL`, no network
+  I/O, no CRL fallback). A revoked, stale, or invalid staple is final
+  (`NtsError.keProtocol`).
+- **Unstapled leaves with HTTP(S) CRL distribution points** download
+  CRLs over `HttpURLConnection` bounded by the handshake's remaining
+  `Deadline` (shared from `ke.rs::DeadlineTransport` via
+  `DeadlineBudget`), capped at 16 MiB, with bounded redirects, per-URL
+  singleflight, and a bounded in-memory LRU cache (16 entries / 24 MiB,
+  5-minute TTL capped by `nextUpdate`). CRLs are parsed via Conscrypt's
+  `OpenSSLX509CRL` (`CertificateFactory.getInstance("X.509").generateCRL`)
+  and validated per RFC 5280 §6.3.3 (issuer DN, `cRLSign` key usage,
+  weak-algorithm rejection, cryptographic signature verification,
+  `nextUpdate` enforcement with a 15-minute `thisUpdate` clock-skew
+  tolerance, critical-extension enforcement, and
+  `IssuingDistributionPoint` matching to prevent partition-substitution
+  attacks).
+- **Unstapled leaves with only an HTTP(S) OCSP responder** (no CRL
+  distribution points) run `PKIXRevocationChecker` (`ONLY_END_ENTITY`,
+  `NO_FALLBACK`) inside the same deadline-bounded worker pool.
 
-If any of those conditions is not met, the verdict stands and the caller
-sees `NtsError.keProtocol`. The upstream verifier drops the reason for its
-verdict, so `RevocationCheck` is a second check and not proof of what the
-first one found. Some gaps remain. An attacker who blocks the CRL download
-can still have a revoked certificate accepted. Paths that never ask the
-platform do not check revocation: `bundledOnly`, `custom`, and the
-`webpkiRoots` fallbacks listed above. Android's own CRL download has no
-read timeout, so the first check can outlast the call's deadline.
+The JNI boundary returns explicit status codes so `HybridVerifier` does
+not have to guess from an opaque `Revoked` error:
+
+- **Confirmed revocation** (`CertificateError::Revoked`) is always final
+  (`NtsError.keProtocol`) in both `platformWithFallback` and
+  `platformOnly`.
+- **Deadline expiry** (`VerifierTimedOut`) is always final in both modes
+  and surfaces as `NtsError.timeout(phase: TimeoutPhase.tls)` — the
+  platform certificate check can no longer outlast the caller's timeout.
+- **Unavailable revocation before the deadline**
+  (`RevocationUnavailableError`, e.g. cleartext HTTP blocked by a host
+  app's `android:networkSecurityConfig`, HTTP 4xx/5xx, CRL over 16 MiB,
+  or an invalid/expired CRL) propagates verbatim as
+  `NtsError.keProtocol` under `platformOnly`, and under
+  `platformWithFallback` retries against `webpki-roots` (reporting
+  `TrustBackend.platformWithHybridFallback` and logging at `WARN`).
+  R8-stripped `AndroidCertVerifier` JNI failures use the same
+  `TrustMode`-gated fallback.
+
+An attacker who can immediately break CRL downloads (without causing a
+timeout) can still cause `platformWithFallback` to fall back to
+`webpki-roots`, which does not check revocation; `platformOnly` closes
+that gap. Paths that never ask the platform do not check revocation:
+`bundledOnly`, `custom`, and the `webpkiRoots` fallbacks listed above.
 
 **Trust-anchor selection guidance:** prefer `platformWithFallback`
 for general-purpose use; switch to `bundledOnly` when the threat

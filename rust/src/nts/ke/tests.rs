@@ -2158,6 +2158,57 @@ mod deadline {
         });
     }
 
+    #[test]
+    fn phase_io_to_ke_maps_verifier_timed_out_to_phase_timeout() {
+        let make_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::Other(rustls::OtherError(Arc::new(VerifierTimedOut))),
+            )
+        };
+        assert!(matches!(
+            phase_io_to_ke(make_err(), KeTimeoutPhase::Tls),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+        assert!(matches!(
+            tls_phase_io_to_ke(make_err(), KeCryptoPolicy::Standard, true),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+        assert!(matches!(
+            tls_phase_io_to_ke(make_err(), KeCryptoPolicy::StrictPostQuantum, true),
+            KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+        ));
+    }
+
+    #[test]
+    fn transport_updates_verifier_budget_before_and_after_read() {
+        with_socket_budget(|d, tcp, mut peer, elapsed| {
+            let budget = Arc::new(DeadlineBudget::unbounded());
+            assert_eq!(budget.remaining_ms(), 0);
+            let mut transport =
+                DeadlineTransport::new(tcp, Some(d)).with_verifier_budget(Some(budget.clone()));
+            peer.write_all(b"x").unwrap();
+            let mut byte = [0u8; 1];
+            transport.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+            assert_eq!(budget.remaining_ms(), 300);
+
+            elapsed.set(450);
+            peer.write_all(b"y").unwrap();
+            transport.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"y");
+            assert_eq!(budget.remaining_ms(), 50);
+
+            elapsed.set(500);
+            let err = transport.read_exact(&mut byte).unwrap_err();
+            assert_eq!(budget.remaining_ms(), -1);
+            assert!(matches!(
+                phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+            ));
+        });
+    }
+
     /// Run `test` against a `DeadlineTransport` whose strict clock steps back
     /// right after the deadline is anchored, so the first transport operation
     /// fails with a typed `KeError::ClockFault` wrapped in an `io::Error`.
@@ -4439,15 +4490,15 @@ pub(crate) mod loopback_preferred_aeads {
     }
 
     fn assert_hybrid_fallback_uses_explicit_provider() {
-        use crate::nts::hybrid_verifier::HybridVerifier;
+        use crate::nts::hybrid_verifier::{HybridVerifier, RevocationUnavailableError};
         use rustls::client::danger::{
             HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
         };
-        use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+        use rustls::{CertificateError, DigitallySignedStruct, Error, OtherError, SignatureScheme};
 
         #[derive(Debug)]
-        struct AlwaysRevokedPlatform;
-        impl ServerCertVerifier for AlwaysRevokedPlatform {
+        struct AlwaysRevocationUnavailablePlatform;
+        impl ServerCertVerifier for AlwaysRevocationUnavailablePlatform {
             fn verify_server_cert(
                 &self,
                 _end_entity: &CertificateDer<'_>,
@@ -4456,7 +4507,11 @@ pub(crate) mod loopback_preferred_aeads {
                 _ocsp_response: &[u8],
                 _now: UnixTime,
             ) -> Result<ServerCertVerified, Error> {
-                Err(Error::InvalidCertificate(CertificateError::Revoked))
+                Err(Error::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(RevocationUnavailableError(
+                        "synthetic CRL unavailable".to_owned(),
+                    ))),
+                )))
             }
             fn verify_tls12_signature(
                 &self,
@@ -4481,7 +4536,7 @@ pub(crate) mod loopback_preferred_aeads {
 
         let hybrid = HybridVerifier::with_platform(
             KeTrustMode::PlatformWithFallback,
-            Arc::new(AlwaysRevokedPlatform),
+            Arc::new(AlwaysRevocationUnavailablePlatform),
         );
         let leaf = CertificateDer::from(TEST_MLDSA44_LEAF_DER);
         let name = ServerName::try_from("127.0.0.1").expect("valid IP server name");
@@ -4493,7 +4548,7 @@ pub(crate) mod loopback_preferred_aeads {
         let _ = hybrid.verify_server_cert(&leaf, &[], &name, &[], now);
         let fallback_schemes = hybrid
             .fallback_verify_schemes()
-            .expect("Revoked verdict must initialize real HybridVerifier fallback");
+            .expect("RevocationUnavailableError must initialize real HybridVerifier fallback");
         for pq_scheme in [
             SignatureScheme::ML_DSA_44,
             SignatureScheme::ML_DSA_65,

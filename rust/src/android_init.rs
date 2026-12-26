@@ -1,93 +1,129 @@
-//! Android-only JNI bootstrap for `rustls-platform-verifier`.
+//! Android-only JNI bootstrap and TLS server-certificate verifier.
 //!
-//! The platform verifier delegates X.509 chain validation to the Android
-//! system's `X509TrustManager`. To do that it has to call into the JVM, so
-//! the crate requires a one-time initialization step from a JNI entry
-//! point. The JVM hands that entry point an unowned [`jni::EnvUnowned`]
-//! handle and an [`android.content.Context`] reference; we upgrade the
-//! handle to an owned [`jni::Env`] via `EnvUnowned::with_env` and pass that
-//! owned env to `init_with_env`. Because upstream `rustls-platform-verifier`
-//! panics on the first certificate check if invoked uninitialized,
+//! Delegating X.509 chain validation to Android's Conscrypt
+//! `X509TrustManagerExtensions` requires calling into the JVM from native
+//! Rust threads. The JVM invokes [`Java_com_nllewellyn_nts_PlatformInit_nativeInit`]
+//! once during Flutter plugin registration (with an unowned [`jni::EnvUnowned`]
+//! and an `android.content.Context`); we resolve
+//! `com.nllewellyn.nts.AndroidCertVerifier` through the context's class loader
+//! and retain a [`JavaVM`] handle plus a [`Global`] class reference.
+//!
 //! `nts/ke.rs::build_tls_config_with_policy` checks
-//! `TRUST_STATE.android_platform_init_succeeded()` before constructing the
-//! platform verifier: when unset, `TrustMode.platformWithFallback` falls back
-//! to `webpki-roots` and `TrustMode.platformOnly` surfaces
-//! `NtsError.trustBackendUnavailable` instead of panicking.
+//! `TRUST_STATE.android_platform_init_succeeded()` before constructing
+//! [`crate::nts::hybrid_verifier::HybridVerifier`]: when unset,
+//! `TrustMode.platformWithFallback` falls back to `webpki-roots` and
+//! `TrustMode.platformOnly` surfaces `NtsError.trustBackendUnavailable`.
 //!
 //! # Wire contract
 //!
-//! From Kotlin to Rust, this module exports a single JNI symbol mangled for the Kotlin class
-//! `com.nllewellyn.nts.PlatformInit` declaring
+//! From Kotlin to Rust, this module exports one JNI symbol mangled for
+//! `com.nllewellyn.nts.PlatformInit`:
 //!
 //! ```kotlin
 //! external fun nativeInit(context: Context): Boolean
 //! ```
 //!
-//! The Kotlin counterpart ships inside the `nts` Flutter plugin's own
-//! Android library module (`android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt`)
-//! and is registered on the host app automatically via the plugin's
-//! `NtsPlugin.onAttachedToEngine` hook. Consumers do not have to declare or
-//! call anything themselves — adding `nts` to `pubspec.yaml` is sufficient.
-//!
-//! From Rust to Kotlin, it calls one static method of
-//! `com.nllewellyn.nts.RevocationCheck` ([`RevocationCheck.kt`]):
+//! From Rust to Kotlin, [`AndroidPlatformVerifier`] calls one static method of
+//! `com.nllewellyn.nts.AndroidCertVerifier` ([`AndroidCertVerifier.kt`]):
 //!
 //! ```kotlin
-//! @JvmStatic fun isCrlUnavailableOrClean(chain: Array<ByteArray>): Boolean
+//! @JvmStatic fun verifyCertificateChain(
+//!     host: String,
+//!     ocspResponse: ByteArray?,
+//!     nowMs: Long,
+//!     timeoutMs: Long,
+//!     chain: Array<ByteArray>,
+//! ): String
 //! ```
 //!
-//! The class name, the method name and the signature are repeated here and
-//! in the keep rule in `android/consumer-rules.pro`. Change all three
-//! together. Nothing fails at build time if they differ: the lookup fails
-//! at runtime, a warning is logged, and no `Revoked` verdict is retried.
+//! The class name, method name, and signature are repeated here and in
+//! `android/consumer-rules.pro`. Change both together.
 //!
-//! The FQDN is intentionally neutral (under the maintainer's reverse-DNS
-//! rather than the example app's package) so the Rust crate ships a stable
-//! ABI that does not change when the example app is rebranded.
-//!
-//! [`PlatformInit.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/PlatformInit.kt
-//! [`RevocationCheck.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/RevocationCheck.kt
+//! [`AndroidCertVerifier.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/AndroidCertVerifier.kt
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JValue};
+use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::jboolean;
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
-use rustls::pki_types::CertificateDer;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error, OtherError, PeerIncompatible, SignatureScheme};
 
+use crate::nts::hybrid_verifier::{
+    parse_android_verifier_response, DeadlineBudget, VerifierTimedOut, NATIVE_VERIFIER_JNI_MARKER,
+};
 use crate::nts::trust_state::TRUST_STATE;
 
-/// What [`crl_unavailable_or_clean`] needs to reach
-/// `com.nllewellyn.nts.RevocationCheck` from any thread.
-struct RevocationCheck {
+/// Retained JVM handle and class reference for
+/// `com.nllewellyn.nts.AndroidCertVerifier`.
+struct AndroidVerifierBridge {
     vm: JavaVM,
     class: Global<JClass<'static>>,
 }
 
-static REVOCATION_CHECK: OnceLock<RevocationCheck> = OnceLock::new();
+static ANDROID_VERIFIER: OnceLock<AndroidVerifierBridge> = OnceLock::new();
 
-impl RevocationCheck {
-    /// Resolve the class while the JVM is still inside a call from the
-    /// host app's own code. `FindClass` on a thread attached later uses
-    /// the system class loader, which cannot see app classes.
-    fn load(env: &mut Env<'_>) -> jni::errors::Result<Self> {
-        let class = env.find_class(jni_str!("com/nllewellyn/nts/RevocationCheck"))?;
+impl AndroidVerifierBridge {
+    /// Resolve `com.nllewellyn.nts.AndroidCertVerifier` via
+    /// `context.getClassLoader().loadClass(...)`. Using the application
+    /// context's class loader both validates that `context` implements
+    /// `getClassLoader` and resolves app classes reliably even if
+    /// `PlatformInit.init` is invoked from a native-attached thread.
+    fn load(env: &mut Env<'_>, context: &JObject<'_>) -> jni::errors::Result<Self> {
+        if context.is_null() {
+            return Err(jni::errors::Error::NullPtr("context"));
+        }
+        let class_loader = env
+            .call_method(
+                context,
+                jni_str!("getClassLoader"),
+                jni_sig!(() -> java.lang.ClassLoader),
+                &[],
+            )?
+            .l()?;
+        if class_loader.is_null() {
+            return Err(jni::errors::Error::NullPtr("classLoader"));
+        }
+        let class_name = env.new_string("com.nllewellyn.nts.AndroidCertVerifier")?;
+        let loaded = env
+            .call_method(
+                &class_loader,
+                jni_str!("loadClass"),
+                jni_sig!((java.lang.String) -> java.lang.Class),
+                &[JValue::from(&class_name)],
+            )?
+            .l()?;
+        let class = env.cast_local::<JClass>(loaded)?;
         Ok(Self {
             vm: env.get_java_vm()?,
             class: env.new_global_ref(class)?,
         })
     }
 
-    fn ask(
+    fn verify(
         &self,
+        host: &str,
+        ocsp_response: &[u8],
+        now_ms: i64,
+        timeout_ms: i64,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-    ) -> jni::errors::Result<bool> {
+    ) -> jni::errors::Result<String> {
         self.vm.attach_current_thread_for_scope(|env| {
-            let answer = self.call(env, end_entity, intermediates);
+            let answer = self.call(
+                env,
+                host,
+                ocsp_response,
+                now_ms,
+                timeout_ms,
+                end_entity,
+                intermediates,
+            );
             if answer.is_err() {
-                // A pending exception would surface in whatever JNI call
-                // this thread makes next.
+                // Clear any pending Java exception so it cannot surface on an
+                // unrelated JNI call later made by this thread.
                 env.exception_describe();
                 env.exception_clear();
             }
@@ -95,72 +131,173 @@ impl RevocationCheck {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "1:1 mirror of the JNI method signature on \
+                  com.nllewellyn.nts.AndroidCertVerifier.verifyCertificateChain"
+    )]
     fn call(
         &self,
         env: &mut Env<'_>,
+        host: &str,
+        ocsp_response: &[u8],
+        now_ms: i64,
+        timeout_ms: i64,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-    ) -> jni::errors::Result<bool> {
+    ) -> jni::errors::Result<String> {
+        let host_str = env.new_string(host)?;
+        let ocsp_arr = if ocsp_response.is_empty() {
+            JByteArray::null()
+        } else {
+            env.byte_array_from_slice(ocsp_response)?
+        };
         let chain =
             JObjectArray::<JByteArray>::new(env, intermediates.len() + 1, &JByteArray::null())?;
         for (i, cert) in std::iter::once(end_entity).chain(intermediates).enumerate() {
             let der = env.byte_array_from_slice(cert)?;
             chain.set_element(env, i, &der)?;
         }
-        env.call_static_method(
-            &self.class,
-            jni_str!("isCrlUnavailableOrClean"),
-            jni_sig!((byte[][]) -> jboolean),
-            &[JValue::from(&JObject::from(chain))],
-        )?
-        .z()
+        let raw = env
+            .call_static_method(
+                &self.class,
+                jni_str!("verifyCertificateChain"),
+                jni_sig!((java.lang.String, byte[], jlong, jlong, byte[][]) -> java.lang.String),
+                &[
+                    JValue::from(&host_str),
+                    JValue::from(&ocsp_arr),
+                    JValue::Long(now_ms),
+                    JValue::Long(timeout_ms),
+                    JValue::from(&JObject::from(chain)),
+                ],
+            )?
+            .l()?;
+        if raw.is_null() {
+            return Err(jni::errors::Error::NullPtr("verifyCertificateChain result"));
+        }
+        let jstr = env.cast_local::<JString>(raw)?;
+        jstr.try_to_string(env)
     }
 }
 
-/// Whether the leaf's CRL could not be downloaded, or was and does not
-/// list it. `false` when the question cannot be answered. See
-/// [`crate::nts::hybrid_verifier::CrlProbe`].
-pub(crate) fn crl_unavailable_or_clean(
-    end_entity: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
-) -> bool {
-    let Some(check) = REVOCATION_CHECK.get() else {
-        log::warn!(
-            target: "nts::android",
-            "RevocationCheck is not available; treating the certificate as revoked"
-        );
-        return false;
-    };
-    check.ask(end_entity, intermediates).unwrap_or_else(|e| {
-        log::warn!(
-            target: "nts::android",
-            "RevocationCheck failed ({e}); treating the certificate as revoked"
-        );
-        false
-    })
+/// Android [`ServerCertVerifier`] backed by Conscrypt
+/// (`X509TrustManagerExtensions` + `OpenSSLX509CRL`) via
+/// `com.nllewellyn.nts.AndroidCertVerifier`, bounded by [`DeadlineBudget`].
+#[derive(Debug)]
+pub(crate) struct AndroidPlatformVerifier {
+    crypto_provider: Arc<CryptoProvider>,
+    budget: Arc<DeadlineBudget>,
+}
+
+impl AndroidPlatformVerifier {
+    pub(crate) fn new(crypto_provider: Arc<CryptoProvider>, budget: Arc<DeadlineBudget>) -> Self {
+        Self {
+            crypto_provider,
+            budget,
+        }
+    }
+}
+
+impl ServerCertVerifier for AndroidPlatformVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        // Check DER framing and hostname/SAN matching in Rust before crossing
+        // JNI or issuing any outbound CRL download. Android's
+        // `X509TrustManagerExtensions.checkServerTrusted` does not check
+        // hostname matching, and rejecting mismatches up front prevents a peer
+        // presenting a certificate for another domain from triggering a CRL
+        // request to that certificate's distribution point.
+        let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_name(&parsed, server_name)?;
+
+        let timeout_ms = self.budget.remaining_ms();
+        if timeout_ms < 0 {
+            return Err(Error::Other(OtherError(Arc::new(VerifierTimedOut))));
+        }
+
+        let now_ms: i64 = now
+            .as_secs()
+            .checked_mul(1_000)
+            .and_then(|ms| i64::try_from(ms).ok())
+            .ok_or(Error::FailedToGetCurrentTime)?;
+
+        let Some(bridge) = ANDROID_VERIFIER.get() else {
+            return Err(Error::General(format!(
+                "{NATIVE_VERIFIER_JNI_MARKER}: AndroidCertVerifier is not initialized"
+            )));
+        };
+
+        let host = server_name.to_str();
+        let host = host.strip_suffix('.').unwrap_or(&host);
+
+        let raw = bridge
+            .verify(
+                host,
+                ocsp_response,
+                now_ms,
+                timeout_ms,
+                end_entity,
+                intermediates,
+            )
+            .map_err(|e| Error::General(format!("{NATIVE_VERIFIER_JNI_MARKER}: {e}")))?;
+
+        parse_android_verifier_response(&raw)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::PeerIncompatible(
+            PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.crypto_provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
 ///
-/// Returns `true` when the verifier was initialized successfully or was
-/// already initialized by a previous call, and `false` when the underlying
-/// call to `rustls_platform_verifier::android::init_with_env` returned an
-/// error (e.g. the supplied object did not implement `getClassLoader`). The
-/// Kotlin side surfaces the boolean to the host app as a non-fatal warning
-/// so a failed bootstrap triggers the `TrustMode`-governed path in
-/// `nts/ke.rs::build_tls_config_with_policy` (`webpki-roots` fallback under
+/// Returns `true` when `com.nllewellyn.nts.AndroidCertVerifier` was resolved
+/// (or was already initialized by a previous call), and `false` when the
+/// supplied `Context` or class loader could not resolve the verifier class.
+/// A `false` return is non-fatal: `nts/ke.rs::build_tls_config_with_policy`
+/// then applies the caller's `TrustMode` (`webpki-roots` fallback under
 /// `TrustMode.platformWithFallback`, or `NtsError.trustBackendUnavailable`
-/// under `TrustMode.platformOnly`) rather than crashing the process.
+/// under `TrustMode.platformOnly`).
 ///
 /// # Safety
 ///
-/// Called by the JVM with a valid `JNIEnv*` and a non-null `Context`. The
-/// unowned environment handle is bound to the calling thread; we upgrade it
-/// to an owned `Env` via `EnvUnowned::with_env` for the duration of the call
-/// and do not retain it past return.
-/// `rustls_platform_verifier::android::init_with_env` upgrades the supplied
-/// `JObject` to a `GlobalRef` internally before the function returns, so the
-/// local reference passed in is safe to drop on return.
+/// Called by the JVM with a valid `JNIEnv*` and a `Context` jobject. The
+/// unowned environment handle is upgraded to an owned [`Env`] via
+/// [`EnvUnowned::with_env`] for the duration of the call and is not retained
+/// past return.
 #[expect(
     unsafe_code,
     reason = "JNI entry points require a stable C ABI symbol the JVM \
@@ -178,44 +315,26 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
     _class: JClass<'local>,
     context: JObject<'local>,
 ) -> jboolean {
-    // `jni` 0.22 split the old `JNIEnv` into `Env` (owned) and `EnvUnowned`
-    // (the unowned handle a JVM native-method entry point receives), and
-    // `init_with_env` now requires `&mut Env`. Upgrade the unowned handle to
-    // an owned `Env` via `with_env`. The closure maps every outcome to
-    // `Ok(bool)`, so the `ThrowRuntimeExAndDefault` error policy below is
-    // inert: a failed bootstrap must reach Kotlin as `false` (non-fatal;
-    // `nts/ke.rs::build_tls_config_with_policy` then applies the caller's
-    // `TrustMode` — `webpki-roots` fallback under `PlatformWithFallback`, or
-    // `NtsError::TrustBackendUnavailable` under `PlatformOnly`) rather than
-    // throwing a Java exception.
     env.with_env(|env| -> jni::errors::Result<bool> {
-        match rustls_platform_verifier::android::init_with_env(env, context) {
-            Ok(()) => {
-                // Before the latch below, so a handshake that sees the
-                // verifier as ready also sees the class. A failure does not
-                // fail the bootstrap: without the class every `Revoked`
-                // verdict stands.
-                match RevocationCheck::load(env) {
-                    Ok(check) => {
-                        let _ = REVOCATION_CHECK.set(check);
-                    }
-                    Err(e) => {
-                        env.exception_describe();
-                        env.exception_clear();
-                        log::warn!(target: "nts::android", "RevocationCheck did not load: {e}");
-                    }
-                }
-                // Latch the process-wide flag (with `Release` ordering) so
-                // `nts/ke.rs::build_tls_config_inner` knows the platform
-                // verifier is initialized and `nts_trust_status()` reports
-                // the JNI bootstrap as successful for the rest of the process
-                // lifetime. The underlying `init_with_env` is itself
-                // `OnceCell`-guarded, so re-entry from a second JNI call after
-                // a successful first call is idempotent on both sides.
+        if ANDROID_VERIFIER.get().is_some() {
+            TRUST_STATE.record_android_init_success();
+            return Ok(true);
+        }
+        match AndroidVerifierBridge::load(env, &context) {
+            Ok(bridge) => {
+                // Populate the verifier bridge before latching the readiness
+                // flag (Release ordering) so any thread that observes the
+                // latch also observes the initialized bridge.
+                let _ = ANDROID_VERIFIER.set(bridge);
                 TRUST_STATE.record_android_init_success();
                 Ok(true)
             }
-            Err(_) => Ok(false),
+            Err(e) => {
+                env.exception_describe();
+                env.exception_clear();
+                log::warn!(target: "nts::android", "AndroidCertVerifier did not load: {e}");
+                Ok(false)
+            }
         }
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()

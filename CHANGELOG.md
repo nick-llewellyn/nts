@@ -89,14 +89,19 @@ tarball.
   server certificate was accepted and reported as
   `TrustBackend.platformWithHybridFallback`. The key exchange now fails
   with `NtsError.keProtocol` (as do all TLS certificate rejections in
-  14.0). One retry remains. It requires that the certificate names no
-  OCSP responder, as with Let's Encrypt, that the server stapled no OCSP
-  response, and that a second check finds the certificate's revocation
-  list (CRL) could not be downloaded or does not list it. An attacker
-  who blocks that download can therefore still get a revoked certificate
-  accepted. Handshakes that use the bundled roots from the start, for
-  example with a `VerificationTime` on Android, still do not check
-  revocation. Other trust modes and other platforms are unchanged
+  14.0) whenever a verified CRL, OCSP response, or invalid/stale stapled
+  OCSP response rejects the certificate. Fallback to `webpki-roots` now
+  runs only when the revocation check could not obtain a valid CRL or
+  OCSP answer before the call deadline (for example, when a custom
+  `android:networkSecurityConfig` blocks cleartext CRL downloads) or
+  when R8 stripped `AndroidCertVerifier`. A stalled revocation fetch
+  never falls back and surfaces as `NtsError.timeout(phase: TimeoutPhase.tls)`.
+  An attacker who can immediately break CRL downloads without causing a
+  timeout can still get a revoked certificate accepted under
+  `platformWithFallback`; `platformOnly` fails closed. Handshakes that
+  use the bundled roots from the start, for example with a
+  `VerificationTime` on Android, still do not check revocation. Other
+  trust modes and other platforms are unchanged
   ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
 - **Native ABI change for separately built libraries.** The new
   `kissCode` field changes the layout of an error that crosses the
@@ -118,11 +123,28 @@ tarball.
 
 ### Fixed
 
-- The README said that a revocation check soft-fails when an app's own
-  `android:networkSecurityConfig` blocks CRL downloads. That holds only
-  for certificates that name an OCSP responder. For the others, which
-  most public NTS servers use, `platformOnly` rejects the server and the
-  default mode uses the bundled roots
+- **Android: multi-megabyte CRLs no longer stall key exchanges or block
+  concurrent handshakes, and platform certificate verification now
+  honours the call deadline.** Previously, Android's OpenJDK
+  `PKIXCertPathValidator` routed CRLs through
+  `X509Factory.intern(X509CRL)` under a process-wide static lock with no
+  read timeout, expanding a 9.5 MB DigiCert CRL (e.g. `ntp1.cam.ac.uk`)
+  into ~256 MB of Java heap on every call, outlasting servers' ~2 s idle
+  close and stalling concurrent key exchanges to unrelated CAs. Android
+  verification now delegates chain trust to Conscrypt's
+  `X509TrustManagerExtensions.checkServerTrusted`, checks hostname/SAN
+  matching in Rust before any outbound fetch, validates stapled OCSP
+  with `PKIXRevocationChecker` (`ONLY_END_ENTITY`, `NO_FALLBACK`), and
+  fetches/validates CRLs directly via Conscrypt's `OpenSSLX509CRL` with
+  strict RFC 5280 §6.3.3 checks (including `IssuingDistributionPoint`
+  matching), a 16 MiB size cap, per-URL singleflight, a bounded
+  in-memory LRU cache, and connect/read/total-deadline timeouts bound to
+  the call's remaining `Deadline` (returning
+  `NtsError.timeout(phase: TimeoutPhase.tls)` when a CRL or OCSP host
+  stalls past the deadline).
+- The README now accurately describes how custom
+  `android:networkSecurityConfig` policies interact with CRL downloads
+  under `TrustMode.platformWithFallback` and `TrustMode.platformOnly`
   ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
 
 ## 13.1.0

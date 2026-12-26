@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use super::boottime::{BootInstant, ClockFault, SequentialReader};
 use super::dns::{resolve_with_global, system_lookup, SPAWN_FAILED_PREFIX};
-use super::hybrid_verifier::{PreEpochSafeTimeProvider, VerificationTimePolicy};
+use super::hybrid_verifier::{
+    DeadlineBudget, PreEpochSafeTimeProvider, VerificationTimePolicy, VerifierTimedOut,
+};
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
@@ -152,7 +154,7 @@ impl<'a> Deadline<'a> {
     /// that want typed errors should use
     /// [`Deadline::apply_to_with_phase`] instead. [`DeadlineTransport`]
     /// reapplies this before every underlying read, write and flush.
-    fn apply_to(&self, tcp: &TcpStream) -> std::io::Result<()> {
+    fn apply_to(&self, tcp: &TcpStream) -> std::io::Result<Duration> {
         let remaining = self.remaining().map_err(std::io::Error::other)?;
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -162,7 +164,7 @@ impl<'a> Deadline<'a> {
         }
         tcp.set_read_timeout(Some(remaining))?;
         tcp.set_write_timeout(Some(remaining))?;
-        Ok(())
+        Ok(remaining)
     }
 
     /// Phase-aware variant of [`Deadline::apply_to`]. Translates a
@@ -170,12 +172,16 @@ impl<'a> Deadline<'a> {
     /// so the caller does not have to rely on the
     /// `io::ErrorKind::TimedOut → NtsError::Timeout` round-trip
     /// (which loses phase attribution).
-    fn apply_to_with_phase(&self, tcp: &TcpStream, phase: KeTimeoutPhase) -> Result<(), KeError> {
+    fn apply_to_with_phase(
+        &self,
+        tcp: &TcpStream,
+        phase: KeTimeoutPhase,
+    ) -> Result<Duration, KeError> {
         let remaining = self.check_or_timeout(phase)?;
         tcp.set_read_timeout(Some(remaining)).map_err(KeError::Io)?;
         tcp.set_write_timeout(Some(remaining))
             .map_err(KeError::Io)?;
-        Ok(())
+        Ok(remaining)
     }
 
     /// Yield the remaining budget when there is still time on the
@@ -249,6 +255,9 @@ fn phase_io_to_ke(e: std::io::Error, phase: KeTimeoutPhase) -> KeError {
         Err(e) => e,
     };
     let e = match e.downcast::<rustls::Error>() {
+        Ok(rustls::Error::Other(ref other)) if other.0.is::<VerifierTimedOut>() => {
+            return KeError::PhaseTimeout(phase);
+        }
         Ok(tls) => return KeError::Tls(tls),
         Err(e) => e,
     };
@@ -1812,12 +1821,13 @@ pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 ///
 /// Verifier selection:
 /// - **Android**: [`HybridVerifier`](crate::nts::hybrid_verifier::HybridVerifier)
-///   (platform verifier with a webpki-roots fallback that activates only on a
-///   `CertificateError::Revoked` that a second CRL check does not confirm,
-///   or on the `rustls-platform-verifier` JNI-failure marker that R8-stripped
-///   AAR classes produce). Although the module is compiled unconditionally
-///   on all platforms to run contract tests in host CI, the verifier is only
-///   instantiated in production under Android targets.
+///   wrapping [`AndroidPlatformVerifier`](crate::android_init::AndroidPlatformVerifier)
+///   (Conscrypt-backed chain and CRL revocation verification bounded by the
+///   handshake deadline, with a `webpki-roots` fallback that activates only on
+///   an unavailable revocation check or an Android JNI verifier failure).
+///   Although `HybridVerifier` is compiled unconditionally on all platforms to
+///   run contract tests in host CI, it is only instantiated in production
+///   under Android targets.
 /// - **Other platforms**: bare `rustls_platform_verifier::Verifier`,
 ///   constructed directly rather than via `ConfigVerifierExt` because
 ///   that helper hard-codes `with_safe_default_protocol_versions()`
@@ -1993,15 +2003,13 @@ where
     // here for the post-call exhaustive match below. The clone is O(1)
     // regardless of payload size (see `KeTrustMode::Custom` rustdoc).
     let mode_for_fallback = trust_mode.clone();
-    // On Android, `rustls_platform_verifier::Verifier::new` succeeds even
-    // when the JNI bootstrap never ran, and the first `verify_server_cert`
-    // then panics inside upstream `android::global().expect(...)`. Treat an
-    // unset `TRUST_STATE.android_platform_init_succeeded()` flag identically
-    // to a platform-verifier construction error so `PlatformWithFallback`
-    // falls back to `webpki-roots` and `PlatformOnly` returns
-    // `KeError::TrustBackendUnavailable` with no panic. Pass the diagnostic
-    // as a plain `String` rather than wrapping it in `rustls::Error::General`
-    // so `PlatformOnly` callers do not see a spurious `"unexpected error: "`
+    // On Android, check `TRUST_STATE.android_platform_init_succeeded()`
+    // before constructing `HybridVerifier` so an uninitialized JNI bridge
+    // behaves identically to a platform-verifier construction error:
+    // `PlatformWithFallback` falls back to `webpki-roots` and `PlatformOnly`
+    // returns `KeError::TrustBackendUnavailable`. Pass the diagnostic as a
+    // plain `String` rather than wrapping it in `rustls::Error::General` so
+    // `PlatformOnly` callers do not see a spurious `"unexpected error: "`
     // prefix for an expected initialization refusal.
     let native_result: Result<(ClientConfig, H), String> = if android_init_succeeded {
         build_native(trust_mode, crypto_policy, verification_time_override)
@@ -2649,12 +2657,22 @@ where
     if let Some(r) = reporter {
         r.enter(KeTimeoutPhase::Tls);
     }
+    #[cfg(target_os = "android")]
+    let verifier_budget = build.hybrid.as_ref().map(|h| h.budget().clone());
+    #[cfg(not(target_os = "android"))]
+    let verifier_budget: Option<Arc<DeadlineBudget>> = None;
+
     if let Some(d) = deadline.as_ref() {
-        d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
+        let remaining = d
+            .apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
             .map_err(attribute)?;
+        if let Some(budget) = &verifier_budget {
+            budget.set_remaining(remaining);
+        }
     }
 
-    let mut tcp = DeadlineTransport::new(tcp, deadline.as_ref());
+    let mut tcp =
+        DeadlineTransport::new(tcp, deadline.as_ref()).with_verifier_budget(verifier_budget);
     let request = build_request(&offered_aeads);
     // Time the TLS handshake + initial request write. In TLS 1.3,
     // rustls drives the ClientHello/ServerHello/Finished round-trip
@@ -3009,6 +3027,7 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 struct DeadlineTransport<'a> {
     tcp: TcpStream,
     deadline: Option<&'a Deadline<'a>>,
+    verifier_budget: Option<Arc<DeadlineBudget>>,
     fault: Option<(ClockFault, i64)>,
 }
 
@@ -3017,7 +3036,24 @@ impl<'a> DeadlineTransport<'a> {
         Self {
             tcp,
             deadline,
+            verifier_budget: None,
             fault: None,
+        }
+    }
+
+    fn with_verifier_budget(mut self, verifier_budget: Option<Arc<DeadlineBudget>>) -> Self {
+        self.verifier_budget = verifier_budget;
+        self
+    }
+
+    fn record_clock_error(&mut self, e: std::io::Error) -> std::io::Error {
+        match e.downcast::<KeError>() {
+            Ok(KeError::ClockFault { fault, generation }) => {
+                self.fault = Some((fault, generation));
+                std::io::Error::other(KeError::ClockFault { fault, generation })
+            }
+            Ok(other) => std::io::Error::other(other),
+            Err(e) => e,
         }
     }
 
@@ -3031,22 +3067,59 @@ impl<'a> DeadlineTransport<'a> {
         let Some(d) = self.deadline else {
             return Ok(());
         };
-        d.apply_to(&self.tcp)
-            .map_err(|e| match e.downcast::<KeError>() {
-                Ok(KeError::ClockFault { fault, generation }) => {
-                    self.fault = Some((fault, generation));
-                    std::io::Error::other(KeError::ClockFault { fault, generation })
+        match d.apply_to(&self.tcp) {
+            Ok(remaining) => {
+                if let Some(budget) = &self.verifier_budget {
+                    budget.set_remaining(remaining);
                 }
-                Ok(other) => std::io::Error::other(other),
-                Err(e) => e,
-            })
+                Ok(())
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    if let Some(budget) = &self.verifier_budget {
+                        budget.set_remaining(Duration::ZERO);
+                    }
+                }
+                Err(self.record_clock_error(e))
+            }
+        }
+    }
+
+    /// Refresh the shared verifier budget right after a TCP read completes so
+    /// time spent waiting for the server's TLS Certificate flight is deducted
+    /// before `rustls` invokes `ServerCertVerifier::verify_server_cert`.
+    fn refresh_verifier_budget_after_read(&mut self) -> std::io::Result<()> {
+        let (Some(d), Some(budget)) = (self.deadline, &self.verifier_budget) else {
+            return Ok(());
+        };
+        let remaining = match d.remaining() {
+            Ok(rem) => rem,
+            Err(KeError::ClockFault { fault, generation }) => {
+                self.fault = Some((fault, generation));
+                return Err(std::io::Error::other(KeError::ClockFault {
+                    fault,
+                    generation,
+                }));
+            }
+            Err(other) => return Err(std::io::Error::other(other)),
+        };
+        budget.set_remaining(remaining);
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "NTS-KE deadline elapsed",
+            ));
+        }
+        Ok(())
     }
 }
 
 impl Read for DeadlineTransport<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.arm()?;
-        self.tcp.read(buf)
+        let n = self.tcp.read(buf)?;
+        self.refresh_verifier_budget_after_read()?;
+        Ok(n)
     }
 }
 
