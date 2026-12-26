@@ -144,7 +144,7 @@ issue rsa_inter root 6 issuer
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
   unknown-crit bad-sig redirect-ok redirect-loop redirect-file \
-  oversized-hdr oversized-chunked trickle slow-sf mixed-sf sleep-wait \
+  oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf sleep-wait expire-mid-fetch \
   no-crlsign-leaf user-missing client-eku \
   unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
   stall0 stall1 stall2 stall3 stall4 stall5 stall6 stall7 stall8 stall9 stall10 stall11; do
@@ -633,6 +633,29 @@ fun main() {
                 } catch (_: Exception) {
                 }
             }
+            path == "slow-drip" -> {
+                // Sends 1 byte every 200 ms (just below a 300 ms caller timeout)
+                // to verify the caller aborts at the shared deadline rather than
+                // extending per-read timeouts past it.
+                exchange.sendResponseHeaders(200, 0)
+                try {
+                    exchange.responseBody.use { out ->
+                        val one = byteArrayOf(0x30)
+                        repeat(8) {
+                            out.write(one)
+                            out.flush()
+                            Thread.sleep(200)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            path == "expire-mid-fetch" -> {
+                Thread.sleep(250)
+                val body = File("intermediate.crl").readBytes()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
             path == "sleep-wait" -> {
                 Thread.sleep(450)
                 val body = File("intermediate.crl").readBytes()
@@ -850,12 +873,31 @@ fun main() {
     expect("mixed-deadline short caller times out", RevocationCheck.RESULT_TIMED_OUT, shortResult)
     expect("mixed-deadline long caller still succeeds", RevocationCheck.RESULT_OK, longResult)
 
-    // 6. Trickle-feed bounded by total deadline.
+    // 6. Trickle-feed & slow-drip bounded by total deadline.
     val trickleStart = System.nanoTime()
     val trickleRes = checkRev("trickle", timeoutMs = 350L)
     val trickleMs = (System.nanoTime() - trickleStart) / 1_000_000L
     expect("trickle-feed times out", RevocationCheck.RESULT_TIMED_OUT, trickleRes.code)
     expect("trickle-feed bounded by deadline ($trickleMs ms)", true, trickleMs in 250..1_200)
+
+    val dripStart = System.nanoTime()
+    val dripRes = checkRev("slow-drip", timeoutMs = 300L)
+    val dripMs = (System.nanoTime() - dripStart) / 1_000_000L
+    expect("slow-drip (200ms chunks on 300ms budget) times out", RevocationCheck.RESULT_TIMED_OUT, dripRes.code)
+    expect("slow-drip bounded by shared deadline ($dripMs ms)", true, dripMs in 240..650)
+
+    // Mid-fetch CRL expiry: start 100 ms before intermediate.crl's nextUpdate,
+    // fetch takes 250 ms -> post-fetch check MUST reject as expired and NOT cache.
+    val interCrl = File("intermediate.crl").inputStream().use {
+        CertificateFactory.getInstance("X.509").generateCRL(it) as java.security.cert.X509CRL
+    }
+    val justBeforeExpiry = interCrl.nextUpdate.time - 100L
+    val midFetchRes = checkRev("expire-mid-fetch", nowMs = justBeforeExpiry, timeoutMs = 3_000L)
+    expect("CRL expiring mid-fetch rejected after download", RevocationCheck.RESULT_UNAVAILABLE, midFetchRes.code)
+    expect("CRL expiring mid-fetch reason mentions nextUpdate", true, midFetchRes.message?.contains("nextUpdate") == true)
+    expect("CRL expiring mid-fetch is not cached", 1, hits["expire-mid-fetch"]?.get())
+    expect("subsequent call refetches instead of using expired cache", RevocationCheck.RESULT_OK, checkRev("expire-mid-fetch", nowMs = now).code)
+    expect("subsequent call hit HTTP", 2, hits["expire-mid-fetch"]?.get())
 
     // 7. Stapled OCSP (good, revoked, stale, corrupt) with ZERO network traffic.
     val stapleGood = File("staple_good.der").readBytes()
@@ -937,6 +979,8 @@ fun main() {
     expect("AndroidCertVerifier unavailable CRL -> 8", true, verifyAndroid("missing", "intermediate").startsWith("8:"))
     expect("AndroidCertVerifier stalled CRL -> 9", true, verifyAndroid("stall0", "intermediate", timeoutMs = 300L).startsWith("9:"))
     expect("AndroidCertVerifier user root skips unstapled revocation -> 0", "0", verifyAndroid("user-missing", "user_inter"))
+    expect("AndroidCertVerifier directly trusted user root skips unstapled revocation -> 0", "0", verifyAndroid("user_root"))
+    expect("AndroidCertVerifier directly trusted system root fails closed without issuer -> 8", true, verifyAndroid("root").startsWith("8:"))
     expect("AndroidCertVerifier unclassified root still checks revocation -> 5", true, verifyAndroid("unknown-revoked", "unknown_inter").startsWith("5:"))
     expect("AndroidCertVerifier user root still rejects bad staple -> 5", true, verifyAndroid("user-missing", "user_inter", ocsp = byteArrayOf(1, 2, 3, 4)).startsWith("5:"))
     expect("AndroidCertVerifier system root rejects revoked staple -> 5", true, verifyAndroid("staple-leaf", "intermediate", ocsp = stapleRevoked).startsWith("5:"))

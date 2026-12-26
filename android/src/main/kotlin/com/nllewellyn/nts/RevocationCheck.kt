@@ -307,6 +307,11 @@ internal object RevocationCheck {
 
     internal fun isExpired(deadlineMs: Long): Boolean = remainingMs(deadlineMs) <= 0L
 
+    private fun advanceNowMs(baseNowMs: Long, startClockMs: Long): Long {
+        val elapsed = (monotonicClockMs() - startClockMs).coerceAtLeast(0L)
+        return if (Long.MAX_VALUE - elapsed < baseNowMs) Long.MAX_VALUE else baseNowMs + elapsed
+    }
+
     /**
      * Checks revocation for [leaf], whose verified direct issuer is [issuer].
      *
@@ -343,12 +348,19 @@ internal object RevocationCheck {
             return Result.timedOut("deadline expired before revocation check")
         }
 
+        // Advance `nowMs` by suspend-inclusive monotonic time elapsed during
+        // this call so CRL/OCSP freshness checks re-evaluated after network
+        // fetches cannot accept an artifact whose `nextUpdate` passed mid-call,
+        // while still honouring caller-supplied `nowMs` offsets in tests.
+        val startClockMs = monotonicClockMs()
+        val effectiveNowMs: () -> Long = { advanceNowMs(nowMs, startClockMs) }
+
         if (ocspResponse != null && ocspResponse.isNotEmpty()) {
             return verifyStapledOcspWithDeadline(
                 leaf = leaf,
                 issuer = issuer,
                 ocspResponse = ocspResponse,
-                nowMs = nowMs,
+                nowMsProvider = effectiveNowMs,
                 deadlineMs = deadlineMs,
             )
         }
@@ -357,7 +369,7 @@ internal object RevocationCheck {
         val ocspUrls = extractOcspUrls(leaf)
 
         if (crlDps.isNotEmpty()) {
-            val crlResult = checkCrlDistributionPoints(leaf, issuer, crlDps, nowMs, deadlineMs)
+            val crlResult = checkCrlDistributionPoints(leaf, issuer, crlDps, effectiveNowMs, deadlineMs)
             if (crlResult.code != RESULT_UNAVAILABLE) {
                 return crlResult
             }
@@ -368,7 +380,7 @@ internal object RevocationCheck {
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired before OCSP fallback")
                 }
-                val ocspResult = checkLiveOcspUrls(leaf, issuer, ocspUrls, nowMs, deadlineMs)
+                val ocspResult = checkLiveOcspUrls(leaf, issuer, ocspUrls, effectiveNowMs, deadlineMs)
                 if (ocspResult.code != RESULT_UNAVAILABLE) {
                     return ocspResult
                 }
@@ -378,7 +390,7 @@ internal object RevocationCheck {
         }
 
         if (ocspUrls.isNotEmpty()) {
-            return checkLiveOcspUrls(leaf, issuer, ocspUrls, nowMs, deadlineMs)
+            return checkLiveOcspUrls(leaf, issuer, ocspUrls, effectiveNowMs, deadlineMs)
         }
 
         return Result.unavailable("certificate has no HTTP(S) CRL distribution point or OCSP responder")
@@ -388,7 +400,7 @@ internal object RevocationCheck {
         leaf: X509Certificate,
         issuer: X509Certificate,
         ocspResponse: ByteArray,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): Result {
         if (isExpired(deadlineMs)) {
@@ -400,7 +412,7 @@ internal object RevocationCheck {
                 leaf = leaf,
                 issuer = issuer,
                 ocspResponse = ocspResponse,
-                nowMs = nowMs,
+                nowMs = nowMsProvider(),
                 isStapled = true,
             )
         })
@@ -482,7 +494,7 @@ internal object RevocationCheck {
         leaf: X509Certificate,
         issuer: X509Certificate,
         ocspUrls: List<String>,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): Result {
         val requestDer = buildOcspRequestDer(leaf, issuer)
@@ -499,7 +511,7 @@ internal object RevocationCheck {
                         leaf = leaf,
                         issuer = issuer,
                         ocspResponse = fetched.bytes,
-                        nowMs = nowMs,
+                        nowMs = nowMsProvider(),
                         isStapled = false,
                     )
                     if (verdict.code == RESULT_REVOKED) {
@@ -598,7 +610,7 @@ internal object RevocationCheck {
         leaf: X509Certificate,
         issuer: X509Certificate,
         crlDps: List<CrlDistributionPoint>,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): Result {
         // Check issuer cRLSign once up front (RFC 5280 §6.3.3(f)).
@@ -613,8 +625,9 @@ internal object RevocationCheck {
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired before cached CRL check")
                 }
-                val cached = getCachedCrl(dpUrl, nowMs) ?: continue
-                val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, nowMs)
+                val checkNow = nowMsProvider()
+                val cached = getCachedCrl(dpUrl, checkNow) ?: continue
+                val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, checkNow)
                 if (verdict.code == RESULT_REVOKED) {
                     return verdict
                 }
@@ -634,17 +647,23 @@ internal object RevocationCheck {
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired during CRL check")
                 }
-                when (val fetched = fetchCrlSingleflight(dpUrl, nowMs, deadlineMs)) {
+                when (val fetched = fetchCrlSingleflight(dpUrl, nowMsProvider, deadlineMs)) {
                     is FetchOutcome.Loaded -> {
+                        // Re-evaluate freshness against the post-fetch clock so
+                        // a CRL whose nextUpdate passed mid-download is neither
+                        // accepted nor cached.
+                        val postFetchNow = nowMsProvider()
                         val verdict = validateAndCheckCrl(
                             fetched.entry,
                             leaf,
                             issuer,
                             dp.normalizedNames,
-                            nowMs,
+                            postFetchNow,
                         )
                         if (verdict.code == RESULT_REVOKED) {
-                            if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
+                            if (postFetchNow <= fetched.entry.nextUpdateMs &&
+                                fetched.entry.cacheExpiresAtMs > monotonicClockMs()
+                            ) {
                                 putCachedCrl(dpUrl, fetched.entry)
                             }
                             return verdict
@@ -653,7 +672,9 @@ internal object RevocationCheck {
                             return Result.timedOut("deadline expired during CRL validation")
                         }
                         if (verdict.code == RESULT_OK) {
-                            if (fetched.entry.cacheExpiresAtMs > monotonicClockMs()) {
+                            if (postFetchNow <= fetched.entry.nextUpdateMs &&
+                                fetched.entry.cacheExpiresAtMs > monotonicClockMs()
+                            ) {
                                 putCachedCrl(dpUrl, fetched.entry)
                             }
                             return verdict
@@ -723,7 +744,7 @@ internal object RevocationCheck {
 
     private fun fetchCrlSingleflight(
         url: String,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): FetchOutcome {
         // At most two passes: if we joined a shorter-deadline caller's in-flight
@@ -733,7 +754,7 @@ internal object RevocationCheck {
             if (isExpired(deadlineMs)) {
                 return FetchOutcome.TimedOut("CRL download timed out before start")
             }
-            val flight = acquireInFlight(url, nowMs, deadlineMs)
+            val flight = acquireInFlight(url, nowMsProvider, deadlineMs)
             val outcome = waitOnInFlight(url, flight, deadlineMs)
             if (outcome is FetchOutcome.TimedOut && !isExpired(deadlineMs) && attempt == 0) {
                 continue
@@ -745,7 +766,7 @@ internal object RevocationCheck {
 
     private fun acquireInFlight(
         url: String,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         deadlineMs: Long,
     ): InFlightFetch {
         var started: InFlightFetch? = null
@@ -764,7 +785,7 @@ internal object RevocationCheck {
                 )
                 created.task = FutureTask(Callable {
                     try {
-                        downloadAndParseCrl(url, nowMs, created)
+                        downloadAndParseCrl(url, nowMsProvider, created)
                     } finally {
                         synchronized(inFlightLock) {
                             if (inFlight[url] === created) {
@@ -843,7 +864,7 @@ internal object RevocationCheck {
 
     private fun downloadAndParseCrl(
         initialUrl: String,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
         flight: InFlightFetch,
     ): FetchOutcome {
         val bytesOutcome = executeHttpRequest(
@@ -933,8 +954,9 @@ internal object RevocationCheck {
         crl.getRevokedCertificate(BigInteger.ZERO)
 
         val nowBootMs = monotonicClockMs()
-        val untilNextUpdateMs = if (nextUpdate.time > nowMs) {
-            (nextUpdate.time - nowMs).coerceAtMost(CACHE_TTL_MS)
+        val postFetchNowMs = nowMsProvider()
+        val untilNextUpdateMs = if (nextUpdate.time > postFetchNowMs) {
+            (nextUpdate.time - postFetchNowMs).coerceAtMost(CACHE_TTL_MS)
         } else {
             0L
         }
@@ -1132,6 +1154,9 @@ internal object RevocationCheck {
                             return BytesOutcome.TimedOut("$label download timed out")
                         }
                         val n = stream.read(buf)
+                        if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
+                            return BytesOutcome.TimedOut("$label download timed out")
+                        }
                         if (n < 0) break
                         if (out.size() + n > maxBytes) {
                             return BytesOutcome.Unavailable("$label body exceeded $maxBytes-byte cap")

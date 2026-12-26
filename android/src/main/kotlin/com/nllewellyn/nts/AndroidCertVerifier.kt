@@ -209,8 +209,14 @@ internal object AndroidCertVerifier {
         }
 
         if (verifiedChain.size < 2 && !hasStaple) {
-            // Directly trusted self-signed root anchor has no parent issuer.
-            return format(CODE_OK, null)
+            // Only positively identified user/MDM roots may skip unstapled
+            // revocation (handled above). A directly trusted system or
+            // unclassified certificate with no parent issuer cannot be checked
+            // for revocation, so fail closed.
+            return format(
+                CODE_REVOCATION_UNAVAILABLE,
+                "directly trusted non-user certificate has no issuer for revocation",
+            )
         }
         val issuer = if (verifiedChain.size >= 2) verifiedChain[1] else verifiedChain[0]
 
