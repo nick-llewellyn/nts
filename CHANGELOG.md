@@ -141,7 +141,8 @@ tarball.
   in-memory LRU cache, and connect/read/total-deadline timeouts bound to
   the call's remaining `Deadline` (returning
   `NtsError.timeout(phase: TimeoutPhase.tls)` when a CRL or OCSP host
-  stalls past the deadline).
+  stalls past the deadline)
+  ([#534](https://github.com/nick-llewellyn/nts/pull/534)).
 - The README now accurately describes how custom
   `android:networkSecurityConfig` policies interact with CRL downloads
   under `TrustMode.platformWithFallback` and `TrustMode.platformOnly`

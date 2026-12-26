@@ -1179,6 +1179,10 @@ mod tests {
             Err(Error::General(ref msg)) if msg == "no trust manager"
         ));
         assert!(matches!(
+            parse_android_verifier_response("1"),
+            Err(Error::General(ref msg)) if msg == "No system trust stores available"
+        ));
+        assert!(matches!(
             parse_android_verifier_response("2:expired"),
             Err(Error::InvalidCertificate(CertificateError::Expired))
         ));
@@ -1191,7 +1195,15 @@ mod tests {
             Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
         ));
         assert!(matches!(
+            parse_android_verifier_response("4"),
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        ));
+        assert!(matches!(
             parse_android_verifier_response("5:listed in CRL"),
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        ));
+        assert!(matches!(
+            parse_android_verifier_response("5"),
             Err(Error::InvalidCertificate(CertificateError::Revoked))
         ));
         assert!(matches!(
@@ -1209,6 +1221,11 @@ mod tests {
                 if other.0.is::<RevocationUnavailableError>()
         ));
         assert!(matches!(
+            parse_android_verifier_response("8"),
+            Err(Error::InvalidCertificate(CertificateError::Other(ref other)))
+                if other.0.is::<RevocationUnavailableError>()
+        ));
+        assert!(matches!(
             parse_android_verifier_response("9:timed out"),
             Err(Error::Other(ref other)) if other.0.is::<VerifierTimedOut>()
         ));
@@ -1220,6 +1237,15 @@ mod tests {
             parse_android_verifier_response("not-a-number"),
             Err(Error::General(_))
         ));
+        assert_eq!(
+            VerifierTimedOut.to_string(),
+            "platform certificate verification timed out"
+        );
+        assert_eq!(EkuError.to_string(), "certificate had invalid extensions");
+        assert_eq!(
+            RevocationUnavailableError("HTTP 503".to_owned()).to_string(),
+            "revocation status could not be checked: HTTP 503"
+        );
     }
 
     /// Pins [`DeadlineBudget`] encoding: unbounded is `0`, non-zero
@@ -1227,7 +1253,10 @@ mod tests {
     /// and zero remaining becomes `-1`.
     #[test]
     fn deadline_budget_encodes_unbounded_positive_and_expired() {
-        let budget = DeadlineBudget::unbounded();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            HybridVerifier::new(KeTrustMode::PlatformOnly, provider).expect("HybridVerifier::new");
+        let budget = verifier.budget();
         assert_eq!(budget.remaining_ms(), 0);
         budget.set_remaining(Duration::from_micros(250));
         assert_eq!(budget.remaining_ms(), 1);

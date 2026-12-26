@@ -468,8 +468,11 @@ fun main() {
             path == "ocsp-good" || path.startsWith("ocsp-good/") ||
                 path == "ocsp-revoked" || path.startsWith("ocsp-revoked/") -> {
                 val reqBytes = if (exchange.requestMethod.equals("GET", ignoreCase = true) && '/' in path) {
-                    val encoded = java.net.URLDecoder.decode(path.substringAfter('/'), "UTF-8")
-                    java.util.Base64.getDecoder().decode(encoded)
+                    // `exchange.requestURI.path` already performs RFC 3986
+                    // percent-decoding (%2B -> +, %2F -> /, %3D -> =). Do NOT
+                    // pass it through URLDecoder.decode, which treats '+' as a
+                    // space and corrupts Base64 OCSP requests.
+                    java.util.Base64.getDecoder().decode(path.substringAfter('/'))
                 } else {
                     exchange.requestBody.readBytes()
                 }

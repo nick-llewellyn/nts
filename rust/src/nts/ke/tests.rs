@@ -2209,6 +2209,81 @@ mod deadline {
         });
     }
 
+    #[test]
+    fn transport_post_read_refresh_detects_expiry_and_clock_fault() {
+        use crate::nts::boottime::{test_sync, with_raw_override, ClockFault, RawSample};
+        let _exclusive = test_sync::exclusive();
+
+        // Case 1: budget expires between `arm()` and `refresh_verifier_budget_after_read()`.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(b"z").unwrap();
+            let mut script = [0i64, 100, 500].into_iter();
+            with_raw_override(
+                move || {
+                    let ms = script.next().unwrap();
+                    Ok(RawSample::Linux {
+                        sec: 100,
+                        nsec: ms * 1_000_000,
+                    })
+                },
+                || {
+                    let clock = SequentialReader::bind();
+                    let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                    let budget = Arc::new(DeadlineBudget::unbounded());
+                    let mut transport = DeadlineTransport::new(tcp, Some(&d))
+                        .with_verifier_budget(Some(budget.clone()));
+                    let mut byte = [0u8; 1];
+                    let err = transport.read(&mut byte).unwrap_err();
+                    assert_eq!(budget.remaining_ms(), -1);
+                    assert!(matches!(
+                        phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                        KeError::PhaseTimeout(KeTimeoutPhase::Tls)
+                    ));
+                },
+            );
+        }
+
+        // Case 2: strict clock faults during `refresh_verifier_budget_after_read()`.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(b"q").unwrap();
+            let mut script = [
+                Ok(RawSample::Linux { sec: 200, nsec: 0 }),
+                Ok(RawSample::Linux {
+                    sec: 200,
+                    nsec: 100_000_000,
+                }),
+                Err(ClockFault::SyscallFailed { errno: 22 }),
+            ]
+            .into_iter();
+            with_raw_override(
+                move || script.next().unwrap(),
+                || {
+                    let clock = SequentialReader::bind();
+                    let expected_gen = clock.generation();
+                    let d = Deadline::new(&clock, Duration::from_millis(500)).unwrap();
+                    let budget = Arc::new(DeadlineBudget::unbounded());
+                    let mut transport =
+                        DeadlineTransport::new(tcp, Some(&d)).with_verifier_budget(Some(budget));
+                    let mut byte = [0u8; 1];
+                    let err = transport.read(&mut byte).unwrap_err();
+                    assert!(matches!(
+                        phase_io_to_ke(err, KeTimeoutPhase::Tls),
+                        KeError::ClockFault {
+                            fault: ClockFault::SyscallFailed { errno: 22 },
+                            generation,
+                        } if generation == expected_gen
+                    ));
+                },
+            );
+        }
+    }
+
     /// Run `test` against a `DeadlineTransport` whose strict clock steps back
     /// right after the deadline is anchored, so the first transport operation
     /// fails with a typed `KeError::ClockFault` wrapped in an `io::Error`.
