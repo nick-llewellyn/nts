@@ -298,6 +298,24 @@ EOF
   issue "$leaf" intermediate "$serial" "$leaf"
 done
 
+# Mixed HTTP + directoryName DP (CN=Corp CA as UTF8String) matched against a
+# CRL whose IDP encodes CN=corp  ca as PrintableString (canonical DN match).
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[dir-equiv]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = dir_equiv_sect
+[dir_equiv_sect]
+fullname = @dir_equiv_names
+[dir_equiv_names]
+URI.0 = http://crl.test/dir-equiv
+dirName.0 = dir_equiv_dn
+[dir_equiv_dn]
+CN = Corp CA
+EOF
+new_key dir-equiv
+issue dir-equiv intermediate "$serial" dir-equiv
+
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -673,6 +691,53 @@ fun buildCriticalEntryExtCrl(issuer: X509Certificate, pk8Der: ByteArray): ByteAr
     return derTlv(0x30, tbs + sigAlgId + sigBits)
 }
 
+fun buildDirNameIdpCrl(issuer: X509Certificate, pk8Der: ByteArray): ByteArray {
+    val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    val now = System.currentTimeMillis()
+    val thisUpd = fmt.format(Date(now - 60_000L)).toByteArray(Charsets.US_ASCII)
+    val nextUpd = fmt.format(Date(now + 24L * 3_600_000L)).toByteArray(Charsets.US_ASCII)
+    val sigAlgId = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x04, 0x03, 0x02)))
+    // directoryName [4] EXPLICIT Name: CN="corp  ca" encoded as PrintableString (0x13)
+    // to differ in ASN.1 tag, casing, and whitespace from leaf's UTF8String "Corp CA".
+    val cnAttr = derTlv(
+        0x30,
+        derTlv(0x06, byteArrayOf(0x55, 0x04, 0x03)) +
+            derTlv(0x13, "corp  ca".toByteArray(Charsets.US_ASCII)),
+    )
+    val x500Name = derTlv(0x30, derTlv(0x31, cnAttr))
+    val dirGeneralName = derTlv(0xA4, x500Name)
+    val idpValue = derTlv(
+        0x30,
+        derTlv(0xA0, derTlv(0xA0, dirGeneralName)) +
+            derTlv(0x81, byteArrayOf(0xff.toByte())), // onlyContainsUserCerts = TRUE
+    )
+    // OID 2.5.29.28 (IssuingDistributionPoint), critical = TRUE
+    val idpExt = derTlv(
+        0x30,
+        derTlv(0x06, byteArrayOf(0x55, 0x1d, 0x1c)) +
+            derTlv(0x01, byteArrayOf(0xff.toByte())) +
+            derTlv(0x04, idpValue),
+    )
+    val tbs = derTlv(
+        0x30,
+        derTlv(0x02, byteArrayOf(0x01)) + // v2
+            sigAlgId +
+            issuer.subjectX500Principal.encoded +
+            derTlv(0x17, thisUpd) +
+            derTlv(0x17, nextUpd) +
+            derTlv(0xA0, derTlv(0x30, idpExt)),
+    )
+    val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pk8Der))
+    val sig = Signature.getInstance("SHA256withECDSA").apply {
+        initSign(priv)
+        update(tbs)
+    }.sign()
+    val sigBits = derTlv(0x03, byteArrayOf(0x00) + sig)
+    return derTlv(0x30, tbs + sigAlgId + sigBits)
+}
+
 fun main() {
     Thread.setDefaultUncaughtExceptionHandler { _, e ->
         System.err.println("FAIL: ${e.stackTraceToString()}")
@@ -688,6 +753,7 @@ fun main() {
     expect("AndroidCertVerifier.isAvailable()", true, AndroidCertVerifier.isAvailable())
 
     val critEntryCrlDer = buildCriticalEntryExtCrl(cert("intermediate"), File("intermediate.pk8").readBytes())
+    val dirNameIdpCrlDer = buildDirNameIdpCrl(cert("intermediate"), File("intermediate.pk8").readBytes())
 
     val hits = ConcurrentHashMap<String, AtomicInteger>()
     val stalled = AtomicInteger()
@@ -795,6 +861,10 @@ fun main() {
             path == "entry-crit" -> {
                 exchange.sendResponseHeaders(200, critEntryCrlDer.size.toLong())
                 exchange.responseBody.use { it.write(critEntryCrlDer) }
+            }
+            path == "dir-equiv" -> {
+                exchange.sendResponseHeaders(200, dirNameIdpCrlDer.size.toLong())
+                exchange.responseBody.use { it.write(dirNameIdpCrlDer) }
             }
             path == "oversized-hdr" -> {
                 val bigLen = (RevocationCheck.MAX_CRL_BYTES + 1).toLong()
@@ -973,6 +1043,10 @@ fun main() {
     // (preserving non-HTTP scope names without attempting to fetch LDAP).
     expect("mixed HTTP+LDAP DP matches LDAP IDP (clean)", RevocationCheck.RESULT_OK, checkRev("mixed-ldap-clean").code)
     expect("mixed HTTP+LDAP DP matches LDAP IDP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("mixed-ldap-revoked").code)
+
+    // Equivalent directoryName encoding (UTF8String "Corp CA" in leaf DP vs
+    // PrintableString "corp  ca" in CRL IDP) matches via X500Principal.CANONICAL.
+    expect("equivalent directoryName encodings match IDP scope", RevocationCheck.RESULT_OK, checkRev("dir-equiv").code)
 
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")

@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.security.auth.x500.X500Principal
 
 /**
  * Pure-JVM certificate revocation checker used by [AndroidCertVerifier].
@@ -1680,25 +1681,53 @@ internal object RevocationCheck {
         while (pos < end) {
             val name = readDerTlv(bytes, pos, end) ?: return false
             pos = name.nextOffset
-            if (name.tag == 0x86) {
-                val raw = String(
-                    bytes,
-                    name.valueStart,
-                    name.valueEnd - name.valueStart,
-                    StandardCharsets.US_ASCII,
-                )
-                val httpNorm = normalizeUri(raw)
-                if (httpNorm != null) {
-                    httpUrlsOut?.add(httpNorm)
-                    scopeNamesOut.add("uri:$httpNorm")
-                } else {
-                    normalizeScopeUri(raw)?.let { scopeNamesOut.add("uri:$it") }
+            when (name.tag) {
+                0x86 -> {
+                    val raw = String(
+                        bytes,
+                        name.valueStart,
+                        name.valueEnd - name.valueStart,
+                        StandardCharsets.US_ASCII,
+                    )
+                    val httpNorm = normalizeUri(raw)
+                    if (httpNorm != null) {
+                        httpUrlsOut?.add(httpNorm)
+                        scopeNamesOut.add("uri:$httpNorm")
+                    } else {
+                        normalizeScopeUri(raw)?.let { scopeNamesOut.add("uri:$it") }
+                    }
                 }
-            } else {
-                // Preserve non-URI GeneralNames (e.g. directoryName) in the
-                // scope set for RFC 5280 §6.3.3 IDP matching without treating
-                // them as fetchable HTTP(S) URLs.
-                scopeNamesOut.add(encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd))
+                0xA4 -> {
+                    // RFC 5280 §4.2.1.6 `directoryName [4] EXPLICIT Name`:
+                    // canonicalize via X500Principal.CANONICAL so equivalent
+                    // DNs (e.g. PrintableString vs UTF8String, case, or
+                    // whitespace differences) match across DP and IDP.
+                    val dnBytes = bytes.copyOfRange(name.valueStart, name.valueEnd)
+                    val canonical = try {
+                        "dn:" + X500Principal(dnBytes).getName(X500Principal.CANONICAL)
+                    } catch (_: IllegalArgumentException) {
+                        encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd)
+                    }
+                    scopeNamesOut.add(canonical)
+                }
+                0x82 -> {
+                    // RFC 5280 §4.2.1.6 `dNSName [2]`: ASCII case-insensitive.
+                    val dns = String(
+                        bytes,
+                        name.valueStart,
+                        name.valueEnd - name.valueStart,
+                        StandardCharsets.US_ASCII,
+                    ).lowercase(Locale.ROOT)
+                    scopeNamesOut.add("dns:$dns")
+                }
+                else -> {
+                    // Preserve any other GeneralName in the scope set for
+                    // RFC 5280 §6.3.3 IDP matching without treating it as a
+                    // fetchable HTTP(S) URL.
+                    scopeNamesOut.add(
+                        encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd),
+                    )
+                }
             }
         }
         return true
