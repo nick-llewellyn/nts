@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -139,8 +140,14 @@ internal object RevocationCheck {
     /** Maximum concurrent worker threads for CRL downloads. */
     private const val MAX_CRL_THREADS = 8
 
+    /** Upper bound on queued CRL download tasks to prevent unbounded memory growth. */
+    private const val MAX_CRL_QUEUE = 64
+
     /** Dedicated worker pool for live HTTP OCSP requests so OCSP stalls cannot starve CRLs. */
     private const val MAX_OCSP_THREADS = 4
+
+    /** Upper bound on queued live HTTP OCSP tasks. */
+    internal const val MAX_OCSP_QUEUE = 32
 
     /**
      * Dedicated worker pool for offline OCSP PKIX validation, isolated from
@@ -149,6 +156,9 @@ internal object RevocationCheck {
      * workers available for healthy OCSP checks while still capping thread count.
      */
     private const val MAX_OCSP_VERIFY_THREADS = 8
+
+    /** Upper bound on queued offline OCSP validation tasks. */
+    private const val MAX_OCSP_VERIFY_QUEUE = 64
 
     private const val ENTRY_SCAN_OK = 0
     private const val ENTRY_SCAN_UNSUPPORTED = 1
@@ -239,7 +249,7 @@ internal object RevocationCheck {
         MAX_CRL_THREADS,
         10L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
+        LinkedBlockingQueue(MAX_CRL_QUEUE),
     ) { task -> Thread(task, "nts-revocation-check").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
@@ -248,7 +258,7 @@ internal object RevocationCheck {
         MAX_OCSP_THREADS,
         10L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
+        LinkedBlockingQueue(MAX_OCSP_QUEUE),
     ) { task -> Thread(task, "nts-ocsp-check").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
@@ -257,7 +267,7 @@ internal object RevocationCheck {
         MAX_OCSP_VERIFY_THREADS,
         10L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
+        LinkedBlockingQueue(MAX_OCSP_VERIFY_QUEUE),
     ) { task -> Thread(task, "nts-ocsp-verify").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
@@ -535,7 +545,11 @@ internal object RevocationCheck {
                 Thread.interrupted()
             }
         })
-        ocspVerifyThreads.execute(task)
+        try {
+            ocspVerifyThreads.execute(task)
+        } catch (_: RejectedExecutionException) {
+            return Result.timedOut("$label validation worker queue saturated")
+        }
         try {
             while (true) {
                 val left = remainingMs(deadlineMs)
@@ -693,7 +707,11 @@ internal object RevocationCheck {
                 Thread.interrupted()
             }
         })
-        ocspThreads.execute(task)
+        try {
+            ocspThreads.execute(task)
+        } catch (_: RejectedExecutionException) {
+            return BytesOutcome.TimedOut("OCSP worker queue saturated")
+        }
         try {
             // Wake periodically on long waits or immediately on completion;
             // re-check the suspend-inclusive clock in case the device slept.
@@ -920,7 +938,7 @@ internal object RevocationCheck {
                 nowMsProvider = nowMsProvider,
                 deadlineMs = deadlineMs,
                 allowShorterFlight = (attempt == 0),
-            )
+            ) ?: return FetchOutcome.TimedOut("CRL worker queue saturated")
             val outcome = waitOnInFlight(url, flight, deadlineMs)
             if (outcome is FetchOutcome.TimedOut && !isExpired(deadlineMs) && attempt == 0) {
                 continue
@@ -935,7 +953,7 @@ internal object RevocationCheck {
         nowMsProvider: () -> Long,
         deadlineMs: Long,
         allowShorterFlight: Boolean,
-    ): InFlightFetch {
+    ): InFlightFetch? {
         var started: InFlightFetch? = null
         val flight = synchronized(inFlightLock) {
             val existing = inFlight[url]
@@ -981,7 +999,18 @@ internal object RevocationCheck {
             }
         }
         if (started != null) {
-            crlThreads.execute(started.task)
+            try {
+                crlThreads.execute(started.task)
+            } catch (_: RejectedExecutionException) {
+                synchronized(inFlightLock) {
+                    started.cancelled.set(true)
+                    if (started.shared && inFlight[url] === started) {
+                        inFlight.remove(url)
+                    }
+                }
+                started.task.cancel(false)
+                return null
+            }
         }
         return flight
     }
@@ -1339,6 +1368,9 @@ internal object RevocationCheck {
                 }
 
                 val status = conn.responseCode
+                if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
+                    return BytesOutcome.TimedOut("$label request timed out")
+                }
                 val isRedirect = status in listOf(301, 302, 307, 308) ||
                     (status == 303 && requestBody == null)
                 if (isRedirect) {

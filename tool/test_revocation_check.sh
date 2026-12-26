@@ -195,7 +195,7 @@ issue rsa_inter root 6 issuer
 # Leaf certificates with CRL distribution points.
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
-  unknown-crit noncrit-delta bad-sig reversed-dates equal-dates redirect-ok redirect-loop redirect-file \
+  unknown-crit noncrit-delta bad-sig reversed-dates equal-dates late-503 redirect-ok redirect-loop redirect-file \
   oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf mixed-sf2 sleep-wait expire-mid-fetch \
   no-crlsign-leaf user-missing client-eku \
   unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
@@ -1155,6 +1155,14 @@ fun main() {
                 path == "dp-overlap-a-503" || path == "dp-overlap-c-503" -> {
                 exchange.sendResponseHeaders(503, -1)
             }
+            path == "late-503" -> {
+                // Advance the suspend-inclusive clock past the caller's budget
+                // right before returning HTTP 503 so conn.responseCode returns
+                // 503 normally (no SocketTimeoutException) and the post-response
+                // deadline check must classify it as TIMED_OUT, not UNAVAILABLE.
+                SystemClock.offsetMs += 5_000L
+                exchange.sendResponseHeaders(503, -1)
+            }
             path == "entry-crit" -> {
                 exchange.sendResponseHeaders(200, critEntryCrlDer.size.toLong())
                 exchange.responseBody.use { it.write(critEntryCrlDer) }
@@ -1497,6 +1505,11 @@ fun main() {
     expect("slow-drip (200ms chunks on 300ms budget) times out", RevocationCheck.RESULT_TIMED_OUT, dripRes.code)
     expect("slow-drip bounded by shared deadline ($dripMs ms)", true, dripMs in 240..650)
 
+    // HTTP 503 arriving after the deadline must classify as TIMED_OUT (never
+    // UNAVAILABLE, which would trigger bundled-root fallback under platformWithFallback).
+    val late503Res = checkRev("late-503", timeoutMs = 1_000L)
+    expect("late HTTP 503 after deadline returns timed out (not unavailable)", RevocationCheck.RESULT_TIMED_OUT, late503Res.code)
+
     // Mid-fetch CRL expiry: start 100 ms before intermediate.crl's nextUpdate,
     // fetch takes 250 ms -> post-fetch check MUST reject as expired and NOT cache.
     val interCrl = File("intermediate.crl").inputStream().use {
@@ -1709,7 +1722,23 @@ fun main() {
     expect("all 6 stalled OCSP checks time out", List(6) { RevocationCheck.RESULT_TIMED_OUT }, ocspBurstOutcomes.toList())
     expect("stalled OCSP burst bounded ($ocspBurstMs ms)", true, ocspBurstMs in 350..1_800)
     expect("at most 4 OCSP worker threads active", true, countThreads("nts-ocsp-check") <= 4)
+
+    // Bounded worker queue backpressure: fill all 4 OCSP HTTP workers + all 32
+    // queue slots (36 total) with stalled tasks and verify overflow fails fast
+    // with RESULT_TIMED_OUT ("worker queue saturated") without throwing.
+    val queueFillCount = 4 + RevocationCheck.MAX_OCSP_QUEUE
+    val queueFloodThreads = (0 until queueFillCount).map {
+        thread { checkRev("ocsp-stall", timeoutMs = 450L) }
+    }
+    Thread.sleep(100)
+    val overflowStart = System.nanoTime()
+    val overflowRes = checkRev("ocsp-stall", timeoutMs = 2_000L)
+    val overflowMs = (System.nanoTime() - overflowStart) / 1_000_000L
+    expect("OCSP queue overflow returns timed out", RevocationCheck.RESULT_TIMED_OUT, overflowRes.code)
+    expect("OCSP queue overflow reports queue saturation (${overflowRes.message})", true, overflowRes.message?.contains("queue saturated") == true)
+    expect("OCSP queue overflow failed fast ($overflowMs ms)", true, overflowMs < 200)
     releaseOcspStalls.countDown()
+    queueFloodThreads.forEach { it.join() }
 
     // 9. Suspend-inclusive clock (deep sleep expiry of cache TTL and waits) + >5m timeout range.
     val tenMinDeadline = RevocationCheck.computeDeadlineMs(600_000L)
