@@ -254,23 +254,22 @@ fail closed rather than silently downgrading. The reported error
 variant depends on which stage rejected the handshake:
 
 - **TLS negotiation failure** (classical-only key exchange or a
-  128-bit-only TLS 1.3 cipher suite) surfaces as `Network` (the
-  underlying TLS handshake alert arrives over the socket stream). The
-  message states the cause and keeps the underlying text at the end.
-  A server that rejects the handshake with a `handshake_failure` or
-  `insufficient_security` alert reads `server
-  does not appear to support the strict post-quantum policy (ML-KEM
-  key exchange with a 256-bit TLS 1.3 cipher suite): it rejected the
-  TLS handshake (received fatal alert: HandshakeFailure)`. Some
-  servers simply hang up on a ClientHello they cannot serve, and a
-  dropped connection looks the same, so a bare close is worded as a
-  likely cause rather than a fact: `server may not support the strict
-  post-quantum policy (…): it closed the connection during the TLS
-  handshake, which a transient network drop also causes (unexpected
-  end of file)`. A retry that succeeds is consistent with a drop, but it
-  is not proof of one: each new handshake resolves the hostname again,
-  so a DNS pool or load balancer can send the retry to a different
-  backend that does support the policy.
+  128-bit-only TLS 1.3 cipher suite) reports the cause and keeps the
+  underlying text at the end. A server that rejects the handshake with a
+  `handshake_failure` or `insufficient_security` alert surfaces as
+  `KeProtocol` and reads `server does not appear to support the strict
+  post-quantum policy (ML-KEM key exchange with a 256-bit TLS 1.3 cipher
+  suite): it rejected the TLS handshake (received fatal alert:
+  HandshakeFailure)`. Some servers simply hang up on a ClientHello they
+  cannot serve, and a dropped connection looks the same, so a bare close
+  or reset surfaces as `Network` and is worded as a likely cause rather
+  than a fact: `server may not support the strict post-quantum policy
+  (…): it closed the connection during the TLS handshake, which a
+  transient network drop also causes (unexpected end of file)`. A retry
+  that succeeds is consistent with a drop, but it is not proof of one:
+  each new handshake resolves the hostname again, so a DNS pool or load
+  balancer can send the retry to a different backend that does support
+  the policy.
 - **NTS-KE AEAD rejection** (TLS 1.3 succeeded with ML-KEM and a
   256-bit cipher, but the server supports none of the offered 256-bit
   NTS AEADs `[17, 31]`, or answers with a 128-bit one) surfaces as
@@ -293,13 +292,13 @@ compare.
 
 Under `--mock`, host validation comes before the simulated policy check.
 For valid names, known PQ catalog hosts succeed with `X25519MLKEM768` and
-`AES-SIV-CMAC-512(17)`, while other hosts fail with `Network`
+`AES-SIV-CMAC-512(17)`, while other hosts fail with `KeProtocol`
 under `strict-post-quantum`, using the same message the real engine
 gives for a server that rejects the handshake with an alert (so the
 substring above matches). The simulator reproduces only that first
-case. It never produces the hedged `server may not support …` wording
-for a bare close, and never the `KeProtocol` AEAD refusal, so those two
-need a real server to see.
+case. It never produces the hedged `Network` (`server may not support …`)
+wording for a bare close, and never the AEAD-refusal `KeProtocol`
+wording, so those two need a real server to see.
 
 ## Clock modes
 

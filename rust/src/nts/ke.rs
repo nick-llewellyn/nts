@@ -234,13 +234,22 @@ fn connect_error_to_ke(e: std::io::Error) -> KeError {
 
 /// Translate an `io::Error` from the TLS / record I/O phases. The
 /// rustls Stream surfaces a stalled TCP read/write as
-/// `io::ErrorKind::TimedOut` from the underlying socket; that is the
-/// phase-tag we want. Other shapes are real I/O failures and stay
-/// as [`KeError::Io`].
+/// `io::ErrorKind::TimedOut` from the underlying socket, and wraps any
+/// `rustls::Error` (certificate rejections, TLS alerts, protocol
+/// violations, or `FailedToGetCurrentTime`) in an `io::Error`. Unwrap
+/// `KeError` (strict clock faults from [`DeadlineTransport`]) and
+/// `rustls::Error` into their typed [`KeError`] variants so TLS
+/// failures surface as `NtsError::KeProtocol` rather than
+/// `NtsError::Network`. Plain socket I/O failures (EOF, reset, broken
+/// pipe, …) stay as [`KeError::Io`].
 fn phase_io_to_ke(e: std::io::Error, phase: KeTimeoutPhase) -> KeError {
     // Preserve strict clock faults across rustls's io::Result boundary.
     let e = match e.downcast::<KeError>() {
         Ok(ke) => return ke,
+        Err(e) => e,
+    };
+    let e = match e.downcast::<rustls::Error>() {
+        Ok(tls) => return KeError::Tls(tls),
         Err(e) => e,
     };
     match e.kind() {
@@ -276,39 +285,10 @@ enum StrictPqRefusal {
     Closed,
 }
 
-/// Classify how a server turned down a `StrictPostQuantum` ClientHello,
-/// or `None` when `e` does not look like that kind of refusal.
-///
-/// The strict policy offers only ML-KEM key-exchange groups and 256-bit
-/// TLS 1.3 cipher suites, so a server with neither cannot complete the
-/// handshake. RFC 8446 §4.1.1 asks it to abort with a
-/// `handshake_failure` or `insufficient_security` alert, but some
-/// servers simply close the TCP connection after the ClientHello
-/// instead. Both shapes are covered here; timeouts are handled by
-/// [`phase_io_to_ke`] before this runs, and anything else (DNS, TLS
-/// certificate failures, ...) is left untouched.
-fn strict_pq_refusal(e: &std::io::Error) -> Option<StrictPqRefusal> {
-    use rustls::{AlertDescription, Error as TlsError};
-    use std::io::ErrorKind;
-
-    match e.kind() {
-        ErrorKind::UnexpectedEof
-        | ErrorKind::ConnectionReset
-        | ErrorKind::ConnectionAborted
-        | ErrorKind::BrokenPipe => Some(StrictPqRefusal::Closed),
-        _ => match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
-            Some(TlsError::AlertReceived(
-                AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
-            )) => Some(StrictPqRefusal::Alert),
-            _ => None,
-        },
-    }
-}
-
-/// Diagnostic for a [`StrictPqRefusal`], with the original transport text
+/// Diagnostic for a [`StrictPqRefusal`], with the original cause text
 /// kept at the end. An explicit alert is stated plainly; a bare close is
 /// hedged, because it is not proof of anything on its own.
-fn strict_pq_refusal_message(refusal: StrictPqRefusal, cause: &std::io::Error) -> String {
+fn strict_pq_refusal_message(refusal: StrictPqRefusal, cause: &dyn std::fmt::Display) -> String {
     match refusal {
         StrictPqRefusal::Alert => format!(
             "server does not appear to {STRICT_PQ_MARKER} {STRICT_PQ_TLS_DETAIL}: \
@@ -325,10 +305,15 @@ fn strict_pq_refusal_message(refusal: StrictPqRefusal, cause: &std::io::Error) -
 /// TLS-handshake variant of [`phase_io_to_ke`]. Under
 /// [`KeCryptoPolicy::StrictPostQuantum`] a server that cannot do ML-KEM
 /// key exchange or a 256-bit cipher suite fails here with a bare
-/// transport message (`unexpected end of file`, `received fatal alert:
-/// HandshakeFailure`) that gives an end user no hint the policy is the
-/// cause. Those failures are re-labelled by [`strict_pq_refusal_message`]
-/// with the original message kept at the end.
+/// transport message (`unexpected end of file`) or TLS alert (`received
+/// fatal alert: HandshakeFailure`) that gives an end user no hint the
+/// policy is the cause. RFC 8446 §4.1.1 asks it to abort with a
+/// `handshake_failure` or `insufficient_security` alert, while some
+/// servers close the TCP connection after the ClientHello instead. Both
+/// shapes are re-labelled by [`strict_pq_refusal_message`] with the
+/// original cause kept at the end; timeouts are handled by
+/// [`phase_io_to_ke`] first, and other failures (DNS, TLS certificate
+/// rejections, other alerts, …) are left untouched.
 ///
 /// `still_handshaking` must be the connection's
 /// `ClientConnection::is_handshaking` state read *after* the failed
@@ -336,26 +321,42 @@ fn strict_pq_refusal_message(refusal: StrictPqRefusal, cause: &std::io::Error) -
 /// first `write_all`, and the same `write_all` / `flush` pair then
 /// carries the NTS-KE request. Once the handshake has completed, the
 /// ML-KEM group and 256-bit suite were evidently accepted, so a
-/// reset while sending the request says nothing about policy support
-/// and keeps its original message.
+/// reset or alert while sending the request says nothing about policy
+/// support and keeps its original message.
 ///
-/// The result is still [`KeError::Io`] with the same
-/// [`std::io::ErrorKind`], so it reaches Dart as the same
-/// `NtsError::Network` variant as before; only the message text
-/// changes. [`KeCryptoPolicy::Standard`] is unaffected.
+/// An explicit `handshake_failure` or `insufficient_security` alert
+/// becomes [`KeError::StrictPolicyUnsupported`] (reaching Dart as
+/// `NtsError::KeProtocol`, matching every other `rustls::Error` and
+/// post-handshake AEAD refusals). A bare connection close or reset
+/// stays [`KeError::Io`] with the same [`std::io::ErrorKind`] (reaching
+/// Dart as `NtsError::Network`, because a transient network drop looks
+/// identical). [`KeCryptoPolicy::Standard`] is unaffected.
 fn tls_phase_io_to_ke(
     e: std::io::Error,
     policy: KeCryptoPolicy,
     still_handshaking: bool,
 ) -> KeError {
     match (policy, phase_io_to_ke(e, KeTimeoutPhase::Tls)) {
-        (KeCryptoPolicy::StrictPostQuantum, KeError::Io(e)) if still_handshaking => {
-            match strict_pq_refusal(&e) {
-                Some(refusal) => KeError::Io(std::io::Error::new(
-                    e.kind(),
-                    strict_pq_refusal_message(refusal, &e),
+        (KeCryptoPolicy::StrictPostQuantum, KeError::Tls(tls)) if still_handshaking => match tls {
+            rustls::Error::AlertReceived(
+                rustls::AlertDescription::HandshakeFailure
+                | rustls::AlertDescription::InsufficientSecurity,
+            ) => KeError::StrictPolicyUnsupported(strict_pq_refusal_message(
+                StrictPqRefusal::Alert,
+                &tls,
+            )),
+            other => KeError::Tls(other),
+        },
+        (KeCryptoPolicy::StrictPostQuantum, KeError::Io(io)) if still_handshaking => {
+            match io.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => KeError::Io(std::io::Error::new(
+                    io.kind(),
+                    strict_pq_refusal_message(StrictPqRefusal::Closed, &io),
                 )),
-                None => KeError::Io(e),
+                _ => KeError::Io(io),
             }
         }
         (_, ke) => ke,
@@ -1083,12 +1084,14 @@ pub enum KeError {
     /// non-conforming server).
     AeadNegotiationRefused,
     UnsupportedAead(u16),
-    /// A server that completed the `StrictPostQuantum` TLS handshake but
-    /// then refused every 256-bit NTS AEAD. Built by
-    /// [`strict_pq_aead_refusal`] from [`Self::AeadNegotiationRefused`] or
-    /// [`Self::UnsupportedAead`]; carries the finished diagnostic, which
-    /// ends with the original error's text. Maps to the same
-    /// `NtsError::KeProtocol` as those two do.
+    /// A server explicitly turned down [`KeCryptoPolicy::StrictPostQuantum`]
+    /// — either during the TLS handshake with a `handshake_failure` or
+    /// `insufficient_security` alert (built by [`tls_phase_io_to_ke`]), or
+    /// after completing the ML-KEM handshake by refusing every 256-bit NTS
+    /// AEAD (built by [`strict_pq_aead_refusal`] from
+    /// [`Self::AeadNegotiationRefused`] or [`Self::UnsupportedAead`]).
+    /// Carries the finished diagnostic, ending with the underlying error's
+    /// text, and maps to `NtsError::KeProtocol`.
     StrictPolicyUnsupported(String),
     NoCookies,
     /// RFC 8915 §4.1.2 — the NTS Next Protocol Negotiation record
@@ -1172,10 +1175,10 @@ pub enum KeError {
 
 impl KeError {
     /// Returns `true` when this failure is a trust-anchor certificate
-    /// rejection (`rustls::CertificateError::UnknownIssuer`), whether
-    /// surfaced directly as [`KeError::Tls`] or wrapped inside a
-    /// `rustls::Stream` [`KeError::Io`] error (which is how
-    /// `rustls::Stream` reports `UnknownIssuer` during handshake I/O).
+    /// rejection (`rustls::CertificateError::UnknownIssuer`), surfaced as
+    /// [`KeError::Tls`] (the normal path now that [`phase_io_to_ke`]
+    /// unwraps `rustls::Error`) or defensively when wrapped inside a
+    /// [`KeError::Io`] error.
     ///
     /// Trust-source-independent certificate errors (such as `Expired`,
     /// `NotValidYet`, `NotValidForName`, or `BadSignature`) return `false`

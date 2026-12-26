@@ -426,7 +426,10 @@ void main() {
       expect(byHost['TIME.XARGS.ORG']!.verdict, HealthVerdict.healthy);
       expect(byHost['TIME.XARGS.ORG']!.aeadId, 17);
       expect(byHost['TIME.XARGS.ORG']!.tlsKeyExchangeGroup, 0x11ec);
-      expect(byHost['time.cloudflare.com']!.verdict, HealthVerdict.notReplying);
+      expect(
+        byHost['time.cloudflare.com']!.verdict,
+        HealthVerdict.nonConforming,
+      );
     });
   });
 

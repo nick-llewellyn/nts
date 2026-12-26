@@ -46,21 +46,38 @@ tarball.
   immediately (previously it returned an error without dropping the
   session)
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **TLS certificate rejections and TLS protocol failures now surface as
+  `NtsError.keProtocol` instead of `NtsError.network`.** `rustls`'s
+  stream wraps `rustls::Error` inside an `io::Error`, which previously
+  fell through to `NtsError.network`, so callers that retry network
+  errors treated an untrusted, expired, mismatched, or revoked
+  certificate (or a TLS alert) as a connection problem. `phase_io_to_ke`
+  now unwraps `rustls::Error` into `KeError::Tls` (`NtsError.keProtocol`,
+  with the `TLS: ` message prefix already used by other TLS errors).
+  This covers certificate rejections, TLS alerts (including
+  `handshake_failure` and `insufficient_security` refusals under
+  `CryptoPolicy.strictPostQuantum`, which keep their exact policy
+  message), post-handshake TLS record errors, and TLS time errors such
+  as `FailedToGetCurrentTime`. Plain socket I/O failures (DNS errors,
+  connection refused, resets, and bare closes without an alert —
+  including under `strictPostQuantum`) remain `NtsError.network`.
+  `MockNtsApi` and `nts_cli --mock` now throw `NtsError.keProtocol` for
+  simulated strict post-quantum alert refusals to match.
 - **On Android, the default trust mode no longer overrides a certificate
   that the platform reports as revoked.** Under
   `TrustMode.platformWithFallback` every `Revoked` result was retried
   against the bundled roots, which do not check revocation, so a revoked
   server certificate was accepted and reported as
   `TrustBackend.platformWithHybridFallback`. The key exchange now fails
-  with `NtsError.network`, which also covers connection failures. One
-  retry remains. It requires that the certificate names no OCSP responder,
-  as with Let's Encrypt, that the server stapled no OCSP response, and
-  that a second check finds the certificate's revocation list (CRL) could
-  not be downloaded or does not list it. An attacker who blocks that
-  download can therefore still get a revoked certificate accepted.
-  Handshakes that use the bundled roots from the start, for example with a
-  `VerificationTime` on Android, still do not check revocation. Other
-  trust modes and other platforms are unchanged
+  with `NtsError.keProtocol` (as do all TLS certificate rejections in
+  14.0). One retry remains. It requires that the certificate names no
+  OCSP responder, as with Let's Encrypt, that the server stapled no OCSP
+  response, and that a second check finds the certificate's revocation
+  list (CRL) could not be downloaded or does not list it. An attacker
+  who blocks that download can therefore still get a revoked certificate
+  accepted. Handshakes that use the bundled roots from the start, for
+  example with a `VerificationTime` on Android, still do not check
+  revocation. Other trust modes and other platforms are unchanged
   ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
 - **Native ABI change for separately built libraries.** The new
   `kissCode` field changes the layout of an error that crosses the

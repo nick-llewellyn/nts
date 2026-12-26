@@ -12,7 +12,7 @@ import 'package:nts/src/ffi/api/nts.dart'
         CryptoPolicy,
         NtsError_Authentication,
         NtsError_InvalidSpec,
-        NtsError_Network,
+        NtsError_KeProtocol,
         NtsServerSpec,
         TrustBackend,
         TrustMode;
@@ -238,7 +238,7 @@ void main() {
     NtsServerSpec spec(String host) => NtsServerSpec(host: host, port: 4460);
 
     test('a classical-only host is refused with the engine wording, as '
-        'Network, on both client entry points', () async {
+        'KeProtocol, on both client entry points', () async {
       final api = MockNtsApi(random: _FixedZeroRandom());
       final client = api.crateApiNtsNtsClientWithPolicy(
         trustMode: const TrustMode.platformWithFallback(),
@@ -264,12 +264,12 @@ void main() {
           (_) => null,
           onError: (Object e) => e,
         );
-        expect(error, isA<NtsError_Network>(), reason: entry.key);
-        final network = error! as NtsError_Network;
-        expect(network.message, realAlertRefusal, reason: entry.key);
+        expect(error, isA<NtsError_KeProtocol>(), reason: entry.key);
+        final keProtocol = error! as NtsError_KeProtocol;
+        expect(keProtocol.message, realAlertRefusal, reason: entry.key);
         // The real engine attributes a post-build failure to the trust
         // backend; the mock does too.
-        expect(network.trustBackend, isNotNull, reason: entry.key);
+        expect(keProtocol.trustBackend, isNotNull, reason: entry.key);
       }
     });
 
@@ -289,7 +289,7 @@ void main() {
           dnsConcurrencyCap: 4,
         ),
         throwsA(
-          isA<NtsError_Network>().having(
+          isA<NtsError_KeProtocol>().having(
             (e) => e.message,
             'message',
             contains('support the strict post-quantum policy'),

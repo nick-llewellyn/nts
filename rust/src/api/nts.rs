@@ -3539,11 +3539,10 @@ fn effective_dns_concurrency_cap(dns_concurrency_cap: u32) -> usize {
 ///   `due_to_uninit_android_jni == true`.
 /// - `PlatformWithFallback`: [`KeError::is_unknown_issuer_error`] attributed
 ///   to `KeTrustBackend::WebpkiRoots` with `due_to_uninit_android_jni == true`
-///   (`rustls::Stream` surfaces `UnknownIssuer` as `KeError::Io` wrapping
-///   `rustls::Error::InvalidCertificate(UnknownIssuer)`, which flattens onto
-///   `NtsError::Network`). Non-issuer certificate errors (`Expired`,
-///   `NotValidForName`, etc.) and unrelated KE protocol / I/O errors never
-///   trigger a retry.
+///   (`phase_io_to_ke` unwraps `InvalidCertificate(UnknownIssuer)` into
+///   `KeError::Tls`, which maps to `NtsError::KeProtocol`). Non-issuer
+///   certificate errors (`Expired`, `NotValidForName`, etc.) and unrelated KE
+///   protocol / I/O errors never trigger a retry.
 /// - `BundledOnly`, `Custom`, and post-bootstrap native-verifier failures
 ///   never trigger a retry.
 #[cfg(any(target_os = "android", test))]

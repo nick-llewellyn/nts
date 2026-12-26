@@ -438,11 +438,11 @@ class MockNtsApi implements NtsRustLibApi {
   /// A host outside the PQ set stands in for a classical-only server, which
   /// the real engine sees as a `handshake_failure` alert. The refusal reads
   /// as the engine's does ([_kStrictPqAlertRefusal]) and is a
-  /// [NtsError.network], like the real one. The mock does not simulate the
+  /// [NtsError.keProtocol], like the real one. The mock does not simulate the
   /// other two strict-policy failures: a server that hangs up without an
-  /// alert (worded `server may not support ...`) and one that completes the
-  /// ML-KEM handshake but offers no 256-bit NTS AEAD (a
-  /// [NtsError.keProtocol]).
+  /// alert (worded `server may not support ...`, an [NtsError.network]) and
+  /// one that completes the ML-KEM handshake but offers no 256-bit NTS AEAD
+  /// (also an [NtsError.keProtocol]).
   bool _resolveCryptoForClient(
     NtsClient that, {
     required String host,
@@ -451,7 +451,7 @@ class MockNtsApi implements NtsRustLibApi {
     final policy = _clientCryptoPolicies[that] ?? CryptoPolicy.standard;
     final supportsPq = isKnownPostQuantumHost(host);
     if (policy == CryptoPolicy.strictPostQuantum && !supportsPq) {
-      throw NtsError.network(
+      throw NtsError.keProtocol(
         message: _kStrictPqAlertRefusal,
         trustBackend: backend,
       );

@@ -25,7 +25,7 @@ import 'package:nts/nts.dart'
         NtsError,
         NtsErrorClockFault,
         NtsErrorInvalidSpec,
-        NtsErrorNetwork,
+        NtsErrorKeProtocol,
         NtsRustLib,
         NtsServerSpec,
         StrictClockContext,
@@ -799,7 +799,7 @@ void main() {
       expect(time, isNull);
       expect(out.successes, isEmpty);
       expect(out.failures, hasLength(1));
-      expect(out.failures.single.error, isA<NtsErrorNetwork>());
+      expect(out.failures.single.error, isA<NtsErrorKeProtocol>());
       expect(out.failures.single.source, 'nts_get_time');
     });
 
@@ -884,7 +884,7 @@ void main() {
       );
 
       expect(run, isNull);
-      expect(out.failures.single.error, isA<NtsErrorNetwork>());
+      expect(out.failures.single.error, isA<NtsErrorKeProtocol>());
       expect(context.isValid, isTrue);
     });
 

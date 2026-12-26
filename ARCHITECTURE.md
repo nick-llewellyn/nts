@@ -1277,7 +1277,7 @@ of these must hold:
   interrupted, so at most four can hold a thread; further checks time out.
 
 If any of those conditions is not met, the verdict stands and the caller
-sees `NtsError.network`. The upstream verifier drops the reason for its
+sees `NtsError.keProtocol`. The upstream verifier drops the reason for its
 verdict, so `RevocationCheck` is a second check and not proof of what the
 first one found. Some gaps remain. An attacker who blocks the CRL download
 can still have a revoked certificate accepted. Paths that never ask the
