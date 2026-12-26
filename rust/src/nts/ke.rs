@@ -652,7 +652,10 @@ pub struct KeRequest {
     /// the caller on the same [`SequentialReader`] it passes to
     /// [`perform_handshake`]. Every blocking phase — DNS, connect,
     /// TLS, record I/O — arms its socket timeout from what remains
-    /// until this instant. `None` leaves the handshake unbounded.
+    /// until this instant. `None` leaves socket I/O unbounded (on Android,
+    /// platform CRL/OCSP fetches still apply `RevocationCheck`'s 15 s safety
+    /// cap so a stalled revocation server cannot hang indefinitely; every
+    /// public API entry point supplies a concrete `Some(deadline)`).
     pub deadline: Option<BootInstant>,
     /// Per-call ceiling on the process-wide bounded DNS resolver pool
     /// (see [`crate::nts::dns`]). Compared against the global in-flight
@@ -1756,12 +1759,13 @@ impl std::fmt::Debug for KeOutcomePartial {
     }
 }
 
-/// Result of [`build_tls_config`]: the assembled `ClientConfig`, the
+/// Result of [`build_tls_config`]: a single-handshake `ClientConfig`, the
 /// trust backend resolved at construction time (`Platform` if the
 /// platform verifier was wired up, `WebpkiRoots` if the static-bundle
-/// fallback fired), and on Android a handle to the per-build
-/// `HybridVerifier` so [`perform_handshake`] can sample its
-/// per-instance fallback counter after the handshake to tell
+/// fallback fired), and on Android a handle to that handshake's dedicated
+/// `HybridVerifier` (never cached or shared across concurrent handshakes)
+/// so [`perform_handshake`] can drive its per-handshake `DeadlineBudget`
+/// and sample its per-instance fallback counter after the handshake to tell
 /// `Platform` from `PlatformWithHybridFallback` for *this* chain.
 ///
 /// `pub(crate)` because every caller — [`build_tls_config`],
@@ -2512,9 +2516,10 @@ fn build_with_custom_roots_and_time_provider(
 /// the remaining budget is re-applied to the underlying `TcpStream`'s
 /// read/write timeouts before each phase, so the wall-clock cost
 /// cannot exceed the caller's budget regardless of how time is
-/// distributed across phases. `req.deadline = None` keeps the prior
-/// unbounded behaviour for callers that opt out of timeout enforcement
-/// entirely.
+/// distributed across phases. `req.deadline = None` keeps socket I/O
+/// unbounded for internal callers/tests that opt out of timeout enforcement
+/// (on Android, platform CRL/OCSP fetches still apply `RevocationCheck`'s
+/// 15 s safety cap; all public API callers always pass a concrete deadline).
 ///
 /// `clock` is the calling operation's [`SequentialReader`]; the
 /// deadline reads through it rather than binding a reader of its own,

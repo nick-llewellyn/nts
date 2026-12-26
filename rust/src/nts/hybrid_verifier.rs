@@ -198,12 +198,7 @@ pub(crate) fn is_jni_availability_error(err: &jni::errors::Error) -> bool {
             | JniErr::FieldNotFound { .. }
             | JniErr::EnvMethodNotFound(_)
             | JniErr::UnsupportedVersion
-            | JniErr::JniCall(
-                JniError::Unknown
-                    | JniError::ThreadDetached
-                    | JniError::WrongVersion
-                    | JniError::Other(_),
-            )
+            | JniErr::JniCall(JniError::ThreadDetached | JniError::WrongVersion)
     )
 }
 
@@ -278,8 +273,11 @@ pub(crate) fn parse_android_verifier_response(raw: &str) -> Result<ServerCertVer
 /// failed with a bridge availability error after bootstrap).
 ///
 /// Construction is cheap: the `webpki-roots` trust-anchor set is parsed lazily
-/// only on the first eligible fallback (see [`HybridVerifier::fallback`]). A
-/// fresh instance per `ClientConfig` build is fine.
+/// only on the first eligible fallback (see [`HybridVerifier::fallback`]).
+/// Each [`HybridVerifier`] instance is strictly **single-handshake scoped**
+/// (constructed fresh per `ClientConfig` inside `ke::perform_handshake` and
+/// never cached or shared across concurrent handshakes), because both
+/// `fallback_count` and `budget` track per-handshake state.
 ///
 /// The per-chain fallback arms are gated by [`KeTrustMode`] passed at
 /// construction time. [`KeTrustMode::PlatformWithFallback`] allows them for
@@ -1266,6 +1264,8 @@ mod tests {
             JniErr::WrongObjectType,
             JniErr::JniCall(JniError::InvalidArguments),
             JniErr::JniCall(JniError::NoMemory),
+            JniErr::JniCall(JniError::Unknown),
+            JniErr::JniCall(JniError::Other(-1)),
             JniErr::SecurityViolation,
         ];
         for err in non_availability {
