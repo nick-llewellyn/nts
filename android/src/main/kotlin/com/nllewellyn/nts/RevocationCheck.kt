@@ -765,7 +765,7 @@ internal object RevocationCheck {
                 }
                 val checkNow = nowMsProvider()
                 val cached = getCachedCrl(dpUrl, checkNow) ?: continue
-                val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, checkNow)
+                val verdict = validateAndCheckCrl(cached, leaf, issuer, dp.normalizedNames, nowMsProvider)
                 if (isExpired(deadlineMs)) {
                     return Result.timedOut("deadline expired during cached CRL validation")
                 }
@@ -775,7 +775,7 @@ internal object RevocationCheck {
                 // Evict only when the cached entry itself is no longer valid;
                 // an IDP/issuer mismatch for one DP may still match a later DP
                 // that shares the same mirror URL.
-                if (checkNow > cached.nextUpdateMs ||
+                if (nowMsProvider() > cached.nextUpdateMs ||
                     verdict.message?.contains("signature verification failed") == true
                 ) {
                     evictCachedCrl(dpUrl, cached)
@@ -802,22 +802,22 @@ internal object RevocationCheck {
                 }
                 when (fetched) {
                     is FetchOutcome.Loaded -> {
-                        // Re-evaluate freshness against the post-fetch clock so
-                        // a CRL whose nextUpdate passed mid-download is neither
-                        // accepted nor cached.
-                        val postFetchNow = nowMsProvider()
+                        // Re-evaluate freshness against the live clock before
+                        // and after validation so a CRL whose nextUpdate passed
+                        // mid-download or mid-validation is neither accepted
+                        // clean nor cached.
                         val verdict = validateAndCheckCrl(
                             fetched.entry,
                             leaf,
                             issuer,
                             dp.normalizedNames,
-                            postFetchNow,
+                            nowMsProvider,
                         )
                         if (isExpired(deadlineMs)) {
                             return Result.timedOut("deadline expired during CRL validation")
                         }
                         if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_OK) {
-                            if (postFetchNow <= fetched.entry.nextUpdateMs &&
+                            if (nowMsProvider() <= fetched.entry.nextUpdateMs &&
                                 fetched.entry.cacheExpiresAtMs > monotonicClockMs()
                             ) {
                                 putCachedCrl(dpUrl, fetched.entry)
@@ -844,19 +844,19 @@ internal object RevocationCheck {
         leaf: X509Certificate,
         issuer: X509Certificate,
         dpNormalizedNames: Set<String>,
-        nowMs: Long,
+        nowMsProvider: () -> Long,
     ): Result {
-        crlValidateHookForTesting?.invoke()
+        val initialNowMs = nowMsProvider()
         val crl = cached.crl
         if (crl.issuerX500Principal != issuer.subjectX500Principal ||
             crl.issuerX500Principal != leaf.issuerX500Principal
         ) {
             return Result.unavailable("CRL issuer does not match certificate issuer")
         }
-        if (cached.thisUpdateMs > nowMs + THIS_UPDATE_CLOCK_SKEW_MS) {
+        if (cached.thisUpdateMs > initialNowMs + THIS_UPDATE_CLOCK_SKEW_MS) {
             return Result.unavailable("CRL thisUpdate is in the future")
         }
-        if (nowMs > cached.nextUpdateMs) {
+        if (initialNowMs > cached.nextUpdateMs) {
             return Result.unavailable("CRL nextUpdate has passed")
         }
         val idp = cached.idp
@@ -886,11 +886,15 @@ internal object RevocationCheck {
             }
             cached.verifiedIssuers.add(issuerKey)
         }
-        return if (crl.isRevoked(leaf)) {
-            Result.revoked("certificate serial is listed in CRL")
-        } else {
-            Result.OK
+        val isRevoked = crl.isRevoked(leaf)
+        crlValidateHookForTesting?.invoke()
+        if (isRevoked) {
+            return Result.revoked("certificate serial is listed in CRL")
         }
+        if (nowMsProvider() > cached.nextUpdateMs) {
+            return Result.unavailable("CRL nextUpdate has passed")
+        }
+        return Result.OK
     }
 
     private fun fetchCrlSingleflight(

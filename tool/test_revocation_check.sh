@@ -195,7 +195,7 @@ issue rsa_inter root 6 issuer
 # Leaf certificates with CRL distribution points.
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
-  unknown-crit bad-sig reversed-dates equal-dates redirect-ok redirect-loop redirect-file \
+  unknown-crit noncrit-delta bad-sig reversed-dates equal-dates redirect-ok redirect-loop redirect-file \
   oversized-hdr oversized-chunked trickle slow-drip slow-sf mixed-sf mixed-sf2 sleep-wait expire-mid-fetch \
   no-crlsign-leaf user-missing client-eku \
   unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
@@ -966,6 +966,38 @@ fun buildCustomDatesCrl(
     return derTlv(0x30, tbs + sigAlgId + sigBits)
 }
 
+fun buildNonCriticalDeltaCrl(issuer: X509Certificate, pk8Der: ByteArray): ByteArray {
+    val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+    val now = System.currentTimeMillis()
+    val thisUpd = fmt.format(Date(now - 60_000L)).toByteArray(Charsets.US_ASCII)
+    val nextUpd = fmt.format(Date(now + 24L * 3_600_000L)).toByteArray(Charsets.US_ASCII)
+    val sigAlgId = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x04, 0x03, 0x02)))
+    // OID 2.5.29.27 (deltaCRLIndicator), critical omitted (non-critical), baseCRLNumber = 1.
+    val deltaExt = derTlv(
+        0x30,
+        derTlv(0x06, byteArrayOf(0x55, 0x1d, 0x1b)) +
+            derTlv(0x04, derTlv(0x02, byteArrayOf(0x01))),
+    )
+    val tbs = derTlv(
+        0x30,
+        derTlv(0x02, byteArrayOf(0x01)) + // v2
+            sigAlgId +
+            issuer.subjectX500Principal.encoded +
+            derTlv(0x17, thisUpd) +
+            derTlv(0x17, nextUpd) +
+            derTlv(0xA0, derTlv(0x30, deltaExt)),
+    )
+    val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pk8Der))
+    val sig = Signature.getInstance("SHA256withECDSA").apply {
+        initSign(priv)
+        update(tbs)
+    }.sign()
+    val sigBits = derTlv(0x03, byteArrayOf(0x00) + sig)
+    return derTlv(0x30, tbs + sigAlgId + sigBits)
+}
+
 fun main() {
     Thread.setDefaultUncaughtExceptionHandler { _, e ->
         System.err.println("FAIL: ${e.stackTraceToString()}")
@@ -993,6 +1025,10 @@ fun main() {
         File("intermediate.pk8").readBytes(),
         thisUpdateOffsetMs = 5L * 60_000L,
         nextUpdateOffsetMs = 5L * 60_000L,
+    )
+    val nonCritDeltaCrlDer = buildNonCriticalDeltaCrl(
+        cert("intermediate"),
+        File("intermediate.pk8").readBytes(),
     )
 
     val hits = ConcurrentHashMap<String, AtomicInteger>()
@@ -1113,6 +1149,10 @@ fun main() {
             path == "equal-dates" -> {
                 exchange.sendResponseHeaders(200, equalDatesCrlDer.size.toLong())
                 exchange.responseBody.use { it.write(equalDatesCrlDer) }
+            }
+            path == "noncrit-delta" -> {
+                exchange.sendResponseHeaders(200, nonCritDeltaCrlDer.size.toLong())
+                exchange.responseBody.use { it.write(nonCritDeltaCrlDer) }
             }
             path == "oversized-hdr" -> {
                 val bigLen = (RevocationCheck.MAX_CRL_BYTES + 1).toLong()
@@ -1369,6 +1409,11 @@ fun main() {
     expect("mixed HTTP/rfc822Name local-part case mismatch rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("mixed-rfc822-local-mismatch").code)
 
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
+    val nonCritDeltaRes = checkRev("noncrit-delta")
+    expect("non-critical delta CRL rejected", RevocationCheck.RESULT_UNAVAILABLE, nonCritDeltaRes.code)
+    expect("non-critical delta CRL reason mentions delta CRL", true, nonCritDeltaRes.message?.contains("delta CRLs are not supported") == true)
+    expect("non-critical delta CRL not cached", RevocationCheck.RESULT_UNAVAILABLE, checkRev("noncrit-delta").code)
+    expect("non-critical delta CRL refetched", 2, hits["noncrit-delta"]?.get())
     val entryCritRes = checkRev("entry-crit")
     expect("unknown critical CRL entry extension rejects unrevoked leaf", RevocationCheck.RESULT_UNAVAILABLE, entryCritRes.code)
     expect("unknown critical entry ext reason mentions entry extension", true, entryCritRes.message?.contains("critical entry extension") == true)
@@ -1435,6 +1480,32 @@ fun main() {
     expect("CRL expiring mid-fetch is not cached", 1, hits["expire-mid-fetch"]?.get())
     expect("subsequent call refetches instead of using expired cache", RevocationCheck.RESULT_OK, checkRev("expire-mid-fetch", nowMs = now).code)
     expect("subsequent call hit HTTP", 2, hits["expire-mid-fetch"]?.get())
+
+    // Expiry during CRL validation (with ample call budget remaining) on BOTH
+    // cached and freshly fetched paths must reject as unavailable (not clean)
+    // and never leave an expired entry cached.
+    RevocationCheck.clearCacheForTesting()
+    expect("prime clean CRL before validation-expiry test", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
+    val cleanHitsBeforeCachedExpiry = hits["clean"]?.get() ?: 0
+    try {
+        RevocationCheck.crlValidateHookForTesting = { SystemClock.offsetMs += 250L }
+        val cachedExpRes = checkRev("clean", nowMs = interCrl.nextUpdate.time - 100L, timeoutMs = 5_000L)
+        expect("cached CRL expiring during validation rejected (not OK)", RevocationCheck.RESULT_UNAVAILABLE, cachedExpRes.code)
+        expect("cached CRL validation-expiry reason mentions nextUpdate", true, cachedExpRes.message?.contains("nextUpdate") == true)
+        expect("cached CRL validation-expiry evicted cache and retried fetch", cleanHitsBeforeCachedExpiry + 1, hits["clean"]?.get())
+
+        RevocationCheck.clearCacheForTesting()
+        val cleanHitsBeforeFetchExpiry = hits["clean"]?.get() ?: 0
+        val fetchedExpRes = checkRev("clean", nowMs = interCrl.nextUpdate.time - 100L, timeoutMs = 5_000L)
+        expect("fetched CRL expiring during validation rejected (not OK)", RevocationCheck.RESULT_UNAVAILABLE, fetchedExpRes.code)
+        expect("fetched CRL validation-expiry reason mentions nextUpdate", true, fetchedExpRes.message?.contains("nextUpdate") == true)
+        expect("fetched CRL validation-expiry fetched once", cleanHitsBeforeFetchExpiry + 1, hits["clean"]?.get())
+    } finally {
+        RevocationCheck.crlValidateHookForTesting = null
+    }
+    val cleanHitsAfterFetchExpiry = hits["clean"]?.get() ?: 0
+    expect("fetched CRL expiring during validation was not cached", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
+    expect("recovery after validation-expiry refetched from HTTP", cleanHitsAfterFetchExpiry + 1, hits["clean"]?.get())
 
     // 7. Stapled OCSP (good, revoked, stale, corrupt) with ZERO network traffic.
     val stapleGood = File("staple_good.der").readBytes()
