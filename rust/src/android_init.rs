@@ -23,10 +23,12 @@
 //! external fun nativeInit(context: Context): Boolean
 //! ```
 //!
-//! From Rust to Kotlin, [`AndroidPlatformVerifier`] calls one static method of
-//! `com.nllewellyn.nts.AndroidCertVerifier` ([`AndroidCertVerifier.kt`]):
+//! From Rust to Kotlin, [`AndroidPlatformVerifier`] and
+//! [`Java_com_nllewellyn_nts_PlatformInit_nativeInit`] call two static methods
+//! of `com.nllewellyn.nts.AndroidCertVerifier` ([`AndroidCertVerifier.kt`]):
 //!
 //! ```kotlin
+//! @JvmStatic fun isAvailable(): Boolean
 //! @JvmStatic fun verifyCertificateChain(
 //!     host: String,
 //!     ocspResponse: ByteArray?,
@@ -36,7 +38,7 @@
 //! ): String
 //! ```
 //!
-//! The class name, method name, and signature are repeated here and in
+//! The class name, method names, and signatures are repeated here and in
 //! `android/consumer-rules.pro`. Change both together.
 //!
 //! [`AndroidCertVerifier.kt`]: ../../android/src/main/kotlin/com/nllewellyn/nts/AndroidCertVerifier.kt
@@ -96,6 +98,24 @@ impl AndroidVerifierBridge {
             )?
             .l()?;
         let class = env.cast_local::<JClass>(loaded)?;
+        // Eagerly check that `AndroidCAStore` and `X509TrustManagerExtensions`
+        // can initialize now, so missing/broken trust stores fail bootstrap and
+        // route through the existing build-time `TrustMode` handling
+        // (`webpkiRoots` under `PlatformWithFallback`,
+        // `TrustBackendUnavailable` under `PlatformOnly`).
+        let available = env
+            .call_static_method(
+                &class,
+                jni_str!("isAvailable"),
+                jni_sig!(() -> jboolean),
+                &[],
+            )?
+            .z()?;
+        if !available {
+            return Err(jni::errors::Error::NullPtr(
+                "AndroidCertVerifier system trust store",
+            ));
+        }
         Ok(Self {
             vm: env.get_java_vm()?,
             class: env.new_global_ref(class)?,
@@ -245,7 +265,7 @@ impl ServerCertVerifier for AndroidPlatformVerifier {
                 end_entity,
                 intermediates,
             )
-            .map_err(|e| Error::General(format!("{NATIVE_VERIFIER_JNI_MARKER}: {e}")))?;
+            .map_err(map_bridge_jni_error)?;
 
         parse_android_verifier_response(&raw)
     }
@@ -282,15 +302,55 @@ impl ServerCertVerifier for AndroidPlatformVerifier {
     }
 }
 
+/// Returns `true` only when `err` represents a JNI bridge or symbol
+/// availability failure (missing/unlinked class or method, detached/unavailable
+/// JVM, or unsupported JNI version). Java exceptions thrown while running
+/// `AndroidCertVerifier` (`JavaException`, `ExceptionInInitializer`,
+/// `CaughtJavaException`), null return values, and argument/type mismatches
+/// return `false` so they fail closed without triggering `HybridVerifier`'s
+/// `webpki-roots` fallback.
+fn is_jni_availability_error(err: &jni::errors::Error) -> bool {
+    use jni::errors::{Error as JniErr, JniError};
+    matches!(
+        err,
+        JniErr::UninitializedJavaVM
+            | JniErr::ClassNotFound { .. }
+            | JniErr::NoClassDefFound { .. }
+            | JniErr::ClassFormatError
+            | JniErr::ClassCircularityError
+            | JniErr::LinkageError { .. }
+            | JniErr::MethodNotFound { .. }
+            | JniErr::NoSuchMethod(_)
+            | JniErr::FieldNotFound { .. }
+            | JniErr::EnvMethodNotFound(_)
+            | JniErr::UnsupportedVersion
+            | JniErr::JniCall(
+                JniError::Unknown
+                    | JniError::ThreadDetached
+                    | JniError::WrongVersion
+                    | JniError::Other(_),
+            )
+    )
+}
+
+fn map_bridge_jni_error(err: jni::errors::Error) -> Error {
+    if is_jni_availability_error(&err) {
+        Error::General(format!("{NATIVE_VERIFIER_JNI_MARKER}: {err}"))
+    } else {
+        Error::General(format!("Android certificate verifier failed: {err}"))
+    }
+}
+
 /// JNI entry point invoked by `com.nllewellyn.nts.PlatformInit.nativeInit`.
 ///
 /// Returns `true` when `com.nllewellyn.nts.AndroidCertVerifier` was resolved
-/// (or was already initialized by a previous call), and `false` when the
-/// supplied `Context` or class loader could not resolve the verifier class.
-/// A `false` return is non-fatal: `nts/ke.rs::build_tls_config_with_policy`
-/// then applies the caller's `TrustMode` (`webpki-roots` fallback under
-/// `TrustMode.platformWithFallback`, or `NtsError.trustBackendUnavailable`
-/// under `TrustMode.platformOnly`).
+/// and reported [`isAvailable()`] == `true` (or was already initialized by a
+/// previous call), and `false` when the supplied `Context` or class loader
+/// could not resolve the verifier class or Android's system trust store was
+/// unavailable. A `false` return is non-fatal:
+/// `nts/ke.rs::build_tls_config_with_policy` then applies the caller's
+/// `TrustMode` (`webpki-roots` fallback under `TrustMode.platformWithFallback`,
+/// or `NtsError.trustBackendUnavailable` under `TrustMode.platformOnly`).
 ///
 /// # Safety
 ///
@@ -338,4 +398,53 @@ pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
         }
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jni::errors::{Error as JniErr, JniError};
+
+    #[test]
+    fn jni_availability_errors_are_marked_for_fallback() {
+        let availability = [
+            JniErr::UninitializedJavaVM,
+            JniErr::ClassNotFound {
+                name: "com.nllewellyn.nts.AndroidCertVerifier".to_owned(),
+            },
+            JniErr::NoSuchMethod("verifyCertificateChain".to_owned()),
+            JniErr::MethodNotFound {
+                name: "verifyCertificateChain".to_owned(),
+                sig: "()Ljava/lang/String;".to_owned(),
+            },
+            JniErr::JniCall(JniError::ThreadDetached),
+        ];
+        for err in availability {
+            assert!(is_jni_availability_error(&err));
+            let mapped = map_bridge_jni_error(err);
+            assert!(
+                matches!(mapped, Error::General(ref msg) if msg.contains(NATIVE_VERIFIER_JNI_MARKER))
+            );
+        }
+    }
+
+    #[test]
+    fn java_exceptions_and_null_returns_fail_closed_without_marker() {
+        let non_availability = [
+            JniErr::JavaException,
+            JniErr::ExceptionInInitializer { exception: None },
+            JniErr::NullPtr("verifyCertificateChain result"),
+            JniErr::WrongObjectType,
+            JniErr::JniCall(JniError::InvalidArguments),
+            JniErr::JniCall(JniError::NoMemory),
+            JniErr::SecurityViolation,
+        ];
+        for err in non_availability {
+            assert!(!is_jni_availability_error(&err));
+            let mapped = map_bridge_jni_error(err);
+            assert!(
+                matches!(mapped, Error::General(ref msg) if !msg.contains(NATIVE_VERIFIER_JNI_MARKER))
+            );
+        }
+    }
 }

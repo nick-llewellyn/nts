@@ -119,11 +119,11 @@ exist.
 - **`example/CLI_GUIDE.md:102`** — Describes `platform-with-fallback`
   as falling back per-chain, but there are two distinct fallback
   paths: build-time, when platform verifier *construction* fails
-  (`rust/src/nts/ke.rs:1363`), and per-chain, on a `Revoked` or JNI
-  verdict for an individual chain
-  (`rust/src/nts/hybrid_verifier.rs:252` and `:282`). A reader
-  configuring `platform-only` from this guide will not anticipate the
-  build-time `TrustBackendUnavailable`.
+  (`rust/src/nts/ke.rs`), and per-chain, on a
+  `RevocationUnavailableError` or post-bootstrap JNI availability
+  verdict for an individual chain (`rust/src/nts/hybrid_verifier.rs`).
+  A reader configuring `platform-only` from this guide will not
+  anticipate the build-time `TrustBackendUnavailable`.
   *Action: Fix required before merge.*
 
 ### Test Coverage

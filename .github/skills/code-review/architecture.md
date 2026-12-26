@@ -106,10 +106,13 @@ them is the single most repeated documentation defect in this repo, and
 it has already shipped once.
 
 1. **Build-time fallback** — `rust/src/nts/ke.rs`, in the trust-mode
-   match around line 1363. If *constructing* the platform verifier
-   fails, `platformWithFallback` falls back to the bundled webpki
-   roots for the whole connection. Under `platformOnly` the same
-   failure is fatal and raises `TrustBackendUnavailable`.
+   match around `build_tls_config_with_policy`. If *constructing* the
+   platform verifier fails — or on Android when `PlatformInit.nativeInit`
+   has not succeeded (including a stripped `AndroidCertVerifier` class
+   or unavailable `AndroidCAStore`) — `platformWithFallback` falls back
+   to the bundled webpki roots for the whole connection
+   (`TrustBackend::WebpkiRoots`). Under `platformOnly` the same failure
+   is fatal and raises `TrustBackendUnavailable`.
 
 2. **Per-chain fallback** — `rust/src/nts/hybrid_verifier.rs`, in
    `HybridVerifier::verify_server_cert`. This path is **Android-only**
@@ -119,30 +122,39 @@ it has already shipped once.
    the platform verifier is constructed and used, but an *individual
    chain* verdict falls back to webpki. Under `PlatformWithFallback`
    exactly two platform verdicts are retried, and no others:
-   - `CertificateError::Revoked`, only when unconfirmed.
-     `rustls-platform-verifier` reports every revocation-check failure as
-     `Revoked`. The retry requires a leaf that names no OCSP responder,
-     no stapled OCSP response, and `android_init::crl_unavailable_or_clean`
-     finding that the CRL could not be downloaded or does not list the
-     leaf. Any other `Revoked`, or a check that cannot run, is final:
-     `webpki-roots` does not check revocation.
-   - `Error::General` carrying the `rustls-platform-verifier`
-     JNI-failure marker — R8 stripped the AAR classes on Android.
+   - `CertificateError::Other` carrying `RevocationUnavailableError` —
+     Android trusted the chain and observed no revocation, but the
+     revocation check could not obtain a valid CRL or OCSP answer before
+     the call deadline (e.g. cleartext CRL blocked by
+     `android:networkSecurityConfig`, HTTP 4xx/5xx, unreachable OCSP
+     responder, invalid/expired CRL, or an endpoint-less system-rooted
+     leaf).
+   - `Error::General` carrying `NATIVE_VERIFIER_JNI_MARKER` — a
+     post-bootstrap JNI availability or linkage failure calling
+     `AndroidCertVerifier` (Java exceptions thrown inside the verifier
+     are excluded and fail closed; missing class or unavailable
+     `AndroidCAStore` fails at bootstrap via the build-time path).
 
-   Every other failure category (`Expired`, `UnknownIssuer`,
-   `BadEncoding`, other `General` errors) propagates verbatim.
-   Under `PlatformOnly` *neither* retry runs: `Revoked` propagates
-   unchanged.
+   Confirmed `CertificateError::Revoked` (listed in a verified CRL,
+   reported revoked by OCSP, or invalid/stale stapled OCSP) and
+   `VerifierTimedOut` (deadline expiry, mapped to `TimeoutPhase::Tls`),
+   along with every other failure category (`Expired`, `UnknownIssuer`,
+   `BadEncoding`, other `General` errors), are **always final** and
+   propagate verbatim in both modes. Under `PlatformOnly` *neither*
+   retry runs: every platform error propagates unchanged.
 
 When a diff documents or describes fallback behaviour, verify which
 path it means, and verify the claim by reading these two files even
 when the PR does not touch them.
 
 - Does prose that says "falls back" say *when*? Both paths, or one?
-- Does it keep the per-chain retry set at exactly an unconfirmed
-  `Revoked` and the JNI marker? Text implying every failure retries is
-  wrong, and so is text implying that every `Revoked` does, or that none
-  does, under `PlatformWithFallback`.
+- Does it keep the per-chain retry set at exactly
+  `RevocationUnavailableError` and `NATIVE_VERIFIER_JNI_MARKER`, with
+  confirmed `Revoked` and `VerifierTimedOut` always final? Text
+  implying every failure retries is wrong, and so is text implying that
+  confirmed `Revoked` or timeouts retry, or that a stripped class
+  triggers per-chain fallback rather than bootstrap build-time
+  handling.
 - Does it distinguish `platformOnly` from `platformWithFallback` for
   both cases? That asymmetry is the whole point of the two modes, and
   the build-time case is where `TrustBackendUnavailable` comes from.

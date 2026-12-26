@@ -1,12 +1,11 @@
 package com.nllewellyn.nts
 
 import android.net.http.X509TrustManagerExtensions
+import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayInputStream
-import java.io.File
 import java.security.KeyStore
 import java.security.KeyStoreException
-import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateFactory
@@ -25,8 +24,9 @@ import javax.net.ssl.X509TrustManager
  * Delegates chain building and trust-anchor validation to Android's Conscrypt
  * [X509TrustManagerExtensions.checkServerTrusted] (fast, honours both system
  * and user/MDM roots via `AndroidCAStore`), checks leaf validity and
- * `id-kp-serverAuth` EKU, skips unstapled revocation checks for user/MDM roots
- * (matching `rustls-platform-verifier`), and delegates revocation checking to
+ * `id-kp-serverAuth` EKU, skips unstapled revocation checks only for
+ * positively identified user/MDM roots (checking revocation conservatively for
+ * system and unclassified anchors), and delegates revocation checking to
  * [RevocationCheck] (Conscrypt `OpenSSLX509CRL` + deadline-bounded HTTP fetch,
  * avoiding OpenJDK's `X509Factory.intern(X509CRL)` heap blowup and global
  * lock).
@@ -53,6 +53,13 @@ internal object AndroidCertVerifier {
     private const val CODE_INVALID_EXTENSION = 7
     private const val CODE_REVOCATION_UNAVAILABLE = 8
     private const val CODE_TIMED_OUT = 9
+
+    init {
+        // Use Android's suspend-inclusive monotonic clock (`CLOCK_BOOTTIME`) so
+        // revocation deadlines and CRL cache TTLs advance across deep sleep,
+        // matching Rust's `Deadline`.
+        RevocationCheck.monotonicClockMs = { SystemClock.elapsedRealtime() }
+    }
 
     private val certFactory: ThreadLocal<CertificateFactory> =
         ThreadLocal.withInitial { CertificateFactory.getInstance("X.509") }
@@ -99,13 +106,25 @@ internal object AndroidCertVerifier {
     }
 
     /**
+     * Eagerly verifies during `PlatformInit.nativeInit` that `AndroidCAStore`
+     * and a usable [X509TrustManagerExtensions] can be initialized. When this
+     * returns `false`, bootstrap fails cleanly so `TrustMode` build-time
+     * handling applies (`webpkiRoots` under `platformWithFallback`,
+     * `trustBackendUnavailable` under `platformOnly`).
+     */
+    @JvmStatic
+    fun isAvailable(): Boolean = systemKeyStore != null && systemTrustManager != null
+
+    /**
      * Verifies [chain] (`chain[0]` is the end-entity leaf) for [host] at
      * [nowMs] (Unix epoch milliseconds), with optional [ocspResponse] and
      * remaining call budget [timeoutMs] (`<= 0` means no caller deadline).
      *
+     * Anchors a single suspend-inclusive deadline at entry so parsing, chain
+     * validation, stapled OCSP, and CRL/OCSP network work all share one budget.
+     *
      * Returns `"<code>"` or `"<code>:<diagnostic>"` matching the `CODE_*`
-     * table above so JNI needs a single return-value conversion and a single
-     * R8 keep rule.
+     * table above so JNI needs a single return-value conversion.
      */
     @JvmStatic
     fun verifyCertificateChain(
@@ -115,6 +134,8 @@ internal object AndroidCertVerifier {
         timeoutMs: Long,
         chain: Array<ByteArray>,
     ): String {
+        val deadlineMs = RevocationCheck.computeDeadlineMs(timeoutMs)
+
         if (chain.isEmpty()) {
             return format(CODE_INVALID_ENCODING, "empty certificate chain")
         }
@@ -160,6 +181,10 @@ internal object AndroidCertVerifier {
         val keyStore = systemKeyStore
             ?: return format(CODE_UNAVAILABLE, "AndroidCAStore unavailable")
 
+        if (RevocationCheck.isExpired(deadlineMs)) {
+            return format(CODE_TIMED_OUT, "deadline expired before chain validation")
+        }
+
         val verifiedChain = try {
             trustManager.checkServerTrusted(certs.toTypedArray(), AUTH_TYPE, host)
         } catch (e: CertificateException) {
@@ -169,9 +194,13 @@ internal object AndroidCertVerifier {
             return format(CODE_UNKNOWN_CERT, "trust manager returned unexpected chain")
         }
 
+        if (RevocationCheck.isExpired(deadlineMs)) {
+            return format(CODE_TIMED_OUT, "deadline expired during chain validation")
+        }
+
         val hasStaple = ocspResponse != null && ocspResponse.isNotEmpty()
         val root = verifiedChain.last()
-        if (!hasStaple && !isSystemRoot(trustManager, keyStore, root)) {
+        if (!hasStaple && isKnownUserRoot(trustManager, keyStore, root)) {
             return format(CODE_OK, null)
         }
 
@@ -181,12 +210,12 @@ internal object AndroidCertVerifier {
         }
         val issuer = if (verifiedChain.size >= 2) verifiedChain[1] else verifiedChain[0]
 
-        val revResult = RevocationCheck.checkRevocation(
+        val revResult = RevocationCheck.checkRevocationWithDeadline(
             leaf = leaf,
             issuer = issuer,
             ocspResponse = ocspResponse,
             nowMs = nowMs,
-            timeoutMs = timeoutMs,
+            deadlineMs = deadlineMs,
         )
         return when (revResult.code) {
             RevocationCheck.RESULT_OK -> format(CODE_OK, null)
@@ -211,87 +240,38 @@ internal object AndroidCertVerifier {
         return format(CODE_UNKNOWN_CERT, e.message ?: e.toString())
     }
 
-    private fun isSystemRoot(
+    /**
+     * Returns `true` only when [root] is positively identified as a user- or
+     * MDM-added certificate. System anchors and any unclassified anchor return
+     * `false` so revocation checking is never bypassed on lookup failure.
+     */
+    private fun isKnownUserRoot(
         trustManager: X509TrustManagerExtensions,
         keyStore: KeyStore,
         root: X509Certificate,
     ): Boolean {
         if (trustManager.isUserAddedCertificate(root)) {
-            return false
+            return true
         }
         val key = AnchorKey(root.subjectX500Principal.encoded, root.publicKey.encoded)
         if (key in systemAnchorCache) {
-            return true
+            return false
         }
         try {
             val alias = keyStore.getCertificateAlias(root)
             if (alias != null) {
-                if (alias.startsWith("system:")) {
-                    systemAnchorCache.add(key)
+                if (alias.startsWith("user:")) {
                     return true
                 }
-                if (alias.startsWith("user:")) {
+                if (alias.startsWith("system:")) {
+                    systemAnchorCache.add(key)
                     return false
                 }
             }
         } catch (_: KeyStoreException) {
-            // Fall through to hashed-filename lookup below.
-        }
-        if (matchesSystemCertificateDirs(keyStore, root, key)) {
-            systemAnchorCache.add(key)
-            return true
+            // Fail closed: treat unclassified anchor as requiring revocation.
         }
         return false
-    }
-
-    private fun matchesSystemCertificateDirs(
-        keyStore: KeyStore,
-        root: X509Certificate,
-        key: AnchorKey,
-    ): Boolean {
-        val dirs = ArrayList<File>(2)
-        val apexDir = File("/apex/com.android.conscrypt/cacerts")
-        if (apexDir.isDirectory) dirs.add(apexDir)
-        System.getenv("ANDROID_ROOT")?.let {
-            val legacyDir = File("$it/etc/security/cacerts")
-            if (legacyDir.isDirectory) dirs.add(legacyDir)
-        }
-        if (dirs.isEmpty()) return false
-
-        val hash = subjectHashOldHex(root) ?: return false
-        for (dir in dirs) {
-            var index = 0
-            while (true) {
-                val name = "$hash.$index"
-                index++
-                if (!File(dir, name).exists()) break
-                val candidate = try {
-                    keyStore.getCertificate("system:$name") as? X509Certificate
-                } catch (_: KeyStoreException) {
-                    null
-                } ?: continue
-                if (AnchorKey(candidate.subjectX500Principal.encoded, candidate.publicKey.encoded) == key) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private fun subjectHashOldHex(cert: X509Certificate): String? {
-        return try {
-            val digest = MessageDigest.getInstance("MD5").digest(cert.subjectX500Principal.encoded)
-            val hex = "0123456789abcdef"
-            val chars = CharArray(8)
-            for (i in 0 until 4) {
-                val b = digest[3 - i].toInt() and 0xFF
-                chars[i * 2] = hex[b ushr 4]
-                chars[i * 2 + 1] = hex[b and 0x0F]
-            }
-            String(chars)
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private fun format(code: Int, message: String?): String =

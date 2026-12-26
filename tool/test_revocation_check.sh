@@ -6,8 +6,8 @@
 #
 # RevocationCheck.kt is compiled unmodified using only standard Java APIs.
 # AndroidCertVerifier.kt is compiled unmodified against minimal stubs of
-# android.net.http.X509TrustManagerExtensions, android.util.Log, and an
-# AndroidCAStore KeyStore provider.
+# android.net.http.X509TrustManagerExtensions, android.os.SystemClock,
+# android.util.Log, and an AndroidCAStore KeyStore provider.
 #
 # Requires: a JDK, kotlinc, and openssl.
 # Run locally:  sh tool/test_revocation_check.sh
@@ -28,6 +28,14 @@ distinguished_name = dn
 default_ca = crl
 [crl]
 database = index.txt
+default_md = sha256
+default_crl_days = 2
+[crl_rsa]
+database = rsa_index.txt
+default_md = sha256
+default_crl_days = 2
+[crl_unknown]
+database = unknown_index.txt
 default_md = sha256
 default_crl_days = 2
 [crl_idp_match]
@@ -103,6 +111,10 @@ new_key other_ca
 openssl req -x509 -new -config ca.cnf -extensions issuer -key other_ca.key \
   -subj /CN=other-ca -days 5 -sha256 -out other_ca.pem
 
+new_key unknown_root
+openssl req -x509 -new -config ca.cnf -extensions issuer -key unknown_root.key \
+  -subj /CN=unknown-root -days 5 -sha256 -out unknown_root.pem
+
 new_key intermediate
 issue intermediate root 2 issuer
 
@@ -112,17 +124,25 @@ issue no_crlsign_ca root 3 issuer_no_crlsign
 new_key user_inter
 issue user_inter user_root 4 issuer
 
+new_key unknown_inter
+issue unknown_inter unknown_root 5 issuer
+
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_inter.key 2>/dev/null
+issue rsa_inter root 6 issuer
+
 # Leaf certificates with CRL distribution points.
 serial=100
 for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
   unknown-crit bad-sig redirect-ok redirect-loop redirect-file \
-  oversized-hdr oversized-chunked trickle slow-sf mixed-sf \
+  oversized-hdr oversized-chunked trickle slow-sf mixed-sf sleep-wait \
   no-crlsign-leaf user-missing client-eku \
+  unknown-revoked pss-sha1 pss-mgf1-sha1 pss-sha256 \
   stall0 stall1 stall2 stall3 stall4 stall5 stall6 stall7 stall8 stall9 stall10 stall11; do
   serial=$((serial + 1))
   case "$leaf" in
     revoked) revoked_serial=$(printf '%X' "$serial") ;;
     idp-revoked) idp_revoked_serial=$(printf '%X' "$serial") ;;
+    unknown-revoked) unknown_revoked_serial=$(printf '%X' "$serial") ;;
   esac
   eku_line="extendedKeyUsage = serverAuth"
   [ "$leaf" != client-eku ] || eku_line="extendedKeyUsage = clientAuth"
@@ -133,6 +153,8 @@ for leaf in clean revoked missing idp-clean idp-revoked idp-wrong idp-ca-only \
   case "$leaf" in
     no-crlsign-leaf) iss=no_crlsign_ca ;;
     user-missing) iss=user_inter ;;
+    unknown-revoked) iss=unknown_inter ;;
+    pss-sha1|pss-mgf1-sha1|pss-sha256) iss=rsa_inter ;;
   esac
   issue "$leaf" "$iss" "$serial" "$leaf"
 done
@@ -173,6 +195,7 @@ issue no-rev-info intermediate "$serial" no-rev-info
 for leaf in ocsp-good ocsp-revoked ocsp-stall staple-leaf; do
   serial=$((serial + 1))
   case "$leaf" in
+    ocsp-good) ocsp_good_serial=$(printf '%X' "$serial") ;;
     ocsp-revoked) ocsp_revoked_serial=$(printf '%X' "$serial") ;;
     staple-leaf) staple_serial=$(printf '%X' "$serial") ;;
   esac
@@ -182,17 +205,39 @@ for leaf in ocsp-good ocsp-revoked ocsp-stall staple-leaf; do
   issue "$leaf" intermediate "$serial" "$leaf"
 done
 
-# Build CA database for CRL and OCSP generation.
+# Dual-endpoint leaves (CRL returns 503, AIA OCSP is reachable or stalled).
+for leaf in both-crl-fail-ocsp-good both-crl-fail-ocsp-revoked both-crl-fail-ocsp-stall; do
+  serial=$((serial + 1))
+  ocsp_path=$leaf
+  case "$leaf" in
+    both-crl-fail-ocsp-good) both_good_serial=$(printf '%X' "$serial") ;;
+    both-crl-fail-ocsp-revoked) both_revoked_serial=$(printf '%X' "$serial") ;;
+    both-crl-fail-ocsp-stall) ocsp_path=ocsp-stall ;;
+  esac
+  printf '[%s]\nextendedKeyUsage = serverAuth\ncrlDistributionPoints = URI:http://crl.test/fail-503\nauthorityInfoAccess = OCSP;URI:http://crl.test/%s\n' \
+    "$leaf" "$ocsp_path" >> ca.cnf
+  new_key "$leaf"
+  issue "$leaf" intermediate "$serial" "$leaf"
+done
+
+# Build CA databases for CRL and OCSP generation.
 cat > index.txt <<EOF
-V	491231235959Z		$(printf '%X' $((serial - 3)))	unknown	/CN=ocsp-good
+V	491231235959Z		$ocsp_good_serial	unknown	/CN=ocsp-good
 R	491231235959Z	240101000000Z	$revoked_serial	unknown	/CN=revoked
 R	491231235959Z	240101000000Z	$idp_revoked_serial	unknown	/CN=idp-revoked
 R	491231235959Z	240101000000Z	$ocsp_revoked_serial	unknown	/CN=ocsp-revoked
 V	491231235959Z		$staple_serial	unknown	/CN=staple-leaf
+V	491231235959Z		$both_good_serial	unknown	/CN=both-crl-fail-ocsp-good
+R	491231235959Z	240101000000Z	$both_revoked_serial	unknown	/CN=both-crl-fail-ocsp-revoked
+EOF
+: > rsa_index.txt
+cat > unknown_index.txt <<EOF
+R	491231235959Z	240101000000Z	$unknown_revoked_serial	unknown	/CN=unknown-revoked
 EOF
 
 openssl ca -gencrl -config ca.cnf -name crl -keyfile intermediate.key \
   -cert intermediate.pem -out intermediate.crl 2>/dev/null
+openssl crl -in intermediate.crl -outform DER -out intermediate.crl.der 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl -keyfile other_ca.key \
   -cert other_ca.pem -out other_ca.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl -keyfile no_crlsign_ca.key \
@@ -205,6 +250,22 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_ca_only -keyfile intermediate.ke
   -cert intermediate.pem -out idp_ca_only.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_unknown -keyfile unknown_inter.key \
+  -cert unknown_inter.pem -out unknown_inter.crl 2>/dev/null
+
+# RSASSA-PSS CRLs: weak SHA-1, weak MGF1-SHA-1, and strong SHA-256.
+openssl ca -gencrl -config ca.cnf -name crl_rsa -keyfile rsa_inter.key \
+  -cert rsa_inter.pem -md sha1 -sigopt rsa_padding_mode:pss \
+  -sigopt rsa_pss_saltlen:digest -sigopt rsa_mgf1_md:sha1 \
+  -out pss_sha1.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_rsa -keyfile rsa_inter.key \
+  -cert rsa_inter.pem -md sha256 -sigopt rsa_padding_mode:pss \
+  -sigopt rsa_pss_saltlen:digest -sigopt rsa_mgf1_md:sha1 \
+  -out pss_mgf1_sha1.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_rsa -keyfile rsa_inter.key \
+  -cert rsa_inter.pem -md sha256 -sigopt rsa_padding_mode:pss \
+  -sigopt rsa_pss_saltlen:digest -sigopt rsa_mgf1_md:sha256 \
+  -out pss_sha256.crl 2>/dev/null
 
 # Generate real DER OCSP responses for good, revoked, and stapled tests.
 gen_ocsp() {
@@ -231,6 +292,14 @@ object Log {
 }
 EOF
 
+cat > SystemClockStubs.kt <<'EOF'
+package android.os
+object SystemClock {
+    @Volatile var offsetMs: Long = 0L
+    fun elapsedRealtime(): Long = System.nanoTime() / 1_000_000L + offsetMs
+}
+EOF
+
 cat > TrustManagerStubs.kt <<'EOF'
 package android.net.http
 import java.security.cert.CertificateException
@@ -243,6 +312,10 @@ class X509TrustManagerExtensions(private val tm: X509TrustManager) {
         authType: String,
         host: String,
     ): List<X509Certificate> {
+        val delay = ChainResolver.chainDelayMs
+        if (delay > 0L) {
+            Thread.sleep(delay)
+        }
         tm.checkServerTrusted(chain, authType)
         return ChainResolver.resolve(chain)
     }
@@ -254,6 +327,8 @@ class X509TrustManagerExtensions(private val tm: X509TrustManager) {
 object ChainResolver {
     var systemRoot: X509Certificate? = null
     var userRoot: X509Certificate? = null
+    var unknownRoot: X509Certificate? = null
+    @Volatile var chainDelayMs: Long = 0L
 
     fun isUserRoot(cert: X509Certificate): Boolean =
         userRoot?.encoded?.contentEquals(cert.encoded) == true
@@ -261,7 +336,7 @@ object ChainResolver {
     fun resolve(chain: Array<X509Certificate>): List<X509Certificate> {
         val out = chain.toMutableList()
         val last = out.last()
-        val anchors = listOfNotNull(systemRoot, userRoot)
+        val anchors = listOfNotNull(systemRoot, userRoot, unknownRoot)
         for (anchor in anchors) {
             if (last.encoded.contentEquals(anchor.encoded)) return out
             if (last.issuerX500Principal == anchor.subjectX500Principal) {
@@ -280,6 +355,7 @@ EOF
 
 cat > Main.kt <<'EOF'
 import android.net.http.ChainResolver
+import android.os.SystemClock
 import com.nllewellyn.nts.AndroidCertVerifier
 import com.nllewellyn.nts.RevocationCheck
 import com.sun.net.httpserver.HttpServer
@@ -312,9 +388,11 @@ fun cert(name: String): X509Certificate =
 class FakeAndroidCAStore : KeyStoreSpi() {
     private val sysRoot = cert("root")
     private val usrRoot = cert("user_root")
+    private val unkRoot = cert("unknown_root")
     private val entries = mapOf(
         "system:root.0" to sysRoot,
         "user:user_root.0" to usrRoot,
+        "unclassified:unknown.0" to unkRoot,
     )
     override fun engineAliases(): Enumeration<String> = Collections.enumeration(entries.keys)
     override fun engineContainsAlias(alias: String) = alias in entries
@@ -372,7 +450,7 @@ fun verifyAndroid(
         chainNames.map { cert(it).encoded }.toTypedArray(),
     )
 
-fun checkThreads() = Thread.getAllStackTraces().keys.count { it.name == "nts-revocation-check" }
+fun countThreads(name: String) = Thread.getAllStackTraces().keys.count { it.name == name }
 
 fun main() {
     Thread.setDefaultUncaughtExceptionHandler { _, e ->
@@ -381,11 +459,18 @@ fun main() {
     }
     ChainResolver.systemRoot = cert("root")
     ChainResolver.userRoot = cert("user_root")
+    ChainResolver.unknownRoot = cert("unknown_root")
     Security.addProvider(FakeRootsProvider())
+
+    // Trigger AndroidCertVerifier init (wires SystemClock.elapsedRealtime) and
+    // verify bootstrap readiness.
+    expect("AndroidCertVerifier.isAvailable()", true, AndroidCertVerifier.isAvailable())
 
     val hits = ConcurrentHashMap<String, AtomicInteger>()
     val stalled = AtomicInteger()
+    val ocspPostCount = AtomicInteger()
     val releaseStalls = CountDownLatch(1)
+    val releaseOcspStalls = CountDownLatch(1)
     val mixedAttempt = AtomicInteger()
 
     val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -394,9 +479,13 @@ fun main() {
         val path = exchange.requestURI.path.removePrefix("/")
         hits.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
         when {
-            path.startsWith("stall") || path == "ocsp-stall" || path.startsWith("ocsp-stall/") -> {
+            path.startsWith("stall") -> {
                 stalled.incrementAndGet()
                 releaseStalls.await()
+                exchange.sendResponseHeaders(404, -1)
+            }
+            path == "ocsp-stall" || path.startsWith("ocsp-stall/") -> {
+                releaseOcspStalls.await()
                 exchange.sendResponseHeaders(404, -1)
             }
             path == "trickle" -> {
@@ -412,6 +501,12 @@ fun main() {
                     }
                 } catch (_: Exception) {
                 }
+            }
+            path == "sleep-wait" -> {
+                Thread.sleep(450)
+                val body = File("intermediate.crl").readBytes()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
             }
             path == "slow-sf" -> {
                 Thread.sleep(200)
@@ -460,22 +555,26 @@ fun main() {
                 }
             }
             path == "bad-sig" -> {
-                val body = File("intermediate.crl").readBytes()
-                body[body.size - 1] = (body[body.size - 1].toInt() xor 0xFF).toByte()
+                // Mutate the DER CRL signature bytes (not PEM footer whitespace)
+                // so parsing succeeds and signature verification must reject it.
+                val body = File("intermediate.crl.der").readBytes()
+                body[body.size - 1] = (body[body.size - 1].toInt() xor 0x01).toByte()
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
             }
-            path == "ocsp-good" || path.startsWith("ocsp-good/") ||
-                path == "ocsp-revoked" || path.startsWith("ocsp-revoked/") -> {
-                val reqBytes = if (exchange.requestMethod.equals("GET", ignoreCase = true) && '/' in path) {
-                    // `exchange.requestURI.path` already performs RFC 3986
-                    // percent-decoding (%2B -> +, %2F -> /, %3D -> =). Do NOT
-                    // pass it through URLDecoder.decode, which treats '+' as a
-                    // space and corrupts Base64 OCSP requests.
-                    java.util.Base64.getDecoder().decode(path.substringAfter('/'))
-                } else {
-                    exchange.requestBody.readBytes()
+            path in setOf(
+                "ocsp-good",
+                "ocsp-revoked",
+                "both-crl-fail-ocsp-good",
+                "both-crl-fail-ocsp-revoked",
+            ) -> {
+                if (exchange.requestMethod.equals("POST", ignoreCase = true) &&
+                    exchange.requestHeaders.getFirst("Content-Type")
+                        ?.startsWith("application/ocsp-request") == true
+                ) {
+                    ocspPostCount.incrementAndGet()
                 }
+                val reqBytes = exchange.requestBody.readBytes()
                 val tmpReq = File.createTempFile("ocsp-req-", ".der")
                 val tmpResp = File.createTempFile("ocsp-resp-", ".der")
                 try {
@@ -508,6 +607,10 @@ fun main() {
                     "idp-ca-only" -> "idp_ca_only.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
+                    "unknown-revoked" -> "unknown_inter.crl"
+                    "pss-sha1" -> "pss_sha1.crl"
+                    "pss-mgf1-sha1" -> "pss_mgf1_sha1.crl"
+                    "pss-sha256" -> "pss_sha256.crl"
                     else -> null
                 }
                 if (file == null) {
@@ -534,7 +637,14 @@ fun main() {
     expect("clean CRL cache hit sent no HTTP", 1, hits["clean"]?.get())
     expect("revoked CRL", RevocationCheck.RESULT_REVOKED, checkRev("revoked").code)
     expect("missing CRL (404)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("missing").code)
+
+    // Clear cache before failover so `fail-503` MUST be requested before `clean`.
+    RevocationCheck.clearCacheForTesting()
+    val cleanBeforeFailover = hits["clean"]?.get() ?: 0
+    val fail503Before = hits["fail-503"]?.get() ?: 0
     expect("failover to second CRL DP after 503", RevocationCheck.RESULT_OK, checkRev("failover").code)
+    expect("failover actually requested fail-503", fail503Before + 1, hits["fail-503"]?.get())
+    expect("failover actually fetched backup clean CRL", cleanBeforeFailover + 1, hits["clean"]?.get())
 
     // 2. Redirects & size caps.
     expect("valid 302 redirect", RevocationCheck.RESULT_OK, checkRev("redirect-ok").code)
@@ -543,10 +653,21 @@ fun main() {
     expect("oversized Content-Length rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("oversized-hdr").code)
     expect("oversized chunked body rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("oversized-chunked").code)
 
-    // 3. RFC 5280 validation: bad sig, wrong issuer, missing cRLSign, expired, clock skew, IDP, critical ext.
-    expect("tampered CRL signature rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("bad-sig").code)
+    // 3. RFC 5280 validation: bad DER sig, RSASSA-PSS weak/strong, wrong issuer, missing cRLSign, expired, clock skew, IDP, critical ext.
+    val badSigRes = checkRev("bad-sig")
+    expect("tampered DER CRL signature rejected", RevocationCheck.RESULT_UNAVAILABLE, badSigRes.code)
+    expect("tampered DER CRL failed signature check (not parse)", true, badSigRes.message?.contains("signature verification failed") == true)
     expect("tampered CRL is not cached", RevocationCheck.RESULT_UNAVAILABLE, checkRev("bad-sig").code)
     expect("tampered CRL refetched instead of cached", 2, hits["bad-sig"]?.get())
+
+    val pssSha1Res = checkRev("pss-sha1", issuerName = "rsa_inter")
+    expect("RSASSA-PSS SHA-1 CRL rejected", RevocationCheck.RESULT_UNAVAILABLE, pssSha1Res.code)
+    expect("RSASSA-PSS SHA-1 reason mentions weak algorithm", true, pssSha1Res.message?.contains("weak signature algorithm") == true)
+    val pssMgf1Res = checkRev("pss-mgf1-sha1", issuerName = "rsa_inter")
+    expect("RSASSA-PSS MGF1-SHA-1 CRL rejected", RevocationCheck.RESULT_UNAVAILABLE, pssMgf1Res.code)
+    expect("RSASSA-PSS empty default params rejected", false, RevocationCheck.isStrongRsassaPssParams(byteArrayOf(0x30, 0x00)))
+    expect("RSASSA-PSS SHA-256 CRL accepted", RevocationCheck.RESULT_OK, checkRev("pss-sha256", issuerName = "rsa_inter").code)
+
     expect("issuer mismatch rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", issuerName = "other_ca").code)
     expect("issuer without cRLSign rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("no-crlsign-leaf", issuerName = "no_crlsign_ca").code)
     expect("expired CRL rejected (nowMs past nextUpdate)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", nowMs = now + 10L * 86_400_000L).code)
@@ -594,22 +715,68 @@ fun main() {
     expect("stapled OCSP corrupt bytes rejected", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = byteArrayOf(1, 2, 3, 4)).code)
     expect("stapled OCSP made zero live HTTP requests", true, hits.keys.none { it.startsWith("staple-leaf") })
 
-    // 8. OCSP-only leaf (no CRL DP) -> bounded live OCSP.
+    // 8. Live OCSP-only & CRL-to-OCSP fallback (direct POST on isolated OCSP pool).
+    val postBefore = ocspPostCount.get()
     expect("live OCSP-only good", RevocationCheck.RESULT_OK, checkRev("ocsp-good").code)
     expect("live OCSP-only revoked", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-revoked").code)
-    val ocspStallStart = System.nanoTime()
-    val ocspStallRes = checkRev("ocsp-stall", timeoutMs = 400L)
-    val ocspStallMs = (System.nanoTime() - ocspStallStart) / 1_000_000L
-    expect("live OCSP-only stall times out", RevocationCheck.RESULT_TIMED_OUT, ocspStallRes.code)
-    expect("live OCSP-only stall bounded ($ocspStallMs ms)", true, ocspStallMs in 300..1_200)
+    expect("live OCSP used HTTP POST", true, ocspPostCount.get() >= postBefore + 2)
 
-    // 9. AndroidCertVerifier end-to-end checks.
+    val fail503BeforeBoth = hits["fail-503"]?.get() ?: 0
+    expect("CRL unavailable falls back to reachable OCSP (good)", RevocationCheck.RESULT_OK, checkRev("both-crl-fail-ocsp-good").code)
+    expect("CRL->OCSP good tried CRL first", fail503BeforeBoth + 1, hits["fail-503"]?.get())
+    expect("CRL->OCSP good queried OCSP responder", 1, hits["both-crl-fail-ocsp-good"]?.get())
+    expect("CRL unavailable falls back to reachable OCSP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("both-crl-fail-ocsp-revoked").code)
+    expect("CRL unavailable + stalled OCSP times out", RevocationCheck.RESULT_TIMED_OUT, checkRev("both-crl-fail-ocsp-stall", timeoutMs = 350L).code)
+
+    // 6 concurrent stalled OCSP requests exceed MAX_OCSP_THREADS=4 but must NOT
+    // starve an unrelated fresh CRL fetch on the separate CRL pool.
+    RevocationCheck.clearCacheForTesting()
+    val cleanBeforeOcspBurst = hits["clean"]?.get() ?: 0
+    val ocspBurstOutcomes = Collections.synchronizedList(mutableListOf<Int>())
+    val ocspBurstStart = System.nanoTime()
+    val ocspBurstThreads = (0 until 6).map {
+        thread { ocspBurstOutcomes += checkRev("ocsp-stall", timeoutMs = 450L).code }
+    }
+    Thread.sleep(80)
+    val crlDuringOcspStall = checkRev("clean", timeoutMs = 1_500L)
+    ocspBurstThreads.forEach { it.join() }
+    val ocspBurstMs = (System.nanoTime() - ocspBurstStart) / 1_000_000L
+    expect("CRL fetch succeeds while OCSP pool is saturated", RevocationCheck.RESULT_OK, crlDuringOcspStall.code)
+    expect("CRL fetch during OCSP stall sent fresh HTTP", cleanBeforeOcspBurst + 1, hits["clean"]?.get())
+    expect("all 6 stalled OCSP checks time out", List(6) { RevocationCheck.RESULT_TIMED_OUT }, ocspBurstOutcomes.toList())
+    expect("stalled OCSP burst bounded ($ocspBurstMs ms)", true, ocspBurstMs in 350..1_800)
+    expect("at most 4 OCSP worker threads active", true, countThreads("nts-ocsp-check") <= 4)
+    releaseOcspStalls.countDown()
+
+    // 9. Suspend-inclusive clock (deep sleep expiry of cache TTL and waits) + >5m timeout range.
+    val tenMinDeadline = RevocationCheck.computeDeadlineMs(600_000L)
+    expect("10-minute timeout is not truncated to 5 minutes", true, RevocationCheck.remainingMs(tenMinDeadline) > 550_000L)
+    val maxDartDeadline = RevocationCheck.computeDeadlineMs(0xFFFF_FFFFL)
+    expect("u32 max timeout preserved without overflow", true, RevocationCheck.remainingMs(maxDartDeadline) > 0xFFFF_0000L)
+
+    RevocationCheck.clearCacheForTesting()
+    val cleanBeforeSleep = hits["clean"]?.get() ?: 0
+    expect("cache prime before simulated suspend", RevocationCheck.RESULT_OK, checkRev("clean").code)
+    expect("cache prime hit HTTP", cleanBeforeSleep + 1, hits["clean"]?.get())
+    SystemClock.offsetMs += RevocationCheck.CACHE_TTL_MS + 1_000L
+    expect("CRL cache expires across simulated suspend", RevocationCheck.RESULT_OK, checkRev("clean").code)
+    expect("expired CRL refetched after simulated suspend", cleanBeforeSleep + 2, hits["clean"]?.get())
+
+    var sleepWaitRes = -1
+    val sleepThread = thread { sleepWaitRes = checkRev("sleep-wait", timeoutMs = 3_000L).code }
+    Thread.sleep(80)
+    SystemClock.offsetMs += 5_000L
+    sleepThread.join()
+    expect("wait expires across simulated suspend", RevocationCheck.RESULT_TIMED_OUT, sleepWaitRes)
+
+    // 10. AndroidCertVerifier end-to-end checks (including unknown anchor fail-closed & shared deadline).
     RevocationCheck.clearCacheForTesting()
     expect("AndroidCertVerifier clean chain -> 0", "0", verifyAndroid("clean", "intermediate"))
     expect("AndroidCertVerifier revoked chain -> 5", true, verifyAndroid("revoked", "intermediate").startsWith("5:"))
     expect("AndroidCertVerifier unavailable CRL -> 8", true, verifyAndroid("missing", "intermediate").startsWith("8:"))
     expect("AndroidCertVerifier stalled CRL -> 9", true, verifyAndroid("stall0", "intermediate", timeoutMs = 300L).startsWith("9:"))
     expect("AndroidCertVerifier user root skips unstapled revocation -> 0", "0", verifyAndroid("user-missing", "user_inter"))
+    expect("AndroidCertVerifier unclassified root still checks revocation -> 5", true, verifyAndroid("unknown-revoked", "unknown_inter").startsWith("5:"))
     expect("AndroidCertVerifier user root still rejects bad staple -> 5", true, verifyAndroid("user-missing", "user_inter", ocsp = byteArrayOf(1, 2, 3, 4)).startsWith("5:"))
     expect("AndroidCertVerifier system root rejects revoked staple -> 5", true, verifyAndroid("staple-leaf", "intermediate", ocsp = stapleRevoked).startsWith("5:"))
     expect("AndroidCertVerifier expired leaf -> 2", true, verifyAndroid("clean", "intermediate", nowMs = now + 10L * 86_400_000L).startsWith("2:"))
@@ -619,7 +786,18 @@ fun main() {
     expect("AndroidCertVerifier empty chain -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, 5_000L, emptyArray()).startsWith("6:"))
     expect("AndroidCertVerifier trailing DER bytes -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, 5_000L, arrayOf(cert("clean").encoded + byteArrayOf(0))).startsWith("6:"))
 
-    // 10. Burst of 12 stalled checks exceeds MAX_THREADS=8; all time out cleanly within budget.
+    try {
+        ChainResolver.chainDelayMs = 250L
+        expect(
+            "AndroidCertVerifier slow chain validation exhausts shared deadline -> 9",
+            true,
+            verifyAndroid("clean", "intermediate", timeoutMs = 150L).startsWith("9:"),
+        )
+    } finally {
+        ChainResolver.chainDelayMs = 0L
+    }
+
+    // 11. Burst of 12 stalled checks exceeds MAX_CRL_THREADS=8; all time out cleanly within budget.
     stalled.set(0)
     val outcomes = Collections.synchronizedList(mutableListOf<Int>())
     val burstStart = System.nanoTime()
@@ -630,16 +808,19 @@ fun main() {
     val burstMs = (System.nanoTime() - burstStart) / 1_000_000L
     expect("all 12 stalled checks time out", List(12) { RevocationCheck.RESULT_TIMED_OUT }, outcomes.toList())
     expect("stalled burst within budget ($burstMs ms)", true, burstMs in 350..1_800)
-    expect("at most 8 worker threads active", true, checkThreads() <= 8)
+    expect("at most 8 CRL worker threads active", true, countThreads("nts-revocation-check") <= 8)
 
     releaseStalls.countDown()
-    // Later checks work cleanly after recovery.
+    // Clear cache before recovery check so we prove a fresh worker task & HTTP fetch succeed.
+    RevocationCheck.clearCacheForTesting()
+    val cleanBeforeRecovery = hits["clean"]?.get() ?: 0
     expect("later checks work after stall burst", RevocationCheck.RESULT_OK, checkRev("clean").code)
+    expect("post-stall recovery performed fresh HTTP fetch", cleanBeforeRecovery + 1, hits["clean"]?.get())
     exitProcess(0)
 }
 EOF
 
-kotlinc AndroidStubs.kt TrustManagerStubs.kt Main.kt \
+kotlinc AndroidStubs.kt SystemClockStubs.kt TrustManagerStubs.kt Main.kt \
   "$REPO_ROOT/android/src/main/kotlin/com/nllewellyn/nts/RevocationCheck.kt" \
   "$REPO_ROOT/android/src/main/kotlin/com/nllewellyn/nts/AndroidCertVerifier.kt" \
   -include-runtime -d check.jar

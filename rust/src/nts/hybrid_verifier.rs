@@ -39,16 +39,24 @@
 //! `NotValidForName`, `BadEncoding`, `EkuError`, …) indicates a bad chain and
 //! propagates verbatim in both modes.
 //!
-//! # Defence-in-depth: native-verifier JNI failures
+//! # Defence-in-depth: post-bootstrap JNI availability failures
 //!
-//! If invoking `com.nllewellyn.nts.AndroidCertVerifier` over JNI fails at
-//! runtime (for example, R8 / ProGuard stripped the class when a consuming app
-//! dropped the plugin's `android/consumer-rules.pro`),
+//! Bootstrap (`PlatformInit.nativeInit`) eagerly resolves
+//! `com.nllewellyn.nts.AndroidCertVerifier` and checks `isAvailable()`, so a
+//! stripped class or unavailable `AndroidCAStore` is caught at bootstrap and
+//! handled via the build-time path (`TrustBackend::WebpkiRoots` under
+//! [`KeTrustMode::PlatformWithFallback`], or
+//! `NtsError::TrustBackendUnavailable` under [`KeTrustMode::PlatformOnly`]).
+//!
+//! If invoking `verifyCertificateChain` over JNI later fails with a bridge or
+//! linkage error after bootstrap (for example, R8 kept the class shell while
+//! stripping the method, or a JNI attachment/linkage error occurs),
 //! [`AndroidPlatformVerifier`] surfaces an `Error::General` carrying
 //! [`NATIVE_VERIFIER_JNI_MARKER`]. Under [`KeTrustMode::PlatformWithFallback`]
 //! this verifier retries against `webpki-roots` rather than failing every
 //! NTS-KE handshake; under [`KeTrustMode::PlatformOnly`] it propagates
-//! verbatim.
+//! verbatim. Java exceptions thrown inside the verifier are excluded from
+//! [`NATIVE_VERIFIER_JNI_MARKER`] and fail closed in both modes.
 //!
 //! [`AndroidPlatformVerifier`]: crate::android_init::AndroidPlatformVerifier
 
@@ -218,8 +226,8 @@ pub(crate) fn parse_android_verifier_response(raw: &str) -> Result<ServerCertVer
 }
 
 /// Platform-first verifier with a `webpki-roots` safety net for chains whose
-/// revocation check could not complete before the deadline (or whose JNI glue
-/// failed under R8 stripping).
+/// revocation check could not complete before the deadline (or whose JNI call
+/// failed with a bridge availability error after bootstrap).
 ///
 /// Construction is cheap: the `webpki-roots` trust-anchor set is parsed lazily
 /// only on the first eligible fallback (see [`HybridVerifier::fallback`]). A
@@ -448,7 +456,7 @@ impl ServerCertVerifier for HybridVerifier {
                     let host = host_for_log(server_name);
                     log::warn!(
                         target: "nts::hybrid_verifier",
-                        "platform verifier failed via JNI for {host} ({msg}); webpki-roots fallback accepted the chain (likely R8 stripped com.nllewellyn.nts.AndroidCertVerifier — see the nts plugin's android/consumer-rules.pro for the required keep rules)",
+                        "platform verifier failed via JNI after bootstrap for {host} ({msg}); webpki-roots fallback accepted the chain (check that com.nllewellyn.nts.AndroidCertVerifier.verifyCertificateChain is kept by android/consumer-rules.pro)",
                     );
                     self.record_fallback();
                 }
@@ -1033,11 +1041,13 @@ mod tests {
     }
 
     /// Non-fallback-eligible platform errors (`UnknownIssuer`, `EkuError`,
-    /// `Expired`, `NotValidYet`) propagate verbatim in both modes.
+    /// `Expired`, `NotValidYet`, and non-marker `General` errors such as a
+    /// Java exception from `AndroidCertVerifier`) propagate verbatim in both
+    /// modes.
     #[test]
     fn non_fallback_errors_propagate_in_both_modes() {
         type ErrorFactory = fn() -> Error;
-        let cases: [(&str, ErrorFactory); 4] = [
+        let cases: [(&str, ErrorFactory); 5] = [
             ("UnknownIssuer", || {
                 Error::InvalidCertificate(CertificateError::UnknownIssuer)
             }),
@@ -1049,6 +1059,9 @@ mod tests {
             }),
             ("EkuError", || {
                 Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(EkuError))))
+            }),
+            ("PlainGeneral", || {
+                Error::General("Android certificate verifier failed: Java exception".to_owned())
             }),
         ];
         for (label, make_err) in cases {

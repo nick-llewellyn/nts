@@ -622,12 +622,15 @@ enum TrustBackend {
 
   /// Android-only: the platform verifier ran first, but its result was
   /// overridden by the `webpki-roots` fallback inside the hybrid
-  /// verifier for one of the curated platform-failure shapes (R8
-  /// stripped `AndroidCertVerifier`, or the revocation check could not
-  /// complete before the call deadline as listed on
-  /// [TrustMode.platformWithFallback]). Up to 13.x that mode retried
-  /// every `Revoked` verdict. Indicates the platform verifier's view
-  /// was rejected and the static bundle was authoritative for this
+  /// verifier for one of the curated platform-failure shapes (a
+  /// non-timeout revocation check failure before the call deadline, or
+  /// a post-bootstrap JNI availability failure, as listed on
+  /// [TrustMode.platformWithFallback]). A stripped
+  /// `AndroidCertVerifier` class or unavailable `AndroidCAStore` is
+  /// caught at bootstrap and handled via [webpkiRoots] or
+  /// `NtsErrorTrustBackendUnavailable` instead. Up to 13.x this mode
+  /// retried every `Revoked` verdict. Indicates the platform verifier's
+  /// view was rejected and the static bundle was authoritative for this
   /// chain.
   platformWithHybridFallback,
 
@@ -738,12 +741,17 @@ enum TrustMode {
   /// On Android this mode also retries a chain that the platform
   /// verifier rejected, in two cases:
   ///
-  /// - R8 stripped `AndroidCertVerifier` (JNI lookup failure).
+  /// - A post-bootstrap JNI availability failure calling
+  ///   `AndroidCertVerifier` (for example, R8 kept the class while
+  ///   stripping `verifyCertificateChain`; a stripped class or
+  ///   unavailable `AndroidCAStore` is caught at bootstrap and handled
+  ///   via the build-time path above).
   /// - Since 14.0, Android trusted the chain, no revocation was
   ///   observed, and the revocation check could not obtain a valid CRL
   ///   or OCSP answer before the call deadline (for example, cleartext
-  ///   HTTP blocked by `android:networkSecurityConfig` or an HTTP
-  ///   error).
+  ///   HTTP blocked by `android:networkSecurityConfig`, an HTTP error,
+  ///   an unreachable OCSP responder, or a system-rooted leaf with no
+  ///   HTTP(S) CRL or OCSP endpoint).
   ///
   /// Confirmed revocation (listed in a verified CRL, reported revoked
   /// by OCSP, or carrying an invalid/stale stapled OCSP response) is
@@ -751,7 +759,7 @@ enum TrustMode {
   /// exceeds the call deadline is also final and surfaces as
   /// [NtsError.timeout] with [TimeoutPhase.tls]. Earlier releases
   /// retried every `Revoked` verdict. The static bundle does not check
-  /// revocation, so an attacker who can immediately break CRL
+  /// revocation, so an attacker who can immediately break CRL or OCSP
   /// downloads without causing a timeout can still get a revoked
   /// certificate accepted under this mode.
   ///
@@ -773,23 +781,24 @@ enum TrustMode {
   /// Two distinct surfaces are gated:
   ///
   /// 1. **Build-time** (3.0.0; extended in 12.0.0 on Android for
-  ///    missing JNI bootstrap when `PlatformInit.init` has not
-  ///    succeeded, and in 13.0.0 on Android whenever a non-null
-  ///    [VerificationTime] is supplied, since Android's
-  ///    `checkServerTrusted` ties intermediate/root checks to the
-  ///    device clock): each condition surfaces as
+  ///    failed JNI bootstrap when `PlatformInit.init` has not
+  ///    succeeded — including a stripped `AndroidCertVerifier` class
+  ///    or unavailable `AndroidCAStore` — and in 13.0.0 on Android
+  ///    whenever a non-null [VerificationTime] is supplied, since
+  ///    Android's `checkServerTrusted` ties intermediate/root checks
+  ///    to the device clock): each condition surfaces as
   ///    [NtsErrorTrustBackendUnavailable] rather than downgrading to
   ///    the static bundle.
   /// 2. **Per-chain** on Android (4.0.0, BREAKING): the
   ///    platform-side `HybridVerifier` no longer retries against
   ///    `webpki-roots` for either fallback-eligible failure shape
-  ///    (an unavailable revocation check before the deadline, or
-  ///    R8-stripped `AndroidCertVerifier` JNI failures). Both arms
-  ///    now propagate the platform verifier's error verbatim. As a
-  ///    result, a `platformOnly` Android caller will *never*
-  ///    observe [TrustBackend.platformWithHybridFallback]; that
-  ///    backend is reachable only via [TrustMode.platformWithFallback]
-  ///    (the default).
+  ///    (an unavailable revocation check before the deadline, or a
+  ///    post-bootstrap JNI availability failure). Both arms now
+  ///    propagate the platform verifier's error verbatim. As a result,
+  ///    a `platformOnly` Android caller will *never* observe
+  ///    [TrustBackend.platformWithHybridFallback]; that backend is
+  ///    reachable only via [TrustMode.platformWithFallback] (the
+  ///    default).
   ///
   /// **Security note:** `platformOnly` still consults the platform
   /// trust store and is therefore exposed to TLS-inspection
@@ -1185,7 +1194,9 @@ class NtsTrustStatus {
   /// start. Always zero on non-Android platforms (no hybrid verifier
   /// exists). Non-zero on Android indicates at least one chain
   /// arrived whose only platform-side failure was a curated
-  /// fallback-eligible shape.
+  /// fallback-eligible shape (a non-timeout unavailable revocation
+  /// check before the deadline, or a post-bootstrap JNI availability
+  /// failure).
   final int androidHybridFallbackCount;
 
   /// Construct a snapshot. Intended for the wrapper-layer conversion

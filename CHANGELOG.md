@@ -83,26 +83,40 @@ tarball.
     `Network`), and `nts_health` classifies them as `nonConforming`
     (instead of `notReplying`).
 - **On Android, the default trust mode no longer overrides a certificate
-  that the platform reports as revoked.** Under
-  `TrustMode.platformWithFallback` every `Revoked` result was retried
-  against the bundled roots, which do not check revocation, so a revoked
-  server certificate was accepted and reported as
+  that the platform reports as revoked, and `platformOnly` fails closed
+  on unreachable OCSP responders and endpoint-less certificates.** Under
+  `TrustMode.platformWithFallback` every `Revoked` result was previously
+  retried against the bundled roots, which do not check revocation, so a
+  revoked server certificate was accepted and reported as
   `TrustBackend.platformWithHybridFallback`. The key exchange now fails
   with `NtsError.keProtocol` (as do all TLS certificate rejections in
   14.0) whenever a verified CRL, OCSP response, or invalid/stale stapled
   OCSP response rejects the certificate. Fallback to `webpki-roots` now
   runs only when the revocation check could not obtain a valid CRL or
   OCSP answer before the call deadline (for example, when a custom
-  `android:networkSecurityConfig` blocks cleartext CRL downloads) or
-  when R8 stripped `AndroidCertVerifier`. A stalled revocation fetch
-  never falls back and surfaces as `NtsError.timeout(phase: TimeoutPhase.tls)`.
-  An attacker who can immediately break CRL downloads without causing a
-  timeout can still get a revoked certificate accepted under
-  `platformWithFallback`; `platformOnly` fails closed. Handshakes that
-  use the bundled roots from the start, for example with a
-  `VerificationTime` on Android, still do not check revocation. Other
-  trust modes and other platforms are unchanged
-  ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
+  `android:networkSecurityConfig` blocks cleartext CRL downloads, an
+  OCSP responder is unreachable, or a system-rooted leaf has neither an
+  HTTP(S) CRL nor an HTTP(S) OCSP endpoint) or on a post-bootstrap JNI
+  availability failure (a stripped `AndroidCertVerifier` class or
+  unavailable `AndroidCAStore` is caught at bootstrap, reporting
+  `TrustBackend.webpkiRoots` under `platformWithFallback` or
+  `NtsError.trustBackendUnavailable` under `platformOnly`). Because the
+  new live-OCSP path omits `SOFT_FAIL` (the previous Android checker
+  soft-failed unreachable OCSP responders) and endpoint-less
+  system-rooted certificates also report unavailable revocation,
+  `TrustMode.platformOnly` on Android now rejects previously working
+  OCSP-only servers whose responder is unreachable — as well as
+  endpoint-less certificates — with `NtsError.keProtocol`. A stalled
+  revocation fetch never falls back and surfaces as
+  `NtsError.timeout(phase: TimeoutPhase.tls)`. An attacker who can
+  immediately break CRL and OCSP downloads without causing a timeout can
+  still get a revoked certificate accepted under `platformWithFallback`;
+  `platformOnly` fails closed. Handshakes that use the bundled roots
+  from the start, for example with a `VerificationTime` on Android,
+  still do not check revocation. `TrustMode.bundledOnly`,
+  `TrustMode.custom`, and non-Android platforms are unchanged
+  ([#532](https://github.com/nick-llewellyn/nts/pull/532),
+  [#534](https://github.com/nick-llewellyn/nts/pull/534)).
 - **Native ABI change for separately built libraries.** The new
   `kissCode` field changes the layout of an error that crosses the
   bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`
@@ -131,22 +145,31 @@ tarball.
   read timeout, expanding a 9.5 MB DigiCert CRL (e.g. `ntp1.cam.ac.uk`)
   into ~256 MB of Java heap on every call, outlasting servers' ~2 s idle
   close and stalling concurrent key exchanges to unrelated CAs. Android
-  verification now delegates chain trust to Conscrypt's
+  verification now verifies `AndroidCAStore` availability during
+  bootstrap, delegates chain trust to Conscrypt's
   `X509TrustManagerExtensions.checkServerTrusted`, checks hostname/SAN
-  matching in Rust before any outbound fetch, validates stapled OCSP
-  with `PKIXRevocationChecker` (`ONLY_END_ENTITY`, `NO_FALLBACK`), and
+  matching in Rust before any outbound fetch, skips unstapled revocation
+  only for positively identified user/MDM roots, validates stapled OCSP
+  with `PKIXRevocationChecker` (`ONLY_END_ENTITY`, `NO_FALLBACK`),
   fetches/validates CRLs directly via Conscrypt's `OpenSSLX509CRL` with
-  strict RFC 5280 §6.3.3 checks (including `IssuingDistributionPoint`
-  matching), a 16 MiB size cap, per-URL singleflight, a bounded
-  in-memory LRU cache, and connect/read/total-deadline timeouts bound to
-  the call's remaining `Deadline` (returning
+  strict RFC 5280 §6.3.3 checks (including RSASSA-PSS parameter
+  validation and `IssuingDistributionPoint` matching), a 16 MiB size cap
+  (with a 64 KiB initial buffer cap), per-URL singleflight, and a
+  bounded in-memory LRU cache, and falls back to cancellable,
+  deadline-bounded RFC 6960 live OCSP `POST` requests on an isolated
+  OCSP worker pool when a leaf has only OCSP or its CRL is unavailable
+  before the deadline. All waits and cache TTLs use Android's
+  suspend-inclusive `SystemClock.elapsedRealtime()` clock bound to the
+  call's remaining `Deadline`, returning
   `NtsError.timeout(phase: TimeoutPhase.tls)` when a CRL or OCSP host
-  stalls past the deadline)
+  stalls past the deadline
   ([#534](https://github.com/nick-llewellyn/nts/pull/534)).
 - The README now accurately describes how custom
-  `android:networkSecurityConfig` policies interact with CRL downloads
-  under `TrustMode.platformWithFallback` and `TrustMode.platformOnly`
-  ([#532](https://github.com/nick-llewellyn/nts/pull/532)).
+  `android:networkSecurityConfig` policies, unreachable OCSP responders,
+  and endpoint-less certificates interact with revocation checks under
+  `TrustMode.platformWithFallback` and `TrustMode.platformOnly`
+  ([#532](https://github.com/nick-llewellyn/nts/pull/532),
+  [#534](https://github.com/nick-llewellyn/nts/pull/534)).
 
 ## 13.1.0
 

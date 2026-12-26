@@ -42,6 +42,7 @@
 # release builds can perform Android platform certificate and Conscrypt
 # CRL revocation checks.
 -keep class com.nllewellyn.nts.AndroidCertVerifier {
+    public static boolean isAvailable();
     public static java.lang.String verifyCertificateChain(java.lang.String, byte[], long, long, byte[][]);
 }
 
