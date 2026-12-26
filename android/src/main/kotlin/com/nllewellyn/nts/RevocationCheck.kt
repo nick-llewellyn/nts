@@ -10,6 +10,9 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.Principal
+import java.security.Provider
+import java.security.PublicKey
 import java.security.cert.CertPathValidator
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertPathValidatorException.BasicReason
@@ -237,6 +240,69 @@ internal object RevocationCheck {
             other is IssuerKey &&
                 subjectDer.contentEquals(other.subjectDer) &&
                 spkiDer.contentEquals(other.spkiDer)
+    }
+
+    /**
+     * Thin [X509Certificate] wrapper overriding only [getSubjectX500Principal]
+     * (and deprecated [getSubjectDN]) with the leaf certificate's equivalent
+     * `issuerX500Principal` DER encoding.
+     *
+     * OpenJDK and Android's `PKIXRevocationChecker` build OCSP `CertID` from
+     * the `TrustAnchor` certificate's `subjectX500Principal.encoded` rather
+     * than `leaf.issuerX500Principal.encoded` (RFC 6960 §4.1.1). Passing a
+     * name+key `TrustAnchor` instead works on desktop OpenJDK 21+, but causes
+     * Android's `OCSPResponse.verify` (`CertPathProvider`) to dereference a
+     * null issuer certificate when validating delegated responders. Wrapping
+     * [delegate] preserves the full issuer certificate while aligning the
+     * `CertID.issuerNameHash` with RFC 6960 §4.1.1 on both JVM and Android.
+     */
+    private class IssuerSubjectOverrideCert(
+        private val delegate: X509Certificate,
+        private val subjectOverride: X500Principal,
+    ) : X509Certificate() {
+        override fun getSubjectX500Principal(): X500Principal = subjectOverride
+        @Deprecated("Deprecated in Java")
+        override fun getSubjectDN(): Principal = subjectOverride
+        override fun checkValidity() = delegate.checkValidity()
+        override fun checkValidity(date: Date?) = delegate.checkValidity(date)
+        override fun getVersion(): Int = delegate.version
+        override fun getSerialNumber(): BigInteger = delegate.serialNumber
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun getIssuerDN(): Principal = delegate.issuerDN
+        override fun getIssuerX500Principal(): X500Principal = delegate.issuerX500Principal
+        override fun getNotBefore(): Date = delegate.notBefore
+        override fun getNotAfter(): Date = delegate.notAfter
+        override fun getTBSCertificate(): ByteArray = delegate.tbsCertificate
+        override fun getSignature(): ByteArray = delegate.signature
+        override fun getSigAlgName(): String = delegate.sigAlgName
+        override fun getSigAlgOID(): String = delegate.sigAlgOID
+        override fun getSigAlgParams(): ByteArray? = delegate.sigAlgParams
+        override fun getIssuerUniqueID(): BooleanArray? = delegate.issuerUniqueID
+        override fun getSubjectUniqueID(): BooleanArray? = delegate.subjectUniqueID
+        override fun getKeyUsage(): BooleanArray? = delegate.keyUsage
+        override fun getExtendedKeyUsage(): MutableList<String>? = delegate.extendedKeyUsage
+        override fun getBasicConstraints(): Int = delegate.basicConstraints
+        override fun getSubjectAlternativeNames(): MutableCollection<MutableList<*>>? =
+            delegate.subjectAlternativeNames
+        override fun getIssuerAlternativeNames(): MutableCollection<MutableList<*>>? =
+            delegate.issuerAlternativeNames
+        override fun getEncoded(): ByteArray = delegate.encoded
+        override fun verify(key: PublicKey?) = delegate.verify(key)
+        override fun verify(key: PublicKey?, sigProvider: String?) =
+            delegate.verify(key, sigProvider)
+        override fun verify(key: PublicKey?, sigProvider: Provider?) =
+            delegate.verify(key, sigProvider)
+        override fun toString(): String = delegate.toString()
+        override fun getPublicKey(): PublicKey = delegate.publicKey
+        override fun hasUnsupportedCriticalExtension(): Boolean =
+            delegate.hasUnsupportedCriticalExtension()
+        override fun getCriticalExtensionOIDs(): MutableSet<String>? =
+            delegate.criticalExtensionOIDs
+        override fun getNonCriticalExtensionOIDs(): MutableSet<String>? =
+            delegate.nonCriticalExtensionOIDs
+        override fun getExtensionValue(oid: String?): ByteArray? =
+            delegate.getExtensionValue(oid)
     }
 
     internal data class CrlDistributionPoint(
@@ -476,7 +542,17 @@ internal object RevocationCheck {
                 PKIXRevocationChecker.Option.NO_FALLBACK,
             )
             checker.ocspResponses = mapOf(leaf to ocspResponse)
-            val params = PKIXParameters(setOf(TrustAnchor(issuer, null))).apply {
+            val anchorCert: X509Certificate =
+                if (leaf.issuerX500Principal == issuer.subjectX500Principal &&
+                    !leaf.issuerX500Principal.encoded.contentEquals(
+                        issuer.subjectX500Principal.encoded,
+                    )
+                ) {
+                    IssuerSubjectOverrideCert(issuer, leaf.issuerX500Principal)
+                } else {
+                    issuer
+                }
+            val params = PKIXParameters(setOf(TrustAnchor(anchorCert, null))).apply {
                 certPathCheckers = listOf(checker)
                 isRevocationEnabled = false
                 date = Date(nowMs)
@@ -743,6 +819,11 @@ internal object RevocationCheck {
                     "CRL IssuingDistributionPoint only covers end-entity certificates",
                 )
             }
+            if (idp.onlyContainsCACerts && leaf.basicConstraints < 0) {
+                return Result.unavailable(
+                    "CRL IssuingDistributionPoint only covers CA certificates",
+                )
+            }
             if (idp.hasDistributionPoint &&
                 dpNormalizedNames.none { it in idp.fullNameUris }
             ) {
@@ -980,7 +1061,7 @@ internal object RevocationCheck {
         val idp = if (idpBytes != null) {
             val parsed = parseIssuingDistributionPoint(idpBytes)
                 ?: return FetchOutcome.Unavailable("CRL IssuingDistributionPoint is malformed")
-            if (parsed.onlyContainsCACerts ||
+            if ((parsed.onlyContainsUserCerts && parsed.onlyContainsCACerts) ||
                 parsed.onlyContainsAttributeCerts ||
                 parsed.indirectCrl ||
                 parsed.hasOnlySomeReasons ||
@@ -1358,7 +1439,9 @@ internal object RevocationCheck {
             if (spki[keyBits.valueStart].toInt() != 0) return null
 
             val sha1 = MessageDigest.getInstance("SHA-1")
-            val issuerNameHash = sha1.digest(issuer.subjectX500Principal.encoded)
+            // RFC 6960 §4.1.1: issuerNameHash is calculated over the DER
+            // encoding of the issuer's name field in the certificate being checked.
+            val issuerNameHash = sha1.digest(leaf.issuerX500Principal.encoded)
             sha1.reset()
             sha1.update(spki, keyBits.valueStart + 1, keyBits.valueEnd - keyBits.valueStart - 1)
             val issuerKeyHash = sha1.digest()

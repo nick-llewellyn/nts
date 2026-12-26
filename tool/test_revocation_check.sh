@@ -327,6 +327,67 @@ EOF
 new_key ca-leaf-user-crl
 issue ca-leaf-user-crl intermediate "$serial" ca-leaf-user-crl
 
+# CA-flagged TLS leaves pointing at an onlyContainsCACerts CRL (applicable scope).
+for leaf in ca-leaf-ca-crl-clean ca-leaf-ca-crl-revoked; do
+  serial=$((serial + 1))
+  [ "$leaf" != ca-leaf-ca-crl-revoked ] || ca_leaf_revoked_serial=$(printf '%X' "$serial")
+  cat >> ca.cnf <<EOF
+[$leaf]
+basicConstraints = critical, CA:TRUE
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://crl.test/idp-ca-only
+EOF
+  new_key "$leaf"
+  issue "$leaf" intermediate "$serial" "$leaf"
+done
+
+# Equivalent-DN OCSP issuer pair: `equiv_inter` carries PrintableString
+# "Equiv CA" while leaves issued with `equiv_inter.key` carry UTF8String
+# "equiv  ca" as their issuer DN (same canonical X.500 name, different DER).
+cat > equiv_printable.cnf <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+string_mask = pkix
+[dn]
+CN = Equiv CA
+EOF
+cat > equiv_utf8.cnf <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+string_mask = utf8only
+[dn]
+CN = equiv  ca
+EOF
+new_key equiv_inter
+openssl req -new -config equiv_printable.cnf -key equiv_inter.key -out equiv_inter.csr
+openssl x509 -req -in equiv_inter.csr -CA root.pem -CAkey root.key \
+  -set_serial 7 -days 4 -sha256 -extfile ca.cnf -extensions issuer \
+  -out equiv_inter.pem 2>/dev/null
+openssl req -new -config equiv_utf8.cnf -key equiv_inter.key -out equiv_inter_utf8.csr
+openssl x509 -req -in equiv_inter_utf8.csr -CA root.pem -CAkey root.key \
+  -set_serial 8 -days 4 -sha256 -extfile ca.cnf -extensions issuer \
+  -out equiv_inter_utf8.pem 2>/dev/null
+
+new_key equiv_ocsp_signer
+issue equiv_ocsp_signer equiv_inter 9 ocsp_signer
+
+for leaf in ocsp-equiv-good ocsp-equiv-revoked; do
+  serial=$((serial + 1))
+  case "$leaf" in
+    ocsp-equiv-good) ocsp_equiv_good_serial=$(printf '%X' "$serial") ;;
+    ocsp-equiv-revoked) ocsp_equiv_revoked_serial=$(printf '%X' "$serial") ;;
+  esac
+  printf '[%s]\nextendedKeyUsage = serverAuth\nauthorityInfoAccess = OCSP;URI:http://crl.test/%s\n' \
+    "$leaf" "$leaf" >> ca.cnf
+  new_key "$leaf"
+  openssl req -new -config ca.cnf -key "$leaf.key" -subj "/CN=$leaf" -out "$leaf.csr"
+  openssl x509 -req -in "$leaf.csr" -CA equiv_inter_utf8.pem -CAkey equiv_inter.key \
+    -set_serial "$serial" -days 2 -sha256 -extfile ca.cnf -extensions "$leaf" \
+    -out "$leaf.pem" 2>/dev/null
+done
+
 # Clean leaf pointing at a CRL carrying an unknown critical entry extension
 # on an unrelated revoked serial (must reject for every leaf per RFC 5280 §5.3).
 serial=$((serial + 1))
@@ -399,6 +460,11 @@ V	491231235959Z		$staple_serial	unknown	/CN=staple-leaf
 V	491231235959Z		$both_good_serial	unknown	/CN=both-crl-fail-ocsp-good
 R	491231235959Z	240101000000Z	$both_revoked_serial	unknown	/CN=both-crl-fail-ocsp-revoked
 R	491231235959Z	240101000000Z	$mixed_ldap_revoked_serial	unknown	/CN=mixed-ldap-revoked
+R	491231235959Z	240101000000Z	$ca_leaf_revoked_serial	unknown	/CN=ca-leaf-ca-crl-revoked
+EOF
+cat > equiv_index.txt <<EOF
+V	491231235959Z		$ocsp_equiv_good_serial	unknown	/CN=ocsp-equiv-good
+R	491231235959Z	240101000000Z	$ocsp_equiv_revoked_serial	unknown	/CN=ocsp-equiv-revoked
 EOF
 : > rsa_index.txt
 cat > unknown_index.txt <<EOF
@@ -462,6 +528,18 @@ gen_ocsp staple-leaf staple_good.der index.txt 60
 printf 'R\t491231235959Z\t240101000000Z\t%s\tunknown\t/CN=staple-leaf\n' \
   "$staple_serial" > index_staple_rev.txt
 gen_ocsp staple-leaf staple_revoked.der index_staple_rev.txt 60
+
+# Equivalent-DN OCSP staples (RFC 6960 §4.1.1 hashes leaf.issuer DER):
+# good signed by delegated OCSPSigning responder, revoked signed by CA,
+# and untrusted signed by unrelated other_ca (must reject).
+openssl ocsp -issuer equiv_inter.pem -cert ocsp-equiv-good.pem -no_nonce -reqout req_equiv_good.der 2>/dev/null
+openssl ocsp -index equiv_index.txt -rsigner equiv_ocsp_signer.pem -rkey equiv_ocsp_signer.key \
+  -CA equiv_inter_utf8.pem -reqin req_equiv_good.der -nmin 60 -respout equiv_staple_good_deleg.der 2>/dev/null
+openssl ocsp -index equiv_index.txt -rsigner other_ca.pem -rkey other_ca.key \
+  -CA equiv_inter_utf8.pem -reqin req_equiv_good.der -nmin 60 -respout equiv_staple_untrusted.der 2>/dev/null
+openssl ocsp -issuer equiv_inter.pem -cert ocsp-equiv-revoked.pem -no_nonce -reqout req_equiv_rev.der 2>/dev/null
+openssl ocsp -index equiv_index.txt -rsigner equiv_inter.pem -rkey equiv_inter.key \
+  -CA equiv_inter_utf8.pem -reqin req_equiv_rev.der -nmin 60 -respout equiv_staple_rev_ca.der 2>/dev/null
 
 # Stubs for Android-only APIs used by AndroidCertVerifier.kt so both Kotlin
 # source files compile and run unmodified on the desktop JVM.
@@ -893,6 +971,46 @@ fun main() {
                 exchange.responseBody.use { it.write(body) }
             }
             path in setOf(
+                "ocsp-equiv-good",
+                "ocsp-equiv-revoked",
+            ) -> {
+                if (exchange.requestMethod.equals("POST", ignoreCase = true) &&
+                    exchange.requestHeaders.getFirst("Content-Type")
+                        ?.startsWith("application/ocsp-request") == true
+                ) {
+                    ocspPostCount.incrementAndGet()
+                }
+                val reqBytes = exchange.requestBody.readBytes()
+                val tmpReq = File.createTempFile("ocsp-equiv-req-", ".der")
+                val tmpResp = File.createTempFile("ocsp-equiv-resp-", ".der")
+                try {
+                    tmpReq.writeBytes(reqBytes)
+                    // `-CA equiv_inter_utf8.pem` only matches requests whose
+                    // CertID.issuerNameHash hashes leaf.issuer DER (UTF8String);
+                    // signing good with equiv_inter (CA) and revoked with
+                    // equiv_ocsp_signer (delegated) covers both signer paths.
+                    val rsigner = if (path == "ocsp-equiv-good") "equiv_inter" else "equiv_ocsp_signer"
+                    val proc = ProcessBuilder(
+                        "openssl", "ocsp",
+                        "-index", "equiv_index.txt",
+                        "-rsigner", "$rsigner.pem",
+                        "-rkey", "$rsigner.key",
+                        "-CA", "equiv_inter_utf8.pem",
+                        "-reqin", tmpReq.absolutePath,
+                        "-nmin", "60",
+                        "-respout", tmpResp.absolutePath,
+                    ).redirectErrorStream(true).start()
+                    proc.waitFor()
+                    val body = tmpResp.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "application/ocsp-response")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.use { it.write(body) }
+                } finally {
+                    tmpReq.delete()
+                    tmpResp.delete()
+                }
+            }
+            path in setOf(
                 "ocsp-good",
                 "ocsp-revoked",
                 "both-crl-fail-ocsp-good",
@@ -1009,7 +1127,10 @@ fun main() {
     expect("critical IDP matching leaf DP (clean)", RevocationCheck.RESULT_OK, checkRev("idp-clean").code)
     expect("critical IDP matching leaf DP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("idp-revoked").code)
     expect("critical IDP wrong shard blocked (partition substitution)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-wrong").code)
-    expect("critical IDP onlyContainsCACerts rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-ca-only").code)
+    expect("critical IDP onlyContainsCACerts rejects end-entity leaf", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-ca-only").code)
+    expect("critical IDP onlyContainsCACerts accepts clean CA leaf", RevocationCheck.RESULT_OK, checkRev("ca-leaf-ca-crl-clean").code)
+    expect("critical IDP onlyContainsCACerts reports revoked CA leaf", RevocationCheck.RESULT_REVOKED, checkRev("ca-leaf-ca-crl-revoked").code)
+    expect("cached onlyContainsCACerts CRL still rejects end-entity leaf", RevocationCheck.RESULT_UNAVAILABLE, checkRev("idp-ca-only").code)
     expect("critical IDP onlyContainsUserCerts rejects CA leaf", RevocationCheck.RESULT_UNAVAILABLE, checkRev("ca-leaf-user-crl").code)
 
     // Per-DP fullName intersection: same DP [A(503), B] matches IDP=[A],
@@ -1140,6 +1261,26 @@ fun main() {
     expect("live OCSP-only good", RevocationCheck.RESULT_OK, checkRev("ocsp-good").code)
     expect("live OCSP-only revoked", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-revoked").code)
     expect("live OCSP used HTTP POST", true, ocspPostCount.get() >= postBefore + 2)
+
+    // Equivalent-DN OCSP: leaf.issuer (UTF8String "equiv  ca") != issuer.subject
+    // DER bytes (PrintableString "Equiv CA") while canonically equal. Both
+    // buildOcspRequestDer and offline PKIX validation must hash leaf.issuer DER.
+    val equivLeaf = cert("ocsp-equiv-good")
+    val equivIssuer = cert("equiv_inter")
+    expect("equiv-DN leaf issuer equals issuer subject canonically", true, equivLeaf.issuerX500Principal == equivIssuer.subjectX500Principal)
+    expect("equiv-DN leaf issuer DER differs from issuer subject DER", false, equivLeaf.issuerX500Principal.encoded.contentEquals(equivIssuer.subjectX500Principal.encoded))
+    expect("live OCSP equiv-DN good (CA-signed)", RevocationCheck.RESULT_OK, checkRev("ocsp-equiv-good", issuerName = "equiv_inter").code)
+    expect("live OCSP equiv-DN revoked (delegated signer)", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-equiv-revoked", issuerName = "equiv_inter").code)
+    val equivStapleGood = File("equiv_staple_good_deleg.der").readBytes()
+    val equivStapleRev = File("equiv_staple_rev_ca.der").readBytes()
+    val equivStapleUntrusted = File("equiv_staple_untrusted.der").readBytes()
+    expect("stapled OCSP equiv-DN good (delegated signer)", RevocationCheck.RESULT_OK, checkRev("ocsp-equiv-good", issuerName = "equiv_inter", ocsp = equivStapleGood).code)
+    expect("stapled OCSP equiv-DN revoked (CA-signed)", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-equiv-revoked", issuerName = "equiv_inter", ocsp = equivStapleRev).code)
+    expect("stapled OCSP equiv-DN untrusted signer rejected", RevocationCheck.RESULT_REVOKED, checkRev("ocsp-equiv-good", issuerName = "equiv_inter", ocsp = equivStapleUntrusted).code)
+    expect("AndroidCertVerifier equiv-DN live OCSP good -> 0", "0", verifyAndroid("ocsp-equiv-good", "equiv_inter"))
+    expect("AndroidCertVerifier equiv-DN live OCSP revoked -> 5", true, verifyAndroid("ocsp-equiv-revoked", "equiv_inter").startsWith("5:"))
+    expect("AndroidCertVerifier CA-leaf CA-only CRL clean -> 0", "0", verifyAndroid("ca-leaf-ca-crl-clean", "intermediate"))
+    expect("AndroidCertVerifier CA-leaf CA-only CRL revoked -> 5", true, verifyAndroid("ca-leaf-ca-crl-revoked", "intermediate").startsWith("5:"))
     try {
         RevocationCheck.ocspVerifyHookForTesting = { Thread.sleep(350) }
         val liveValStart = System.nanoTime()
