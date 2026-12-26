@@ -1540,7 +1540,8 @@ internal object RevocationCheck {
 
             var hasReasons = false
             var hasCrlIssuer = false
-            val dpUris = ArrayList<String>()
+            val dpHttpUrls = ArrayList<String>()
+            val dpScopeNames = HashSet<String>()
             var innerPos = dp.valueStart
             while (innerPos < dp.valueEnd) {
                 val field = readDerTlv(extBytes, innerPos, dp.valueEnd) ?: return emptyList()
@@ -1551,11 +1552,12 @@ internal object RevocationCheck {
                             ?: return emptyList()
                         if (choice.nextOffset != field.valueEnd) return emptyList()
                         if (choice.tag == 0xA0) {
-                            if (!collectHttpUrisFromGeneralNames(
+                            if (!collectGeneralNames(
                                     extBytes,
                                     choice.valueStart,
                                     choice.valueEnd,
-                                    dpUris,
+                                    dpHttpUrls,
+                                    dpScopeNames,
                                 )
                             ) {
                                 return emptyList()
@@ -1566,13 +1568,10 @@ internal object RevocationCheck {
                     0xA2 -> hasCrlIssuer = true
                 }
             }
-            if (!hasReasons && !hasCrlIssuer && dpUris.isNotEmpty()) {
-                val normalizedNames = HashSet<String>()
+            if (!hasReasons && !hasCrlIssuer && dpHttpUrls.isNotEmpty()) {
                 val seenInDp = HashSet<String>()
                 val fetchUrls = ArrayList<String>()
-                for (uri in dpUris) {
-                    val norm = normalizeUri(uri) ?: continue
-                    normalizedNames.add(norm)
+                for (norm in dpHttpUrls) {
                     if (!seenInDp.add(norm)) continue
                     // Always store the canonical normalized URL so cache,
                     // singleflight, per-call dedup, and MAX_URLS all share one
@@ -1586,7 +1585,7 @@ internal object RevocationCheck {
                     }
                 }
                 if (fetchUrls.isNotEmpty()) {
-                    result.add(CrlDistributionPoint(fetchUrls, normalizedNames))
+                    result.add(CrlDistributionPoint(fetchUrls, dpScopeNames))
                 }
             }
         }
@@ -1618,18 +1617,15 @@ internal object RevocationCheck {
                     if (choice.nextOffset != field.valueEnd) return null
                     when (choice.tag) {
                         0xA0 -> {
-                            val rawUris = ArrayList<String>()
-                            if (!collectHttpUrisFromGeneralNames(
+                            if (!collectGeneralNames(
                                     extBytes,
                                     choice.valueStart,
                                     choice.valueEnd,
-                                    rawUris,
+                                    httpUrlsOut = null,
+                                    scopeNamesOut = fullNameUris,
                                 )
                             ) {
                                 return null
-                            }
-                            for (u in rawUris) {
-                                normalizeUri(u)?.let { fullNameUris.add(it) }
                             }
                         }
                         0xA1 -> hasRelativeDp = true
@@ -1673,24 +1669,91 @@ internal object RevocationCheck {
         return (bytes[start].toInt() and 0xFF) != 0
     }
 
-    private fun collectHttpUrisFromGeneralNames(
+    private fun collectGeneralNames(
         bytes: ByteArray,
         start: Int,
         end: Int,
-        out: MutableList<String>,
+        httpUrlsOut: MutableList<String>?,
+        scopeNamesOut: MutableSet<String>,
     ): Boolean {
         var pos = start
         while (pos < end) {
             val name = readDerTlv(bytes, pos, end) ?: return false
             pos = name.nextOffset
             if (name.tag == 0x86) {
-                val raw = String(bytes, name.valueStart, name.valueEnd - name.valueStart, StandardCharsets.US_ASCII)
-                if (isValidHttpUrl(raw)) {
-                    out.add(raw)
+                val raw = String(
+                    bytes,
+                    name.valueStart,
+                    name.valueEnd - name.valueStart,
+                    StandardCharsets.US_ASCII,
+                )
+                val httpNorm = normalizeUri(raw)
+                if (httpNorm != null) {
+                    httpUrlsOut?.add(httpNorm)
+                    scopeNamesOut.add("uri:$httpNorm")
+                } else {
+                    normalizeScopeUri(raw)?.let { scopeNamesOut.add("uri:$it") }
                 }
+            } else {
+                // Preserve non-URI GeneralNames (e.g. directoryName) in the
+                // scope set for RFC 5280 §6.3.3 IDP matching without treating
+                // them as fetchable HTTP(S) URLs.
+                scopeNamesOut.add(encodeGeneralNameKey(name.tag, bytes, name.valueStart, name.valueEnd))
             }
         }
         return true
+    }
+
+    private fun encodeGeneralNameKey(tag: Int, bytes: ByteArray, start: Int, end: Int): String {
+        val hex = StringBuilder((end - start) * 2 + 8)
+        hex.append("der:")
+        hex.append(tag.toString(16))
+        hex.append(':')
+        val digits = "0123456789abcdef"
+        for (i in start until end) {
+            val b = bytes[i].toInt() and 0xFF
+            hex.append(digits[b ushr 4])
+            hex.append(digits[b and 0x0F])
+        }
+        return hex.toString()
+    }
+
+    /**
+     * Normalizes non-HTTP(S) URIs (such as `ldap://...` or Active Directory
+     * hostless `ldap:///CN=...`) solely for RFC 5280 §6.3.3 IDP scope matching.
+     * Never used as a fetchable URL.
+     */
+    internal fun normalizeScopeUri(raw: String): String? {
+        if (raw.isEmpty() || raw.any { it.code < 0x20 || it.code > 0x7E }) return null
+        val colon = raw.indexOf(':')
+        if (colon <= 0) return null
+        val scheme = raw.substring(0, colon).lowercase(Locale.ROOT)
+        if (!scheme[0].isLetter() || scheme.any { !it.isLetterOrDigit() && it !in "+-." }) {
+            return null
+        }
+        return try {
+            val uri = URI(raw)
+            val host = uri.host?.lowercase(Locale.ROOT)
+            if (host != null && host.isNotEmpty()) {
+                val port = uri.port
+                val defaultPort = when (scheme) {
+                    "ldap" -> 389
+                    "ldaps" -> 636
+                    "http" -> 80
+                    "https" -> 443
+                    else -> -1
+                }
+                val portPart = if (port != -1 && port != defaultPort) ":$port" else ""
+                val rawPath = uri.rawPath.orEmpty()
+                val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+                val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
+                "$scheme://$host$portPart$rawPath$queryPart$fragPart"
+            } else {
+                "$scheme:${raw.substring(colon + 1)}"
+            }
+        } catch (_: Exception) {
+            "$scheme:${raw.substring(colon + 1)}"
+        }
     }
 
     internal fun extractOcspUrls(cert: X509Certificate): List<String> {
@@ -1729,8 +1792,6 @@ internal object RevocationCheck {
         }
         return true
     }
-
-    private fun isValidHttpUrl(raw: String): Boolean = normalizeUri(raw) != null
 
     internal fun normalizeUri(raw: String): String? {
         if (raw.any { it.code < 0x21 || it.code > 0x7E }) return null

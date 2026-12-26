@@ -90,6 +90,18 @@ issuingDistributionPoint = critical, @idp_overlap_c_sect
 [idp_overlap_c_sect]
 fullname = URI:http://crl.test/dp-overlap-c-503
 onlyuser = TRUE
+[crl_idp_ldap]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_ldap
+[ext_idp_ldap]
+issuingDistributionPoint = critical, @idp_ldap_sect
+[idp_ldap_sect]
+fullname = @idp_ldap_uris
+onlyuser = TRUE
+[idp_ldap_uris]
+URI.0 = ldap://LDAP.TEST:389/cn=ca,dc=test
 [crl_unknown_crit]
 database = index.txt
 default_md = sha256
@@ -267,6 +279,25 @@ EOF
 new_key url-variants
 issue url-variants intermediate "$serial" url-variants
 
+# Mixed-scheme DP (HTTP mirror + LDAP scope name) where the downloaded CRL's
+# IDP names ONLY the LDAP URI (both clean and revoked leaves).
+for leaf in mixed-ldap-clean mixed-ldap-revoked; do
+  serial=$((serial + 1))
+  [ "$leaf" != mixed-ldap-revoked ] || mixed_ldap_revoked_serial=$(printf '%X' "$serial")
+  cat >> ca.cnf <<EOF
+[$leaf]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = ${leaf}_sect
+[${leaf}_sect]
+fullname = @${leaf}_uris
+[${leaf}_uris]
+URI.0 = http://crl.test/mixed-ldap
+URI.1 = ldap://ldap.test/cn=ca,dc=test
+EOF
+  new_key "$leaf"
+  issue "$leaf" intermediate "$serial" "$leaf"
+done
+
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -349,6 +380,7 @@ R	491231235959Z	240101000000Z	$ocsp_revoked_serial	unknown	/CN=ocsp-revoked
 V	491231235959Z		$staple_serial	unknown	/CN=staple-leaf
 V	491231235959Z		$both_good_serial	unknown	/CN=both-crl-fail-ocsp-good
 R	491231235959Z	240101000000Z	$both_revoked_serial	unknown	/CN=both-crl-fail-ocsp-revoked
+R	491231235959Z	240101000000Z	$mixed_ldap_revoked_serial	unknown	/CN=mixed-ldap-revoked
 EOF
 : > rsa_index.txt
 cat > unknown_index.txt <<EOF
@@ -372,6 +404,8 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_mirror -keyfile intermediate.key
   -cert intermediate.pem -out idp_mirror.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_idp_overlap_c -keyfile intermediate.key \
   -cert intermediate.pem -out idp_overlap_c.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_ldap -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_ldap.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
 
@@ -833,6 +867,7 @@ fun main() {
                     "idp-ca-only" -> "idp_ca_only.crl"
                     "dp-mirror-b" -> "idp_mirror.crl"
                     "dp-overlap-b" -> "idp_overlap_c.crl"
+                    "mixed-ldap" -> "idp_ldap.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
                     "unknown-revoked" -> "unknown_inter.crl"
@@ -933,6 +968,11 @@ fun main() {
     val uvFailBefore = hits["fail-503"]?.get() ?: 0
     expect("URL casing/port variants collapse to one canonical fetch", RevocationCheck.RESULT_OK, checkRev("url-variants").code)
     expect("URL casing/port variants hit fail-503 only once", uvFailBefore + 1, hits["fail-503"]?.get())
+
+    // Mixed-scheme HTTP+LDAP DP matches CRL whose IDP names only the LDAP URI
+    // (preserving non-HTTP scope names without attempting to fetch LDAP).
+    expect("mixed HTTP+LDAP DP matches LDAP IDP (clean)", RevocationCheck.RESULT_OK, checkRev("mixed-ldap-clean").code)
+    expect("mixed HTTP+LDAP DP matches LDAP IDP (revoked)", RevocationCheck.RESULT_REVOKED, checkRev("mixed-ldap-revoked").code)
 
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")
