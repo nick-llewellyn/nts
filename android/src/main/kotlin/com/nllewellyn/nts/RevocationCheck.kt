@@ -93,6 +93,12 @@ internal object RevocationCheck {
     /** Fallback network budget when the caller supplied no deadline (`timeoutMs <= 0`). */
     internal const val DEFAULT_TIMEOUT_MS = 15_000L
 
+    /** Sentinel passed over JNI when the caller opted out of a deadline (`req.deadline = None`). */
+    internal const val DEADLINE_UNBOUNDED_MS = -1L
+
+    /** Sentinel passed over JNI when the caller's deadline has already elapsed. */
+    internal const val DEADLINE_EXPIRED_MS = -2L
+
     /**
      * Upper bound on caller-supplied budgets: matches Dart's `0xFFFFFFFF` ms
      * validation ceiling (~49.7 days), safely below `Long.MAX_VALUE` addition
@@ -404,6 +410,9 @@ internal object RevocationCheck {
         }
     }
 
+    /** Current OCSP HTTP queue depth. Package-internal for JVM tests. */
+    internal fun ocspQueueSizeForTesting(): Int = ocspThreads.queue.size
+
     internal fun computeDeadlineMs(
         timeoutMs: Long,
         startClockMs: Long = monotonicClockMs(),
@@ -411,6 +420,34 @@ internal object RevocationCheck {
         val budgetMs = (if (timeoutMs > 0L) timeoutMs else DEFAULT_TIMEOUT_MS)
             .coerceAtMost(MAX_TIMEOUT_MS)
         return startClockMs + budgetMs
+    }
+
+    /**
+     * Resolves an absolute suspend-inclusive (`CLOCK_BOOTTIME`) deadline in
+     * milliseconds passed across JNI from Rust's `DeadlineBudget`.
+     *
+     * - [DEADLINE_UNBOUNDED_MS] (`-1`): applies [DEFAULT_TIMEOUT_MS] from [startClockMs].
+     * - `<=` [DEADLINE_EXPIRED_MS] (`-2`): returns an already-expired instant.
+     * - `>= 0`: preserves the absolute `CLOCK_BOOTTIME` expiry directly (never
+     *   crediting time lost to preemption or suspend before Kotlin entry),
+     *   capped only at `startClockMs + MAX_TIMEOUT_MS`.
+     */
+    internal fun resolveAbsoluteDeadlineMs(
+        deadlineBoottimeMs: Long,
+        startClockMs: Long = monotonicClockMs(),
+    ): Long = when {
+        deadlineBoottimeMs == DEADLINE_UNBOUNDED_MS -> startClockMs + DEFAULT_TIMEOUT_MS
+        deadlineBoottimeMs <= DEADLINE_EXPIRED_MS -> {
+            if (startClockMs > Long.MIN_VALUE) startClockMs - 1L else Long.MIN_VALUE
+        }
+        else -> {
+            val maxAllowed = if (Long.MAX_VALUE - MAX_TIMEOUT_MS < startClockMs) {
+                Long.MAX_VALUE
+            } else {
+                startClockMs + MAX_TIMEOUT_MS
+            }
+            deadlineBoottimeMs.coerceAtMost(maxAllowed)
+        }
     }
 
     internal fun remainingMs(deadlineMs: Long): Long {

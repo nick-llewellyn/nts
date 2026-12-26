@@ -33,7 +33,7 @@
 //!     host: String,
 //!     ocspResponse: ByteArray?,
 //!     nowMs: Long,
-//!     timeoutMs: Long,
+//!     deadlineBoottimeMs: Long,
 //!     chain: Array<ByteArray>,
 //! ): String
 //! ```
@@ -55,7 +55,7 @@ use rustls::{DigitallySignedStruct, Error, OtherError, PeerIncompatible, Signatu
 
 use crate::nts::hybrid_verifier::{
     map_bridge_jni_error, parse_android_verifier_response, DeadlineBudget, VerifierTimedOut,
-    NATIVE_VERIFIER_JNI_MARKER,
+    DEADLINE_EXPIRED_MS, NATIVE_VERIFIER_JNI_MARKER,
 };
 use crate::nts::trust_state::TRUST_STATE;
 
@@ -128,7 +128,7 @@ impl AndroidVerifierBridge {
         host: &str,
         ocsp_response: &[u8],
         now_ms: i64,
-        timeout_ms: i64,
+        deadline_boottime_ms: i64,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
     ) -> jni::errors::Result<String> {
@@ -138,7 +138,7 @@ impl AndroidVerifierBridge {
                 host,
                 ocsp_response,
                 now_ms,
-                timeout_ms,
+                deadline_boottime_ms,
                 end_entity,
                 intermediates,
             );
@@ -163,7 +163,7 @@ impl AndroidVerifierBridge {
         host: &str,
         ocsp_response: &[u8],
         now_ms: i64,
-        timeout_ms: i64,
+        deadline_boottime_ms: i64,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
     ) -> jni::errors::Result<String> {
@@ -193,7 +193,7 @@ impl AndroidVerifierBridge {
                     JValue::from(&host_str),
                     JValue::from(&ocsp_arr),
                     JValue::Long(now_ms),
-                    JValue::Long(timeout_ms),
+                    JValue::Long(deadline_boottime_ms),
                     JValue::from(&JObject::from(chain)),
                 ],
             )?
@@ -242,8 +242,8 @@ impl ServerCertVerifier for AndroidPlatformVerifier {
         let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
         rustls::client::verify_server_name(&parsed, server_name)?;
 
-        let timeout_ms = self.budget.remaining_ms();
-        if timeout_ms < 0 {
+        let deadline_boottime_ms = self.budget.deadline_boottime_ms();
+        if deadline_boottime_ms <= DEADLINE_EXPIRED_MS {
             return Err(Error::Other(OtherError(Arc::new(VerifierTimedOut))));
         }
 
@@ -267,7 +267,7 @@ impl ServerCertVerifier for AndroidPlatformVerifier {
                 host,
                 ocsp_response,
                 now_ms,
-                timeout_ms,
+                deadline_boottime_ms,
                 end_entity,
                 intermediates,
             )

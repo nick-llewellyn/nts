@@ -852,7 +852,21 @@ fun verifyAndroid(
         "nts.example.test",
         ocsp,
         nowMs,
-        timeoutMs,
+        if (timeoutMs > 0L) RevocationCheck.monotonicClockMs() + timeoutMs else RevocationCheck.DEADLINE_UNBOUNDED_MS,
+        chainNames.map { cert(it).encoded }.toTypedArray(),
+    )
+
+fun verifyAndroidAtDeadline(
+    vararg chainNames: String,
+    ocsp: ByteArray? = null,
+    nowMs: Long = System.currentTimeMillis(),
+    deadlineBoottimeMs: Long,
+): String =
+    AndroidCertVerifier.verifyCertificateChain(
+        "nts.example.test",
+        ocsp,
+        nowMs,
+        deadlineBoottimeMs,
         chainNames.map { cert(it).encoded }.toTypedArray(),
     )
 
@@ -1728,9 +1742,14 @@ fun main() {
     // with RESULT_TIMED_OUT ("worker queue saturated") without throwing.
     val queueFillCount = 4 + RevocationCheck.MAX_OCSP_QUEUE
     val queueFloodThreads = (0 until queueFillCount).map {
-        thread { checkRev("ocsp-stall", timeoutMs = 450L) }
+        thread { checkRev("ocsp-stall", timeoutMs = 2_000L) }
     }
-    Thread.sleep(100)
+    val waitFullEnd = System.nanoTime() + 1_500_000_000L
+    while (RevocationCheck.ocspQueueSizeForTesting() < RevocationCheck.MAX_OCSP_QUEUE &&
+        System.nanoTime() < waitFullEnd
+    ) {
+        Thread.sleep(10)
+    }
     val overflowStart = System.nanoTime()
     val overflowRes = checkRev("ocsp-stall", timeoutMs = 2_000L)
     val overflowMs = (System.nanoTime() - overflowStart) / 1_000_000L
@@ -1777,8 +1796,38 @@ fun main() {
     expect("AndroidCertVerifier not-yet-valid leaf -> 3", true, verifyAndroid("clean", "intermediate", nowMs = now - 10L * 86_400_000L).startsWith("3:"))
     expect("AndroidCertVerifier wrong EKU -> 7", true, verifyAndroid("client-eku", "intermediate").startsWith("7:"))
     expect("AndroidCertVerifier untrusted chain -> 4", true, verifyAndroid("clean", "other_ca").startsWith("4:"))
-    expect("AndroidCertVerifier empty chain -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, 5_000L, emptyArray()).startsWith("6:"))
-    expect("AndroidCertVerifier trailing DER bytes -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, 5_000L, arrayOf(cert("clean").encoded + byteArrayOf(0))).startsWith("6:"))
+    expect("AndroidCertVerifier empty chain -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, RevocationCheck.monotonicClockMs() + 5_000L, emptyArray()).startsWith("6:"))
+    expect("AndroidCertVerifier trailing DER bytes -> 6", true, AndroidCertVerifier.verifyCertificateChain("nts.example.test", null, now, RevocationCheck.monotonicClockMs() + 5_000L, arrayOf(cert("clean").encoded + byteArrayOf(0))).startsWith("6:"))
+
+    // Absolute deadline preservation across JNI hand-off: an 80 ms remainder
+    // followed by a 120 ms preemption/suspend delay before Kotlin entry MUST
+    // immediately return CODE_TIMED_OUT without starting any verification or HTTP.
+    RevocationCheck.clearCacheForTesting()
+    val cleanHitsBeforePreempt = hits["clean"]?.get() ?: 0
+    val preemptDeadline = RevocationCheck.monotonicClockMs() + 80L
+    SystemClock.offsetMs += 120L
+    expect(
+        "AndroidCertVerifier preemption/suspend past absolute deadline before entry -> 9",
+        true,
+        verifyAndroidAtDeadline("clean", "intermediate", nowMs = now, deadlineBoottimeMs = preemptDeadline).startsWith("9:"),
+    )
+    expect("delayed entry past deadline made zero HTTP CRL requests", cleanHitsBeforePreempt, hits["clean"]?.get() ?: 0)
+
+    // Partial delay before Kotlin entry deducts elapsed time from remaining budget:
+    // 280 ms deadline minus 180 ms hand-off delay leaves only ~100 ms for stall0.
+    val partialDeadline = RevocationCheck.monotonicClockMs() + 280L
+    SystemClock.offsetMs += 180L
+    val partialStart = System.nanoTime()
+    val partialRes = verifyAndroidAtDeadline("stall0", "intermediate", nowMs = now, deadlineBoottimeMs = partialDeadline)
+    val partialMs = (System.nanoTime() - partialStart) / 1_000_000L
+    expect("AndroidCertVerifier partial delay before entry still times out -> 9", true, partialRes.startsWith("9:"))
+    expect("partial delay before entry bounded by remaining ~100ms ($partialMs ms)", true, partialMs in 50..210)
+
+    // Sentinels: DEADLINE_UNBOUNDED_MS (-1) applies 15 s safety cap; DEADLINE_EXPIRED_MS (-2) fails immediately;
+    // boot instant 0 is a valid absolute deadline (not misread as unbounded).
+    expect("AndroidCertVerifier DEADLINE_UNBOUNDED_MS (-1) succeeds -> 0", "0", verifyAndroidAtDeadline("clean", "intermediate", nowMs = now, deadlineBoottimeMs = RevocationCheck.DEADLINE_UNBOUNDED_MS))
+    expect("AndroidCertVerifier DEADLINE_EXPIRED_MS (-2) fails immediately -> 9", true, verifyAndroidAtDeadline("clean", "intermediate", nowMs = now, deadlineBoottimeMs = RevocationCheck.DEADLINE_EXPIRED_MS).startsWith("9:"))
+    expect("resolveAbsoluteDeadlineMs preserves boot instant 0 as absolute (not unbounded)", 0L, RevocationCheck.resolveAbsoluteDeadlineMs(0L, startClockMs = 0L))
 
     try {
         ChainResolver.chainDelayMs = 250L

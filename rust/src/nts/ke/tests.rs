@@ -2182,26 +2182,29 @@ mod deadline {
 
     #[test]
     fn transport_updates_verifier_budget_before_and_after_read() {
+        use crate::nts::hybrid_verifier::{DEADLINE_EXPIRED_MS, DEADLINE_UNBOUNDED_MS};
         with_socket_budget(|d, tcp, mut peer, elapsed| {
             let budget = Arc::new(DeadlineBudget::unbounded());
-            assert_eq!(budget.remaining_ms(), 0);
+            assert_eq!(budget.deadline_boottime_ms(), DEADLINE_UNBOUNDED_MS);
             let mut transport =
                 DeadlineTransport::new(tcp, Some(d)).with_verifier_budget(Some(budget.clone()));
             peer.write_all(b"x").unwrap();
             let mut byte = [0u8; 1];
             transport.read_exact(&mut byte).unwrap();
             assert_eq!(&byte, b"x");
-            assert_eq!(budget.remaining_ms(), 300);
+            // Anchored at 100 s + 500 ms = 100_500 ms absolute CLOCK_BOOTTIME.
+            assert_eq!(budget.deadline_boottime_ms(), 100_500);
 
             elapsed.set(450);
             peer.write_all(b"y").unwrap();
             transport.read_exact(&mut byte).unwrap();
             assert_eq!(&byte, b"y");
-            assert_eq!(budget.remaining_ms(), 50);
+            // Still the same absolute deadline, never a re-anchored duration.
+            assert_eq!(budget.deadline_boottime_ms(), 100_500);
 
             elapsed.set(500);
             let err = transport.read_exact(&mut byte).unwrap_err();
-            assert_eq!(budget.remaining_ms(), -1);
+            assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
             assert!(matches!(
                 phase_io_to_ke(err, KeTimeoutPhase::Tls),
                 KeError::PhaseTimeout(KeTimeoutPhase::Tls)
@@ -2212,6 +2215,7 @@ mod deadline {
     #[test]
     fn transport_post_read_refresh_detects_expiry_and_clock_fault() {
         use crate::nts::boottime::{test_sync, with_raw_override, ClockFault, RawSample};
+        use crate::nts::hybrid_verifier::DEADLINE_EXPIRED_MS;
         let _exclusive = test_sync::exclusive();
 
         // Case 1: budget expires between `arm()` and `refresh_verifier_budget_after_read()`.
@@ -2237,7 +2241,7 @@ mod deadline {
                         .with_verifier_budget(Some(budget.clone()));
                     let mut byte = [0u8; 1];
                     let err = transport.read(&mut byte).unwrap_err();
-                    assert_eq!(budget.remaining_ms(), -1);
+                    assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
                     assert!(matches!(
                         phase_io_to_ke(err, KeTimeoutPhase::Tls),
                         KeError::PhaseTimeout(KeTimeoutPhase::Tls)

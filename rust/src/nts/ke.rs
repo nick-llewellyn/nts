@@ -120,6 +120,11 @@ impl<'a> Deadline<'a> {
         Self { at, clock }
     }
 
+    /// Absolute `CLOCK_BOOTTIME` endpoint in microseconds.
+    fn at_micros(&self) -> i64 {
+        self.at.micros()
+    }
+
     /// Anchor a deadline `total` from a fresh strict reading on
     /// `clock`. Test-only: the connect helpers that take a relative
     /// budget have no caller-anchored endpoint to bind.
@@ -2668,11 +2673,11 @@ where
     let verifier_budget: Option<Arc<DeadlineBudget>> = None;
 
     if let Some(d) = deadline.as_ref() {
-        let remaining = d
+        let _remaining = d
             .apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
             .map_err(attribute)?;
         if let Some(budget) = &verifier_budget {
-            budget.set_remaining(remaining);
+            budget.set_deadline_micros(d.at_micros());
         }
     }
 
@@ -3073,16 +3078,16 @@ impl<'a> DeadlineTransport<'a> {
             return Ok(());
         };
         match d.apply_to(&self.tcp) {
-            Ok(remaining) => {
+            Ok(_remaining) => {
                 if let Some(budget) = &self.verifier_budget {
-                    budget.set_remaining(remaining);
+                    budget.set_deadline_micros(d.at_micros());
                 }
                 Ok(())
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::TimedOut {
                     if let Some(budget) = &self.verifier_budget {
-                        budget.set_remaining(Duration::ZERO);
+                        budget.mark_expired();
                     }
                 }
                 Err(self.record_clock_error(e))
@@ -3090,9 +3095,12 @@ impl<'a> DeadlineTransport<'a> {
         }
     }
 
-    /// Refresh the shared verifier budget right after a TCP read completes so
-    /// time spent waiting for the server's TLS Certificate flight is deducted
-    /// before `rustls` invokes `ServerCertVerifier::verify_server_cert`.
+    /// Re-check the strict deadline right after a TCP read completes so a
+    /// clock fault or expiry observed while waiting for the server's TLS
+    /// Certificate flight surfaces immediately before `rustls` invokes
+    /// `ServerCertVerifier::verify_server_cert`. The shared verifier budget
+    /// carries the absolute `CLOCK_BOOTTIME` endpoint so preemption or device
+    /// suspend before Kotlin entry is never credited back.
     fn refresh_verifier_budget_after_read(&mut self) -> std::io::Result<()> {
         let (Some(d), Some(budget)) = (self.deadline, &self.verifier_budget) else {
             return Ok(());
@@ -3108,13 +3116,14 @@ impl<'a> DeadlineTransport<'a> {
             }
             Err(other) => return Err(std::io::Error::other(other)),
         };
-        budget.set_remaining(remaining);
         if remaining.is_zero() {
+            budget.mark_expired();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "NTS-KE deadline elapsed",
             ));
         }
+        budget.set_deadline_micros(d.at_micros());
         Ok(())
     }
 }

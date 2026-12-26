@@ -62,7 +62,6 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -137,36 +136,57 @@ impl std::fmt::Display for EkuError {
 
 impl std::error::Error for EkuError {}
 
-/// Remaining wall-clock budget (in milliseconds) shared between
-/// `ke.rs::DeadlineTransport` and Android's certificate verifier.
+/// Sentinel stored in [`DeadlineBudget`] (and passed across JNI) when the
+/// caller opted out of a deadline (`req.deadline = None`). The Kotlin side
+/// still applies its internal 15 s safety cap from entry.
+pub(crate) const DEADLINE_UNBOUNDED_MS: i64 = -1;
+
+/// Sentinel stored in [`DeadlineBudget`] (and passed across JNI) when the
+/// caller's deadline has already elapsed; verification fails immediately with
+/// [`VerifierTimedOut`].
+pub(crate) const DEADLINE_EXPIRED_MS: i64 = -2;
+
+/// Absolute suspend-inclusive (`CLOCK_BOOTTIME`) deadline in milliseconds
+/// shared between `ke.rs::DeadlineTransport` and Android's certificate
+/// verifier.
+///
+/// Passing the absolute `CLOCK_BOOTTIME` expiry rather than a frozen
+/// remaining duration ensures preemption or device suspend between the TCP
+/// read and Kotlin entry is never credited back to verification: Android's
+/// `SystemClock.elapsedRealtime()` reads the same `CLOCK_BOOTTIME` clock in
+/// milliseconds.
 ///
 /// Encoding:
-/// - `0`: caller opted out of a deadline (`req.deadline = None`); the Kotlin
-///   side still applies its internal 15 s safety cap.
-/// - `> 0`: remaining milliseconds until the handshake deadline expires.
-/// - `< 0`: deadline has already elapsed; verification fails immediately with
-///   [`VerifierTimedOut`].
+/// - `>= 0`: absolute `CLOCK_BOOTTIME` expiry timestamp in milliseconds
+///   (floored from `BootInstant::micros()`, never extending past the original
+///   deadline).
+/// - [`DEADLINE_UNBOUNDED_MS`] (`-1`): caller opted out of a deadline; the
+///   Kotlin side applies its 15 s safety cap from entry.
+/// - [`DEADLINE_EXPIRED_MS`] (`-2`): deadline has already elapsed;
+///   verification fails immediately with [`VerifierTimedOut`].
 #[derive(Debug)]
 pub(crate) struct DeadlineBudget(AtomicI64);
 
 impl DeadlineBudget {
     pub(crate) fn unbounded() -> Self {
-        Self(AtomicI64::new(0))
+        Self(AtomicI64::new(DEADLINE_UNBOUNDED_MS))
     }
 
-    pub(crate) fn set_remaining(&self, remaining: Duration) {
-        let encoded = if remaining.is_zero() {
-            -1
+    pub(crate) fn set_deadline_micros(&self, deadline_micros: i64) {
+        let encoded = if deadline_micros < 0 {
+            DEADLINE_EXPIRED_MS
         } else {
-            // Sub-millisecond non-zero remainders round up to 1 ms so they
-            // never collide with the `0` ("unbounded") sentinel.
-            i64::try_from(remaining.as_millis().max(1)).unwrap_or(i64::MAX)
+            deadline_micros / 1_000
         };
         self.0.store(encoded, Ordering::Release);
     }
 
+    pub(crate) fn mark_expired(&self) {
+        self.0.store(DEADLINE_EXPIRED_MS, Ordering::Release);
+    }
+
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn remaining_ms(&self) -> i64 {
+    pub(crate) fn deadline_boottime_ms(&self) -> i64 {
         self.0.load(Ordering::Acquire)
     }
 }
@@ -1355,22 +1375,27 @@ mod tests {
         );
     }
 
-    /// Pins [`DeadlineBudget`] encoding: unbounded is `0`, non-zero
-    /// sub-millisecond durations clamp up to `1` (never colliding with `0`),
-    /// and zero remaining becomes `-1`.
+    /// Pins [`DeadlineBudget`] encoding: unbounded is `-1`, absolute
+    /// `CLOCK_BOOTTIME` deadlines `>= 0` (including `0`) floor microseconds to
+    /// milliseconds without colliding with the unbounded sentinel, and expired
+    /// or negative deadlines encode as `-2`.
     #[test]
-    fn deadline_budget_encodes_unbounded_positive_and_expired() {
+    fn deadline_budget_encodes_unbounded_absolute_and_expired() {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier =
             HybridVerifier::new(KeTrustMode::PlatformOnly, provider).expect("HybridVerifier::new");
         let budget = verifier.budget();
-        assert_eq!(budget.remaining_ms(), 0);
-        budget.set_remaining(Duration::from_micros(250));
-        assert_eq!(budget.remaining_ms(), 1);
-        budget.set_remaining(Duration::from_millis(2_500));
-        assert_eq!(budget.remaining_ms(), 2_500);
-        budget.set_remaining(Duration::ZERO);
-        assert_eq!(budget.remaining_ms(), -1);
+        assert_eq!(budget.deadline_boottime_ms(), DEADLINE_UNBOUNDED_MS);
+        budget.set_deadline_micros(0);
+        assert_eq!(budget.deadline_boottime_ms(), 0);
+        budget.set_deadline_micros(100_080_900);
+        assert_eq!(budget.deadline_boottime_ms(), 100_080);
+        budget.set_deadline_micros(-1);
+        assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
+        budget.set_deadline_micros(2_500_000);
+        assert_eq!(budget.deadline_boottime_ms(), 2_500);
+        budget.mark_expired();
+        assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
     }
 
     /// Exercises the production [`HybridVerifier::new`] constructor on

@@ -122,10 +122,14 @@ internal object AndroidCertVerifier {
     /**
      * Verifies [chain] (`chain[0]` is the end-entity leaf) for [host] at
      * [nowMs] (Unix epoch milliseconds), with optional [ocspResponse] and
-     * remaining call budget [timeoutMs] (`<= 0` means no caller deadline).
+     * absolute suspend-inclusive `CLOCK_BOOTTIME` expiry [deadlineBoottimeMs]
+     * (`>= 0` absolute expiry ms, `-1` for unbounded / 15 s safety cap,
+     * `<= -2` for already expired).
      *
-     * Anchors a single suspend-inclusive deadline at entry so parsing, chain
-     * validation, stapled OCSP, and CRL/OCSP network work all share one budget.
+     * Preserves the caller's absolute suspend-inclusive deadline across JNI so
+     * preemption or device suspend before entry is never credited back, and
+     * parsing, chain validation, stapled OCSP, and CRL/OCSP network work all
+     * share that single expiry.
      *
      * Returns `"<code>"` or `"<code>:<diagnostic>"` matching the `CODE_*`
      * table above so JNI needs a single return-value conversion.
@@ -135,11 +139,14 @@ internal object AndroidCertVerifier {
         host: String,
         ocspResponse: ByteArray?,
         nowMs: Long,
-        timeoutMs: Long,
+        deadlineBoottimeMs: Long,
         chain: Array<ByteArray>,
     ): String {
         val startClockMs = RevocationCheck.monotonicClockMs()
-        val deadlineMs = RevocationCheck.computeDeadlineMs(timeoutMs, startClockMs)
+        val deadlineMs = RevocationCheck.resolveAbsoluteDeadlineMs(deadlineBoottimeMs, startClockMs)
+        if (RevocationCheck.isExpired(deadlineMs)) {
+            return format(CODE_TIMED_OUT, "deadline expired before certificate verification")
+        }
 
         if (chain.isEmpty()) {
             return format(CODE_INVALID_ENCODING, "empty certificate chain")
