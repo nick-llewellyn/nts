@@ -1847,10 +1847,12 @@ internal object RevocationCheck {
             val uri = URI(raw)
             val host = uri.host?.lowercase(Locale.ROOT)
             if (host != null && host.isNotEmpty()) {
+                val userInfoPart = uri.rawUserInfo?.let { "$it@" }.orEmpty()
                 val port = uri.port
                 val defaultPort = when (scheme) {
                     "ldap" -> 389
                     "ldaps" -> 636
+                    "ftp" -> 21
                     "http" -> 80
                     "https" -> 443
                     else -> -1
@@ -1859,7 +1861,7 @@ internal object RevocationCheck {
                 val rawPath = uri.rawPath.orEmpty()
                 val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
                 val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
-                "$scheme://$host$portPart$rawPath$queryPart$fragPart"
+                "$scheme://$userInfoPart$host$portPart$rawPath$queryPart$fragPart"
             } else {
                 "$scheme:${raw.substring(colon + 1)}"
             }
@@ -1913,12 +1915,14 @@ internal object RevocationCheck {
             if (scheme != "http" && scheme != "https") return null
             val host = uri.host?.lowercase(Locale.ROOT) ?: return null
             if (host.isEmpty()) return null
+            val userInfoPart = uri.rawUserInfo?.let { "$it@" }.orEmpty()
             val port = uri.port
             val defaultPort = if (scheme == "http") 80 else 443
             val portPart = if (port != -1 && port != defaultPort) ":$port" else ""
             val rawPath = uri.rawPath.orEmpty()
             val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
-            "$scheme://$host$portPart$rawPath$queryPart"
+            val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
+            "$scheme://$userInfoPart$host$portPart$rawPath$queryPart$fragPart"
         } catch (_: Exception) {
             null
         }

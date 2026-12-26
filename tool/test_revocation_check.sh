@@ -102,6 +102,26 @@ fullname = @idp_ldap_uris
 onlyuser = TRUE
 [idp_ldap_uris]
 URI.0 = ldap://LDAP.TEST:389/cn=ca,dc=test
+[crl_idp_http_userinfo]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_http_userinfo
+[ext_idp_http_userinfo]
+issuingDistributionPoint = critical, @idp_http_userinfo_sect
+[idp_http_userinfo_sect]
+fullname = URI:http://partition-b@crl.test/userinfo-http
+onlyuser = TRUE
+[crl_idp_ftp_userinfo]
+database = index.txt
+default_md = sha256
+default_crl_days = 2
+crl_extensions = ext_idp_ftp_userinfo
+[ext_idp_ftp_userinfo]
+issuingDistributionPoint = critical, @idp_ftp_userinfo_sect
+[idp_ftp_userinfo_sect]
+fullname = URI:ftp://partition-b@crl.test/userinfo-ftp
+onlyuser = TRUE
 [crl_unknown_crit]
 database = index.txt
 default_md = sha256
@@ -316,6 +336,55 @@ EOF
 new_key dir-equiv
 issue dir-equiv intermediate "$serial" dir-equiv
 
+# HTTP and mixed HTTP/FTP userinfo scope-collision and exact-match leaves:
+# partition-a must NOT match a CRL scoped to partition-b, while partition-b
+# with host-case/default-port differences MUST match.
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[userinfo-http-mismatch]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://partition-a@crl.test/userinfo-http
+EOF
+new_key userinfo-http-mismatch
+issue userinfo-http-mismatch intermediate "$serial" userinfo-http-mismatch
+
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[userinfo-http-match]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = URI:http://partition-b@CRL.TEST:80/userinfo-http
+EOF
+new_key userinfo-http-match
+issue userinfo-http-match intermediate "$serial" userinfo-http-match
+
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[userinfo-ftp-mismatch]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = userinfo_ftp_mismatch_sect
+[userinfo_ftp_mismatch_sect]
+fullname = @userinfo_ftp_mismatch_uris
+[userinfo_ftp_mismatch_uris]
+URI.0 = http://crl.test/userinfo-ftp
+URI.1 = ftp://partition-a@crl.test/userinfo-ftp
+EOF
+new_key userinfo-ftp-mismatch
+issue userinfo-ftp-mismatch intermediate "$serial" userinfo-ftp-mismatch
+
+serial=$((serial + 1))
+cat >> ca.cnf <<'EOF'
+[userinfo-ftp-match]
+extendedKeyUsage = serverAuth
+crlDistributionPoints = userinfo_ftp_match_sect
+[userinfo_ftp_match_sect]
+fullname = @userinfo_ftp_match_uris
+[userinfo_ftp_match_uris]
+URI.0 = http://crl.test/userinfo-ftp
+URI.1 = ftp://partition-b@CRL.TEST:21/userinfo-ftp
+EOF
+new_key userinfo-ftp-match
+issue userinfo-ftp-match intermediate "$serial" userinfo-ftp-match
+
 # CA-flagged TLS leaf pointing at an onlyContainsUserCerts CRL (must reject).
 serial=$((serial + 1))
 cat >> ca.cnf <<'EOF'
@@ -490,6 +559,10 @@ openssl ca -gencrl -config ca.cnf -name crl_idp_overlap_c -keyfile intermediate.
   -cert intermediate.pem -out idp_overlap_c.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_idp_ldap -keyfile intermediate.key \
   -cert intermediate.pem -out idp_ldap.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_http_userinfo -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_http_userinfo.crl 2>/dev/null
+openssl ca -gencrl -config ca.cnf -name crl_idp_ftp_userinfo -keyfile intermediate.key \
+  -cert intermediate.pem -out idp_ftp_userinfo.crl 2>/dev/null
 openssl ca -gencrl -config ca.cnf -name crl_unknown_crit -keyfile intermediate.key \
   -cert intermediate.pem -out unknown_crit.crl 2>/dev/null
 
@@ -1056,6 +1129,8 @@ fun main() {
                     "dp-mirror-b" -> "idp_mirror.crl"
                     "dp-overlap-b" -> "idp_overlap_c.crl"
                     "mixed-ldap" -> "idp_ldap.crl"
+                    "userinfo-http" -> "idp_http_userinfo.crl"
+                    "userinfo-ftp" -> "idp_ftp_userinfo.crl"
                     "unknown-crit" -> "unknown_crit.crl"
                     "no-crlsign-leaf" -> "no_crlsign_ca.crl"
                     "unknown-revoked" -> "unknown_inter.crl"
@@ -1168,6 +1243,16 @@ fun main() {
     // Equivalent directoryName encoding (UTF8String "Corp CA" in leaf DP vs
     // PrintableString "corp  ca" in CRL IDP) matches via X500Principal.CANONICAL.
     expect("equivalent directoryName encodings match IDP scope", RevocationCheck.RESULT_OK, checkRev("dir-equiv").code)
+
+    // URI userinfo and fragment preservation: different userinfo partitions
+    // must NOT collide in HTTP or mixed HTTP/FTP IDP scope matching.
+    expect("HTTP userinfo mismatch rejected (partition-a != partition-b)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("userinfo-http-mismatch").code)
+    expect("HTTP userinfo match accepted (partition-b with host case/port)", RevocationCheck.RESULT_OK, checkRev("userinfo-http-match").code)
+    expect("mixed HTTP/FTP userinfo mismatch rejected (partition-a != partition-b)", RevocationCheck.RESULT_UNAVAILABLE, checkRev("userinfo-ftp-mismatch").code)
+    expect("mixed HTTP/FTP userinfo match accepted (partition-b with host case/port)", RevocationCheck.RESULT_OK, checkRev("userinfo-ftp-match").code)
+    expect("normalizeUri preserves distinct fragments", false, RevocationCheck.normalizeUri("http://crl.test/list#part-a") == RevocationCheck.normalizeUri("http://crl.test/list#part-b"))
+    expect("normalizeUri preserves userinfo", "http://partition-a@crl.test/list", RevocationCheck.normalizeUri("http://partition-a@CRL.TEST:80/list"))
+    expect("normalizeScopeUri preserves FTP userinfo", "ftp://partition-a@crl.test/list", RevocationCheck.normalizeScopeUri("ftp://partition-a@CRL.TEST:21/list"))
 
     expect("unknown critical CRL extension rejected", RevocationCheck.RESULT_UNAVAILABLE, checkRev("unknown-crit").code)
     val entryCritRes = checkRev("entry-crit")
