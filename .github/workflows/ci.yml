@@ -1087,8 +1087,50 @@ jobs:
             exit 1
           fi
           unzip -t "$apk" res/xml/network_security_config.xml
-          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" \
-            | grep -q 'android:networkSecurityConfig=' || {
-              echo "Missing android:networkSecurityConfig in $apk manifest" >&2
-              exit 1
-            }
+          aapt2=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n 1)
+          [ -n "$aapt2" ] || { echo "Missing aapt2 in $ANDROID_HOME/build-tools" >&2; exit 1; }
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/nts-apk-manifest.xml"
+          "$aapt2" dump xmltree "$apk" --file res/xml/network_security_config.xml > "$RUNNER_TEMP/nts-apk-nsc-tree.txt"
+          python3 - "$RUNNER_TEMP/nts-apk-manifest.xml" "$RUNNER_TEMP/nts-apk-nsc-tree.txt" \
+            ../android/src/main/res/xml/network_security_config.xml <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          manifest_xml, tree_txt, src_nsc = sys.argv[1], sys.argv[2], sys.argv[3]
+          ns = "{http://schemas.android.com/apk/res/android}"
+          mroot = ET.parse(manifest_xml).getroot()
+          apps = mroot.findall("application")
+          assert len(apps) == 1 and apps[0].attrib.get(f"{ns}networkSecurityConfig"), \
+            "APK merged manifest <application> missing android:networkSecurityConfig"
+          src_root = ET.parse(src_nsc).getroot()
+          expected = [(d.text.strip(), True) for d in src_root.findall("./domain-config/domain")]
+          lines = open(tree_txt, encoding="utf-8").read().splitlines()
+          base_clear = None
+          dom_clear = None
+          apk_domains = []
+          ctx = None
+          cur_inc = None
+          for line in lines:
+            s = line.strip()
+            if s.startswith("E: base-config"):
+              ctx = "base"
+            elif s.startswith("E: domain-config"):
+              ctx = "domcfg"
+            elif s.startswith("E: domain "):
+              ctx = "domain"
+              cur_inc = None
+            elif s.startswith("A: cleartextTrafficPermitted="):
+              val = s.split("=", 1)[1].split("(")[0].strip()
+              if ctx == "base":
+                base_clear = val
+              elif ctx == "domcfg":
+                dom_clear = val
+            elif ctx == "domain" and s.startswith("A: includeSubdomains="):
+              cur_inc = s.split("=", 1)[1].split("(")[0].strip() in ("true", "-1", "0xffffffff")
+            elif ctx == "domain" and s.startswith("T: "):
+              m = re.match(r"T:\s+'([^']+)'", s)
+              assert m, f"unparsed domain text line: {s}"
+              apk_domains.append((m.group(1), cur_inc))
+          assert base_clear in ("false", "0", "0x0"), f"unexpected APK base-config cleartext={base_clear}"
+          assert dom_clear in ("true", "-1", "0xffffffff"), f"unexpected APK domain-config cleartext={dom_clear}"
+          assert apk_domains == expected, f"APK domain policy mismatch: apk={len(apk_domains)} expected={len(expected)}"
+          print(f"APK policy verified: {len(apk_domains)} CRL domains match source 1:1")
+          PY

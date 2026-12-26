@@ -89,10 +89,11 @@ consistency with the package license, except where MIT is not offered.
 
  8. rustls-platform-verifier (MIT OR Apache-2.0)
     https://github.com/rustls/rustls-platform-verifier
-    Copyright (c) 2023 1Password / The rustls Project Authors
+    Copyright (c) 2022 1Password / The rustls Project Authors
     Rust crate compiled on non-Android targets; CCADB CRL allow-list in
     `android/src/main/res/xml/network_security_config.xml` derived from
-    upstream's `rustls-platform-verifier` 0.2.0 config.
+    upstream commit `3394da20674614b1d4b6f9c872e010d9cb3adb14` (full MIT
+    notice shipped inline in that XML file).
 
  9. webpki-roots (CDLA-Permissive-2.0)
     https://github.com/rustls/webpki-roots

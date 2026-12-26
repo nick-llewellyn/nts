@@ -161,14 +161,18 @@ per-platform bootstrap code. See "Initialization has two layers"
 below for the rationale.
 
 On Android the native bootstrap is automatic via the bundled
-`NtsPlugin` on the default Flutter/Gradle setup. The plugin module
-declares no external Gradle dependencies and no project-level
-repositories, so it works offline once standard Flutter/Android
-dependencies are cached and is compatible with
-`RepositoriesMode.PREFER_SETTINGS` and
-`RepositoriesMode.FAIL_ON_PROJECT_REPOS` (the Flutter Gradle Plugin
-itself still injects its own project-level engine repository under
-Flutter's default setup).
+`NtsPlugin` on the default Flutter/Gradle setup. The `:nts` plugin
+module declares no external Gradle dependencies and no project-level
+repositories, so it requires no custom Maven entry and works offline
+once standard Flutter/Android dependencies are cached. Stock Flutter
+builds still fail under `RepositoriesMode.FAIL_ON_PROJECT_REPOS`
+because the Flutter Gradle Plugin itself declares a project-level
+engine repository (even though `:nts` supports that mode). Under
+`RepositoriesMode.PREFER_SETTINGS`, Gradle ignores Flutter's
+project-level declaration, so `settings.gradle.kts` must declare
+`google()`, `mavenCentral()`, and the Flutter engine repository
+(`https://storage.googleapis.com/download.flutter.io` or a mirror); no
+repository entry is needed for `:nts`.
 
 The plugin's manifest is merged into your app's. It sets
 `android:networkSecurityConfig="@xml/network_security_config"` to a
@@ -179,9 +183,11 @@ revocation checks can download CRLs on Android 9+. The plugin does
 **not** merge `android.permission.INTERNET` — declare
 `<uses-permission android:name="android.permission.INTERNET" />` in your
 app's own `android/app/src/main/AndroidManifest.xml` for release builds
-(Flutter's debug and profile manifests include it automatically). If your
-app sets its own `android:networkSecurityConfig`, the manifest merge
-fails until you add `tools:replace="android:networkSecurityConfig"` to
+(Flutter's debug and profile manifests include it automatically; an app
+missing `INTERNET` still builds and installs cleanly and fails only at
+runtime in release builds with network errors such as `NtsError.network`).
+If your app sets its own `android:networkSecurityConfig`, the manifest
+merge fails until you add `tools:replace="android:networkSecurityConfig"` to
 your `<application>` element. Your config then applies instead: unless
 it permits cleartext HTTP to those hosts, CRL downloads are blocked and
 revocation status cannot be checked before the call deadline. The same

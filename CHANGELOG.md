@@ -132,9 +132,13 @@ tarball.
   upstream AAR's manifest to merge `INTERNET` must now declare
   `<uses-permission android:name="android.permission.INTERNET" />` in
   their own `android/app/src/main/AndroidManifest.xml` (Flutter debug
-  and profile builds already include it). Host apps using
-  `RepositoriesMode.PREFER_SETTINGS` no longer need a custom
-  `org.rustls` Maven entry for `:nts`.
+  and profile builds already include it). An app missing `INTERNET`
+  still builds and installs cleanly, so omitting it causes release-only
+  runtime failures (typically `NtsError.network` on DNS or socket calls)
+  that can look like a network outage rather than a manifest problem.
+  Host apps using `RepositoriesMode.PREFER_SETTINGS` no longer need a
+  custom `org.rustls` Maven entry for `:nts`
+  ([#535](https://github.com/nick-llewellyn/nts/pull/535)).
 - **Native ABI change for separately built libraries.** The new
   `kissCode` field changes the layout of an error that crosses the
   bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`
