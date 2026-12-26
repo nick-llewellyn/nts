@@ -323,10 +323,12 @@ import hashlib, os, sys, xml.etree.ElementTree as ET
 
 manifest_path, nsc_path, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
-EXPECTED_DOMAIN_COUNT = 382
-EXPECTED_DOMAIN_SHA256 = "b240b8685d9cff6be3106b6ae66b89a1c94432c031f3b0c00e7525f52ff50fa5"
+EXPECTED_DOMAIN_COUNT = 393
+EXPECTED_DOMAIN_SHA256 = "3b5522a7ef21290eb14d4375d6890fc45c35e2cd3af9741f6eda87b01d571154"
 REQUIRED_SPOT_DOMAINS = (
     "c.pki.goog",
+    "crl.buypass.no",
+    "crl.certigna.fr",
     "crl.ssl.com",
     "crl3.digicert.com",
     "e384-dvtlsca2026-crl.e-szigno.hu",
@@ -351,21 +353,28 @@ def validate_nsc(path):
     root = ET.parse(path).getroot()
     if root.tag != "network-security-config":
         raise ValueError(f"expected <network-security-config>, got <{root.tag}>")
-    base_cfgs = root.findall("base-config")
-    if len(base_cfgs) != 1 or base_cfgs[0].attrib.get("cleartextTrafficPermitted") != "false":
-        raise ValueError("expected exactly one <base-config cleartextTrafficPermitted=\"false\"/>")
-    dom_cfgs = root.findall("domain-config")
-    if len(dom_cfgs) != 1 or dom_cfgs[0].attrib.get("cleartextTrafficPermitted") != "true":
-        raise ValueError("expected exactly one <domain-config cleartextTrafficPermitted=\"true\">")
+    if root.attrib:
+        raise ValueError(f"unexpected root attributes: {root.attrib}")
+    top_children = list(root)
+    if [c.tag for c in top_children] != ["base-config", "domain-config"]:
+        raise ValueError(f"expected exact root children [base-config, domain-config], got {[c.tag for c in top_children]}")
+    base_cfg, dom_cfg = top_children
+    if base_cfg.attrib != {"cleartextTrafficPermitted": "false"}:
+        raise ValueError(f"unexpected <base-config> attributes: {base_cfg.attrib}")
+    if list(base_cfg):
+        raise ValueError(f"<base-config> must be empty, got {[c.tag for c in base_cfg]}")
+    if dom_cfg.attrib != {"cleartextTrafficPermitted": "true"}:
+        raise ValueError(f"unexpected <domain-config> attributes: {dom_cfg.attrib}")
     entries = []
-    for child in dom_cfgs[0]:
+    for child in dom_cfg:
         if child.tag != "domain":
             raise ValueError(f"unexpected element <{child.tag}> inside <domain-config>")
+        if list(child):
+            raise ValueError(f"<domain> must not have child elements: {[c.tag for c in child]}")
         host = (child.text or "").strip()
-        inc = child.attrib.get("includeSubdomains")
-        if not host or host != host.lower() or inc != "true":
-            raise ValueError(f"invalid domain entry host={host!r} includeSubdomains={inc!r}")
-        entries.append((host, inc))
+        if child.attrib != {"includeSubdomains": "true"} or not host or host != host.lower():
+            raise ValueError(f"invalid domain entry host={host!r} attrib={child.attrib!r}")
+        entries.append((host, "true"))
     if entries != sorted(entries) or len(entries) != len(set(entries)):
         raise ValueError("domain entries must be strictly sorted and unique")
     if len(entries) != EXPECTED_DOMAIN_COUNT:
@@ -391,7 +400,8 @@ def expect_reject(label, fn, path):
 validate_manifest(manifest_path)
 validate_nsc(nsc_path)
 
-# 2. Negative self-tests proving comments or stripped policies cannot slip past.
+# 2. Negative self-tests proving comments, stripped policies, or unpinned trust
+#    elements cannot slip past.
 raw_manifest = open(manifest_path, encoding="utf-8").read()
 raw_nsc = open(nsc_path, encoding="utf-8").read()
 
@@ -417,6 +427,24 @@ with open(neg_base, "w", encoding="utf-8") as f:
     f.write(raw_nsc.replace('cleartextTrafficPermitted="false"', 'cleartextTrafficPermitted="true"', 1))
 expect_reject("base-config permitting cleartext", validate_nsc, neg_base)
 
+neg_trust_anchors = os.path.join(work_dir, "nsc_base_trust_anchors.xml")
+with open(neg_trust_anchors, "w", encoding="utf-8") as f:
+    f.write(raw_nsc.replace(
+        '<base-config cleartextTrafficPermitted="false" />',
+        '<base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="user"/></trust-anchors></base-config>',
+        1,
+    ))
+expect_reject("base-config with added <trust-anchors>", validate_nsc, neg_trust_anchors)
+
+neg_debug_overrides = os.path.join(work_dir, "nsc_debug_overrides.xml")
+with open(neg_debug_overrides, "w", encoding="utf-8") as f:
+    f.write(raw_nsc.replace(
+        "</network-security-config>",
+        '  <debug-overrides><trust-anchors><certificates src="user"/></trust-anchors></debug-overrides>\n</network-security-config>',
+        1,
+    ))
+expect_reject("top-level <debug-overrides>", validate_nsc, neg_debug_overrides)
+
 neg_drop = os.path.join(work_dir, "nsc_missing_domain.xml")
 with open(neg_drop, "w", encoding="utf-8") as f:
     f.write(raw_nsc.replace('    <domain includeSubdomains="true">x1.c.lencr.org</domain>\n', "", 1))
@@ -437,7 +465,7 @@ PY
 rc=$?
 set -e
 if [ "$rc" -eq 0 ] && grep -qxF 'XML_POLICY_OK' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 382-domain policy fixture, and 6 negative self-tests"
+  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, 393-domain policy fixture, and 8 negative self-tests"
 else
   fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml validation failed (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
