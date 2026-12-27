@@ -153,12 +153,61 @@ class AndroidJniContract:
     plugin_class: str
 
 
+_CHAR_LIT_RE = re.compile(r"'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.))'")
+
+
+def _scan_rust_raw_string(src: str, i: int) -> tuple[int, int, int] | None:
+    """If src[i:] starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`),
+    return `(open_quote_idx, close_quote_idx, end_idx)`."""
+    n = len(src)
+    if i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_"):
+        return None
+    ch = src[i]
+    nxt = src[i + 1] if i + 1 < n else ""
+    if ch == "r" and nxt in ('"', "#"):
+        j = i + 1
+    elif ch in ("b", "c") and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"):
+        j = i + 2
+    else:
+        return None
+    hashes = 0
+    while j < n and src[j] == "#":
+        hashes += 1
+        j += 1
+    if j >= n or src[j] != '"':
+        return None
+    open_q = j
+    j += 1
+    closer = '"' + ("#" * hashes)
+    close_q = src.find(closer, j)
+    if close_q < 0:
+        raise ValueError("unclosed raw string literal")
+    return open_q, close_q, close_q + len(closer)
+
+
+def _scan_kotlin_raw_string(src: str, i: int) -> int | None:
+    """If src[i:] starts a Kotlin triple-quoted string `\"\"\"...\"\"\"`, return its end offset."""
+    if src[i : i + 3] != '"""':
+        return None
+    n = len(src)
+    end = src.find('"""', i + 3)
+    if end < 0:
+        raise ValueError("unclosed Kotlin raw string literal")
+    # Kotlin ends a raw string at the LAST three quotes of a run of 3+ quotes (e.g. `"""foo""""`).
+    while end + 3 < n and src[end + 3] == '"':
+        end += 1
+    return end + 3
+
+
+def _blank_preserving_newlines(segment: str) -> str:
+    return "".join("\n" if c == "\n" else " " for c in segment)
+
+
 def strip_c_like_comments(src: str, *, nested_block: bool, rust_raw_strings: bool) -> str:
-    """Strip // and /* */ comments while preserving string literals."""
+    """Strip // and /* */ comments while preserving string and char literals."""
     out: list[str] = []
     i = 0
     n = len(src)
-    char_lit_re = re.compile(r"'(?:[^'\\\n]|\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'")
 
     while i < n:
         ch = src[i]
@@ -191,56 +240,45 @@ def strip_c_like_comments(src: str, *, nested_block: bool, rust_raw_strings: boo
             out.append(" ")
             continue
 
-        # Rust raw string literals: r"...", r#"..."#, br#"..."#
-        if rust_raw_strings and (
-            (ch == "r" and (nxt in ('"', "#")))
-            or (ch == "b" and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"))
-        ):
-            start = i
-            j = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while j < n and src[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and src[j] == '"':
-                j += 1
-                closer = '"' + ("#" * hashes)
-                end = src.find(closer, j)
-                if end < 0:
-                    raise ValueError("unclosed raw string literal")
-                end += len(closer)
-                out.append(src[start:end])
+        # Rust raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if rust_raw_strings:
+            raw_span = _scan_rust_raw_string(src, i)
+            if raw_span is not None:
+                _, _, end = raw_span
+                out.append(src[i:end])
                 i = end
                 continue
 
         # Kotlin triple-quoted strings
-        if not rust_raw_strings and src[i : i + 3] == '"""':
-            end = src.find('"""', i + 3)
-            if end < 0:
-                raise ValueError("unclosed Kotlin raw string literal")
-            end += 3
-            out.append(src[i:end])
-            i = end
-            continue
+        if not rust_raw_strings:
+            kt_end = _scan_kotlin_raw_string(src, i)
+            if kt_end is not None:
+                out.append(src[i:kt_end])
+                i = kt_end
+                continue
 
         # Normal double-quoted string literal
         if ch == '"':
             start = i
             i += 1
+            closed = False
             while i < n:
                 if src[i] == "\\" and i + 1 < n:
                     i += 2
                 elif src[i] == '"':
                     i += 1
+                    closed = True
                     break
                 else:
                     i += 1
+            if not closed:
+                raise ValueError("unclosed string literal")
             out.append(src[start:i])
             continue
 
         # Character literal (do not consume Rust lifetimes like 'local)
         if ch == "'":
-            m = char_lit_re.match(src, i)
+            m = _CHAR_LIT_RE.match(src, i)
             if m:
                 out.append(m.group(0))
                 i = m.end()
@@ -250,6 +288,76 @@ def strip_c_like_comments(src: str, *, nested_block: bool, rust_raw_strings: boo
         i += 1
 
     return "".join(out)
+
+
+def mask_code_literals(clean: str, *, rust_raw_strings: bool) -> str:
+    """Replace string/char literal interiors with same-length spaces (preserving newlines).
+
+    String literals keep their outer `"` delimiters (and Rust raw-string `r#*`
+    delimiters) so callers can match string-literal syntax on the masked text
+    while slicing literal contents from `clean` at identical offsets. Kotlin
+    triple-quoted strings and char literals are blanked whole so quotes,
+    parentheses, brackets, or code-like text inside literals never cause false
+    matches or rejections.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(clean)
+
+    while i < n:
+        ch = clean[i]
+
+        if rust_raw_strings:
+            raw_span = _scan_rust_raw_string(clean, i)
+            if raw_span is not None:
+                open_q, close_q, end = raw_span
+                out.append(
+                    clean[i : open_q + 1]
+                    + _blank_preserving_newlines(clean[open_q + 1 : close_q])
+                    + clean[close_q:end]
+                )
+                i = end
+                continue
+
+        if not rust_raw_strings:
+            kt_end = _scan_kotlin_raw_string(clean, i)
+            if kt_end is not None:
+                out.append(_blank_preserving_newlines(clean[i:kt_end]))
+                i = kt_end
+                continue
+
+        if ch == '"':
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if clean[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif clean[i] == '"':
+                    i += 1
+                    closed = True
+                    break
+                else:
+                    i += 1
+            if not closed:
+                raise ValueError("unclosed string literal")
+            out.append('"' + _blank_preserving_newlines(clean[start + 1 : i - 1]) + '"')
+            continue
+
+        if ch == "'":
+            m = _CHAR_LIT_RE.match(clean, i)
+            if m:
+                out.append(_blank_preserving_newlines(m.group(0)))
+                i = m.end()
+                continue
+
+        out.append(ch)
+        i += 1
+
+    masked = "".join(out)
+    if len(masked) != len(clean):
+        raise AssertionError(f"mask_code_literals length drift: {len(masked)} != {len(clean)}")
+    return masked
 
 
 def jni_sig_type_to_jvm(token: str) -> tuple[str, str]:
@@ -390,19 +498,20 @@ def parse_kotlin_external_methods(
     Returns {(fq_class, method_name): (visibility, jni_descriptor, java_return, java_params)}.
     """
     clean = strip_c_like_comments(kotlin_src, nested_block=True, rust_raw_strings=False)
-    pkg_m = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)", clean, re.M)
+    masked = mask_code_literals(clean, rust_raw_strings=False)
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)", masked, re.M)
     if not pkg_m:
         raise ValueError("Kotlin file missing package declaration")
     pkg = pkg_m.group(1)
 
     imports: dict[str, str] = {}
-    for im in re.finditer(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?", clean, re.M):
+    for im in re.finditer(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?", masked, re.M):
         fq = im.group(1)
         alias = im.group(2) or fq.rsplit(".", 1)[-1]
         imports[alias] = fq
 
     # Locate top-level object/class name containing external funs.
-    cls_m = re.search(r"\b(?:object|class)\s+([A-Za-z_][A-Za-z0-9_]*)", clean)
+    cls_m = re.search(r"\b(?:object|class)\s+([A-Za-z_][A-Za-z0-9_]*)", masked)
     if not cls_m:
         raise ValueError("Kotlin file missing object/class declaration")
     fq_class = f"{pkg}.{cls_m.group(1)}"
@@ -442,13 +551,13 @@ def parse_kotlin_external_methods(
         raise ValueError(f"cannot resolve Kotlin type {raw!r} in {fq_class}")
 
     results: dict[tuple[str, str], tuple[str, str, str, tuple[str, ...]]] = {}
-    for m in re.finditer(r"(?:\b(private|public|protected|internal)\s+)?external\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", clean):
+    for m in re.finditer(r"(?:\b(private|public|protected|internal)\s+)?external\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", masked):
         raw_vis = m.group(1) or "public"
         if raw_vis == "internal":
             raw_vis = "public"
         method_name = m.group(2)
-        params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
-        ret_m = re.match(r"\s*:\s*([A-Za-z0-9_.<>?]+)", clean[close_idx + 1 :])
+        params_str, close_idx = _extract_balanced_parens(masked, m.end() - 1)
+        ret_m = re.match(r"\s*:\s*([A-Za-z0-9_.<>?]+)", masked[close_idx + 1 :])
         ret_raw = ret_m.group(1) if ret_m else "Unit"
         ret_desc, ret_java = kt_type_to_jvm(ret_raw, is_return=True)
 
@@ -681,17 +790,23 @@ def _validate_rust_jni_export_params(
     return tuple(c_params)
 
 
-def _extract_jni_call_sig(inner: str, call_kind: str) -> tuple[str, str, str, tuple[str, ...]]:
+_RUST_STR_ARG_RE = r'(?<![A-Za-z0-9_])(?:r#*)?"([^"]*)"#*'
+
+
+def _extract_jni_call_sig(inner_masked: str, inner_clean: str, call_kind: str) -> tuple[str, str, str, tuple[str, ...]]:
     """Parse `(method_name, jni_desc, java_ret, java_params)` from a call_*_method argument list."""
-    name_matches = re.findall(r'jni_str!\s*\(\s*"([^"]+)"\s*\)', inner)
-    if len(name_matches) != 1:
-        raise ValueError(f"expected 1 jni_str! in {call_kind}, got {name_matches}: {inner!r}")
+    name_matches = [
+        inner_clean[m.start(1) : m.end(1)]
+        for m in re.finditer(rf"jni_str!\s*\(\s*{_RUST_STR_ARG_RE}\s*\)", inner_masked)
+    ]
+    if len(name_matches) != 1 or not name_matches[0]:
+        raise ValueError(f"expected 1 non-empty jni_str! in {call_kind}, got {name_matches}: {inner_clean!r}")
     method_name = name_matches[0]
 
-    sig_m = re.search(r"jni_sig!\s*\(", inner)
+    sig_m = re.search(r"jni_sig!\s*\(", inner_masked)
     if not sig_m:
         raise ValueError(f"missing jni_sig! in {call_kind}({method_name!r})")
-    sig_inner, _ = _extract_balanced_parens(inner, sig_m.end() - 1)
+    sig_inner, _ = _extract_balanced_parens(inner_masked, sig_m.end() - 1)
     sig_parts = re.fullmatch(r"\s*\(([^)]*)\)\s*->\s*(.+?)\s*", sig_inner, re.S)
     if not sig_parts:
         raise ValueError(f"could not parse jni_sig!({sig_inner!r}) for {method_name!r}")
@@ -724,6 +839,7 @@ def validate_bootstrap_calls(contract: AndroidJniContract) -> None:
 def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_text: str) -> AndroidJniContract:
     """Parse the authoritative Android JNI contract from Rust, PlatformInit.kt, and pubspec.yaml."""
     clean = strip_c_like_comments(rust_src, nested_block=True, rust_raw_strings=True)
+    masked = mask_code_literals(clean, rust_raw_strings=True)
     kt_externals = parse_kotlin_external_methods(platform_init_kt_src)
     plugin_class = parse_pubspec_android_plugin(pubspec_text)
 
@@ -731,17 +847,19 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
     export_re = re.compile(
         r"#\[\s*(?:unsafe\s*\(\s*)?no_mangle\s*\)?\s*\]"
         r"(?:\s*#\[[^\]]*\])*"
-        r"\s*pub\s+extern\s+\"system\"\s+fn\s+(Java_[A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(",
+        r'\s*pub\s+extern\s+("[^"]*")\s+fn\s+(Java_[A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(',
         re.S,
     )
     native_exports: list[NativeExportContract] = []
-    for m in export_re.finditer(clean):
-        symbol = m.group(1)
+    for m in export_re.finditer(masked):
+        if clean[m.start(1) : m.end(1)] != '"system"':
+            continue
+        symbol = m.group(2)
         fq_class, method_name = demangle_jni_symbol(symbol)
-        params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
+        params_str, close_idx = _extract_balanced_parens(masked, m.end() - 1)
         rust_params = _split_top_level(params_str)
 
-        ret_m = re.match(r"\s*(?:->\s*([A-Za-z0-9_:<>()]+))?\s*\{", clean[close_idx + 1 :])
+        ret_m = re.match(r"\s*(?:->\s*([A-Za-z0-9_:<>()]+))?\s*\{", masked[close_idx + 1 :])
         if not ret_m:
             raise ValueError(f"could not parse return type for JNI export {symbol}")
         rust_ret = (ret_m.group(1) or "()").strip()
@@ -788,9 +906,10 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
 
     # 2. Bootstrap `call_method` invocations (`context.getClassLoader()` and `classLoader.loadClass(...)`).
     bootstrap_calls: list[BootstrapCallContract] = []
-    for m in re.finditer(r"\.\s*call_method\s*\(", clean):
-        inner, _ = _extract_balanced_parens(clean, m.end() - 1)
-        bm_name, bm_desc, _, _ = _extract_jni_call_sig(inner, "call_method")
+    for m in re.finditer(r"\.\s*call_method\s*\(", masked):
+        inner_masked, close_idx = _extract_balanced_parens(masked, m.end() - 1)
+        inner_clean = clean[m.end() : close_idx]
+        bm_name, bm_desc, _, _ = _extract_jni_call_sig(inner_masked, inner_clean, "call_method")
         bootstrap_calls.append(BootstrapCallContract(method_name=bm_name, jni_descriptor=bm_desc))
     if len(bootstrap_calls) != 2:
         raise ValueError(
@@ -800,8 +919,8 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
 
     # 3. Target class resolved via `class_loader.loadClass(env.new_string("..."))`.
     load_classes: list[str] = []
-    for m in re.finditer(r'env\s*\.\s*new_string\s*\(\s*"([^"]+)"\s*\)', clean):
-        cand = m.group(1)
+    for m in re.finditer(rf"env\s*\.\s*new_string\s*\(\s*{_RUST_STR_ARG_RE}\s*\)", masked):
+        cand = clean[m.start(1) : m.end(1)]
         if re.fullmatch(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+\.[A-Z][A-Za-z0-9_]*", cand):
             load_classes.append(cand)
     if len(set(load_classes)) != 1:
@@ -811,9 +930,12 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
     # 4. Every `call_static_method(..., jni_str!(...), jni_sig!(...), ...)` call.
     static_methods: list[StaticMethodContract] = []
     seen_methods: dict[tuple[str, str], StaticMethodContract] = {}
-    for m in re.finditer(r"\.\s*call_static_method\s*\(", clean):
-        inner, _ = _extract_balanced_parens(clean, m.end() - 1)
-        method_name, jni_desc, ret_java, param_javas = _extract_jni_call_sig(inner, "call_static_method")
+    for m in re.finditer(r"\.\s*call_static_method\s*\(", masked):
+        inner_masked, close_idx = _extract_balanced_parens(masked, m.end() - 1)
+        inner_clean = clean[m.end() : close_idx]
+        method_name, jni_desc, ret_java, param_javas = _extract_jni_call_sig(
+            inner_masked, inner_clean, "call_static_method"
+        )
         entry = StaticMethodContract(
             class_name=verifier_class,
             method_name=method_name,
@@ -1085,9 +1207,22 @@ def resolve_manifest_nsc_files(manifest_str: str, resources_str: str) -> list[st
     raise ValueError(f"unexpected android:networkSecurityConfig reference {cfg_ref!r}")
 
 
+_NSC_DOMAIN_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _validate_nsc_domain_host(host: str, origin: str) -> None:
+    """Validate that a network_security_config `<domain>` host is a strict multi-label DNS hostname."""
+    if not host or host != host.strip() or len(host) > 253 or not _NSC_DOMAIN_HOST_RE.fullmatch(host):
+        raise ValueError(f"malformed {origin} <domain> host: {host!r}")
+    if host.rsplit(".", 1)[-1].isdigit():
+        raise ValueError(f"numeric TLD / IP literal not allowed in {origin} <domain>: {host!r}")
+
+
 def _parse_aapt2_bool(raw_rhs: str, label: str) -> bool:
     """Parse an aapt2 xmltree boolean attribute value (e.g. `false`, `(type 0x12)0x0`, `0xffffffff`)."""
-    val = re.sub(r"^\(type\s+0x[0-9a-fA-F]+\)", "", raw_rhs.strip()).split("(")[0].strip().lower()
+    val = re.sub(r"^\(type\s+0x12\)", "", raw_rhs.strip()).split("(")[0].strip().lower()
     if val in ("true", "-1", "0xffffffff"):
         return True
     if val in ("false", "0", "0x0"):
@@ -1095,17 +1230,45 @@ def _parse_aapt2_bool(raw_rhs: str, label: str) -> bool:
     raise ValueError(f"unexpected APK boolean value for {label}: {raw_rhs!r}")
 
 
+def parse_source_nsc_domains_str(xml_text: str) -> list[tuple[str, bool]]:
+    """Validate source `network_security_config.xml` structure and extract ordered `(host, includeSubdomains)` entries."""
+    src_root = ET.fromstring(xml_text)
+    if src_root.tag != "network-security-config" or src_root.attrib:
+        raise ValueError(f"unexpected source XML root <{src_root.tag}> attrs={src_root.attrib!r}")
+    children = list(src_root)
+    if [c.tag for c in children] != ["base-config", "domain-config"]:
+        raise ValueError(f"expected source XML children [base-config, domain-config], got {[c.tag for c in children]}")
+    base_cfg, dom_cfg = children
+    if base_cfg.attrib != {"cleartextTrafficPermitted": "false"} or list(base_cfg):
+        raise ValueError(f"unexpected source XML <base-config>: attrs={base_cfg.attrib!r}, children={len(list(base_cfg))}")
+    if dom_cfg.attrib != {"cleartextTrafficPermitted": "true"}:
+        raise ValueError(f"unexpected source XML <domain-config> attrs: {dom_cfg.attrib!r}")
+    expected: list[tuple[str, bool]] = []
+    seen_hosts: set[str] = set()
+    for d in list(dom_cfg):
+        if d.tag != "domain":
+            raise ValueError(f"unexpected child <{d.tag}> in source XML <domain-config>")
+        if list(d):
+            raise ValueError(f"source XML <domain> must not have nested elements: {d.text!r}")
+        if set(d.attrib) != {"includeSubdomains"}:
+            raise ValueError(f"source XML <domain> has unexpected attributes: {d.attrib!r}")
+        raw_inc = d.attrib["includeSubdomains"]
+        if raw_inc not in ("true", "false"):
+            raise ValueError(f"source XML <domain> has invalid includeSubdomains={raw_inc!r}")
+        host = d.text or ""
+        _validate_nsc_domain_host(host, "source XML")
+        if host in seen_hosts:
+            raise ValueError(f"duplicate host in source XML <domain-config>: {host!r}")
+        seen_hosts.add(host)
+        expected.append((host, raw_inc == "true"))
+    if not expected:
+        raise ValueError("source XML <domain-config> contains no <domain> entries")
+    return expected
+
+
 def parse_source_nsc_domains(src_nsc_path: str) -> list[tuple[str, bool]]:
     """Extract ordered `(host, includeSubdomains)` entries faithfully from source `network_security_config.xml`."""
-    src_root = ET.parse(src_nsc_path).getroot()
-    expected: list[tuple[str, bool]] = []
-    for d in src_root.findall("./domain-config/domain"):
-        host = (d.text or "").strip()
-        raw_inc = d.attrib.get("includeSubdomains")
-        if raw_inc not in ("true", "false"):
-            raise ValueError(f"source XML domain {host!r} has invalid includeSubdomains={raw_inc!r}")
-        expected.append((host, raw_inc == "true"))
-    return expected
+    return parse_source_nsc_domains_str(open(src_nsc_path, encoding="utf-8").read())
 
 
 def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]) -> None:
@@ -1119,6 +1282,14 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
     cur_domain_inc: bool | None = None
     cur_domain_attrs: set[str] = set()
     cur_domain_has_text = False
+
+    def close_frame(tag_name: str) -> None:
+        if tag_name == "domain":
+            if not cur_domain_has_text:
+                raise ValueError("APK <domain> element missing text node")
+            if cur_domain_attrs != {"includeSubdomains"} or cur_domain_inc is None:
+                raise ValueError("APK <domain> element missing includeSubdomains attribute")
+
     for raw in tree_str.splitlines():
         if not raw.strip():
             continue
@@ -1127,9 +1298,12 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
         if s.startswith("N: "):
             continue
         if s.startswith("E: "):
-            tag = s.split()[1]
+            parts = s.split()
+            if len(parts) < 2:
+                raise ValueError(f"malformed APK element line: {s!r}")
+            tag = parts[1]
             while stack and stack[-1][0] >= indent:
-                stack.pop()
+                close_frame(stack.pop()[1])
             parent = stack[-1][1] if stack else None
             if parent is None:
                 if root_seen or tag != "network-security-config":
@@ -1151,6 +1325,8 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
                 raise ValueError(f"unexpected nested APK element <{tag}> inside <{parent}>")
             stack.append((indent, tag))
         elif s.startswith("A: "):
+            while stack and stack[-1][0] >= indent:
+                close_frame(stack.pop()[1])
             if not stack:
                 raise ValueError(f"attribute outside element: {s}")
             cur_tag = stack[-1][1]
@@ -1174,25 +1350,33 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
             else:
                 raise ValueError(f"unexpected attribute {attr_name} on <{cur_tag}>")
         elif s.startswith("T: "):
+            while stack and stack[-1][0] >= indent:
+                close_frame(stack.pop()[1])
             if not stack or stack[-1][1] != "domain":
                 raise ValueError(f"unexpected text node outside <domain>: {s}")
             if cur_domain_has_text:
                 raise ValueError(f"duplicate text node inside <domain>: {s}")
-            m = re.match(r"T:\s+'([^']+)'", s)
+            m = re.fullmatch(r"T:\s+'([^']+)'(?:\s+\(line=\d+\))?", s)
             if not m:
                 raise ValueError(f"unparsed domain text line: {s}")
+            host = m.group(1)
+            _validate_nsc_domain_host(host, "APK xmltree")
             if cur_domain_attrs != {"includeSubdomains"} or cur_domain_inc is None:
-                raise ValueError(f"missing includeSubdomains on domain {m.group(1)}")
+                raise ValueError(f"missing includeSubdomains on domain {host}")
             cur_domain_has_text = True
-            apk_domains.append((m.group(1), cur_domain_inc))
+            apk_domains.append((host, cur_domain_inc))
         else:
             raise ValueError(f"unexpected xmltree line in APK network_security_config: {s!r}")
+    while stack:
+        close_frame(stack.pop()[1])
     if root_children != ["base-config", "domain-config"]:
         raise ValueError(f"expected APK root children [base-config, domain-config], got {root_children}")
     if base_clear is not False:
         raise ValueError(f"unexpected APK base-config cleartext={base_clear}")
     if dom_clear is not True:
         raise ValueError(f"unexpected APK domain-config cleartext={dom_clear}")
+    if not apk_domains:
+        raise ValueError("APK <domain-config> contains no <domain> entries")
     if apk_domains != expected_domains:
         raise ValueError(f"APK domain policy mismatch: apk={len(apk_domains)} expected={len(expected_domains)}")
 
@@ -1350,9 +1534,24 @@ def run_rules_negative_tests() -> int:
             'jni_str!("verifyCertificateChain")',
             'jni_str!(/* keep */ "verifyCertificateChain")',
             1,
-        ).replace("_class: JClass<'local>", "cls: JClass<'local>", 1)
+        )
+        .replace("_class: JClass<'local>", "cls: JClass<'local>", 1)
+        .replace(
+            "#[unsafe(no_mangle)]\n",
+            '#[unsafe(no_mangle)]\n#[doc = "returns [B]"]\n',
+            1,
+        )
+        + '\nfn log_noise() {\n'
+        + '    let _a = "failed .call_method(x) and .call_static_method(y) env.new_string(\\"com.fake.Other\\") /* ok */";\n'
+        + '    let _b = r#"env.call_method(z) #[no_mangle] pub extern "system" fn Java_fake_A_b() {}"#;\n'
+        + '    let _c = cr#"env.call_static_method(w)"#;\n'
+        + "    let _d = ('\"', ')', b'\\x22', '\\u{29}');\n"
+        + "}\n"
     )
-    harmless_kt = _FIXTURE_KT.replace("nativeInit(context: Context)", "nativeInit(context: Context,)", 1)
+    harmless_kt = (
+        _FIXTURE_KT.replace("nativeInit(context: Context)", "nativeInit(context: Context,)", 1)
+        + '\nprivate const val NOISE = """external fun fake(x: Int): Boolean""""\n'
+    )
     harmless_rules = "# public static java.lang.String verifyCertificateChain(java.lang.String, byte[], long, long, byte[][]);\n" + _FIXTURE_RULES
     harmless_contract = parse_rust_jni_contract(harmless_rust, harmless_kt, _FIXTURE_PUBSPEC)
     if harmless_contract != base_contract:
@@ -1839,6 +2038,55 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     )
     validate_apk_xmltree(typed_false_tree, [("crl.example.test", False)])
     dex_neg += 4
+
+    # 5l-5p. Malformed policy domain rejections in APK xmltree and source XML.
+    empty_domain_tree = (
+        "E: network-security-config (line=2)\n"
+        "    E: base-config (line=3)\n"
+        "      A: cleartextTrafficPermitted=false\n"
+        "    E: domain-config (line=4)\n"
+        "      A: cleartextTrafficPermitted=true\n"
+        "        E: domain (line=5)\n"
+        "          A: includeSubdomains=true\n"
+        "        E: domain (line=6)\n"
+        "          A: includeSubdomains=true\n"
+        "            T: 'crl.example.test'\n"
+    )
+    expect_reject(
+        "empty APK <domain> element without text node",
+        lambda: validate_apk_xmltree(empty_domain_tree, [("crl.example.test", True)]),
+    )
+    trailing_text_tree = typed_false_tree.replace("T: 'crl.example.test'", "T: 'crl.example.test' extra", 1)
+    expect_reject(
+        "APK <domain> text line with trailing content",
+        lambda: validate_apk_xmltree(trailing_text_tree, [("crl.example.test", False)]),
+    )
+    wildcard_domain_tree = typed_false_tree.replace("T: 'crl.example.test'", "T: '*.example.test'", 1)
+    expect_reject(
+        "APK <domain> with malformed wildcard hostname",
+        lambda: validate_apk_xmltree(wildcard_domain_tree, [("*.example.test", False)]),
+    )
+    sibling_text_tree = (
+        typed_false_tree
+        + "        T: 'stray.example.test'\n"
+    )
+    expect_reject(
+        "stray T: text node outside <domain> at sibling indent",
+        lambda: validate_apk_xmltree(sibling_text_tree, [("crl.example.test", False)]),
+    )
+    bad_source_xml = (
+        "<network-security-config>"
+        '<base-config cleartextTrafficPermitted="false"/>'
+        '<domain-config cleartextTrafficPermitted="true">'
+        '<domain includeSubdomains="true">  </domain>'
+        "</domain-config>"
+        "</network-security-config>"
+    )
+    expect_reject(
+        "source XML <domain> with empty/whitespace hostname",
+        lambda: parse_source_nsc_domains_str(bad_source_xml),
+    )
+    dex_neg += 5
 
     print(
         f"Release APK JNI, R8 & policy verified: {args.native_lib} exports {contract.native_exports[0].symbol}, "
