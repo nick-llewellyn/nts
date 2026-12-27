@@ -427,12 +427,18 @@ pub struct RawExt {
     pub body: Vec<u8>,
 }
 
-/// Parse a sequence of NTPv4 extension fields starting at `bytes[0]`.
+/// Validate a sequence of NTPv4 extension fields starting at `bytes[0]` and
+/// return borrowed `(field_type, body)` slices pointing into `bytes`.
 ///
-/// Each header is validated (`length` must be a multiple of 4, ≥ 16, and within
-/// remaining bytes). The decoded `body` includes whatever padding was on the
-/// wire — the caller decides how to interpret it per extension type.
-pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
+/// Each header is validated (`length` must be a multiple of 4, ≥ 16, and
+/// within remaining bytes). Returning borrowed slices lets callers on
+/// secret-bearing buffers (such as [`parse_server_response`] over AEAD
+/// `Zeroizing` plaintext) validate every extension header before allocating
+/// any copy, so a truncated or malformed trailing extension never drops
+/// previously copied cookie bytes without zeroizing them, and non-cookie or
+/// oversized encrypted extensions are never copied out of the `Zeroizing`
+/// plaintext buffer at all.
+fn parse_extension_slices(bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtpError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -444,14 +450,25 @@ pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
         if len < EXT_MIN_TOTAL || !len.is_multiple_of(4) || pos + len > bytes.len() {
             return Err(NtpError::InvalidExtensionLength);
         }
-        let body = bytes[pos + EXT_HEADER_LEN..pos + len].to_vec();
-        out.push(RawExt {
-            field_type: ft,
-            body,
-        });
+        out.push((ft, &bytes[pos + EXT_HEADER_LEN..pos + len]));
         pos += len;
     }
     Ok(out)
+}
+
+/// Parse a sequence of NTPv4 extension fields starting at `bytes[0]`.
+///
+/// Each header is validated (`length` must be a multiple of 4, ≥ 16, and within
+/// remaining bytes). The decoded `body` includes whatever padding was on the
+/// wire — the caller decides how to interpret it per extension type.
+pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
+    Ok(parse_extension_slices(bytes)?
+        .into_iter()
+        .map(|(field_type, body)| RawExt {
+            field_type,
+            body: body.to_vec(),
+        })
+        .collect())
 }
 
 /// Encode an NTS Authenticator extension body (RFC 8915 §5.6).
@@ -874,30 +891,30 @@ pub fn parse_server_response(
         return Err(NtpError::Unsynchronized);
     }
 
-    let encrypted_exts = parse_extensions(&plaintext)?;
-    // Wrap every encrypted-extension body in `Zeroizing` *before* the
-    // cookie filter: each body is a copy of AEAD-protected plaintext,
-    // so non-cookie extensions must be wiped on discard too, not
-    // dropped as naked `Vec<u8>`s. `ext.body` was allocated exactly via
-    // `to_vec()` in `parse_extensions` (no growth history) and is moved
-    // — not copied — into the wrapper, so the growth-free construction
-    // discipline holds and no unwiped intermediate is left behind.
+    // Validate every encrypted extension header directly over borrowed
+    // slices into `Zeroizing`-wrapped `plaintext` before allocating any
+    // cookie copy. A malformed trailing extension therefore returns `Err`
+    // without ever having allocated (or dropped unwiped) an earlier
+    // cookie's `Vec<u8>`, and non-cookie or oversized encrypted extensions
+    // never leave the `Zeroizing` plaintext buffer at all. Accepted
+    // cookies are copied once via `to_vec()` (growth-free exact
+    // allocation) and wrapped immediately in `Zeroizing`.
     // Drop oversized cookies rather than failing the packet — see
     // `ServerResponse::oversized_cookies_dropped` for why the sample is
-    // still worth keeping. The bound is applied after the `Zeroizing`
-    // wrap so a rejected cookie is still wiped on discard.
+    // still worth keeping.
+    let encrypted_exts = parse_extension_slices(&plaintext)?;
     let mut oversized_cookies_dropped = 0usize;
     let fresh_cookies = encrypted_exts
         .into_iter()
-        .map(|ext| (ext.field_type, Zeroizing::new(ext.body)))
-        .filter(|(field_type, _)| *field_type == ext_type::NTS_COOKIE)
-        .map(|(_, body)| body)
-        .filter(|body| {
+        .filter_map(|(field_type, body)| {
+            if field_type != ext_type::NTS_COOKIE {
+                return None;
+            }
             if body.len() > crate::nts::cookies::MAX_COOKIE_LEN {
                 oversized_cookies_dropped += 1;
-                return false;
+                return None;
             }
-            true
+            Some(Zeroizing::new(body.to_vec()))
         })
         .collect();
 

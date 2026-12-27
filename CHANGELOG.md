@@ -243,6 +243,28 @@ tarball.
   allowlist, and documents platform-aware egress controls covering TCP
   NTS-KE, UDP NTP, and online HTTP(S) certificate-revocation traffic
   ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
+- **NTS-KE now finishes reading at End of Message (RFC 8915 §4 /
+  §4.1.1) instead of waiting for TLS stream close, and wipes decrypted
+  KE and NTP extension buffers on every path.** Previously,
+  `read_to_end_capped` kept reading until TLS `close_notify` EOF, so a
+  server that dropped TCP without `close_notify` after End of Message
+  failed with `NtsError.network` and a server that held TLS open failed
+  with `NtsError.timeout(phase: TimeoutPhase.keRecordIo)`; the KE wire
+  accumulator also grew from 4 KiB without `Zeroizing`, and partially
+  parsed encrypted NTP extensions dropped earlier cookie copies unwiped
+  on error. The KE reader now frames records incrementally and stops
+  immediately once End of Message completes: trailing bytes already
+  buffered in the same read as End of Message, non-empty End of
+  Message, and clean-EOF truncated messages are still rejected as
+  `NtsError.keProtocol` (and abrupt mid-message drops as
+  `NtsError.network`), whereas any extra bytes sent in later reads
+  after End of Message are no longer read or validated. The KE reader
+  also pre-allocates its `Zeroizing` accumulator once at
+  `NTS_KE_READ_BUDGET` alongside a `Zeroizing` stack read chunk, and
+  `parse_server_response` validates encrypted NTP extension headers
+  directly over borrowed slices from `Zeroizing` plaintext before
+  copying accepted cookies into `Zeroizing<Vec<u8>>`
+  ([#542](https://github.com/nick-llewellyn/nts/pull/542)).
 
 ### Changed
 

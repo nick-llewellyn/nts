@@ -3614,6 +3614,210 @@ mod streaming_read {
             "accumulator {received} must not have grown past cap {cap} before the trip",
         );
     }
+
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        reads: usize,
+        panic_when_empty: bool,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: Vec<std::io::Result<Vec<u8>>>, panic_when_empty: bool) -> Self {
+            Self {
+                steps: steps.into(),
+                reads: 0,
+                panic_when_empty,
+            }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let Some(step) = self.steps.pop_front() else {
+                assert!(
+                    !self.panic_when_empty,
+                    "read_ke_message_capped attempted read #{} after End of Message",
+                    self.reads,
+                );
+                return Ok(0);
+            };
+            let bytes = step?;
+            assert!(
+                bytes.len() <= buf.len(),
+                "scripted chunk {} exceeds read buffer {}",
+                bytes.len(),
+                buf.len(),
+            );
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    /// RFC 8915 §4 / §4.1.1 + `nts-lge4.7` / `nts-lge4.8`:
+    /// `read_ke_message_capped` must stop as soon as the real `EndOfMessage`
+    /// record completes (never issuing another read), must not be fooled by
+    /// `0x8000_0000` bytes inside a `NewCookie` body even when fragmented
+    /// byte-by-byte, and must return a `Zeroizing<Vec<u8>>` pre-allocated at
+    /// `NTS_KE_READ_BUDGET`.
+    #[test]
+    fn read_ke_message_capped_stops_at_eom_ignoring_embedded_eom_bytes_and_zeroizes() {
+        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
+
+        let cookie_with_eom_bytes =
+            vec![0xAA, 0x80, 0x00, 0x00, 0x00, 0xBB, 0x00, 0x00, 0x00, 0x00];
+        let wire = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            ),
+            Record::new(
+                false,
+                RecordKind::NewCookie(Zeroizing::new(cookie_with_eom_bytes.clone())),
+            ),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        // Fragment across 1-byte reads so record headers and embedded EOM
+        // patterns span multiple `read` calls; panic if any read occurs after
+        // the final byte of the real End of Message.
+        let steps: Vec<std::io::Result<Vec<u8>>> = wire.iter().map(|&b| Ok(vec![b])).collect();
+        let mut reader = ScriptedReader::new(steps, true);
+
+        let buf = read_ke_message_capped(&mut reader, NTS_KE_READ_BUDGET)
+            .expect("must return immediately at End of Message");
+        assert_zeroizing_vec(&buf);
+        assert!(
+            buf.capacity() >= NTS_KE_READ_BUDGET,
+            "buffer must be pre-allocated at cap {} (got {})",
+            NTS_KE_READ_BUDGET,
+            buf.capacity(),
+        );
+        assert_eq!(&*buf, &wire);
+        assert_eq!(reader.reads, wire.len());
+
+        let records = parse_message(&buf).expect("complete wire message must parse");
+        assert!(records.iter().any(|r| matches!(
+            &r.kind,
+            RecordKind::NewCookie(c) if c.as_slice() == cookie_with_eom_bytes.as_slice()
+        )));
+    }
+
+    /// `nts-lge4.7`: trailing bytes arriving after `EndOfMessage` in the same
+    /// read remain in the returned buffer so `parse_message` rejects them.
+    #[test]
+    fn read_ke_message_capped_preserves_trailing_bytes_after_eom_in_same_read() {
+        let mut wire = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut reader = ScriptedReader::new(vec![Ok(wire)], true);
+
+        let buf = read_ke_message_capped(&mut reader, NTS_KE_READ_BUDGET)
+            .expect("framing reader returns on EOM");
+        assert_eq!(reader.reads, 1);
+        match parse_message(&buf) {
+            Err(CodecError::BodyLengthMismatch {
+                actual: 4,
+                expected: 0,
+            }) => {}
+            other => panic!("expected trailing-bytes BodyLengthMismatch, got {other:?}"),
+        }
+    }
+
+    /// `nts-lge4.7`: a non-empty `EndOfMessage` record stops reading once its
+    /// declared body arrives so `parse_message` rejects it immediately instead
+    /// of waiting for EOF.
+    #[test]
+    fn read_ke_message_capped_returns_promptly_on_non_empty_eom() {
+        let mut wire = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        // Replace the valid empty EndOfMessage with a critical EndOfMessage
+        // (type 0) carrying a 2-byte body.
+        wire.truncate(wire.len() - 4);
+        wire.extend_from_slice(&[0x80, 0x00, 0x00, 0x02, 0xCA, 0xFE]);
+        let mut reader = ScriptedReader::new(vec![Ok(wire)], true);
+
+        let buf = read_ke_message_capped(&mut reader, NTS_KE_READ_BUDGET)
+            .expect("framing reader returns once non-empty EOM record finishes");
+        assert_eq!(reader.reads, 1);
+        assert!(matches!(
+            parse_message(&buf),
+            Err(CodecError::NonEmptyEndOfMessage)
+        ));
+    }
+
+    /// `nts-lge4.7` / `nts-lge4.8`: retries `Interrupted`, enforces `cap`
+    /// before extending, accepts an exact-cap message ending in EOM, and
+    /// surfaces clean-EOF truncation and abrupt `UnexpectedEof` failures.
+    #[test]
+    fn read_ke_message_capped_handles_interrupted_cap_and_truncation() {
+        // Interrupted retry + exact-cap fit ending in EOM.
+        let exact_wire = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        let exact_cap = exact_wire.len();
+        let mut exact_reader = ScriptedReader::new(
+            vec![
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "EINTR",
+                )),
+                Ok(exact_wire.clone()),
+            ],
+            true,
+        );
+        let exact_buf = read_ke_message_capped(&mut exact_reader, exact_cap)
+            .expect("exact-cap message with EINTR must succeed");
+        assert_eq!(&*exact_buf, &exact_wire);
+        assert_eq!(exact_buf.capacity(), exact_cap);
+
+        // One-byte overshoot trips ResponseTooLarge before appending.
+        let mut overshoot_reader = ScriptedReader::new(
+            vec![
+                Ok(exact_wire[..exact_cap - 1].to_vec()),
+                Ok(vec![0x00, 0x00]),
+            ],
+            false,
+        );
+        match read_ke_message_capped(&mut overshoot_reader, exact_cap) {
+            Err(KeError::ResponseTooLarge { received, cap }) => {
+                assert_eq!(cap, exact_cap);
+                assert_eq!(received, exact_cap + 1);
+            }
+            other => panic!("expected ResponseTooLarge, got {other:?}"),
+        }
+
+        // Clean EOF before EndOfMessage yields MissingTerminator at parse_message.
+        let truncated = exact_wire[..exact_wire.len() - 4].to_vec();
+        let mut eof_reader = ScriptedReader::new(vec![Ok(truncated.clone())], false);
+        let eof_buf = read_ke_message_capped(&mut eof_reader, NTS_KE_READ_BUDGET)
+            .expect("clean EOF returns partial buffer for codec classification");
+        assert!(matches!(
+            parse_message(&eof_buf),
+            Err(CodecError::MissingTerminator)
+        ));
+
+        // Abrupt UnexpectedEof mid-message fails with KeError::Io.
+        let mut abrupt_reader = ScriptedReader::new(
+            vec![
+                Ok(truncated),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed without close_notify",
+                )),
+            ],
+            false,
+        );
+        assert!(matches!(
+            read_ke_message_capped(&mut abrupt_reader, NTS_KE_READ_BUDGET),
+            Err(KeError::Io(_))
+        ));
+    }
 }
 
 mod alpn_verification {
@@ -5907,41 +6111,7 @@ pub(crate) mod loopback_preferred_aeads {
     /// Spawn a loopback TLS 1.3 NTS-KE server that reads one client request
     /// and writes `reply` verbatim before closing cleanly.
     pub(crate) fn spawn_raw_ke_reply_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
-        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        let handle = std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().expect("accept client");
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
-            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-            let mut req_buf = Vec::new();
-            let mut chunk = [0u8; 256];
-            loop {
-                let n = stream.read(&mut chunk).expect("read client KE request");
-                assert!(n > 0, "client closed before full KE request");
-                req_buf.extend_from_slice(&chunk[..n]);
-                if crate::nts::records::parse_message(&req_buf).is_ok() {
-                    break;
-                }
-            }
-            stream.write_all(&reply).expect("write KE reply");
-            stream.flush().expect("flush KE reply");
-            conn.send_close_notify();
-            let _ = conn.write_tls(&mut tcp);
-        });
-        (port, handle)
+        spawn_ke_reply_server_with_post_action(reply, LoopbackPostReply::CleanCloseNotify)
     }
 
     /// Thread-scoped log capture `(target, message)` for verifying handshake
@@ -6126,5 +6296,194 @@ pub(crate) mod loopback_preferred_aeads {
         bad_server
             .join()
             .expect("invalid-server-record loopback server");
+    }
+
+    enum LoopbackPostReply {
+        /// Flush the reply and immediately close TCP without TLS `close_notify`.
+        DropWithoutCloseNotify,
+        /// Flush the reply and keep the TLS/TCP stream open until signaled.
+        HoldOpen(std::sync::mpsc::Receiver<()>),
+        /// Flush the reply and send a clean TLS `close_notify`.
+        CleanCloseNotify,
+    }
+
+    fn spawn_ke_reply_server_with_post_action(
+        reply: Vec<u8>,
+        post: LoopbackPostReply,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            {
+                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 256];
+                loop {
+                    let n = stream.read(&mut chunk).expect("read client KE request");
+                    assert!(n > 0, "client closed before full KE request");
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if crate::nts::records::parse_message(&req_buf).is_ok() {
+                        break;
+                    }
+                }
+                stream.write_all(&reply).expect("write KE reply");
+                stream.flush().expect("flush KE reply");
+            }
+            match post {
+                LoopbackPostReply::DropWithoutCloseNotify => {
+                    drop(tcp);
+                }
+                LoopbackPostReply::HoldOpen(release_rx) => {
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("client must finish at End of Message before server closes TLS");
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut tcp);
+                }
+                LoopbackPostReply::CleanCloseNotify => {
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut tcp);
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    fn valid_eom_ke_reply() -> Vec<u8> {
+        serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            ),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(vec![0x5A; 16]))),
+            Record::new(true, RecordKind::EndOfMessage),
+        ])
+    }
+
+    /// `nts-lge4.7` repro #1: a server that sends a complete NTS-KE response
+    /// ending in `EndOfMessage` and drops TCP without TLS `close_notify` must
+    /// succeed promptly instead of failing with `UnexpectedEof`.
+    #[test]
+    fn loopback_eom_succeeds_when_peer_drops_tcp_without_close_notify() {
+        let (port, server) = spawn_ke_reply_server_with_post_action(
+            valid_eom_ke_reply(),
+            LoopbackPostReply::DropWithoutCloseNotify,
+        );
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let outcome = perform_handshake(&req, &clock)
+            .expect("complete EOM response must succeed without peer close_notify");
+        assert_eq!(outcome.aead_id, aead::AES_SIV_CMAC_256);
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].as_slice(), &[0x5A; 16]);
+        server.join().expect("drop-without-close-notify server");
+    }
+
+    /// `nts-lge4.7` repro #2: a server that sends a complete NTS-KE response
+    /// ending in `EndOfMessage` and keeps the TLS connection open must still
+    /// succeed promptly instead of stalling until `KeRecordIo` timeout.
+    #[test]
+    fn loopback_eom_succeeds_promptly_when_peer_holds_connection_open() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (port, server) = spawn_ke_reply_server_with_post_action(
+            valid_eom_ke_reply(),
+            LoopbackPostReply::HoldOpen(release_rx),
+        );
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let outcome = perform_handshake(&req, &clock)
+            .expect("complete EOM response must return before peer closes TLS");
+        assert_eq!(outcome.aead_id, aead::AES_SIV_CMAC_256);
+        assert_eq!(outcome.cookies.len(), 1);
+        // Only now release the server thread — proving `perform_handshake`
+        // returned while the peer was still holding TLS open.
+        release_tx
+            .send(())
+            .expect("server must still be holding the connection open");
+        server.join().expect("hold-open server");
+    }
+
+    /// `nts-lge4.7`: truncated responses (with or without `close_notify`) and
+    /// trailing bytes sent after `EndOfMessage` in the same TLS record must
+    /// still fail the handshake.
+    #[test]
+    fn loopback_eom_still_rejects_truncated_and_trailing_byte_responses() {
+        let clock = SequentialReader::bind();
+        let complete = valid_eom_ke_reply();
+        let truncated = complete[..complete.len() - 4].to_vec();
+
+        // 1. Truncated response + TCP drop without close_notify -> I/O error.
+        let (p1, s1) = spawn_ke_reply_server_with_post_action(
+            truncated.clone(),
+            LoopbackPostReply::DropWithoutCloseNotify,
+        );
+        let err1 = perform_handshake(
+            &make_loopback_ke_request(p1, decode_hex(TEST_CA_DER_HEX)),
+            &clock,
+        )
+        .expect_err("truncated response without close_notify must fail");
+        assert!(
+            matches!(err1.error, KeError::Io(_)),
+            "expected KeError::Io for abrupt truncated stream, got {err1:?}",
+        );
+        s1.join().expect("truncated drop server");
+
+        // 2. Truncated response + clean close_notify -> MissingTerminator.
+        let (p2, s2) =
+            spawn_ke_reply_server_with_post_action(truncated, LoopbackPostReply::CleanCloseNotify);
+        let err2 = perform_handshake(
+            &make_loopback_ke_request(p2, decode_hex(TEST_CA_DER_HEX)),
+            &clock,
+        )
+        .expect_err("truncated response with close_notify must fail");
+        assert!(
+            matches!(err2.error, KeError::Codec(CodecError::MissingTerminator)),
+            "expected MissingTerminator, got {err2:?}",
+        );
+        s2.join().expect("truncated close_notify server");
+
+        // 3. Trailing bytes after EndOfMessage in the same TLS write -> BodyLengthMismatch.
+        let mut with_trailing = complete;
+        with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (p3, s3) = spawn_ke_reply_server_with_post_action(
+            with_trailing,
+            LoopbackPostReply::HoldOpen(release_rx),
+        );
+        let err3 = perform_handshake(
+            &make_loopback_ke_request(p3, decode_hex(TEST_CA_DER_HEX)),
+            &clock,
+        )
+        .expect_err("trailing bytes after EOM in same read must fail");
+        assert!(
+            matches!(
+                err3.error,
+                KeError::Codec(CodecError::BodyLengthMismatch {
+                    actual: 4,
+                    expected: 0,
+                })
+            ),
+            "expected BodyLengthMismatch, got {err3:?}",
+        );
+        release_tx
+            .send(())
+            .expect("trailing-bytes server must still be holding TLS open");
+        s3.join().expect("trailing-bytes server");
     }
 }

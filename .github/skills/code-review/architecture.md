@@ -176,9 +176,14 @@ Check on any diff touching those files:
   `Zeroizing<Vec<u8>>` or `Zeroizing<Box<[u8]>>`, wrapped at the parse
   site so discard paths wipe too, not only the success path.
 - **Growth-free construction.** Secret vectors are built with
-  `to_vec()`, `clone()`, or `vec![0u8; N]` — never `push`, `extend`,
-  or `reserve`. Reallocation during growth leaves copies `Zeroize`
-  cannot reach. A `push` loop building a secret is Critical/Bug.
+  `to_vec()`, `clone()`, or `vec![0u8; N]` — never unbounded `push`,
+  `extend`, or `reserve`. Reallocation during growth leaves copies
+  `Zeroize` cannot reach. An unbounded `push`/`extend` loop building
+  a secret is Critical/Bug; the sole permitted append exception is a
+  streaming accumulator that reserves its full fixed ceiling once up
+  front (`Zeroizing::new(Vec::with_capacity(cap))`) before storing
+  any secret bytes and rejects every append beyond `cap` so no
+  reallocation can occur.
 - **No `shrink_to_fit` on a secret vector.** Redundant with
   `zeroize >= 1.8`, and it may itself reallocate and free a
   non-zeroised buffer.
