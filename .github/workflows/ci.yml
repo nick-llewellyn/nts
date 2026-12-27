@@ -96,6 +96,7 @@ jobs:
               - 'android/**'
               - 'example/android/**'
               - 'example/pubspec.yaml'
+              - 'tool/check_android_jni_contract.py'
               - 'tool/test_android_kgp_gate.sh'
               - 'tool/test_revocation_check.sh'
 
@@ -993,12 +994,15 @@ jobs:
     # makes the matrix testable ahead of that upstream work. See
     # NTS-162.
     #
-    # Keep the standalone matrix and AAR resolution checks. Then compile
-    # the supported example configuration with the real Flutter embedding
-    # and check what the consuming APK actually packages. Apple target
-    # coverage is tracked separately in NTS-191.
+    # Keep the standalone matrix and classpath checks. Then compile the
+    # supported example configuration with the real Flutter embedding and R8
+    # release shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`)
+    # to verify the JNI contract, keep rules, exported Rust symbol, and
+    # bundled `network_security_config.xml` inside the release APK. Apple
+    # target coverage is tracked separately in NTS-191.
     # Use the full Rust filter: cargo check alone doesn't link the Android
-    # library, and Cargo.lock also selects the verifier AAR version.
+    # library or verify `Java_com_nllewellyn_nts_PlatformInit_nativeInit` and
+    # Rust-side `call_static_method` JNI signatures against the minified DEX.
     name: Android KGP gate matrix
     runs-on: ubuntu-latest
     needs: changes
@@ -1040,7 +1044,7 @@ jobs:
         with:
           gradle-version: ${{ steps.gradle-version.outputs.version }}
 
-      - name: Exercise plugin registration after a missing JNI symbol
+      - name: Exercise plugin registration and Rust-derived JNI lookup on the JVM
         run: sh tool/test_android_kgp_gate.sh --test-startup
 
       - name: Exercise the CRL check against a local server
@@ -1055,7 +1059,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Build and inspect the example Android APK
+      - name: Build and inspect the R8-minified example Android release APK
         working-directory: example
         env:
           GRADLE_OPTS: -Dorg.gradle.daemon=false
@@ -1066,228 +1070,12 @@ jobs:
           # r27, below the build hook's r28 floor for 16 KB page alignment.
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:?Missing latest Android NDK}"
           flutter pub get
-          flutter build apk --debug --no-pub --target-platform android-arm64
-          apk=build/app/outputs/flutter-apk/app-debug.apk
+          flutter build apk --release --no-pub --target-platform android-arm64
+          apk=build/app/outputs/flutter-apk/app-release.apk
           unzip -t "$apk" lib/arm64-v8a/libnts_rust.so
-          # Check defined classes rather than strings or classpath references.
-          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" dex packages \
-            --defined-only "$apk" > "$RUNNER_TEMP/nts-apk-classes.txt"
-          for cls in com.nllewellyn.nts.NtsPlugin com.nllewellyn.nts.PlatformInit \
-                     com.nllewellyn.nts.AndroidCertVerifier \
-                     com.nllewellyn.nts.RevocationCheck; do
-            awk -v cls="$cls" '$NF == cls { found=1 } END { exit !found }' \
-              "$RUNNER_TEMP/nts-apk-classes.txt" || {
-                echo "Missing class in $apk: $cls" >&2
-                exit 1
-              }
-          done
-          if awk '$NF == "org.rustls.platformverifier.CertificateVerifier" { found=1 } END { exit !found }' \
-            "$RUNNER_TEMP/nts-apk-classes.txt"; then
-            echo "Unexpected rustls-platform-verifier AAR class in $apk" >&2
-            exit 1
-          fi
           aapt2=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n 1)
           [ -n "$aapt2" ] || { echo "Missing aapt2 in $ANDROID_HOME/build-tools" >&2; exit 1; }
-          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/nts-apk-manifest.xml"
-          "$aapt2" dump resources "$apk" > "$RUNNER_TEMP/nts-apk-resources.txt"
-          python3 - "$apk" "$aapt2" "$RUNNER_TEMP/nts-apk-manifest.xml" "$RUNNER_TEMP/nts-apk-resources.txt" \
-            ../android/src/main/res/xml/network_security_config.xml <<'PY'
-          import re, subprocess, sys, xml.etree.ElementTree as ET
-          apk_path, aapt2_bin, manifest_xml, res_txt, src_nsc = sys.argv[1:6]
-          ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
-
-          def resolve_manifest_nsc_file(manifest_str, resources_str):
-            mroot = ET.fromstring(manifest_str)
-            apps = mroot.findall("application")
-            if len(apps) != 1:
-              raise ValueError(f"expected 1 <application> in APK manifest, got {len(apps)}")
-            cfg_ref = apps[0].attrib.get(f"{ANDROID_NS}networkSecurityConfig")
-            if not cfg_ref:
-              raise ValueError("APK merged manifest <application> missing android:networkSecurityConfig")
-            res_map = {}
-            cur_id = None
-            cur_name = None
-            for line in resources_str.splitlines():
-              m = re.match(r"^\s*resource\s+(0x[0-9a-fA-F]+)\s+(\S+)", line)
-              if m:
-                cur_id, cur_name = m.group(1).lower(), m.group(2)
-                continue
-              if cur_id is not None:
-                fm = re.search(r"\(file\)\s+(\S+)\s+type=XML", line)
-                if fm:
-                  res_map[cur_id] = (cur_name, fm.group(1))
-                  cur_id = None
-            if cfg_ref.startswith("@ref/0x"):
-              rid = cfg_ref[len("@ref/"):].lower()
-              if rid not in res_map:
-                raise ValueError(f"manifest networkSecurityConfig {cfg_ref} not found in APK resources")
-              rname, rfile = res_map[rid]
-              if rname != "xml/network_security_config":
-                raise ValueError(f"manifest points to {rname} ({rfile}), expected xml/network_security_config")
-              return rfile
-            if cfg_ref == "@xml/network_security_config":
-              matches = [rf for rn, rf in res_map.values() if rn == "xml/network_security_config"]
-              if len(matches) != 1:
-                raise ValueError(f"expected 1 xml/network_security_config resource, got {matches}")
-              return matches[0]
-            raise ValueError(f"unexpected android:networkSecurityConfig reference {cfg_ref!r}")
-
-          def validate_apk_xmltree(tree_str, expected_domains):
-            stack = []  # list of (indent, tag)
-            root_seen = False
-            root_children = []
-            base_clear = None
-            dom_clear = None
-            apk_domains = []
-            cur_domain_inc = None
-            cur_domain_attrs = set()
-            for raw in tree_str.splitlines():
-              if not raw.strip():
-                continue
-              indent = len(raw) - len(raw.lstrip(" "))
-              s = raw.strip()
-              if s.startswith("N: "):
-                continue
-              if s.startswith("E: "):
-                tag = s.split()[1]
-                while stack and stack[-1][0] >= indent:
-                  stack.pop()
-                parent = stack[-1][1] if stack else None
-                if parent is None:
-                  if root_seen or tag != "network-security-config":
-                    raise ValueError(f"unexpected APK root tag <{tag}>")
-                  root_seen = True
-                elif parent == "network-security-config":
-                  if tag not in ("base-config", "domain-config"):
-                    raise ValueError(f"unexpected top-level APK element <{tag}>")
-                  root_children.append(tag)
-                elif parent == "base-config":
-                  raise ValueError(f"<base-config> in APK must be empty, found <{tag}>")
-                elif parent == "domain-config":
-                  if tag != "domain":
-                    raise ValueError(f"unexpected element <{tag}> inside APK <domain-config>")
-                  cur_domain_inc = None
-                  cur_domain_attrs = set()
-                else:
-                  raise ValueError(f"unexpected nested APK element <{tag}> inside <{parent}>")
-                stack.append((indent, tag))
-              elif s.startswith("A: "):
-                if not stack:
-                  raise ValueError(f"attribute outside element: {s}")
-                cur_tag = stack[-1][1]
-                attr_name = s[3:].split("=", 1)[0].split("(")[0].strip()
-                attr_val = s.split("=", 1)[1].split("(")[0].strip()
-                if cur_tag == "base-config":
-                  if attr_name != "cleartextTrafficPermitted" or base_clear is not None:
-                    raise ValueError(f"unexpected APK <base-config> attribute {attr_name}")
-                  base_clear = attr_val
-                elif cur_tag == "domain-config":
-                  if attr_name != "cleartextTrafficPermitted" or dom_clear is not None:
-                    raise ValueError(f"unexpected APK <domain-config> attribute {attr_name}")
-                  dom_clear = attr_val
-                elif cur_tag == "domain":
-                  if attr_name != "includeSubdomains" or attr_name in cur_domain_attrs:
-                    raise ValueError(f"unexpected APK <domain> attribute {attr_name}")
-                  cur_domain_attrs.add(attr_name)
-                  cur_domain_inc = attr_val in ("true", "-1", "0xffffffff")
-                else:
-                  raise ValueError(f"unexpected attribute {attr_name} on <{cur_tag}>")
-              elif s.startswith("T: "):
-                if not stack or stack[-1][1] != "domain":
-                  raise ValueError(f"unexpected text node outside <domain>: {s}")
-                m = re.match(r"T:\s+'([^']+)'", s)
-                if not m:
-                  raise ValueError(f"unparsed domain text line: {s}")
-                if cur_domain_attrs != {"includeSubdomains"}:
-                  raise ValueError(f"missing includeSubdomains on domain {m.group(1)}")
-                apk_domains.append((m.group(1), cur_domain_inc))
-            if root_children != ["base-config", "domain-config"]:
-              raise ValueError(f"expected APK root children [base-config, domain-config], got {root_children}")
-            if base_clear not in ("false", "0", "0x0"):
-              raise ValueError(f"unexpected APK base-config cleartext={base_clear}")
-            if dom_clear not in ("true", "-1", "0xffffffff"):
-              raise ValueError(f"unexpected APK domain-config cleartext={dom_clear}")
-            if apk_domains != expected_domains:
-              raise ValueError(f"APK domain policy mismatch: apk={len(apk_domains)} expected={len(expected_domains)}")
-
-          def expect_reject(label, fn):
-            try:
-              fn()
-            except ValueError:
-              return
-            raise AssertionError(f"APK validator negative test failed: {label} was accepted")
-
-          def inject_xmltree_child(tree_text, parent_tag, child_tag):
-            lines = tree_text.splitlines()
-            parent_idx = None
-            parent_indent = None
-            pattern = re.compile(rf"^(\s*)E:\s+{re.escape(parent_tag)}(?:\s|$)")
-            for idx, line in enumerate(lines):
-              m = pattern.match(line)
-              if m:
-                parent_idx = idx
-                parent_indent = len(m.group(1))
-                break
-            if parent_idx is None:
-              raise AssertionError(f"APK negative test setup failed: missing E: {parent_tag}")
-            insert_idx = parent_idx + 1
-            child_elem_indent = None
-            first_child_indent = None
-            while insert_idx < len(lines):
-              cur = lines[insert_idx]
-              if not cur.strip():
-                insert_idx += 1
-                continue
-              cur_indent = len(cur) - len(cur.lstrip(" "))
-              if cur_indent <= parent_indent:
-                break
-              if first_child_indent is None:
-                first_child_indent = cur_indent
-              if cur.lstrip(" ").startswith("E: ") and (child_elem_indent is None or cur_indent < child_elem_indent):
-                child_elem_indent = cur_indent
-              insert_idx += 1
-            child_indent = child_elem_indent if child_elem_indent is not None else (
-              first_child_indent if first_child_indent is not None else parent_indent + 2
-            )
-            lines.insert(insert_idx, f"{' ' * child_indent}E: {child_tag} (line=999)")
-            mutated = "\n".join(lines) + "\n"
-            if mutated == tree_text:
-              raise AssertionError(f"APK negative test setup failed: injecting {child_tag} under {parent_tag} was a no-op")
-            return mutated
-
-          manifest_str = open(manifest_xml, encoding="utf-8").read()
-          resources_str = open(res_txt, encoding="utf-8").read()
-          resolved_file = resolve_manifest_nsc_file(manifest_str, resources_str)
-          src_root = ET.parse(src_nsc).getroot()
-          expected = [(d.text.strip(), True) for d in src_root.findall("./domain-config/domain")]
-          tree_str = subprocess.check_output(
-            [aapt2_bin, "dump", "xmltree", apk_path, "--file", resolved_file],
-            text=True,
-          )
-          validate_apk_xmltree(tree_str, expected)
-
-          # Negative self-tests for APK manifest resolution & xmltree validation.
-          alt_manifest, sub_count = re.subn(
-            r'android:networkSecurityConfig="[^"]+"',
-            'android:networkSecurityConfig="@ref/0x7f10dead"',
-            manifest_str,
-            count=1,
-          )
-          if sub_count != 1:
-            raise AssertionError("APK negative test setup failed: android:networkSecurityConfig not found in manifest")
-          alt_resources = resources_str + "\n    resource 0x7f10dead xml/other_config\n      () (file) res/xml/other_config.xml type=XML\n"
-          expect_reject("manifest pointing to different config", lambda: resolve_manifest_nsc_file(alt_manifest, alt_resources))
-          expect_reject(
-            "APK base-config with trust-anchors",
-            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "base-config", "trust-anchors"), expected),
-          )
-          expect_reject(
-            "APK domain-config with trust-anchors",
-            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "domain-config", "trust-anchors"), expected),
-          )
-          expect_reject(
-            "APK top-level debug-overrides",
-            lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "network-security-config", "debug-overrides"), expected),
-          )
-          print(f"APK policy verified: manifest -> {resolved_file}, {len(expected)} CRL domains match 1:1 (4 negative self-tests passed)")
-          PY
+          python3 ../tool/check_android_jni_contract.py check-apk \
+            --apk "$apk" \
+            --apkanalyzer "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" \
+            --aapt2 "$aapt2"

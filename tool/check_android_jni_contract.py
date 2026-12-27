@@ -1,0 +1,1301 @@
+#!/usr/bin/env python3
+"""Enforce the Android JNI contract, R8 keep rules, and release APK invariants.
+
+Single-source-of-truth verifier for the Android JNI boundary:
+  1. Parses `rust/src/android_init.rs` (comment-stripped) to extract:
+     - exported `#[unsafe(no_mangle)] pub extern "system" fn Java_*` symbols,
+     - the class loaded via `loadClass(...)`, and
+     - every `call_static_method(..., jni_str!(...), jni_sig!(...), ...)` call.
+  2. Cross-checks `android/src/main/kotlin/.../PlatformInit.kt` for `external fun`
+     parameter/return types matching each Rust `Java_*` export, and parses
+     `pubspec.yaml` for the Flutter Android `pluginClass`.
+  3. Validates `android/consumer-rules.pro` against the extracted contract
+     (`check-rules`), including negative self-tests for drift on either side.
+  4. Emits the extracted contract as JSON (`emit-jni-spec`) so
+     `tool/test_android_kgp_gate.sh --test-startup` executes the real JVM JNI
+     `GetStaticMethodID` lookups and calls directly from `rust/src/android_init.rs`.
+  5. Validates an R8-minified release APK (`check-apk`):
+     - proves R8 minification actually ran (internal `RevocationCheck` is not
+       left un-obfuscated),
+     - verifies every contract class and exact `.method` modifiers + JNI
+       descriptor survived R8 in the APK DEX (`apkanalyzer dex code`),
+     - verifies `lib/arm64-v8a/libnts_rust.so` exports every Rust `Java_*`
+       JNI symbol as a defined dynamic symbol,
+     - verifies `org.rustls.platformverifier.CertificateVerifier` is absent, and
+     - resolves the merged manifest's `android:networkSecurityConfig` resource
+       and checks 1-to-1 structure and domain parity against the source XML.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+_PRIMITIVE_JNI_MAP: dict[str, tuple[str, str]] = {
+    "jboolean": ("Z", "boolean"),
+    "boolean": ("Z", "boolean"),
+    "jbyte": ("B", "byte"),
+    "byte": ("B", "byte"),
+    "jchar": ("C", "char"),
+    "char": ("C", "char"),
+    "jshort": ("S", "short"),
+    "short": ("S", "short"),
+    "jint": ("I", "int"),
+    "int": ("I", "int"),
+    "jlong": ("J", "long"),
+    "long": ("J", "long"),
+    "jfloat": ("F", "float"),
+    "float": ("F", "float"),
+    "jdouble": ("D", "double"),
+    "double": ("D", "double"),
+    "void": ("V", "void"),
+    "()": ("V", "void"),
+}
+
+_KOTLIN_PRIMITIVE_MAP: dict[str, tuple[str, str]] = {
+    "Boolean": ("Z", "boolean"),
+    "Byte": ("B", "byte"),
+    "Char": ("C", "char"),
+    "Short": ("S", "short"),
+    "Int": ("I", "int"),
+    "Long": ("J", "long"),
+    "Float": ("F", "float"),
+    "Double": ("D", "double"),
+    "Unit": ("V", "void"),
+    "String": ("Ljava/lang/String;", "java.lang.String"),
+    "ByteArray": ("[B", "byte[]"),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class StaticMethodContract:
+    class_name: str
+    method_name: str
+    jni_descriptor: str
+    java_return: str
+    java_params: tuple[str, ...]
+
+    @property
+    def proguard_signature(self) -> str:
+        params = ", ".join(self.java_params)
+        return f"public static {self.java_return} {self.method_name}({params})"
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeExportContract:
+    symbol: str
+    class_name: str
+    method_name: str
+    visibility: str
+    rust_param_count: int
+    jni_descriptor: str
+    java_return: str
+    java_params: tuple[str, ...]
+
+    @property
+    def proguard_signature(self) -> str:
+        params = ", ".join(self.java_params)
+        return f"{self.visibility} static native {self.java_return} {self.method_name}({params})"
+
+
+@dataclasses.dataclass(frozen=True)
+class AndroidJniContract:
+    native_exports: tuple[NativeExportContract, ...]
+    verifier_class: str
+    static_methods: tuple[StaticMethodContract, ...]
+    plugin_class: str
+
+
+def strip_c_like_comments(src: str, *, nested_block: bool, rust_raw_strings: bool) -> str:
+    """Strip // and /* */ comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    char_lit_re = re.compile(r"'(?:[^'\\\n]|\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'")
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment (nested in Rust and Kotlin)
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if nested_block and src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            if depth != 0:
+                raise ValueError("unclosed block comment")
+            out.append(" ")
+            continue
+
+        # Rust raw string literals: r"...", r#"..."#, br#"..."#
+        if rust_raw_strings and (
+            (ch == "r" and (nxt in ('"', "#")))
+            or (ch == "b" and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"))
+        ):
+            start = i
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                closer = '"' + ("#" * hashes)
+                end = src.find(closer, j)
+                if end < 0:
+                    raise ValueError("unclosed raw string literal")
+                end += len(closer)
+                out.append(src[start:end])
+                i = end
+                continue
+
+        # Kotlin triple-quoted strings
+        if not rust_raw_strings and src[i : i + 3] == '"""':
+            end = src.find('"""', i + 3)
+            if end < 0:
+                raise ValueError("unclosed Kotlin raw string literal")
+            end += 3
+            out.append(src[i:end])
+            i = end
+            continue
+
+        # Normal double-quoted string literal
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(src[start:i])
+            continue
+
+        # Character literal (do not consume Rust lifetimes like 'local)
+        if ch == "'":
+            m = char_lit_re.match(src, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def jni_sig_type_to_jvm(token: str) -> tuple[str, str]:
+    """Convert a jni_sig! type token into (jvm_descriptor, java_type_name)."""
+    t = re.sub(r"\s+", "", token)
+    if not t:
+        raise ValueError("empty JNI signature type")
+    dims = 0
+    while t.endswith("[]"):
+        dims += 1
+        t = t[:-2]
+    if t in _PRIMITIVE_JNI_MAP:
+        desc, java_name = _PRIMITIVE_JNI_MAP[t]
+        if dims > 0 and desc == "V":
+            raise ValueError(f"void array is invalid: {token!r}")
+        return ("[" * dims) + desc, java_name + ("[]" * dims)
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+", t):
+        desc = "L" + t.replace(".", "/") + ";"
+        return ("[" * dims) + desc, t + ("[]" * dims)
+    raise ValueError(f"unrecognized jni_sig! type token: {token!r}")
+
+
+def demangle_jni_symbol(symbol: str) -> tuple[str, str]:
+    """Demangle `Java_<pkg>_<Class>_<method>` (short form) into (fq_class, method)."""
+    if not symbol.startswith("Java_"):
+        raise ValueError(f"not a JNI Java_ symbol: {symbol!r}")
+    body = symbol[len("Java_") :]
+    if "__" in body:
+        raise ValueError(f"overloaded JNI symbol not supported without explicit signature: {symbol!r}")
+    # Split on underscores that are NOT JNI escape sequences (_1, _2, _3, _0xxxx).
+    parts: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i] == "_":
+            if i + 1 < n and body[i + 1] == "1":
+                cur.append("_")
+                i += 2
+            elif i + 1 < n and body[i + 1] == "2":
+                cur.append(";")
+                i += 2
+            elif i + 1 < n and body[i + 1] == "3":
+                cur.append("[")
+                i += 2
+            elif i + 5 < n and body[i + 1] == "0" and re.fullmatch(r"[0-9a-fA-F]{4}", body[i + 2 : i + 6]):
+                cur.append(chr(int(body[i + 2 : i + 6], 16)))
+                i += 6
+            else:
+                parts.append("".join(cur))
+                cur = []
+                i += 1
+        else:
+            cur.append(body[i])
+            i += 1
+    parts.append("".join(cur))
+    if len(parts) < 2 or any(not p for p in parts):
+        raise ValueError(f"malformed JNI symbol: {symbol!r}")
+    return ".".join(parts[:-1]), parts[-1]
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
+    """Given text[open_idx] == '(', return (inner_text, close_idx)."""
+    if text[open_idx] != "(":
+        raise ValueError(f"expected '(' at offset {open_idx}")
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+        i += 1
+    raise ValueError(f"unbalanced '(' starting at offset {open_idx}")
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split text on sep outside (), [], {}, <>, and string literals."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            cur.append(text[start:i])
+            continue
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_kotlin_external_methods(
+    kotlin_src: str,
+) -> dict[tuple[str, str], tuple[str, str, str, tuple[str, ...]]]:
+    """Parse `external fun` declarations in a Kotlin source file.
+
+    Returns {(fq_class, method_name): (visibility, jni_descriptor, java_return, java_params)}.
+    """
+    clean = strip_c_like_comments(kotlin_src, nested_block=True, rust_raw_strings=False)
+    pkg_m = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)", clean, re.M)
+    if not pkg_m:
+        raise ValueError("Kotlin file missing package declaration")
+    pkg = pkg_m.group(1)
+
+    imports: dict[str, str] = {}
+    for im in re.finditer(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?", clean, re.M):
+        fq = im.group(1)
+        alias = im.group(2) or fq.rsplit(".", 1)[-1]
+        imports[alias] = fq
+
+    # Locate top-level object/class name containing external funs.
+    cls_m = re.search(r"\b(?:object|class)\s+([A-Za-z_][A-Za-z0-9_]*)", clean)
+    if not cls_m:
+        raise ValueError("Kotlin file missing object/class declaration")
+    fq_class = f"{pkg}.{cls_m.group(1)}"
+
+    def kt_type_to_jvm(raw: str) -> tuple[str, str]:
+        t = raw.strip().rstrip("?")
+        if t in _KOTLIN_PRIMITIVE_MAP:
+            return _KOTLIN_PRIMITIVE_MAP[t]
+        arr_m = re.fullmatch(r"Array<\s*(.+?)\s*>", t)
+        if arr_m:
+            elem_desc, elem_java = kt_type_to_jvm(arr_m.group(1))
+            return "[" + elem_desc, elem_java + "[]"
+        if t in imports:
+            fq = imports[t]
+            return "L" + fq.replace(".", "/") + ";", fq
+        if "." in t:
+            return "L" + t.replace(".", "/") + ";", t
+        raise ValueError(f"cannot resolve Kotlin type {raw!r} in {fq_class}")
+
+    results: dict[tuple[str, str], tuple[str, str, str, tuple[str, ...]]] = {}
+    for m in re.finditer(r"(?:\b(private|public|protected|internal)\s+)?external\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", clean):
+        raw_vis = m.group(1) or "public"
+        if raw_vis == "internal":
+            raw_vis = "public"
+        method_name = m.group(2)
+        params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
+        ret_m = re.match(r"\s*:\s*([A-Za-z0-9_.<>?]+)", clean[close_idx + 1 :])
+        ret_raw = ret_m.group(1) if ret_m else "Unit"
+        ret_desc, ret_java = kt_type_to_jvm(ret_raw)
+
+        param_descs: list[str] = []
+        param_javas: list[str] = []
+        for param in _split_top_level(params_str):
+            if ":" not in param:
+                raise ValueError(f"malformed Kotlin parameter {param!r} in {method_name}")
+            _, ptype = param.split(":", 1)
+            pdesc, pjava = kt_type_to_jvm(ptype)
+            param_descs.append(pdesc)
+            param_javas.append(pjava)
+
+        jni_desc = f"({''.join(param_descs)}){ret_desc}"
+        results[(fq_class, method_name)] = (raw_vis, jni_desc, ret_java, tuple(param_javas))
+
+    return results
+
+
+def parse_pubspec_android_plugin(pubspec_text: str) -> str:
+    """Extract `<package>.<pluginClass>` from pubspec.yaml's Android plugin stanza."""
+    # Parse line-by-line under flutter -> plugin -> platforms -> android.
+    lines = pubspec_text.splitlines()
+    in_android = False
+    android_indent: int | None = None
+    pkg = None
+    plugin_cls = None
+    for raw in lines:
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        content = stripped.strip()
+        if content == "android:":
+            in_android = True
+            android_indent = indent
+            continue
+        if in_android and android_indent is not None:
+            if indent <= android_indent:
+                in_android = False
+                continue
+            m = re.match(r"^(package|pluginClass)\s*:\s*([^\s]+)\s*$", content)
+            if m:
+                key, val = m.group(1), m.group(2).strip("'\"")
+                if key == "package":
+                    pkg = val
+                elif key == "pluginClass":
+                    plugin_cls = val
+    if not pkg or not plugin_cls:
+        raise ValueError(f"could not extract Android plugin package/pluginClass from pubspec.yaml (pkg={pkg!r}, pluginClass={plugin_cls!r})")
+    return f"{pkg}.{plugin_cls}"
+
+
+def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_text: str) -> AndroidJniContract:
+    """Parse the authoritative Android JNI contract from Rust, PlatformInit.kt, and pubspec.yaml."""
+    clean = strip_c_like_comments(rust_src, nested_block=True, rust_raw_strings=True)
+    kt_externals = parse_kotlin_external_methods(platform_init_kt_src)
+    plugin_class = parse_pubspec_android_plugin(pubspec_text)
+
+    # 1. Exported Rust -> JVM JNI symbols (`#[unsafe(no_mangle)] pub extern "system" fn Java_*`).
+    export_re = re.compile(
+        r"#\[\s*(?:unsafe\s*\(\s*)?no_mangle\s*\)?\s*\]"
+        r"(?:\s*#\[[^\]]*\])*"
+        r"\s*pub\s+extern\s+\"system\"\s+fn\s+(Java_[A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(",
+        re.S,
+    )
+    native_exports: list[NativeExportContract] = []
+    for m in export_re.finditer(clean):
+        symbol = m.group(1)
+        fq_class, method_name = demangle_jni_symbol(symbol)
+        params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
+        rust_params = _split_top_level(params_str)
+        if len(rust_params) < 2:
+            raise ValueError(f"JNI export {symbol} has fewer than 2 envelope parameters: {rust_params}")
+        java_param_count = len(rust_params) - 2
+
+        ret_m = re.match(r"\s*(?:->\s*([A-Za-z0-9_:<>()]+))?\s*\{", clean[close_idx + 1 :])
+        if not ret_m:
+            raise ValueError(f"could not parse return type for JNI export {symbol}")
+        rust_ret = (ret_m.group(1) or "()").strip()
+        ret_desc, ret_java = jni_sig_type_to_jvm(rust_ret)
+
+        key = (fq_class, method_name)
+        if key not in kt_externals:
+            raise ValueError(
+                f"Rust JNI export {symbol} expects external fun {fq_class}.{method_name}, "
+                f"which was not found in PlatformInit.kt (found: {sorted(kt_externals)})"
+            )
+        kt_vis, kt_desc, kt_ret_java, kt_params = kt_externals[key]
+        if len(kt_params) != java_param_count:
+            raise ValueError(
+                f"JNI export {symbol} takes {java_param_count} Java arg(s) in Rust, "
+                f"but PlatformInit.kt declares {len(kt_params)}: {kt_params}"
+            )
+        if kt_ret_java != ret_java or not kt_desc.endswith(f"){ret_desc}"):
+            raise ValueError(
+                f"JNI export {symbol} returns {ret_java} ({ret_desc}) in Rust, "
+                f"but PlatformInit.kt declares {kt_ret_java} ({kt_desc})"
+            )
+
+        native_exports.append(
+            NativeExportContract(
+                symbol=symbol,
+                class_name=fq_class,
+                method_name=method_name,
+                visibility=kt_vis,
+                rust_param_count=java_param_count,
+                jni_descriptor=kt_desc,
+                java_return=ret_java,
+                java_params=kt_params,
+            )
+        )
+
+    if not native_exports:
+        raise ValueError("no #[unsafe(no_mangle)] pub extern \"system\" fn Java_* export found in android_init.rs")
+
+    # Also fail if PlatformInit.kt declares an external fun with no matching Rust export.
+    exported_keys = {(e.class_name, e.method_name) for e in native_exports}
+    extra_kt = set(kt_externals) - exported_keys
+    if extra_kt:
+        raise ValueError(f"PlatformInit.kt declares external fun(s) with no Rust JNI export: {sorted(extra_kt)}")
+
+    # 2. Target class resolved via `class_loader.loadClass(env.new_string("..."))`.
+    if not re.search(r'jni_str!\s*\(\s*"loadClass"\s*\)', clean):
+        raise ValueError("expected class_loader.loadClass lookup in android_init.rs")
+    load_classes: list[str] = []
+    for m in re.finditer(r'env\s*\.\s*new_string\s*\(\s*"([^"]+)"\s*\)', clean):
+        cand = m.group(1)
+        if re.fullmatch(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+\.[A-Z][A-Za-z0-9_]*", cand):
+            load_classes.append(cand)
+    if len(set(load_classes)) != 1:
+        raise ValueError(f"expected exactly 1 Java class loaded via env.new_string in android_init.rs, got {load_classes}")
+    verifier_class = load_classes[0]
+
+    # 3. Every `call_static_method(..., jni_str!(...), jni_sig!(...), ...)` call.
+    static_methods: list[StaticMethodContract] = []
+    seen_methods: dict[tuple[str, str], StaticMethodContract] = {}
+    for m in re.finditer(r"\.\s*call_static_method\s*\(", clean):
+        inner, _ = _extract_balanced_parens(clean, m.end() - 1)
+        name_matches = re.findall(r'jni_str!\s*\(\s*"([^"]+)"\s*\)', inner)
+        if len(name_matches) != 1:
+            raise ValueError(f"expected 1 jni_str! in call_static_method, got {name_matches}: {inner!r}")
+        method_name = name_matches[0]
+
+        sig_m = re.search(r"jni_sig!\s*\(", inner)
+        if not sig_m:
+            raise ValueError(f"missing jni_sig! in call_static_method({method_name!r})")
+        sig_inner, _ = _extract_balanced_parens(inner, sig_m.end() - 1)
+        sig_parts = re.fullmatch(r"\s*\(([^)]*)\)\s*->\s*(.+?)\s*", sig_inner, re.S)
+        if not sig_parts:
+            raise ValueError(f"could not parse jni_sig!({sig_inner!r}) for {method_name!r}")
+
+        raw_params = [p.strip() for p in sig_parts.group(1).split(",") if p.strip()]
+        param_descs: list[str] = []
+        param_javas: list[str] = []
+        for p in raw_params:
+            pdesc, pjava = jni_sig_type_to_jvm(p)
+            param_descs.append(pdesc)
+            param_javas.append(pjava)
+        ret_desc, ret_java = jni_sig_type_to_jvm(sig_parts.group(2))
+        jni_desc = f"({''.join(param_descs)}){ret_desc}"
+
+        entry = StaticMethodContract(
+            class_name=verifier_class,
+            method_name=method_name,
+            jni_descriptor=jni_desc,
+            java_return=ret_java,
+            java_params=tuple(param_javas),
+        )
+        key = (verifier_class, method_name)
+        if key in seen_methods and seen_methods[key] != entry:
+            raise ValueError(f"conflicting call_static_method signatures for {key}: {seen_methods[key]} vs {entry}")
+        if key not in seen_methods:
+            seen_methods[key] = entry
+            static_methods.append(entry)
+
+    if not static_methods:
+        raise ValueError("no call_static_method(...) sites found in android_init.rs")
+
+    return AndroidJniContract(
+        native_exports=tuple(native_exports),
+        verifier_class=verifier_class,
+        static_methods=tuple(static_methods),
+        plugin_class=plugin_class,
+    )
+
+
+def _normalize_proguard_member(stmt: str) -> str:
+    """Normalize whitespace in a ProGuard member rule for exact semantic comparison."""
+    s = re.sub(r"\s+", " ", stmt.strip())
+    s = re.sub(r"\s*\(\s*", "(", s)
+    s = re.sub(r"\s*\)\s*", ")", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*\[\s*\]", "[]", s)
+    return s
+
+
+def parse_proguard_keep_rules(rules_text: str) -> dict[str, set[str]]:
+    """Parse `-keep class <fqcn> { <members...> }` rules (comment-stripped)."""
+    clean_lines = [line.split("#", 1)[0] for line in rules_text.splitlines()]
+    clean = "\n".join(clean_lines)
+
+    kept: dict[str, set[str]] = {}
+    i = 0
+    n = len(clean)
+    keep_re = re.compile(r"-keep\s+class\s+([A-Za-z0-9_$.*]+)\s*\{")
+    while True:
+        m = keep_re.search(clean, i)
+        if not m:
+            break
+        cls = m.group(1)
+        brace_start = m.end() - 1
+        depth = 0
+        j = brace_start
+        while j < n:
+            if clean[j] == "{":
+                depth += 1
+            elif clean[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0:
+            raise ValueError(f"unclosed -keep block for {cls}")
+        body = clean[brace_start + 1 : j]
+        members = kept.setdefault(cls, set())
+        for stmt in body.split(";"):
+            norm = _normalize_proguard_member(stmt)
+            if norm:
+                members.add(norm)
+        i = j + 1
+
+    return kept
+
+
+def validate_consumer_rules(contract: AndroidJniContract, rules_text: str) -> None:
+    """Verify android/consumer-rules.pro explicitly keeps every JNI and plugin entry point."""
+    kept = parse_proguard_keep_rules(rules_text)
+
+    # 1. Native exports (`PlatformInit.nativeInit`).
+    for exp in contract.native_exports:
+        members = kept.get(exp.class_name)
+        if not members:
+            raise ValueError(f"consumer-rules.pro missing -keep class {exp.class_name}")
+        expected = _normalize_proguard_member(exp.proguard_signature)
+        if expected not in members:
+            raise ValueError(
+                f"consumer-rules.pro missing exact keep member for {exp.symbol}: "
+                f"expected {expected!r}, got {sorted(members)}"
+            )
+
+    # 2. Rust -> Kotlin static methods (`AndroidCertVerifier.{isAvailable,verifyCertificateChain}`).
+    verifier_members = kept.get(contract.verifier_class)
+    if not verifier_members:
+        raise ValueError(f"consumer-rules.pro missing -keep class {contract.verifier_class}")
+    for sm in contract.static_methods:
+        expected = _normalize_proguard_member(sm.proguard_signature)
+        if expected not in verifier_members:
+            raise ValueError(
+                f"consumer-rules.pro missing exact keep member for {sm.class_name}.{sm.method_name}: "
+                f"expected {expected!r}, got {sorted(verifier_members)}"
+            )
+
+    # 3. FlutterPlugin class (`NtsPlugin`).
+    plugin_members = kept.get(contract.plugin_class)
+    if not plugin_members:
+        raise ValueError(f"consumer-rules.pro missing -keep class {contract.plugin_class}")
+    if "*" not in plugin_members and "public <init>()" not in plugin_members and "<init>()" not in plugin_members:
+        raise ValueError(
+            f"consumer-rules.pro for {contract.plugin_class} does not keep constructor/members: {sorted(plugin_members)}"
+        )
+
+
+def parse_dex_method_lines(dex_code_text: str) -> dict[str, set[str]]:
+    """Parse `.method <modifiers...> <name><descriptor>` lines from `apkanalyzer dex code`."""
+    methods: dict[str, set[str]] = {}
+    for line in dex_code_text.splitlines():
+        s = line.strip()
+        if not s.startswith(".method "):
+            continue
+        tokens = s.split()
+        if len(tokens) < 2:
+            continue
+        sig = tokens[-1]
+        modifiers = set(tokens[1:-1])
+        methods[sig] = modifiers
+    return methods
+
+
+def validate_dex_contract(
+    contract: AndroidJniContract,
+    defined_classes: set[str],
+    class_dex_code: dict[str, str],
+) -> None:
+    """Validate that an R8-minified release APK preserved the exact JNI contract."""
+    # 1. Confirm R8 minification actually ran (internal helper class must not be kept un-obfuscated).
+    if "com.nllewellyn.nts.RevocationCheck" in defined_classes:
+        raise ValueError(
+            "APK appears unminified: internal class com.nllewellyn.nts.RevocationCheck is still "
+            "defined un-obfuscated (expected R8 release build with isMinifyEnabled=true)"
+        )
+
+    # 2. Confirm legacy rustls-platform-verifier AAR class is absent.
+    if "org.rustls.platformverifier.CertificateVerifier" in defined_classes:
+        raise ValueError("unexpected rustls-platform-verifier AAR class present in APK")
+
+    # 3. Check native exports (`PlatformInit.nativeInit`).
+    for exp in contract.native_exports:
+        if exp.class_name not in defined_classes:
+            raise ValueError(f"missing kept JNI bootstrap class in release APK: {exp.class_name}")
+        methods = parse_dex_method_lines(class_dex_code.get(exp.class_name, ""))
+        sig = f"{exp.method_name}{exp.jni_descriptor}"
+        if sig not in methods:
+            raise ValueError(f"missing kept DEX method {exp.class_name}.{sig}; found {sorted(methods)}")
+        mods = methods[sig]
+        if "static" not in mods or "native" not in mods:
+            raise ValueError(f"DEX method {exp.class_name}.{sig} missing static/native modifiers: {sorted(mods)}")
+
+    # 4. Check Rust -> Kotlin static methods (`AndroidCertVerifier.{isAvailable,verifyCertificateChain}`).
+    if contract.verifier_class not in defined_classes:
+        raise ValueError(f"missing kept verifier class in release APK: {contract.verifier_class}")
+    verifier_methods = parse_dex_method_lines(class_dex_code.get(contract.verifier_class, ""))
+    for sm in contract.static_methods:
+        sig = f"{sm.method_name}{sm.jni_descriptor}"
+        if sig not in verifier_methods:
+            raise ValueError(
+                f"missing kept DEX method {sm.class_name}.{sig} in release APK; found {sorted(verifier_methods)}"
+            )
+        mods = verifier_methods[sig]
+        if "public" not in mods or "static" not in mods:
+            raise ValueError(f"DEX method {sm.class_name}.{sig} missing public/static modifiers: {sorted(mods)}")
+
+    # 5. Check FlutterPlugin class + public zero-arg constructor (`NtsPlugin.<init>()V`) and onAttachedToEngine.
+    if contract.plugin_class not in defined_classes:
+        raise ValueError(f"missing kept FlutterPlugin class in release APK: {contract.plugin_class}")
+    plugin_methods = parse_dex_method_lines(class_dex_code.get(contract.plugin_class, ""))
+    if "<init>()V" not in plugin_methods or "public" not in plugin_methods["<init>()V"]:
+        raise ValueError(
+            f"missing kept public <init>()V on {contract.plugin_class}; found {sorted(plugin_methods)}"
+        )
+    if not any(sig.startswith("onAttachedToEngine(") for sig in plugin_methods):
+        raise ValueError(
+            f"missing kept onAttachedToEngine on {contract.plugin_class}; found {sorted(plugin_methods)}"
+        )
+
+
+def validate_elf_jni_exports(contract: AndroidJniContract, nm_defined_dyn_output: str) -> None:
+    """Verify that libnts_rust.so exports every Rust `Java_*` JNI symbol as a defined text symbol."""
+    exported_text_syms: set[str] = set()
+    for line in nm_defined_dyn_output.splitlines():
+        parts = line.strip().split()
+        # `nm -D --defined-only` format: `<addr> <type> <symbol>` (e.g., `0000000000189d2c T Java_...`)
+        if len(parts) >= 3 and parts[1] in ("T", "W"):
+            exported_text_syms.add(parts[2].split("@", 1)[0])
+    for exp in contract.native_exports:
+        if exp.symbol not in exported_text_syms:
+            raise ValueError(
+                f"libnts_rust.so missing exported dynamic JNI symbol {exp.symbol} "
+                f"(found Java_* symbols: {sorted(s for s in exported_text_syms if s.startswith('Java_'))})"
+            )
+
+
+def resolve_manifest_nsc_file(manifest_str: str, resources_str: str) -> str:
+    """Resolve the APK manifest's android:networkSecurityConfig reference to its compiled XML path."""
+    mroot = ET.fromstring(manifest_str)
+    apps = mroot.findall("application")
+    if len(apps) != 1:
+        raise ValueError(f"expected 1 <application> in APK manifest, got {len(apps)}")
+    cfg_ref = apps[0].attrib.get(f"{ANDROID_NS}networkSecurityConfig")
+    if not cfg_ref:
+        raise ValueError("APK merged manifest <application> missing android:networkSecurityConfig")
+    res_map: dict[str, tuple[str, str]] = {}
+    cur_id: str | None = None
+    cur_name: str | None = None
+    for line in resources_str.splitlines():
+        m = re.match(r"^\s*resource\s+(0x[0-9a-fA-F]+)\s+(\S+)", line)
+        if m:
+            cur_id, cur_name = m.group(1).lower(), m.group(2)
+            continue
+        if cur_id is not None and cur_name is not None:
+            fm = re.search(r"\(file\)\s+(\S+)\s+type=XML", line)
+            if fm:
+                res_map[cur_id] = (cur_name, fm.group(1))
+                cur_id = None
+    if cfg_ref.startswith("@ref/0x"):
+        rid = cfg_ref[len("@ref/") :].lower()
+        if rid not in res_map:
+            raise ValueError(f"manifest networkSecurityConfig {cfg_ref} not found in APK resources")
+        rname, rfile = res_map[rid]
+        if rname != "xml/network_security_config":
+            raise ValueError(f"manifest points to {rname} ({rfile}), expected xml/network_security_config")
+        return rfile
+    if cfg_ref == "@xml/network_security_config":
+        matches = [rf for rn, rf in res_map.values() if rn == "xml/network_security_config"]
+        if len(matches) != 1:
+            raise ValueError(f"expected 1 xml/network_security_config resource, got {matches}")
+        return matches[0]
+    raise ValueError(f"unexpected android:networkSecurityConfig reference {cfg_ref!r}")
+
+
+def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]) -> None:
+    """Validate compiled APK network_security_config xmltree structure and 1:1 domain parity."""
+    stack: list[tuple[int, str]] = []
+    root_seen = False
+    root_children: list[str] = []
+    base_clear: str | None = None
+    dom_clear: str | None = None
+    apk_domains: list[tuple[str, bool]] = []
+    cur_domain_inc: bool | None = None
+    cur_domain_attrs: set[str] = set()
+    for raw in tree_str.splitlines():
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        s = raw.strip()
+        if s.startswith("N: "):
+            continue
+        if s.startswith("E: "):
+            tag = s.split()[1]
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            parent = stack[-1][1] if stack else None
+            if parent is None:
+                if root_seen or tag != "network-security-config":
+                    raise ValueError(f"unexpected APK root tag <{tag}>")
+                root_seen = True
+            elif parent == "network-security-config":
+                if tag not in ("base-config", "domain-config"):
+                    raise ValueError(f"unexpected top-level APK element <{tag}>")
+                root_children.append(tag)
+            elif parent == "base-config":
+                raise ValueError(f"<base-config> in APK must be empty, found <{tag}>")
+            elif parent == "domain-config":
+                if tag != "domain":
+                    raise ValueError(f"unexpected element <{tag}> inside APK <domain-config>")
+                cur_domain_inc = None
+                cur_domain_attrs = set()
+            else:
+                raise ValueError(f"unexpected nested APK element <{tag}> inside <{parent}>")
+            stack.append((indent, tag))
+        elif s.startswith("A: "):
+            if not stack:
+                raise ValueError(f"attribute outside element: {s}")
+            cur_tag = stack[-1][1]
+            attr_name = s[3:].split("=", 1)[0].split("(")[0].strip()
+            attr_val = s.split("=", 1)[1].split("(")[0].strip()
+            if cur_tag == "base-config":
+                if attr_name != "cleartextTrafficPermitted" or base_clear is not None:
+                    raise ValueError(f"unexpected APK <base-config> attribute {attr_name}")
+                base_clear = attr_val
+            elif cur_tag == "domain-config":
+                if attr_name != "cleartextTrafficPermitted" or dom_clear is not None:
+                    raise ValueError(f"unexpected APK <domain-config> attribute {attr_name}")
+                dom_clear = attr_val
+            elif cur_tag == "domain":
+                if attr_name != "includeSubdomains" or attr_name in cur_domain_attrs:
+                    raise ValueError(f"unexpected APK <domain> attribute {attr_name}")
+                cur_domain_attrs.add(attr_name)
+                cur_domain_inc = attr_val in ("true", "-1", "0xffffffff")
+            else:
+                raise ValueError(f"unexpected attribute {attr_name} on <{cur_tag}>")
+        elif s.startswith("T: "):
+            if not stack or stack[-1][1] != "domain":
+                raise ValueError(f"unexpected text node outside <domain>: {s}")
+            m = re.match(r"T:\s+'([^']+)'", s)
+            if not m:
+                raise ValueError(f"unparsed domain text line: {s}")
+            if cur_domain_attrs != {"includeSubdomains"} or cur_domain_inc is None:
+                raise ValueError(f"missing includeSubdomains on domain {m.group(1)}")
+            apk_domains.append((m.group(1), cur_domain_inc))
+    if root_children != ["base-config", "domain-config"]:
+        raise ValueError(f"expected APK root children [base-config, domain-config], got {root_children}")
+    if base_clear not in ("false", "0", "0x0"):
+        raise ValueError(f"unexpected APK base-config cleartext={base_clear}")
+    if dom_clear not in ("true", "-1", "0xffffffff"):
+        raise ValueError(f"unexpected APK domain-config cleartext={dom_clear}")
+    if apk_domains != expected_domains:
+        raise ValueError(f"APK domain policy mismatch: apk={len(apk_domains)} expected={len(expected_domains)}")
+
+
+def inject_xmltree_child(tree_text: str, parent_tag: str, child_tag: str) -> str:
+    """Inject a synthetic child element into aapt2 dump xmltree output using derived indentation."""
+    lines = tree_text.splitlines()
+    parent_idx: int | None = None
+    parent_indent: int | None = None
+    pattern = re.compile(rf"^(\s*)E:\s+{re.escape(parent_tag)}(?:\s|$)")
+    for idx, line in enumerate(lines):
+        m = pattern.match(line)
+        if m:
+            parent_idx = idx
+            parent_indent = len(m.group(1))
+            break
+    if parent_idx is None or parent_indent is None:
+        raise AssertionError(f"APK negative test setup failed: missing E: {parent_tag}")
+    insert_idx = parent_idx + 1
+    child_elem_indent: int | None = None
+    first_child_indent: int | None = None
+    while insert_idx < len(lines):
+        cur = lines[insert_idx]
+        if not cur.strip():
+            insert_idx += 1
+            continue
+        cur_indent = len(cur) - len(cur.lstrip(" "))
+        if cur_indent <= parent_indent:
+            break
+        if first_child_indent is None:
+            first_child_indent = cur_indent
+        if cur.lstrip(" ").startswith("E: ") and (child_elem_indent is None or cur_indent < child_elem_indent):
+            child_elem_indent = cur_indent
+        insert_idx += 1
+    child_indent = (
+        child_elem_indent
+        if child_elem_indent is not None
+        else (first_child_indent if first_child_indent is not None else parent_indent + 2)
+    )
+    lines.insert(insert_idx, f"{' ' * child_indent}E: {child_tag} (line=999)")
+    mutated = "\n".join(lines) + "\n"
+    if mutated == tree_text:
+        raise AssertionError(f"APK negative test setup failed: injecting {child_tag} under {parent_tag} was a no-op")
+    return mutated
+
+
+def expect_reject(label: str, fn) -> None:
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError(f"negative self-test failed: {label} was unexpectedly accepted")
+
+
+def _sub_once(text: str, pattern: str, replacement: str, label: str) -> str:
+    mutated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise AssertionError(f"negative self-test setup failed ({label}): pattern {pattern!r} matched {count} times")
+    return mutated
+
+
+def run_rules_negative_tests(
+    rust_src: str,
+    platform_init_kt: str,
+    pubspec_text: str,
+    rules_text: str,
+    contract: AndroidJniContract,
+) -> int:
+    """Prove mutations in Rust, Kotlin PlatformInit, or consumer-rules.pro fail validation."""
+    # 1. Renamed static method in Rust (`verifyCertificateChain` -> `verifyCertRenamed`).
+    rust_renamed = _sub_once(rust_src, r'jni_str!\("verifyCertificateChain"\)', 'jni_str!("verifyCertRenamed")', "rust rename")
+    expect_reject(
+        "renamed static method in android_init.rs",
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_renamed, platform_init_kt, pubspec_text), rules_text),
+    )
+
+    # 2. Mutated JNI parameter type in Rust (`jlong, jlong` -> `jint, jlong`).
+    rust_sig = _sub_once(rust_src, r"jlong,\s*jlong", "jint, jlong", "rust param type")
+    expect_reject(
+        "changed parameter type in android_init.rs",
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_sig, platform_init_kt, pubspec_text), rules_text),
+    )
+
+    # 3. Renamed Rust JNI export (`pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit`).
+    rust_export = _sub_once(
+        rust_src,
+        r'(pub\s+extern\s+"system"\s+fn\s+)Java_com_nllewellyn_nts_PlatformInit_nativeInit',
+        r"\1Java_com_nllewellyn_nts_PlatformInit_nativeInitRenamed",
+        "rust export rename",
+    )
+    expect_reject(
+        "renamed Java_* export in android_init.rs",
+        lambda: parse_rust_jni_contract(rust_export, platform_init_kt, pubspec_text),
+    )
+
+    # 4. Changed Kotlin external fun parameter type in PlatformInit.kt.
+    kt_bad_param = _sub_once(
+        platform_init_kt,
+        r"(external\s+fun\s+nativeInit\(\s*context:\s*)Context\)",
+        r"\1String)",
+        "kt param",
+    )
+    expect_reject(
+        "changed PlatformInit.kt external fun parameter type",
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_src, kt_bad_param, pubspec_text), rules_text),
+    )
+
+    # 5. Dropped verifyCertificateChain keep member in consumer-rules.pro.
+    rules_drop_verify = _sub_once(
+        rules_text,
+        r"^[ \t]*public static java\.lang\.String verifyCertificateChain[^\n]*\n?",
+        "",
+        "drop verify keep",
+    )
+    expect_reject(
+        "removed verifyCertificateChain rule in consumer-rules.pro",
+        lambda: validate_consumer_rules(contract, rules_drop_verify),
+    )
+
+    # 6. Mutated parameter type in consumer-rules.pro (`byte[][]` -> `byte[]`).
+    rules_bad_sig = _sub_once(
+        rules_text,
+        r"(verifyCertificateChain\([^\n]*?)byte\[\]\[\]",
+        r"\1byte[]",
+        "rules param type",
+    )
+    expect_reject(
+        "changed signature in consumer-rules.pro",
+        lambda: validate_consumer_rules(contract, rules_bad_sig),
+    )
+
+    # 7. Commented-out verifyCertificateChain keep rule in consumer-rules.pro.
+    rules_commented = _sub_once(
+        rules_text,
+        r"^([ \t]*)(public static java\.lang\.String verifyCertificateChain)",
+        r"\1# \2",
+        "commented keep rule",
+    )
+    expect_reject(
+        "commented-out keep rule in consumer-rules.pro",
+        lambda: validate_consumer_rules(contract, rules_commented),
+    )
+
+    # 8. Removed PlatformInit -keep block in consumer-rules.pro.
+    rules_no_pi = _sub_once(rules_text, r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}", "", "drop PlatformInit")
+    expect_reject(
+        "removed PlatformInit block in consumer-rules.pro",
+        lambda: validate_consumer_rules(contract, rules_no_pi),
+    )
+
+    return 8
+
+
+def _resolve_nm_tool(explicit_nm: str | None) -> str:
+    if explicit_nm:
+        return explicit_nm
+    search_roots: list[str] = []
+    for env_key in ("ANDROID_NDK_HOME", "ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val and os.path.isdir(val):
+            search_roots.append(val)
+    for sdk_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk = os.environ.get(sdk_key)
+        if sdk and os.path.isdir(os.path.join(sdk, "ndk")):
+            search_roots.append(os.path.join(sdk, "ndk"))
+    for base in search_roots:
+        found_candidates: list[str] = []
+        for root, _, files in os.walk(base):
+            if "llvm-nm" in files:
+                cand = os.path.join(root, "llvm-nm")
+                if os.access(cand, os.X_OK):
+                    found_candidates.append(cand)
+        if found_candidates:
+            return sorted(found_candidates)[-1]
+    for tool in ("llvm-nm", "nm"):
+        found = shutil.which(tool)
+        if found:
+            return found
+    raise FileNotFoundError("could not locate llvm-nm or nm to inspect libnts_rust.so dynamic symbols")
+
+
+def load_contract_from_repo(repo_root: str) -> tuple[AndroidJniContract, str, str, str, str]:
+    rust_src = open(os.path.join(repo_root, "rust", "src", "android_init.rs"), encoding="utf-8").read()
+    platform_init_kt = open(
+        os.path.join(repo_root, "android", "src", "main", "kotlin", "com", "nllewellyn", "nts", "PlatformInit.kt"),
+        encoding="utf-8",
+    ).read()
+    pubspec_text = open(os.path.join(repo_root, "pubspec.yaml"), encoding="utf-8").read()
+    rules_text = open(os.path.join(repo_root, "android", "consumer-rules.pro"), encoding="utf-8").read()
+    contract = parse_rust_jni_contract(rust_src, platform_init_kt, pubspec_text)
+    return contract, rust_src, platform_init_kt, pubspec_text, rules_text
+
+
+def cmd_emit_jni_spec(args: argparse.Namespace) -> int:
+    contract, _, _, _, _ = load_contract_from_repo(args.repo_root)
+    payload = {
+        "verifier_class": contract.verifier_class,
+        "plugin_class": contract.plugin_class,
+        "native_exports": [dataclasses.asdict(e) for e in contract.native_exports],
+        "static_methods": [dataclasses.asdict(m) for m in contract.static_methods],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_check_rules(args: argparse.Namespace) -> int:
+    contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    validate_consumer_rules(contract, rules_text)
+    neg_count = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
+    print(
+        f"Android JNI rules contract verified: {len(contract.native_exports)} native export(s), "
+        f"{len(contract.static_methods)} static method(s) on {contract.verifier_class}, "
+        f"plugin {contract.plugin_class} ({neg_count} negative self-tests passed)"
+    )
+    return 0
+
+
+def cmd_check_apk(args: argparse.Namespace) -> int:
+    contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    validate_consumer_rules(contract, rules_text)
+    rules_neg = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
+
+    apk_path = args.apk
+    apkanalyzer = args.apkanalyzer
+    aapt2 = args.aapt2
+    nm_tool = _resolve_nm_tool(args.nm)
+    src_nsc = os.path.join(args.repo_root, "android", "src", "main", "res", "xml", "network_security_config.xml")
+
+    # 1. Inspect defined DEX classes in the release APK.
+    dex_packages = subprocess.check_output([apkanalyzer, "dex", "packages", "--defined-only", apk_path], text=True)
+    defined_classes: set[str] = set()
+    for line in dex_packages.splitlines():
+        parts = line.split()
+        if len(parts) >= 6 and parts[0] == "C":
+            defined_classes.add(parts[-1])
+
+    # 2. Fetch exact DEX `.method` declarations for every contract class.
+    classes_to_inspect = sorted(
+        {e.class_name for e in contract.native_exports} | {contract.verifier_class, contract.plugin_class}
+    )
+    class_dex_code: dict[str, str] = {}
+    for cls in classes_to_inspect:
+        if cls in defined_classes:
+            class_dex_code[cls] = subprocess.check_output(
+                [apkanalyzer, "dex", "code", "--class", cls, apk_path],
+                text=True,
+            )
+
+    validate_dex_contract(contract, defined_classes, class_dex_code)
+
+    # 3. Verify `lib/arm64-v8a/libnts_rust.so` inside the APK exports every Rust JNI symbol.
+    with tempfile.TemporaryDirectory(prefix="nts-apk-jni-") as tmpdir:
+        so_path = os.path.join(tmpdir, "libnts_rust.so")
+        with zipfile.ZipFile(apk_path) as zf:
+            if args.native_lib not in zf.namelist():
+                raise ValueError(f"missing {args.native_lib} inside {apk_path}")
+            with zf.open(args.native_lib) as src_f, open(so_path, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        nm_output = subprocess.check_output([nm_tool, "-D", "--defined-only", so_path], text=True)
+    validate_elf_jni_exports(contract, nm_output)
+
+    # 4. Verify merged manifest `android:networkSecurityConfig` & 1:1 xmltree parity.
+    manifest_str = subprocess.check_output([apkanalyzer, "manifest", "print", apk_path], text=True)
+    resources_str = subprocess.check_output([aapt2, "dump", "resources", apk_path], text=True)
+    resolved_file = resolve_manifest_nsc_file(manifest_str, resources_str)
+    src_root = ET.parse(src_nsc).getroot()
+    expected_domains = [((d.text or "").strip(), True) for d in src_root.findall("./domain-config/domain")]
+    tree_str = subprocess.check_output([aapt2, "dump", "xmltree", apk_path, "--file", resolved_file], text=True)
+    validate_apk_xmltree(tree_str, expected_domains)
+
+    # 5. Negative self-tests for DEX contract, R8 guard, ELF export, and manifest/xmltree.
+    dex_neg = 0
+
+    # 5a. Unminified APK guard (internal RevocationCheck left un-obfuscated).
+    expect_reject(
+        "unminified APK leaving RevocationCheck un-obfuscated",
+        lambda: validate_dex_contract(
+            contract,
+            defined_classes | {"com.nllewellyn.nts.RevocationCheck"},
+            class_dex_code,
+        ),
+    )
+    dex_neg += 1
+
+    # 5b. Renamed verifyCertificateChain in DEX.
+    mut_rename = dict(class_dex_code)
+    mut_rename[contract.verifier_class] = _sub_once(
+        class_dex_code[contract.verifier_class],
+        r"verifyCertificateChain\(",
+        "a(",
+        "dex rename verifyCertificateChain",
+    )
+    expect_reject(
+        "R8-obfuscated verifyCertificateChain in DEX",
+        lambda: validate_dex_contract(contract, defined_classes, mut_rename),
+    )
+    dex_neg += 1
+
+    # 5c. Changed parameter descriptor in DEX (JJ -> IJ).
+    mut_sig = dict(class_dex_code)
+    mut_sig[contract.verifier_class] = _sub_once(
+        class_dex_code[contract.verifier_class],
+        r"\[BJJ\[\[B",
+        "[BIJ[[B",
+        "dex param descriptor",
+    )
+    expect_reject(
+        "changed verifyCertificateChain DEX descriptor",
+        lambda: validate_dex_contract(contract, defined_classes, mut_sig),
+    )
+    dex_neg += 1
+
+    # 5d. Missing `static` modifier on isAvailable in DEX.
+    mut_nonstatic = dict(class_dex_code)
+    mut_nonstatic[contract.verifier_class] = _sub_once(
+        class_dex_code[contract.verifier_class],
+        r"(\.method[^\n]*?)\bstatic\s+([^\n]*isAvailable\(\)Z)",
+        r"\1\2",
+        "dex non-static isAvailable",
+    )
+    expect_reject(
+        "non-static isAvailable in DEX",
+        lambda: validate_dex_contract(contract, defined_classes, mut_nonstatic),
+    )
+    dex_neg += 1
+
+    # 5e. Missing `native` modifier on PlatformInit.nativeInit in DEX.
+    pi_cls = contract.native_exports[0].class_name
+    mut_nonnative = dict(class_dex_code)
+    mut_nonnative[pi_cls] = _sub_once(
+        class_dex_code[pi_cls],
+        r"(\.method[^\n]*?)\bnative\s+([^\n]*nativeInit\()",
+        r"\1\2",
+        "dex non-native nativeInit",
+    )
+    expect_reject(
+        "non-native nativeInit in DEX",
+        lambda: validate_dex_contract(contract, defined_classes, mut_nonnative),
+    )
+    dex_neg += 1
+
+    # 5f. Missing Rust JNI export symbol in libnts_rust.so.
+    nm_stripped = _sub_once(
+        nm_output,
+        rf"[^\n]*{re.escape(contract.native_exports[0].symbol)}[^\n]*\n?",
+        "",
+        "nm drop export",
+    )
+    expect_reject(
+        "missing Java_* export in libnts_rust.so",
+        lambda: validate_elf_jni_exports(contract, nm_stripped),
+    )
+    dex_neg += 1
+
+    # 5g. Manifest pointing to a different XML config.
+    alt_manifest = _sub_once(
+        manifest_str,
+        r'android:networkSecurityConfig="[^"]+"',
+        'android:networkSecurityConfig="@ref/0x7f10dead"',
+        "alt manifest config",
+    )
+    alt_resources = (
+        resources_str + "\n    resource 0x7f10dead xml/other_config\n      () (file) res/xml/other_config.xml type=XML\n"
+    )
+    expect_reject(
+        "manifest pointing to different config",
+        lambda: resolve_manifest_nsc_file(alt_manifest, alt_resources),
+    )
+    dex_neg += 1
+
+    # 5h-5j. Unpinned APK trust-anchors / debug-overrides elements.
+    expect_reject(
+        "APK base-config with trust-anchors",
+        lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "base-config", "trust-anchors"), expected_domains),
+    )
+    expect_reject(
+        "APK domain-config with trust-anchors",
+        lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "domain-config", "trust-anchors"), expected_domains),
+    )
+    expect_reject(
+        "APK top-level debug-overrides",
+        lambda: validate_apk_xmltree(
+            inject_xmltree_child(tree_str, "network-security-config", "debug-overrides"),
+            expected_domains,
+        ),
+    )
+    dex_neg += 3
+
+    print(
+        f"Release APK JNI, R8 & policy verified: {args.native_lib} exports {contract.native_exports[0].symbol}, "
+        f"{len(contract.static_methods)} verifier methods + nativeInit + {contract.plugin_class} kept after R8, "
+        f"manifest -> {resolved_file} ({len(expected_domains)} CRL domains 1:1), "
+        f"{rules_neg} rules + {dex_neg} APK negative self-tests passed"
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify Android JNI contract, R8 keep rules, and release APK.")
+    parser.add_argument(
+        "--repo-root",
+        default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        help="Repository root directory (defaults to parent of tool/)",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("emit-jni-spec", help="Emit extracted Rust JNI contract as JSON")
+    sub.add_parser("check-rules", help="Validate Rust/Kotlin JNI contract against android/consumer-rules.pro")
+
+    apk_p = sub.add_parser("check-apk", help="Validate R8-minified release APK DEX, native JNI exports, and NSC policy")
+    apk_p.add_argument("--apk", required=True, help="Path to the R8-minified release APK")
+    apk_p.add_argument("--apkanalyzer", required=True, help="Path to apkanalyzer binary")
+    apk_p.add_argument("--aapt2", required=True, help="Path to aapt2 binary")
+    apk_p.add_argument("--nm", default=None, help="Path to llvm-nm or nm binary (auto-detected if omitted)")
+    apk_p.add_argument("--native-lib", default="lib/arm64-v8a/libnts_rust.so", help="Native library path inside APK")
+
+    args = parser.parse_args()
+    if args.cmd == "emit-jni-spec":
+        return cmd_emit_jni_spec(args)
+    if args.cmd == "check-rules":
+        return cmd_check_rules(args)
+    if args.cmd == "check-apk":
+        return cmd_check_apk(args)
+    raise AssertionError(f"unhandled subcommand: {args.cmd}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
