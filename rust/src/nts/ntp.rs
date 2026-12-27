@@ -24,6 +24,14 @@ pub const EXT_MIN_TOTAL: usize = 16;
 /// total must remain a multiple of 4 octets).
 pub const ENCRYPTED_EXT_MIN_TOTAL: usize = EXT_HEADER_LEN;
 
+/// Minimum cookie body length that can be echoed verbatim in an unencrypted
+/// RFC 7822 §7.5 client-request `NTS_COOKIE` extension (16-octet outer
+/// extension minus 4-octet header = 12 octets). Shorter encrypted cookie
+/// bodies would be zero-padded by [`encode_extension`] on the next request,
+/// mutating the opaque token, so [`parse_server_response`] skips them
+/// without rejecting the authenticated time sample.
+const MIN_REQUEST_COOKIE_LEN: usize = EXT_MIN_TOTAL - EXT_HEADER_LEN;
+
 /// RFC 5905 §7.3 extension-field header length (Field Type + Length).
 pub const EXT_HEADER_LEN: usize = 4;
 
@@ -911,7 +919,10 @@ pub fn parse_server_response(
     // buffer at all. Accepted cookies are copied once via `to_vec()`
     // (growth-free exact allocation) and wrapped immediately in
     // `Zeroizing`.
-    // Drop oversized cookies rather than failing the packet — see
+    // Drop oversized cookies (> MAX_COOKIE_LEN) and undersized cookies
+    // (< MIN_REQUEST_COOKIE_LEN, which RFC 7822 outer padding in
+    // `build_client_request` would alter by appending zero bytes) rather
+    // than failing the packet — see
     // `ServerResponse::oversized_cookies_dropped` for why the sample is
     // still worth keeping.
     let encrypted_exts = parse_extension_slices(&plaintext, ENCRYPTED_EXT_MIN_TOTAL)?;
@@ -920,6 +931,9 @@ pub fn parse_server_response(
         .into_iter()
         .filter_map(|(field_type, body)| {
             if field_type != ext_type::NTS_COOKIE {
+                return None;
+            }
+            if body.len() < MIN_REQUEST_COOKIE_LEN {
                 return None;
             }
             if body.len() > crate::nts::cookies::MAX_COOKIE_LEN {

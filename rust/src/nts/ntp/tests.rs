@@ -644,10 +644,17 @@ mod parse_response {
             pkt
         };
 
-        // 1. Valid reply holding a normal cookie plus 4-, 8-, and 12-octet
-        //    unknown encrypted extensions, and a short 8-octet encrypted cookie.
+        // 1. Valid reply holding valid cookies (24-byte and exact 12-byte
+        //    minimum) plus 4-, 8-, and 12-octet unknown encrypted extensions
+        //    and undersized 0-, 4-, and 8-byte encrypted cookies. The short
+        //    encrypted extensions must be accepted, undersized cookies (< 12
+        //    bytes) skipped without failing the sample or bumping
+        //    `oversized_cookies_dropped`, and every accepted cookie must
+        //    round-trip verbatim through `build_client_request` without
+        //    outer RFC 7822 padding mutating its bytes.
+        let (c2s, _) = fresh_keys();
         let cookie = [0xAAu8; 24];
-        let short_cookie_body = [0x11u8, 0x22, 0x33, 0x44];
+        let min_cookie = [0x55u8; 12];
         let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &cookie);
         // 8-octet encrypted extension (exact repro).
         plaintext.extend_from_slice(&[0x09, 0x04, 0x00, 0x08, 1, 2, 3, 4]);
@@ -655,16 +662,46 @@ mod parse_response {
         plaintext.extend_from_slice(&[0x09, 0x05, 0x00, 0x04]);
         // 12-octet encrypted extension.
         plaintext.extend_from_slice(&[0x09, 0x06, 0x00, 0x0C, 5, 6, 7, 8, 9, 10, 11, 12]);
-        // 8-octet encrypted NTS_COOKIE (4-byte header + 4-byte cookie body).
-        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08]);
-        plaintext.extend_from_slice(&short_cookie_body);
+        // Undersized encrypted NTS_COOKIEs (0-, 4-, and 8-byte bodies):
+        // valid RFC 8915 §5.6 framing, but skipped because an unencrypted
+        // RFC 7822 client request would zero-pad them to 12 bytes.
+        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x04]);
+        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x44]);
+        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8]);
+        // Exact 12-byte minimum cookie (16-octet EF) must be accepted.
+        plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &min_cookie));
 
         let pkt = seal_with_plaintext(&plaintext);
         let parsed = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
             .expect("4-, 8-, and 12-octet encrypted extensions must be accepted");
         assert_eq!(parsed.fresh_cookies.len(), 2);
         assert_eq!(&*parsed.fresh_cookies[0], &cookie);
-        assert_eq!(&*parsed.fresh_cookies[1], &short_cookie_body);
+        assert_eq!(&*parsed.fresh_cookies[1], &min_cookie);
+        assert_eq!(parsed.oversized_cookies_dropped, 0);
+
+        // Receive-to-request regression: every harvested cookie (including the
+        // 12-byte minimum boundary) must appear verbatim in `build_client_request`
+        // without outer RFC 7822 zero-padding altering its bytes.
+        for harvested in parsed.fresh_cookies {
+            let expected_bytes = harvested.to_vec();
+            let req = ClientRequest {
+                unique_id: UID.to_vec(),
+                cookie: harvested,
+                placeholder_count: 0,
+                nonce: vec![0x42; c2s.nonce_len()],
+                transmit_timestamp: CLIENT_TX,
+            };
+            let wire_req = build_client_request(&req, &c2s).expect("build request with cookie");
+            let req_exts = parse_extensions(&wire_req[HEADER_LEN..]).expect("parse req exts");
+            let wire_cookie = req_exts
+                .iter()
+                .find(|ext| ext.field_type == ext_type::NTS_COOKIE)
+                .expect("request must include NTS_COOKIE");
+            assert_eq!(
+                wire_cookie.body, expected_bytes,
+                "harvested cookie bytes must survive client-request encoding unchanged",
+            );
+        }
 
         // 2. Cleartext `parse_extensions` must still enforce RFC 7822 >= 16.
         for short_cleartext in [

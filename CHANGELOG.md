@@ -274,9 +274,11 @@ tarball.
   remaining budget and fail with `NtsError.ntpProtocol`). Decrypted
   extension fields now use a 4-octet minimum (multiple of 4) while
   unencrypted outer extension fields keep the 16-octet RFC 7822
-  minimum, and well-formed unauthenticated extension fields following
-  the Authenticator are ignored without affecting Unique Identifier
-  matching, AAD coverage, or harvested cookies
+  minimum (encrypted cookies shorter than 12 octets are skipped without
+  rejecting the time sample, since RFC 7822 outer padding on the next
+  request would alter them), and well-formed unauthenticated extension
+  fields following the Authenticator are ignored without affecting
+  Unique Identifier matching, AAD coverage, or harvested cookies
   ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
 
 ### Changed
