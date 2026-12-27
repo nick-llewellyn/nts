@@ -27,8 +27,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream, SupportedPro
 use zeroize::Zeroizing;
 
 use super::records::{
-    aead, parse_message, serialize_message, CodecError, ErrorCode, Record, RecordKind, WarningCode,
-    NEXT_PROTO_NTPV4,
+    aead, parse_message, record_type, serialize_message, CodecError, ErrorCode, Record, RecordKind,
+    WarningCode, NEXT_PROTO_NTPV4,
 };
 
 /// RFC 8915 §5.1 fixed exporter label.
@@ -2772,6 +2772,10 @@ where
     let records = parse_message(&response)
         .map_err(KeError::from)
         .map_err(attribute)?;
+    // Drop the decrypted KE response buffer immediately after record
+    // parsing so `Zeroizing<Vec<u8>>` wipes the wire copy of the cookies
+    // before key export, `close_notify`, or logging runs.
+    drop(response);
     let partial = validate_response(&req.host, &offered_aeads, &records)
         .map_err(|e| attribute(strict_pq_aead_refusal(e, req.crypto_policy)))?;
 
@@ -3215,44 +3219,94 @@ fn send_close_notify_best_effort(
     }
 }
 
-/// Read until the peer closes the TLS stream or the cap is reached.
+/// Read an NTS-KE response until End of Message, clean TLS EOF, or the cap.
 ///
-/// Servers terminate the NTS-KE message with a record-level End-of-Message
-/// followed by a TLS `close_notify`; rustls surfaces that as a clean EOF on
-/// the next read. A `WouldBlock` from the underlying TCP socket is mapped to
+/// RFC 8915 §4 specifies that NTS-KE messages are self-delimiting via the
+/// End of Message record (§4.1.1). Stopping as soon as a complete End of
+/// Message record has been read lets handshakes succeed promptly even if a
+/// server keeps the TLS session open after sending End of Message or closes
+/// TCP without sending TLS `close_notify`. Any trailing bytes already
+/// received in the same read remain in the returned buffer so
+/// [`parse_message`] still rejects them with `BodyLengthMismatch`.
+///
+/// A `WouldBlock` from the underlying TCP socket is mapped to
 /// `KeError::PhaseTimeout(KeRecordIo)` so callers can attribute the
 /// failure to the record-read phase rather than to a generic
-/// `Network` error.
+/// `Network` error. [`DeadlineTransport`] checks the deadline before each
+/// socket operation, even when a single `stream.read` spans several TLS
+/// fragments.
 ///
-/// [`DeadlineTransport`] checks the deadline before each socket operation,
-/// even when a single `stream.read` spans several TLS fragments.
-///
-/// The accumulator is capped at [`NTS_KE_READ_BUDGET`] (16 KiB), an
-/// order of magnitude below the codec's
-/// [`super::records::MAX_MESSAGE_BYTES`] ceiling (64 KiB). A read
-/// that would push the post-append length past the budget short-
-/// circuits with [`KeError::ResponseTooLarge`] before the bytes are
-/// appended, so a malicious or buggy server cannot force the per-
-/// handshake heap allocation past 16 KiB regardless of how many
-/// chunks it sends. The budget decision is factored into
-/// [`next_chunk_within_budget`] for unit-test access without a TLS
-/// stream.
+/// The accumulator is allocated once at [`NTS_KE_READ_BUDGET`] (16 KiB)
+/// inside [`Zeroizing`] so it never reallocates while growing and wipes
+/// every decrypted cookie byte on drop across both success and error paths;
+/// the 4 KiB stack read chunk is likewise wrapped in [`Zeroizing`]. The
+/// streaming loop is factored into [`read_ke_message_capped`] and the cap
+/// guard into [`next_chunk_within_budget`] for unit-test access without a
+/// TLS stream.
 fn read_to_end_capped(
     stream: &mut Stream<'_, ClientConnection, DeadlineTransport<'_>>,
-) -> Result<Vec<u8>, KeError> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
+) -> Result<Zeroizing<Vec<u8>>, KeError> {
+    read_ke_message_capped(stream, NTS_KE_READ_BUDGET)
+}
+
+/// Framing-aware streaming reader extracted from [`read_to_end_capped`].
+///
+/// Allocates `Zeroizing::new(Vec::with_capacity(cap))` once up front and
+/// refuses any chunk whose post-append length would exceed `cap` via
+/// [`next_chunk_within_budget`], guaranteeing zero reallocation copies of
+/// decrypted cookie bytes. Stops immediately once [`advance_ke_framing`]
+/// observes a complete `EndOfMessage` record, or on clean EOF (`Ok(0)`).
+fn read_ke_message_capped<R: Read>(
+    reader: &mut R,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, KeError> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    let mut scan_cursor = 0usize;
     loop {
-        match stream.read(&mut chunk) {
+        match reader.read(&mut chunk[..]) {
             Ok(0) => return Ok(buf),
             Ok(n) => {
-                next_chunk_within_budget(buf.len(), n, NTS_KE_READ_BUDGET)?;
+                next_chunk_within_budget(buf.len(), n, cap)?;
                 buf.extend_from_slice(&chunk[..n]);
+                if advance_ke_framing(&buf, &mut scan_cursor) {
+                    return Ok(buf);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(phase_io_to_ke(e, KeTimeoutPhase::KeRecordIo)),
         }
     }
+}
+
+/// Advance `scan_cursor` across every complete NTS-KE record now present in
+/// `buf`, returning `true` once a complete `EndOfMessage` record
+/// (RFC 8915 §4.1.1, record type `0`) has been framed.
+///
+/// Records are walked by their 4-octet `(flags+type, body_len)` headers so
+/// `0x8000_0000` bytes inside another record's body (such as a `NewCookie`)
+/// cannot trigger early termination. A non-empty `EndOfMessage` record is
+/// still surfaced to [`parse_message`] once its declared body bytes arrive
+/// (yielding `CodecError::NonEmptyEndOfMessage`), and any bytes already
+/// buffered after `EndOfMessage` in the same read remain in `buf` for
+/// [`parse_message`] to reject with `CodecError::BodyLengthMismatch`.
+fn advance_ke_framing(buf: &[u8], scan_cursor: &mut usize) -> bool {
+    while buf.len() - *scan_cursor >= 4 {
+        let cursor = *scan_cursor;
+        let header = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+        let body_len = u16::from_be_bytes([buf[cursor + 2], buf[cursor + 3]]) as usize;
+        let Some(record_end) = cursor.checked_add(4).and_then(|n| n.checked_add(body_len)) else {
+            return false;
+        };
+        if record_end > buf.len() {
+            return false;
+        }
+        *scan_cursor = record_end;
+        if (header & 0x7FFF) == record_type::END_OF_MESSAGE {
+            return true;
+        }
+    }
+    false
 }
 
 /// Pure cap-budget decision extracted from [`read_to_end_capped`] so
@@ -3264,7 +3318,7 @@ fn read_to_end_capped(
 /// (and the operator looking at logs) can see how far over the budget
 /// the offending read pushed the accumulator.
 fn next_chunk_within_budget(buf_len: usize, n: usize, cap: usize) -> Result<(), KeError> {
-    let received = buf_len + n;
+    let received = buf_len.saturating_add(n);
     if received > cap {
         Err(KeError::ResponseTooLarge { received, cap })
     } else {

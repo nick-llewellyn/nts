@@ -1190,3 +1190,95 @@ mod error_classification {
         }
     }
 }
+
+mod encrypted_extension_zeroization {
+    use super::*;
+
+    /// `nts-lge4.8`: `parse_extension_slices` borrows directly into the
+    /// caller's `Zeroizing` plaintext buffer (zero copies of extension bodies)
+    /// and rejects a truncated or invalid-length trailing extension after a
+    /// valid cookie without having copied that cookie out of `plaintext`.
+    #[test]
+    fn parse_extension_slices_borrows_plaintext_and_rejects_partial_trailing_errors() {
+        let cookie_body = [0xC0u8; 24];
+        let other_body = [0xEEu8; 16];
+        let mut valid = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
+        valid.extend_from_slice(&encode_extension(0x0904, &other_body));
+
+        let range = valid.as_ptr_range();
+        let slices = parse_extension_slices(&valid).expect("valid extensions must parse");
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].0, ext_type::NTS_COOKIE);
+        assert_eq!(slices[0].1, &cookie_body);
+        assert_eq!(slices[1].0, 0x0904);
+        assert_eq!(slices[1].1, &other_body);
+        for (_, slice) in slices {
+            let slice_range = slice.as_ptr_range();
+            assert!(
+                slice_range.start >= range.start && slice_range.end <= range.end,
+                "borrowed extension slice must point inside input plaintext buffer",
+            );
+        }
+
+        // Valid cookie followed by a 2-byte truncated extension header.
+        let mut truncated = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
+        truncated.extend_from_slice(&[0x02, 0x04]);
+        assert!(matches!(
+            parse_extension_slices(&truncated),
+            Err(NtpError::TruncatedExtension)
+        ));
+
+        // Valid cookie followed by an invalid-length (< 16) extension.
+        let mut bad_len = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
+        bad_len.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0, 0, 0, 0]);
+        assert!(matches!(
+            parse_extension_slices(&bad_len),
+            Err(NtpError::InvalidExtensionLength)
+        ));
+    }
+
+    /// `nts-lge4.8`: end-to-end `parse_server_response` regression for an
+    /// AEAD-authenticated reply whose decrypted plaintext carries a valid
+    /// cookie followed by a malformed trailing extension.
+    #[test]
+    fn parse_response_rejects_partial_encrypted_extensions_after_valid_cookie() {
+        let (_, s2c) = fresh_keys();
+        let cookie_ext = encode_extension(ext_type::NTS_COOKIE, &[0xAB; 24]);
+
+        let mut truncated_pt = cookie_ext.clone();
+        truncated_pt.extend_from_slice(&[0x02, 0x04]);
+
+        let mut bad_len_pt = cookie_ext;
+        bad_len_pt.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0, 0, 0, 0]);
+
+        for (plaintext, is_truncated) in [(truncated_pt, true), (bad_len_pt, false)] {
+            let mut header = NtpHeader::client_request(0);
+            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+            header.stratum = 1;
+            header.origin_timestamp = CLIENT_TX;
+            let mut pkt = header.to_bytes().to_vec();
+            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+            let mut nonce = vec![0u8; s2c.nonce_len()];
+            getrandom::fill(&mut nonce).expect("generate test nonce");
+            let ct = s2c
+                .seal_packet(&pkt, &nonce, &plaintext)
+                .expect("seal reply");
+            let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+
+            let err = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
+                .expect_err("malformed trailing encrypted extension must fail");
+            if is_truncated {
+                assert!(
+                    matches!(err, NtpError::TruncatedExtension),
+                    "expected TruncatedExtension, got {err:?}",
+                );
+            } else {
+                assert!(
+                    matches!(err, NtpError::InvalidExtensionLength),
+                    "expected InvalidExtensionLength, got {err:?}",
+                );
+            }
+        }
+    }
+}

@@ -1916,40 +1916,47 @@ of these.
 
 ### KE-side cookie pipeline
 
-The records parser → KE outcome → [`CookieJar`] handoff is wrapped
-end-to-end so a panic anywhere in the chain drops `Zeroizing`-aware
-containers rather than naked `Vec<u8>` allocations
-(`rust/src/nts/records.rs` `RecordKind::NewCookie(Zeroizing<Vec<u8>>)`,
-`rust/src/nts/ke.rs` `KeOutcomePartial::cookies` /
-`KeOutcome::cookies` as `Vec<Zeroizing<Vec<u8>>>`,
-`rust/src/nts/cookies.rs` `CookieJar` storing
-`VecDeque<Zeroizing<Vec<u8>>>` natively). The growth-free
-construction discipline above still holds at every allocating
-step (`body.to_vec()` and `Vec::clone()` both allocate exactly
-`slice.len()` bytes with no reallocation history; `Zeroizing::new`
-is a zero-cost wrapper that does not allocate or copy), so
-neither the liveness surface nor the capacity surface remains
-exposed.
+The streaming reader → records parser → KE outcome → [`CookieJar`]
+handoff is wrapped end-to-end so a panic or early error anywhere in
+the chain drops `Zeroizing`-aware containers rather than naked
+`Vec<u8>` allocations (`rust/src/nts/ke.rs` `read_ke_message_capped`
+allocating its decrypted response accumulator once at
+`NTS_KE_READ_BUDGET` inside `Zeroizing<Vec<u8>>` with a
+`Zeroizing<[u8; 4096]>` stack read chunk and dropping the buffer
+immediately after `parse_message`, `rust/src/nts/records.rs`
+`RecordKind::NewCookie(Zeroizing<Vec<u8>>)`, `rust/src/nts/ke.rs`
+`KeOutcomePartial::cookies` / `KeOutcome::cookies` as
+`Vec<Zeroizing<Vec<u8>>>`, `rust/src/nts/cookies.rs` `CookieJar`
+storing `VecDeque<Zeroizing<Vec<u8>>>` natively). The growth-free
+construction discipline above still holds at every allocating step
+(`Vec::with_capacity(NTS_KE_READ_BUDGET)` capped before append,
+`body.to_vec()`, and `Vec::clone()` each allocate without
+reallocation history; `Zeroizing::new` is a zero-cost wrapper that
+does not allocate or copy), so neither the liveness surface nor the
+capacity surface remains exposed. Internal TLS decryption buffers
+inside `rustls::ClientConnection` are upstream-owned and out of scope,
+mirroring the AEAD and PEM caveats below.
 
 The NTP-response cookie path
 (`ServerResponse::fresh_cookies: Vec<Zeroizing<Vec<u8>>>` →
 `SessionTable::deposit_cookies` → `CookieJar::put_many`) is also
-closed (bd nts-wpvd / NTS-61): each cookie is wrapped in
-`Zeroizing` at the parse site in `parse_server_response`
-(`rust/src/nts/ntp.rs`), so the transit collection — including the
-deposit-side discard paths (stale generation, evicted session)
-that never reach the jar — wipes the bytes on drop instead of
-freeing naked `Vec<u8>` allocations. Upstream of the collection,
-the AEAD-decrypted extension body returned by
-`AeadKey::open_packet` is `Zeroizing`-wrapped at the call site,
-and every encrypted-extension body copied out of it is wrapped
-*before* the cookie filter, so the decrypted plaintext and any
-non-cookie encrypted extensions are wiped on drop too.
-Allocations the AEAD crate makes internally while producing the
-decrypted buffer are upstream-owned and out of scope, mirroring
-the PEM-path caveat below. `ServerResponse` carries a manual
-redacted `Debug` (`<redacted; N cookies>`) per the convention
-above.
+closed (bd nts-wpvd / NTS-61, hardened in `nts-lge4.8`): upstream of
+the collection, the AEAD-decrypted extension body returned by
+`AeadKey::open_packet` is `Zeroizing`-wrapped at the call site, and
+`parse_server_response` (`rust/src/nts/ntp.rs`) validates every
+encrypted extension header via `parse_extension_slices(&plaintext)`
+directly over borrowed slices into that `Zeroizing` buffer before
+copying anything. A malformed trailing extension, non-cookie
+encrypted extension, or oversized cookie therefore never allocates a
+copy outside `plaintext`, and each accepted cookie is copied once
+via `to_vec()` directly into `Zeroizing<Vec<u8>>` so the transit
+collection — including deposit-side discard paths (stale generation,
+evicted session) that never reach the jar — wipes the bytes on drop
+instead of freeing naked `Vec<u8>` allocations. Allocations the AEAD
+crate makes internally while producing the decrypted buffer are
+upstream-owned and out of scope, mirroring the PEM-path caveat below.
+`ServerResponse` carries a manual redacted `Debug` (`<redacted; N
+cookies>`) per the convention above.
 
 ### Custom roots parsing pipeline
 
