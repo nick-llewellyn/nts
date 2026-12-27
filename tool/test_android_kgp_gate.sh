@@ -26,7 +26,7 @@
 # has materialised it, or `gradle` on PATH.
 #
 # Run locally:  sh tool/test_android_kgp_gate.sh
-# JVM startup regression only (JDK, kotlinc and cc, no Gradle or SDK):
+# JVM startup & Rust-derived JNI lookup regression (JDK, kotlinc, cc, python3; no Gradle or SDK):
 #   sh tool/test_android_kgp_gate.sh --test-startup
 set -eu
 
@@ -38,28 +38,138 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "${1:-}" = --test-startup ]; then
-  # Exercise the actual registration and JNI call, not a copy of the latch.
-  # Load an empty dylib first; only the second one exports nativeInit.
+  # Exercise the actual registration, JNI lookup, and invocation contract, not
+  # a copy of the latch. First verify the Rust <-> Kotlin <-> consumer-rules.pro
+  # contract (with negative self-tests), then generate the C JNI library's
+  # exported symbol, class name, and GetStaticMethodID descriptors directly from
+  # rust/src/android_init.rs so renaming a method or changing a signature on
+  # either side fails real JVM JNI resolution.
+  python3 "$REPO_ROOT/tool/check_android_jni_contract.py" check-rules
   case $(uname -s) in
     Darwin) os=darwin; suffix=dylib; link=-dynamiclib ;;
     Linux) os=linux; suffix=so; link=-shared ;;
     *) echo 'startup fixture requires Linux or macOS' >&2; exit 1 ;;
   esac
   cd "$WORK_DIR"
+  python3 "$REPO_ROOT/tool/check_android_jni_contract.py" emit-jni-spec > jni_spec.json
+  python3 - jni_spec.json > linked.c <<'PY'
+import json, sys
+
+spec = json.load(open(sys.argv[1], encoding="utf-8"))
+export = spec["native_exports"][0]
+bootstrap_calls = spec["bootstrap_calls"]
+if len(bootstrap_calls) != 2:
+    raise SystemExit(f"expected 2 bootstrap calls in jni_spec.json, got {bootstrap_calls}")
+get_cl_call, load_cls_call = bootstrap_calls
+verifier_cls = spec["verifier_class"]
+methods = spec["static_methods"]
+by_name = {m["method_name"]: m for m in methods}
+
+def c_str(s: str) -> str:
+    return json.dumps(s)
+
+c_param_list = ", ".join(export["c_params"])
+context_arg = export["c_params"][2].split()[-1]
+
+checks = []
+for m in methods:
+    checks.append(
+        f'    if ((*env)->GetStaticMethodID(env, verifier_cls, {c_str(m["method_name"])}, {c_str(m["jni_descriptor"])}) == NULL) {{\n'
+        f'        (*env)->ExceptionDescribe(env);\n'
+        f'        (*env)->ExceptionClear(env);\n'
+        f'        fprintf(stderr, "JNI lookup failed for {verifier_cls}.{m["method_name"]}{m["jni_descriptor"]}\\n");\n'
+        f'        return JNI_FALSE;\n'
+        f'    }}'
+    )
+
+is_avail = by_name["isAvailable"]
+verify_chain = by_name["verifyCertificateChain"]
+
+print(f'''#include <jni.h>
+#include <stdio.h>
+#include <string.h>
+
+JNIEXPORT {export["c_return"]} JNICALL {export["symbol"]}(
+    {c_param_list}) {{
+    (void)cls;
+    if ({context_arg} == NULL) return JNI_FALSE;
+
+    jclass ctx_cls = (*env)->GetObjectClass(env, {context_arg});
+    jmethodID get_cl = (*env)->GetMethodID(env, ctx_cls, {c_str(get_cl_call["method_name"])}, {c_str(get_cl_call["jni_descriptor"])});
+    if (get_cl == NULL) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }}
+    jobject loader = (*env)->CallObjectMethod(env, {context_arg}, get_cl);
+    if (loader == NULL || (*env)->ExceptionCheck(env)) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }}
+
+    jclass loader_cls = (*env)->GetObjectClass(env, loader);
+    jmethodID load_cls = (*env)->GetMethodID(env, loader_cls, {c_str(load_cls_call["method_name"])}, {c_str(load_cls_call["jni_descriptor"])});
+    if (load_cls == NULL) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }}
+    jstring cls_name = (*env)->NewStringUTF(env, {c_str(verifier_cls)});
+    jclass verifier_cls = (jclass)(*env)->CallObjectMethod(env, loader, load_cls, cls_name);
+    if (verifier_cls == NULL || (*env)->ExceptionCheck(env)) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }}
+
+{chr(10).join(checks)}
+
+    // Exercise real JNI invocation of isAvailable() and verifyCertificateChain(...).
+    jmethodID is_avail_mid = (*env)->GetStaticMethodID(
+        env, verifier_cls, {c_str(is_avail["method_name"])}, {c_str(is_avail["jni_descriptor"])});
+    jboolean available = (*env)->CallStaticBooleanMethod(env, verifier_cls, is_avail_mid);
+    if ((*env)->ExceptionCheck(env) || !available) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "JNI isAvailable() returned false or threw\\n");
+        return JNI_FALSE;
+    }}
+
+    jmethodID verify_mid = (*env)->GetStaticMethodID(
+        env, verifier_cls, {c_str(verify_chain["method_name"])}, {c_str(verify_chain["jni_descriptor"])});
+    jstring host = (*env)->NewStringUTF(env, "example.com");
+    jclass byte_arr_cls = (*env)->FindClass(env, "[B");
+    if (byte_arr_cls == NULL) return JNI_FALSE;
+    jobjectArray empty_chain = (*env)->NewObjectArray(env, 0, byte_arr_cls, NULL);
+    if (empty_chain == NULL) return JNI_FALSE;
+    jstring verdict = (jstring)(*env)->CallStaticObjectMethod(
+        env, verifier_cls, verify_mid, host, NULL, (jlong)0, (jlong)-1, empty_chain);
+    if (verdict == NULL || (*env)->ExceptionCheck(env)) {{
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "JNI verifyCertificateChain(...) threw or returned null\\n");
+        return JNI_FALSE;
+    }}
+    const char *utf = (*env)->GetStringUTFChars(env, verdict, NULL);
+    int ok = (utf != NULL && strncmp(utf, "6:", 2) == 0);
+    if (!ok) {{
+        fprintf(stderr, "Unexpected verifyCertificateChain empty-chain verdict: %s\\n", utf ? utf : "<null>");
+    }}
+    if (utf != NULL) (*env)->ReleaseStringUTFChars(env, verdict, utf);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}}
+''')
+PY
   cc -fPIC "$link" -x c /dev/null -o "libnts_rust.$suffix"
   cc -fPIC "$link" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/$os" \
-    -x c - -o "liblinked.$suffix" <<'EOF'
-#include <jni.h>
-JNIEXPORT jboolean JNICALL Java_com_nllewellyn_nts_PlatformInit_nativeInit(
-    JNIEnv *env, jclass cls, jobject context) {
-    return JNI_TRUE;
-}
-EOF
+    linked.c -o "liblinked.$suffix"
   cat > Context.kt <<'EOF'
 package android.content
 class Context {
     var reads = 0
     val applicationContext: Context get() { reads++; return this }
+    fun getClassLoader(): ClassLoader = Context::class.java.classLoader
 }
 EOF
   cat > Log.kt <<'EOF'
@@ -70,7 +180,27 @@ object Log {
         check(cause is UnsatisfiedLinkError && "nativeInit" in cause.message.orEmpty())
         errors++
     }
+    fun e(tag: String, message: String): Int = 0
     fun w(tag: String, message: String): Nothing = error(message)
+}
+EOF
+  cat > SystemClockStubs.kt <<'EOF'
+package android.os
+object SystemClock {
+    fun elapsedRealtime(): Long = System.nanoTime() / 1_000_000L
+}
+EOF
+  cat > TrustManagerStubs.kt <<'EOF'
+package android.net.http
+import java.security.cert.X509Certificate
+import javax.net.ssl.X509TrustManager
+class X509TrustManagerExtensions(private val tm: X509TrustManager) {
+    fun checkServerTrusted(
+        chain: Array<X509Certificate>,
+        authType: String,
+        host: String,
+    ): List<X509Certificate> = chain.toList()
+    fun isUserAddedCertificate(cert: X509Certificate): Boolean = false
 }
 EOF
   cat > Registration.kt <<'EOF'
@@ -78,12 +208,46 @@ package io.flutter.embedding.engine.plugins
 import android.content.Context
 import android.util.Log
 import com.nllewellyn.nts.NtsPlugin
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.Key
+import java.security.KeyStoreSpi
+import java.security.Provider
+import java.security.Security
+import java.security.cert.Certificate
+import java.util.Collections
+import java.util.Date
+import java.util.Enumeration
 interface FlutterPlugin {
     class FlutterPluginBinding(val applicationContext: Context)
     fun onAttachedToEngine(binding: FlutterPluginBinding)
     fun onDetachedFromEngine(binding: FlutterPluginBinding)
 }
+class EmptyAndroidCAStore : KeyStoreSpi() {
+    override fun engineAliases(): Enumeration<String> = Collections.emptyEnumeration()
+    override fun engineContainsAlias(alias: String) = false
+    override fun engineSize() = 0
+    override fun engineIsCertificateEntry(alias: String) = false
+    override fun engineGetCertificate(alias: String): Certificate? = null
+    override fun engineLoad(stream: InputStream?, password: CharArray?) = Unit
+    override fun engineIsKeyEntry(alias: String) = false
+    override fun engineGetKey(alias: String, password: CharArray?): Key? = null
+    override fun engineGetCertificateChain(alias: String): Array<Certificate>? = null
+    override fun engineGetCreationDate(alias: String): Date? = null
+    override fun engineGetCertificateAlias(cert: Certificate): String? = null
+    override fun engineSetKeyEntry(a: String, k: Key, p: CharArray?, c: Array<Certificate>?) = TODO()
+    override fun engineSetKeyEntry(a: String, k: ByteArray, c: Array<Certificate>?) = TODO()
+    override fun engineSetCertificateEntry(a: String, c: Certificate) = TODO()
+    override fun engineDeleteEntry(a: String) = TODO()
+    override fun engineStore(stream: OutputStream?, password: CharArray?) = TODO()
+}
+class EmptyAndroidCAStoreProvider : Provider("EmptyAndroidCAStore", "1", "") {
+    init {
+        put("KeyStore.AndroidCAStore", EmptyAndroidCAStore::class.java.name)
+    }
+}
 fun main() {
+    Security.addProvider(EmptyAndroidCAStoreProvider())
     val context = Context()
     val binding = FlutterPlugin.FlutterPluginBinding(context)
     NtsPlugin().onAttachedToEngine(binding)
@@ -93,11 +257,13 @@ fun main() {
     check(Log.errors == 1 && context.reads == 2)
     NtsPlugin().onAttachedToEngine(binding)
     check(Log.errors == 1 && context.reads == 2)
-    println("PASS: missing JNI symbol, successful retry, duplicate registration")
+    println("PASS: missing JNI symbol, Rust-derived JNI lookup & invocation, retry, duplicate registration")
 }
 EOF
   src="$REPO_ROOT/android/src/main/kotlin/com/nllewellyn/nts"
-  kotlinc Context.kt Log.kt Registration.kt "$src/NtsPlugin.kt" "$src/PlatformInit.kt" \
+  kotlinc Context.kt Log.kt SystemClockStubs.kt TrustManagerStubs.kt Registration.kt \
+    "$src/NtsPlugin.kt" "$src/PlatformInit.kt" \
+    "$src/AndroidCertVerifier.kt" "$src/RevocationCheck.kt" \
     -include-runtime -d registration.jar
   java -Djava.library.path=. -jar registration.jar
   exit 0
