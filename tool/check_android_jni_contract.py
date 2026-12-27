@@ -73,9 +73,35 @@ _KOTLIN_PRIMITIVE_MAP: dict[str, tuple[str, str]] = {
     "Long": ("J", "long"),
     "Float": ("F", "float"),
     "Double": ("D", "double"),
-    "Unit": ("V", "void"),
-    "String": ("Ljava/lang/String;", "java.lang.String"),
+}
+
+_KOTLIN_BOXED_PRIMITIVE_MAP: dict[str, tuple[str, str]] = {
+    "Boolean": ("Ljava/lang/Boolean;", "java.lang.Boolean"),
+    "Byte": ("Ljava/lang/Byte;", "java.lang.Byte"),
+    "Char": ("Ljava/lang/Character;", "java.lang.Character"),
+    "Short": ("Ljava/lang/Short;", "java.lang.Short"),
+    "Int": ("Ljava/lang/Integer;", "java.lang.Integer"),
+    "Long": ("Ljava/lang/Long;", "java.lang.Long"),
+    "Float": ("Ljava/lang/Float;", "java.lang.Float"),
+    "Double": ("Ljava/lang/Double;", "java.lang.Double"),
+}
+
+_KOTLIN_SPECIALIZED_ARRAY_MAP: dict[str, tuple[str, str]] = {
+    "BooleanArray": ("[Z", "boolean[]"),
     "ByteArray": ("[B", "byte[]"),
+    "CharArray": ("[C", "char[]"),
+    "ShortArray": ("[S", "short[]"),
+    "IntArray": ("[I", "int[]"),
+    "LongArray": ("[J", "long[]"),
+    "FloatArray": ("[F", "float[]"),
+    "DoubleArray": ("[D", "double[]"),
+}
+
+_KOTLIN_BUILTIN_REF_MAP: dict[str, tuple[str, str]] = {
+    "String": ("Ljava/lang/String;", "java.lang.String"),
+    "Any": ("Ljava/lang/Object;", "java.lang.Object"),
+    "CharSequence": ("Ljava/lang/CharSequence;", "java.lang.CharSequence"),
+    "Throwable": ("Ljava/lang/Throwable;", "java.lang.Throwable"),
 }
 
 
@@ -381,13 +407,32 @@ def parse_kotlin_external_methods(
         raise ValueError("Kotlin file missing object/class declaration")
     fq_class = f"{pkg}.{cls_m.group(1)}"
 
-    def kt_type_to_jvm(raw: str) -> tuple[str, str]:
-        t = raw.strip().rstrip("?")
-        if t in _KOTLIN_PRIMITIVE_MAP:
-            return _KOTLIN_PRIMITIVE_MAP[t]
-        arr_m = re.fullmatch(r"Array<\s*(.+?)\s*>", t)
+    def kt_type_to_jvm(raw: str, *, boxed: bool = False, is_return: bool = False) -> tuple[str, str]:
+        t = raw.strip()
+        nullable = False
+        if t.endswith("?"):
+            nullable = True
+            t = t[:-1].rstrip()
+        if t.endswith("?"):
+            raise ValueError(f"invalid Kotlin nullable type {raw!r} in {fq_class}")
+
+        base = t[len("kotlin.") :] if t.startswith("kotlin.") else t
+
+        if base == "Unit":
+            if is_return and not nullable and not boxed:
+                return "V", "void"
+            return "Lkotlin/Unit;", "kotlin.Unit"
+        if base in _KOTLIN_PRIMITIVE_MAP:
+            if nullable or boxed:
+                return _KOTLIN_BOXED_PRIMITIVE_MAP[base]
+            return _KOTLIN_PRIMITIVE_MAP[base]
+        if base in _KOTLIN_SPECIALIZED_ARRAY_MAP:
+            return _KOTLIN_SPECIALIZED_ARRAY_MAP[base]
+        if base in _KOTLIN_BUILTIN_REF_MAP:
+            return _KOTLIN_BUILTIN_REF_MAP[base]
+        arr_m = re.fullmatch(r"Array<\s*(.+?)\s*>", base)
         if arr_m:
-            elem_desc, elem_java = kt_type_to_jvm(arr_m.group(1))
+            elem_desc, elem_java = kt_type_to_jvm(arr_m.group(1), boxed=True, is_return=False)
             return "[" + elem_desc, elem_java + "[]"
         if t in imports:
             fq = imports[t]
@@ -405,15 +450,17 @@ def parse_kotlin_external_methods(
         params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
         ret_m = re.match(r"\s*:\s*([A-Za-z0-9_.<>?]+)", clean[close_idx + 1 :])
         ret_raw = ret_m.group(1) if ret_m else "Unit"
-        ret_desc, ret_java = kt_type_to_jvm(ret_raw)
+        ret_desc, ret_java = kt_type_to_jvm(ret_raw, is_return=True)
 
         param_descs: list[str] = []
         param_javas: list[str] = []
         for param in _split_top_level(params_str):
             if ":" not in param:
                 raise ValueError(f"malformed Kotlin parameter {param!r} in {method_name}")
-            _, ptype = param.split(":", 1)
-            pdesc, pjava = kt_type_to_jvm(ptype)
+            pname, ptype = param.split(":", 1)
+            if re.search(r"\bvararg\b", pname):
+                raise ValueError(f"unsupported vararg Kotlin parameter {param!r} in {method_name}")
+            pdesc, pjava = kt_type_to_jvm(ptype, is_return=False)
             param_descs.append(pdesc)
             param_javas.append(pjava)
 
@@ -1432,7 +1479,42 @@ def run_rules_negative_tests() -> int:
         lambda: validate_consumer_rules(base_contract, rules_no_pi),
     )
 
-    return 12
+    # 13. Nullable Kotlin primitive return (`Boolean?`) vs Rust unboxed `jboolean`.
+    kt_nullable_ret = _sub_once(
+        _FIXTURE_KT,
+        r"(external\s+fun\s+nativeInit\([^)]*\)\s*:\s*)Boolean\b",
+        r"\1Boolean?",
+        "kt nullable Boolean return",
+    )
+    expect_reject(
+        "nullable Kotlin primitive return (Boolean? vs jboolean)",
+        lambda: parse_rust_jni_contract(_FIXTURE_RUST, kt_nullable_ret, _FIXTURE_PUBSPEC),
+    )
+
+    # 14. Boxed Kotlin primitive array (`Array<Byte>`) vs Rust `JByteArray` (while `ByteArray` stays `[B`).
+    rust_byte_arr = _sub_once(_FIXTURE_RUST, r"context:\s*JObject<'local>", "data: JByteArray<'local>", "rust JByteArray")
+    kt_boxed_arr = _sub_once(_FIXTURE_KT, r"context:\s*Context", "data: Array<Byte>", "kt Array<Byte>")
+    expect_reject(
+        "boxed Kotlin Array<Byte> vs Rust JByteArray",
+        lambda: parse_rust_jni_contract(rust_byte_arr, kt_boxed_arr, _FIXTURE_PUBSPEC),
+    )
+    # Positive check: `ByteArray` and `ByteArray?` keep unboxed `[B`, and boxed descriptors map accurately.
+    kt_prim_arr = _sub_once(_FIXTURE_KT, r"context:\s*Context", "data: ByteArray", "kt ByteArray")
+    byte_arr_contract = parse_rust_jni_contract(rust_byte_arr, kt_prim_arr, _FIXTURE_PUBSPEC)
+    if byte_arr_contract.native_exports[0].jni_descriptor != "([B)Z":
+        raise AssertionError(f"ByteArray descriptor mismatch: {byte_arr_contract.native_exports[0].jni_descriptor}")
+    kt_types_sample = (
+        "package com.example\n"
+        "object Sample {\n"
+        "    external fun f(a: Boolean?, b: Array<Byte>, c: Array<ByteArray>, d: ByteArray?, e: Unit): Unit?\n"
+        "}\n"
+    )
+    sample_desc = parse_kotlin_external_methods(kt_types_sample)[("com.example.Sample", "f")][1]
+    expected_sample_desc = "(Ljava/lang/Boolean;[Ljava/lang/Byte;[[B[BLkotlin/Unit;)Lkotlin/Unit;"
+    if sample_desc != expected_sample_desc:
+        raise AssertionError(f"Kotlin boxed descriptor mismatch: got {sample_desc!r}, expected {expected_sample_desc!r}")
+
+    return 14
 
 
 def _resolve_nm_tool(explicit_nm: str | None) -> str:
