@@ -239,9 +239,10 @@ tarball.
 - `README.md`'s untrusted-host security guidance no longer recommends
   pre-resolving hostnames to block private ranges (which does not stop
   DNS rebinding), explains how an untrusted NTS-KE server can redirect
-  UDP NTP via `Server` and `Port` records, and documents host-local
-  egress controls covering TCP NTS-KE, UDP NTP, and HTTP(S)
-  certificate-revocation traffic
+  UDP NTP via `Server` and `Port` records, and documents platform-aware
+  egress controls covering TCP NTS-KE, UDP NTP, and online HTTP(S)
+  certificate-revocation traffic on operator-controlled hosts versus
+  allowlisting on unmanaged mobile apps
   ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
 
 ### Changed

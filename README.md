@@ -785,23 +785,31 @@ controls include:
   server's TLS certificate carries an IP SAN, and still cannot stop an
   untrusted KE server from redirecting the UDP phase via its `Server`
   and `Port` records.
-- **Enforce egress controls at the host and network layers** — if your
-  threat model requires accepting untrusted or semi-trusted NTS hosts,
-  block forbidden destination ranges (loopback, RFC 1918, RFC 4193,
+- **Enforce egress controls at the host and network layers (operator-
+  controlled hosts)** — on servers, containers, and managed desktop or
+  MDM devices where you control the host network policy and your threat
+  model requires accepting untrusted or semi-trusted NTS hosts, block
+  forbidden destination ranges (loopback, RFC 1918, RFC 4193,
   link-local, and cloud metadata ranges) and ports across *all*
-  outbound traffic the library initiates: TCP NTS-KE, UDP NTP, and
-  HTTP(S) certificate-revocation requests (CRL downloads, OCSP
-  requests, and any HTTP redirects followed during revocation checks,
-  such as Android's `RevocationCheck`). Blocking loopback destinations
-  (`127.0.0.1`, `::1`) requires **host-local** firewall or OS
+  outbound traffic the library initiates: TCP NTS-KE, UDP NTP, and —
+  when the selected `TrustMode` and OS verifier perform online
+  revocation checks (`TrustMode.platformOnly` /
+  `TrustMode.platformWithFallback`, not `TrustMode.custom` or
+  `TrustMode.webpki`) — HTTP(S) certificate-revocation requests (CRL
+  downloads, OCSP requests, and any HTTP redirects followed during
+  revocation checks, such as Android's `RevocationCheck`). Blocking
+  loopback destinations (`127.0.0.0/8`, `::1`, and IPv4-mapped
+  `::ffff:127.0.0.0/104`) requires **host-local** firewall or OS
   network-policy enforcement — VPC or network-edge rules cannot see
   traffic sent to the process's own loopback interface and are only a
   supplemental control for non-loopback private, link-local, and
-  metadata egress. This library cannot block private ranges on your
-  behalf because legitimate on-premise deployments routinely point at
-  RFC 1918 NTS/NTP hosts (for example, a stratum-1 GPS receiver on a
-  corporate VLAN) and the library cannot distinguish those from an
-  exploited callsite.
+  metadata egress. Unmanaged consumer mobile apps (iOS and Android)
+  cannot deploy host-local egress firewalls and should rely on
+  allowlisting trusted NTS servers instead. This library cannot block
+  private ranges on your behalf because legitimate on-premise
+  deployments routinely point at RFC 1918 NTS/NTP hosts (for example,
+  a stratum-1 GPS receiver on a corporate VLAN) and the library cannot
+  distinguish those from an exploited callsite.
 - **Malformed names are refused for you (syntax only)** — empty or
   whitespace-only caller-supplied hosts, and non-blank hosts that
   cannot be a TLS server name (whitespace, control characters, a URL
