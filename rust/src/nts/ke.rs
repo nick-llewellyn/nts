@@ -1717,8 +1717,10 @@ pub(crate) fn validate_response(
     // whitespace, non-ASCII, bracketed IPv6, zone IDs, URLs) or port 0
     // taken raw would reach logs, error messages, or the NTP resolver /
     // UDP socket; rejecting here before key export, logging of the
-    // redirect value, or any post-handshake I/O keeps the same host
-    // contract the caller-supplied KE host is held to.
+    // redirect value, or any post-handshake I/O aligns with the
+    // caller-supplied KE host syntax rules (plus the intentional
+    // 254-byte absolute-FQDN trailing-dot exception in
+    // [`is_valid_server_record`]).
     let redirect_host = records.iter().find_map(|r| match &r.kind {
         RecordKind::Server(s) => Some(s.clone()),
         _ => None,

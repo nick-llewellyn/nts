@@ -1517,7 +1517,9 @@ mod validate_response {
     /// RFC 8915 §4.1.7 — valid ASCII domain names, punycode A-labels,
     /// IPv4 addresses, and unbracketed IPv6 addresses are accepted, and
     /// `validate_response` agrees with `ServerName::try_from` across
-    /// non-empty inputs (matching caller-host validation in `api::nts`).
+    /// non-empty inputs (matching caller-host validation in `api::nts`,
+    /// aside from the intentional 254-byte absolute-FQDN trailing-dot
+    /// exception covered separately below).
     #[test]
     fn validate_response_server_record_agrees_with_server_name_parser() {
         let longest_label = format!("{}.example.com", "a".repeat(63));
@@ -1577,7 +1579,8 @@ mod validate_response {
         assert_eq!(max_abs_fqdn.len(), 254);
         assert!(
             ServerName::try_from(max_abs_fqdn.as_str()).is_err(),
-            "pins why the 254-byte trailing-dot boundary needs explicit handling"
+            "upstream rustls-pki-types now accepts 254-byte absolute FQDNs natively; \
+             remove the 254-byte fallback in is_valid_server_record and this upstream-behavior guard",
         );
 
         let mut records = well_formed_response();
@@ -6012,13 +6015,16 @@ pub(crate) mod loopback_preferred_aeads {
     /// `NtsError::KeProtocol` with `trust_backend` attached and without
     /// echoing the injected payload into either the error message or any
     /// emitted log record. A valid redirect serves as a positive control
-    /// proving the log capture actually observes `ntp_host=...`.
+    /// proving the log capture observes `ntp_host=...` whenever `INFO`
+    /// logs are compiled in (`log::STATIC_MAX_LEVEL >= LevelFilter::Info`).
     #[test]
     fn loopback_invalid_server_record_surfaces_as_ke_protocol() {
         let clock = SequentialReader::bind();
 
-        // Positive control: a valid Server redirect succeeds and emits
-        // `ntp_host=...` to the captured `nts::ke` log stream.
+        // Positive control: a valid Server redirect succeeds and, whenever
+        // INFO logging is compiled in (i.e. not stripped by default
+        // `log-strip` in `--release` builds), emits `ntp_host=...` to the
+        // captured `nts::ke` log stream.
         let valid_host = "ntp.positive-control.example";
         let valid_reply = serialize_message(&[
             Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
@@ -6035,13 +6041,14 @@ pub(crate) mod loopback_preferred_aeads {
         let (valid_res, valid_logs) = capture_thread_logs(|| perform_handshake(&valid_req, &clock));
         let outcome = valid_res.expect("valid Server redirect must succeed");
         assert_eq!(outcome.ntpv4_host, valid_host);
-        assert!(
-            valid_logs
-                .iter()
-                .any(|(target, msg)| target == "nts::ke"
-                    && msg.contains(&format!("ntp_host={valid_host}"))),
-            "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
-        );
+        if log::STATIC_MAX_LEVEL >= log::LevelFilter::Info {
+            assert!(
+                valid_logs.iter().any(|(target, msg)| {
+                    target == "nts::ke" && msg.contains(&format!("ntp_host={valid_host}"))
+                }),
+                "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
+            );
+        }
         valid_server
             .join()
             .expect("valid-server-record loopback server");
