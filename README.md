@@ -811,12 +811,13 @@ controls include:
   non-blank names moved from `NtsError.keProtocol` to
   `NtsError.invalidSpec` in 13.0; blank hosts already returned
   `NtsError.invalidSpec`). A server-sent `Server` redirect record is
-  validated with the same parser: invalid redirects are rejected as
-  `NtsError.keProtocol` before the redirect value is logged or NTP I/O
-  starts (without echoing raw server bytes), and a `Port` redirect of
-  `0` is rejected as `NtsError.keProtocol`. That is syntax only: valid
-  redirects are accepted, and syntax checks say nothing about *which*
-  valid names or addresses are acceptable.
+  validated with the same DNS/IP syntax rules (also permitting valid
+  254-byte absolute FQDNs with a trailing root dot): invalid redirects
+  are rejected as `NtsError.keProtocol` before the redirect value is
+  logged or NTP I/O starts (without echoing raw server bytes), and a
+  `Port` redirect of `0` is rejected as `NtsError.keProtocol`. That is
+  syntax only: valid redirects are accepted, and syntax checks say
+  nothing about *which* valid names or addresses are acceptable.
 - **Port checks gate only the KE handshake** — the wrapper rejects
   caller-supplied ports outside `1..65535` as `NtsError.invalidSpec`,
   and gating the port at the application layer constrains only the

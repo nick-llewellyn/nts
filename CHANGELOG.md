@@ -168,11 +168,12 @@ tarball.
   could either succeed on platforms whose resolver accepted a
   non-standard form or later fail with `NtsError.network` or
   `NtsError.timeout` after logging the raw value. Non-empty `Server`
-  records are now validated with the same `ServerName::try_from` parser
-  used for the caller's host: invalid redirects fail immediately with
-  `NtsError.keProtocol` (using a fixed message that never echoes raw
-  server bytes) without caching a session or starting NTP I/O
-  ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
+  records are now validated with the same `ServerName::try_from` DNS/IP
+  rules used for the caller's host (also permitting valid 254-byte
+  absolute FQDNs with a trailing root dot): invalid redirects fail
+  immediately with `NtsError.keProtocol` (using a fixed message that
+  never echoes raw server bytes) without caching a session or starting
+  NTP I/O ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
 
   **Caller impact / migration:**
   - `ntsWarmCookies` and `NtsClient.warmCookies` now fail with

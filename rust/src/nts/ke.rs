@@ -1140,12 +1140,12 @@ pub enum KeError {
     /// RFC 8915 §4.1.7 — the NTPv4 Server Negotiation record body
     /// must be an IPv4 dotted-decimal address, an IPv6 text address
     /// (without brackets or zone identifier), or an ASCII domain name.
-    /// Validated with [`ServerName::try_from`] (the same parser used
-    /// for the caller's KE host) so control characters, newlines,
-    /// whitespace, non-ASCII UTF-8, URLs, and malformed hostnames are
-    /// rejected before key export, logging of the redirect value, or
-    /// NTP I/O. Carries no raw payload so attacker-controlled bytes
-    /// never reach error strings or log lines.
+    /// Validated via [`is_valid_server_record`] (`ServerName::try_from`
+    /// plus the 254-byte absolute-FQDN trailing-dot boundary case) so
+    /// control characters, newlines, whitespace, non-ASCII UTF-8, URLs,
+    /// and malformed hostnames are rejected before key export, logging
+    /// of the redirect value, or NTP I/O. Carries no raw payload so
+    /// attacker-controlled bytes never reach error strings or log lines.
     InvalidServer,
     /// RFC 8915 §4.1.8 — the NTPv4 Port Negotiation record redirects
     /// the NTP phase to a different port. Port 0 is not a routable
@@ -1608,6 +1608,27 @@ fn select_aead(
     Ok(aead_id)
 }
 
+/// Returns `true` when `host` is a valid non-empty RFC 8915 §4.1.7 NTPv4
+/// Server Negotiation host (IPv4 dotted-decimal, IPv6 text without brackets
+/// or zone ID, or ASCII DNS name).
+fn is_valid_server_record(host: &str) -> bool {
+    if ServerName::try_from(host).is_ok() {
+        return true;
+    }
+    // RFC 1035 §2.3.4 / RFC 8915 §4.1.7: a maximum-length DNS name is 255
+    // wire octets, which is 253 text bytes without a trailing root dot and
+    // 254 text bytes with one (for example, label lengths 63.63.63.61.).
+    // `rustls-pki-types` checks `len <= 253` before stripping the trailing
+    // dot, so accept the 254-byte boundary case iff stripping the single
+    // trailing `.` yields a `ServerName::DnsName` (never an `IpAddress`
+    // and never a double trailing dot `..`).
+    host.len() == 254
+        && host
+            .strip_suffix('.')
+            .filter(|s| !s.ends_with('.'))
+            .is_some_and(|s| matches!(ServerName::try_from(s), Ok(ServerName::DnsName(_))))
+}
+
 pub(crate) fn validate_response(
     request_host: &str,
     offered_aead: &[u16],
@@ -1706,7 +1727,7 @@ pub(crate) fn validate_response(
         if host.is_empty() {
             return Err(KeError::EmptyServer);
         }
-        if ServerName::try_from(host).is_err() {
+        if !is_valid_server_record(host) {
             return Err(KeError::InvalidServer);
         }
     }

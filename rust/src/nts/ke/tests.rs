@@ -1560,6 +1560,76 @@ mod validate_response {
         }
     }
 
+    /// RFC 8915 §4.1.7 / RFC 1035 §2.3.4 — a maximum-length absolute DNS
+    /// name (label lengths 63, 63, 63, 61 plus trailing root dot) is 255
+    /// DNS wire octets and 254 text bytes. `validate_response` must accept
+    /// it and preserve the trailing dot verbatim, while rejecting 255-byte
+    /// names, 254-byte names ending in `..`, and trailing-dot IP literals.
+    #[test]
+    fn validate_response_handles_max_length_absolute_dns_boundary() {
+        let max_abs_fqdn = format!(
+            "{}.{}.{}.{}.",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        );
+        assert_eq!(max_abs_fqdn.len(), 254);
+        assert!(
+            ServerName::try_from(max_abs_fqdn.as_str()).is_err(),
+            "pins why the 254-byte trailing-dot boundary needs explicit handling"
+        );
+
+        let mut records = well_formed_response();
+        records.insert(2, rec(false, RecordKind::Server(max_abs_fqdn.clone())));
+        let partial = validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records)
+            .expect("254-byte absolute FQDN (255 wire bytes) must be accepted");
+        assert_eq!(partial.ntpv4_host, max_abs_fqdn);
+        assert!(partial.ntpv4_server_record);
+
+        let no_trailing_dot_254 = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        );
+        assert_eq!(no_trailing_dot_254.len(), 254);
+
+        let double_trailing_dot_254 = format!(
+            "{}.{}.{}.{}..",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60),
+        );
+        assert_eq!(double_trailing_dot_254.len(), 254);
+
+        let too_long_255 = format!(
+            "{}.{}.{}.{}.",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        );
+        assert_eq!(too_long_255.len(), 255);
+
+        for rejected in [
+            no_trailing_dot_254.as_str(),
+            double_trailing_dot_254.as_str(),
+            too_long_255.as_str(),
+            "127.0.0.1.",
+            "::1.",
+        ] {
+            let mut records = well_formed_response();
+            records.insert(2, rec(false, RecordKind::Server(rejected.to_owned())));
+            match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
+                Err(KeError::InvalidServer) => {}
+                other => panic!("host {rejected:?}: expected InvalidServer, got {other:?}"),
+            }
+        }
+    }
+
     /// RFC 8915 §4.1.8 — port 0 is not a routable UDP destination.
     /// Distinct from an absent Port record, which falls back to
     /// [`DEFAULT_NTPV4_PORT`]; the explicit zero is a malformation.
@@ -5871,14 +5941,117 @@ pub(crate) mod loopback_preferred_aeads {
         (port, handle)
     }
 
+    /// Thread-scoped log capture `(target, message)` for verifying handshake
+    /// log output without interfering with parallel unit tests.
+    fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(String, String)>)
+    where
+        F: FnOnce() -> R,
+    {
+        use std::cell::RefCell;
+        use std::sync::Once;
+
+        thread_local! {
+            static THREAD_LOGS: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+        }
+
+        struct ThreadCaptureLogger;
+
+        static INIT: Once = Once::new();
+        static LOGGER: ThreadCaptureLogger = ThreadCaptureLogger;
+
+        impl log::Log for ThreadCaptureLogger {
+            fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+                THREAD_LOGS.with(|cell| cell.try_borrow().is_ok_and(|slot| slot.is_some()))
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                let target = record.target().to_owned();
+                let message = format!("{}", record.args());
+                THREAD_LOGS.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(buf) = slot.as_mut() {
+                            buf.push((target, message));
+                        }
+                    }
+                });
+            }
+
+            fn flush(&self) {}
+        }
+
+        struct CaptureGuard;
+        impl Drop for CaptureGuard {
+            fn drop(&mut self) {
+                THREAD_LOGS.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+
+        INIT.call_once(|| {
+            log::set_logger(&LOGGER).expect("install test log capture logger");
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+
+        THREAD_LOGS.with(|cell| {
+            *cell.borrow_mut() = Some(Vec::new());
+        });
+        let guard = CaptureGuard;
+        let result = f();
+        let captured = THREAD_LOGS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+        drop(guard);
+        (result, captured)
+    }
+
     /// End-to-end loopback regression for `nts-lge4.11`: a real TLS 1.3
     /// NTS-KE server returning a `Server` record with a newline must fail
     /// `perform_handshake` as `KeError::InvalidServer` ->
     /// `NtsError::KeProtocol` with `trust_backend` attached and without
-    /// echoing the injected payload into the error message.
+    /// echoing the injected payload into either the error message or any
+    /// emitted log record. A valid redirect serves as a positive control
+    /// proving the log capture actually observes `ntp_host=...`.
     #[test]
     fn loopback_invalid_server_record_surfaces_as_ke_protocol() {
-        let reply = serialize_message(&[
+        let clock = SequentialReader::bind();
+
+        // Positive control: a valid Server redirect succeeds and emits
+        // `ntp_host=...` to the captured `nts::ke` log stream.
+        let valid_host = "ntp.positive-control.example";
+        let valid_reply = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            ),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(vec![0xAB; 16]))),
+            Record::new(false, RecordKind::Server(valid_host.to_owned())),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        let (valid_port, valid_server) = spawn_raw_ke_reply_server(valid_reply);
+        let valid_req = make_loopback_ke_request(valid_port, decode_hex(TEST_CA_DER_HEX));
+        let (valid_res, valid_logs) = capture_thread_logs(|| perform_handshake(&valid_req, &clock));
+        let outcome = valid_res.expect("valid Server redirect must succeed");
+        assert_eq!(outcome.ntpv4_host, valid_host);
+        assert!(
+            valid_logs
+                .iter()
+                .any(|(target, msg)| target == "nts::ke"
+                    && msg.contains(&format!("ntp_host={valid_host}"))),
+            "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
+        );
+        valid_server
+            .join()
+            .expect("valid-server-record loopback server");
+
+        // Negative regression: a Server redirect carrying a newline fails
+        // with `InvalidServer` -> `KeProtocol` and never emits the sentinel
+        // to the error string or captured logs.
+        let bad_prefix = "ntp.example.test";
+        let sentinel = "forged-log-sentinel=1";
+        let bad_reply = serialize_message(&[
             Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
             Record::new(
                 true,
@@ -5887,19 +6060,30 @@ pub(crate) mod loopback_preferred_aeads {
             Record::new(false, RecordKind::NewCookie(Zeroizing::new(vec![0xAB; 16]))),
             Record::new(
                 false,
-                RecordKind::Server("ntp.example.test\nforged=1".to_owned()),
+                RecordKind::Server(format!("{bad_prefix}\n{sentinel}")),
             ),
             Record::new(true, RecordKind::EndOfMessage),
         ]);
-        let (port, server) = spawn_raw_ke_reply_server(reply);
-
-        let clock = SequentialReader::bind();
-        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
-        let err = perform_handshake(&req, &clock)
-            .expect_err("newline in Server record must fail handshake");
+        let (bad_port, bad_server) = spawn_raw_ke_reply_server(bad_reply);
+        let bad_req = make_loopback_ke_request(bad_port, decode_hex(TEST_CA_DER_HEX));
+        let (bad_res, bad_logs) = capture_thread_logs(|| perform_handshake(&bad_req, &clock));
+        let err = bad_res.expect_err("newline in Server record must fail handshake");
         assert!(
             matches!(err.error, KeError::InvalidServer),
             "expected KeError::InvalidServer, got {err:?}",
+        );
+        assert!(
+            bad_logs
+                .iter()
+                .all(|(_, msg)| !msg.contains(sentinel) && !msg.contains(bad_prefix)),
+            "injected Server payload leaked into handshake logs: {bad_logs:?}",
+        );
+        assert!(
+            bad_logs
+                .iter()
+                .filter(|(target, _)| target.starts_with("nts::") || target.starts_with("nts_rust"))
+                .all(|(_, msg)| !msg.contains('\n') && !msg.contains("ntp_host=")),
+            "unexpected nts log line emitted for invalid Server record: {bad_logs:?}",
         );
         match crate::api::nts::NtsError::from(err) {
             crate::api::nts::NtsError::KeProtocol {
@@ -5907,14 +6091,18 @@ pub(crate) mod loopback_preferred_aeads {
                 trust_backend,
             } => {
                 assert!(!message.contains('\n'), "newline leaked: {message:?}");
-                assert!(!message.contains("forged"), "payload leaked: {message:?}");
+                assert!(!message.contains(sentinel), "payload leaked: {message:?}");
+                assert!(
+                    !message.contains(bad_prefix),
+                    "host prefix leaked: {message:?}"
+                );
                 assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
             }
             other => {
                 panic!("invalid Server record must map to NtsError::KeProtocol, got {other:?}")
             }
         }
-        server
+        bad_server
             .join()
             .expect("invalid-server-record loopback server");
     }
