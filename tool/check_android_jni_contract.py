@@ -979,7 +979,8 @@ def resolve_manifest_nsc_files(manifest_str: str, resources_str: str) -> list[st
 
     Collects every config qualifier variant (e.g. `()`, `(v24)`, `(v28)`) under
     the referenced resource ID so a version-qualified override cannot bypass
-    policy validation on newer Android releases.
+    policy validation on newer Android releases. Rejects non-file (e.g. alias /
+    reference) and non-XML variants on `xml/network_security_config`.
     """
     mroot = ET.fromstring(manifest_str)
     apps = mroot.findall("application")
@@ -992,23 +993,34 @@ def resolve_manifest_nsc_files(manifest_str: str, resources_str: str) -> list[st
     res_map: dict[str, tuple[str, list[str]]] = {}
     cur_id: str | None = None
     cur_name: str | None = None
+    cur_indent: int | None = None
     for line in resources_str.splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
         m = re.match(r"^\s*resource\s+(0x[0-9a-fA-F]+)\s+(\S+)", line)
         if m:
-            cur_id, cur_name = m.group(1).lower(), m.group(2)
+            cur_id, cur_name, cur_indent = m.group(1).lower(), m.group(2), indent
+            existing = res_map.get(cur_id)
+            if existing is not None and existing[0] != cur_name:
+                raise ValueError(f"conflicting resource names for {cur_id}: {existing[0]} vs {cur_name}")
             res_map.setdefault(cur_id, (cur_name, []))
             continue
-        if re.match(r"^\s*(?:Package\b|type\s+)", line):
+        if cur_indent is not None and indent <= cur_indent:
             cur_id = None
             cur_name = None
+            cur_indent = None
             continue
         if cur_id is not None and cur_name is not None:
-            fm = re.search(r"\(file\)\s+(\S+)\s+type=(\S+)", line)
+            stripped = line.strip()
+            fm = re.match(r"^\([^)]*\)\s+\(file\)\s+(\S+)\s+type=(\S+)(?:\s|$)", stripped)
             if fm:
-                if fm.group(2) != "XML" and cur_name == "xml/network_security_config":
-                    raise ValueError(f"non-XML resource variant for {cur_name}: {line.strip()}")
+                if cur_name == "xml/network_security_config" and fm.group(2) != "XML":
+                    raise ValueError(f"non-XML resource variant for {cur_name}: {stripped}")
                 if fm.group(2) == "XML":
                     res_map[cur_id][1].append(fm.group(1))
+            elif cur_name == "xml/network_security_config":
+                raise ValueError(f"non-file resource variant for {cur_name}: {stripped}")
 
     if cfg_ref.startswith("@ref/0x"):
         rid = cfg_ref[len("@ref/") :].lower()
@@ -1663,7 +1675,7 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     )
     dex_neg += 1
 
-    # 5g. Manifest pointing to a different XML config & multi-qualifier resource override detection.
+    # 5g. Manifest pointing to a different XML config, qualified alias rejection & multi-qualifier detection.
     alt_manifest = _sub_once(
         manifest_str,
         r'android:networkSecurityConfig="[^"]+"',
@@ -1677,16 +1689,30 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
         "manifest pointing to different config",
         lambda: resolve_manifest_nsc_files(alt_manifest, alt_resources),
     )
+    nsc_header_re = r"^([ \t]*)(resource[ \t]+0x[0-9a-fA-F]+[ \t]+xml/network_security_config(?:[ \t]+.*)?)$"
+    alias_res = _sub_once(
+        resources_str,
+        nsc_header_re,
+        r"\1\2\n\1  (v28) @xml/other_config",
+        "qualified alias nsc resource",
+    )
+    expect_reject(
+        "qualified resource alias under xml/network_security_config",
+        lambda: resolve_manifest_nsc_files(manifest_str, alias_res),
+    )
     multi_res = _sub_once(
         resources_str,
-        r"(xml/network_security_config\n\s*\(\)\s+\(file\)\s+\S+\s+type=XML)",
-        r"\1\n      (v24) (file) res/xml/nsc_v24_override.xml type=XML",
+        nsc_header_re,
+        r"\1\2\n\1  (v24) (file) res/xml/nsc_v24_override.xml type=XML",
         "multi-qualifier nsc resource",
     )
     multi_resolved = resolve_manifest_nsc_files(manifest_str, multi_res)
-    if len(multi_resolved) != 2 or "res/xml/nsc_v24_override.xml" not in multi_resolved:
-        raise AssertionError(f"multi-qualifier resource self-test failed: got {multi_resolved}")
-    dex_neg += 1
+    expected_multi = ["res/xml/nsc_v24_override.xml", *resolved_files]
+    if multi_resolved != expected_multi:
+        raise AssertionError(
+            f"multi-qualifier resource self-test failed: expected {expected_multi}, got {multi_resolved}"
+        )
+    dex_neg += 2
 
     # 5h-5k. Unpinned APK trust-anchors / debug-overrides elements + invalid boolean + positive typed-bool/false parity.
     expect_reject(
