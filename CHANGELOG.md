@@ -160,25 +160,31 @@ tarball.
 - **NTS-KE now rejects malformed RFC 8915 §4.1.7 `Server` redirect
   records as `NtsError.keProtocol` before the redirect value is logged
   or NTP I/O starts.** Previously, `validate_response` checked only
-  that a `Server` record was non-empty, so `ntsWarmCookies` accepted
-  non-empty malformed redirects (such as control characters, newlines,
-  whitespace, non-ASCII UTF-8, bracketed IPv6 literals, zone
-  identifiers, or URLs) and cached a session, and `ntsQuery` /
-  `ntsGetTime` could later surface a downstream `NtsError.network` or
-  DNS timeout after logging the raw value. Non-empty `Server` records
-  are now validated with the same `ServerName::try_from` parser used
-  for the caller's host: invalid redirects fail immediately with
+  that a `Server` record was non-empty, so `ntsWarmCookies` and
+  `NtsClient.warmCookies` accepted non-empty malformed redirects (such
+  as control characters, newlines, whitespace, non-ASCII UTF-8,
+  bracketed IPv6 literals, zone identifiers, URLs, or non-standard
+  numeric strings like `1.2.3`) and cached a session, while query calls
+  could either succeed on platforms whose resolver accepted a
+  non-standard form or later fail with `NtsError.network` or
+  `NtsError.timeout` after logging the raw value. Non-empty `Server`
+  records are now validated with the same `ServerName::try_from` parser
+  used for the caller's host: invalid redirects fail immediately with
   `NtsError.keProtocol` (using a fixed message that never echoes raw
   server bytes) without caching a session or starting NTP I/O
   ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
 
   **Caller impact / migration:**
-  - `ntsWarmCookies` now fails with `NtsError.keProtocol` instead of
-    succeeding and caching a session when a peer sends a non-empty
-    malformed `Server` record.
-  - `ntsQuery`, `ntsGetTime`, and `ntsGetTimeStrict` fail with
-    `NtsError.keProtocol` on invalid `Server` redirects rather than
-    proceeding to DNS resolution (`NtsError.network` / `Timeout`).
+  - `ntsWarmCookies` and `NtsClient.warmCookies` now fail with
+    `NtsError.keProtocol` instead of succeeding and caching a session
+    when a peer sends a non-empty malformed `Server` record.
+  - `ntsQuery`, `ntsGetTime`, `ntsGetTimeStrict`, and the corresponding
+    `NtsClient` methods (`query`, `getTime`, `getTimeStrict`) now fail
+    with `NtsError.keProtocol` on invalid `Server` redirects rather
+    than proceeding to DNS resolution (where non-standard forms such as
+    `1.2.3` might previously have resolved and succeeded, and other
+    malformed values surfaced as `NtsError.network` or
+    `NtsError.timeout`).
   - Adjacent `EmptyServer`, `DuplicateServer`, `ZeroPort`, and
     `DuplicatePort` diagnostic messages now cite RFC 8915 §4.1.7
     (Server) and §4.1.8 (Port) consistently.
