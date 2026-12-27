@@ -357,6 +357,7 @@ mod parse_response {
         let parsed = parse_server_response(&packet, &UID, CLIENT_TX, &s2c)
             .expect("oversized cookie must not fail the packet");
         assert_eq!(parsed.oversized_cookies_dropped, 1);
+        assert_eq!(parsed.undersized_cookies_dropped, 0);
         assert_eq!(parsed.fresh_cookies.len(), 2);
         assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
         assert_eq!(*parsed.fresh_cookies[1], at_cap);
@@ -371,6 +372,7 @@ mod parse_response {
         let packet = craft_response(&UID, &[&[0xAB; 64]], &s2c);
         let parsed = parse_server_response(&packet, &UID, CLIENT_TX, &s2c).unwrap();
         assert_eq!(parsed.oversized_cookies_dropped, 0);
+        assert_eq!(parsed.undersized_cookies_dropped, 0);
     }
 
     /// Compile-time pin that `ServerResponse::fresh_cookies` carries
@@ -477,6 +479,10 @@ mod parse_response {
             parsed.oversized_cookies_dropped, 0,
             "trailing unauthenticated cookie must not count as oversized_cookies_dropped",
         );
+        assert_eq!(
+            parsed.undersized_cookies_dropped, 0,
+            "trailing unauthenticated cookie must not count as undersized_cookies_dropped",
+        );
     }
 
     #[test]
@@ -547,6 +553,7 @@ mod parse_response {
         assert_eq!(parsed_unknown.unique_id, baseline.unique_id);
         assert_eq!(parsed_unknown.fresh_cookies, baseline.fresh_cookies);
         assert_eq!(parsed_unknown.oversized_cookies_dropped, 0);
+        assert_eq!(parsed_unknown.undersized_cookies_dropped, 0);
 
         // 2. Trailing UID, cookie, oversized cookie, and second Authenticator
         //    after a valid Authenticator are all unauthenticated and ignored.
@@ -564,6 +571,7 @@ mod parse_response {
         assert_eq!(parsed_many.unique_id, UID.to_vec());
         assert_eq!(parsed_many.fresh_cookies, baseline.fresh_cookies);
         assert_eq!(parsed_many.oversized_cookies_dropped, 0);
+        assert_eq!(parsed_many.undersized_cookies_dropped, 0);
     }
 
     /// RFC 8915 §5.7 security boundary: an unauthenticated `UNIQUE_IDENTIFIER`
@@ -619,6 +627,23 @@ mod parse_response {
         assert!(!err.is_authenticated() && !err.is_rekey_signal());
     }
 
+    fn seal_reply_with_plaintext(s2c: &AeadKey, plaintext: &[u8]) -> Vec<u8> {
+        let mut header = NtpHeader::client_request(0);
+        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+        header.stratum = 1;
+        header.origin_timestamp = CLIENT_TX;
+        let mut pkt = header.to_bytes().to_vec();
+        pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+        let mut nonce = vec![0u8; s2c.nonce_len()];
+        getrandom::fill(&mut nonce).expect("generate test nonce");
+        let ct = s2c
+            .seal_packet(&pkt, &nonce, plaintext)
+            .expect("seal reply");
+        let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+        pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+        pkt
+    }
+
     /// RFC 8915 §5.6 (`nts-lge4.9`): encrypted extension fields inside the
     /// Authenticator plaintext may be arbitrarily short (minimum 4 octets,
     /// multiple of 4), whereas cleartext outer extensions still require the
@@ -626,23 +651,7 @@ mod parse_response {
     /// truncated) inside the plaintext must still fail cleanly without looping.
     #[test]
     fn parse_response_accepts_short_encrypted_extensions_and_rejects_invalid_lengths() {
-        let (_, s2c) = fresh_keys();
-        let seal_with_plaintext = |plaintext: &[u8]| -> Vec<u8> {
-            let mut header = NtpHeader::client_request(0);
-            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-            header.stratum = 1;
-            header.origin_timestamp = CLIENT_TX;
-            let mut pkt = header.to_bytes().to_vec();
-            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
-            let mut nonce = vec![0u8; s2c.nonce_len()];
-            getrandom::fill(&mut nonce).expect("generate test nonce");
-            let ct = s2c
-                .seal_packet(&pkt, &nonce, plaintext)
-                .expect("seal reply");
-            let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
-            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
-            pkt
-        };
+        let (c2s, s2c) = fresh_keys();
 
         // 1. Valid reply holding valid cookies (24-byte and exact 12-byte
         //    minimum) plus 4-, 8-, and 12-octet unknown encrypted extensions
@@ -652,7 +661,6 @@ mod parse_response {
         //    `oversized_cookies_dropped`, and every accepted cookie must
         //    round-trip verbatim through `build_client_request` without
         //    outer RFC 7822 padding mutating its bytes.
-        let (c2s, _) = fresh_keys();
         let cookie = [0xAAu8; 24];
         let min_cookie = [0x55u8; 12];
         let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &cookie);
@@ -671,13 +679,23 @@ mod parse_response {
         // Exact 12-byte minimum cookie (16-octet EF) must be accepted.
         plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &min_cookie));
 
-        let pkt = seal_with_plaintext(&plaintext);
+        let pkt = seal_reply_with_plaintext(&s2c, &plaintext);
         let parsed = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
             .expect("4-, 8-, and 12-octet encrypted extensions must be accepted");
         assert_eq!(parsed.fresh_cookies.len(), 2);
         assert_eq!(&*parsed.fresh_cookies[0], &cookie);
         assert_eq!(&*parsed.fresh_cookies[1], &min_cookie);
         assert_eq!(parsed.oversized_cookies_dropped, 0);
+        assert_eq!(parsed.undersized_cookies_dropped, 3);
+        let debug_repr = format!("{parsed:?}");
+        assert!(
+            debug_repr.contains("undersized_cookies_dropped: 3"),
+            "Debug must report undersized_cookies_dropped: {debug_repr}",
+        );
+        assert!(
+            debug_repr.contains("<redacted; 2 cookies>"),
+            "Debug must keep fresh_cookies redacted: {debug_repr}",
+        );
 
         // Receive-to-request regression: every harvested cookie (including the
         // 12-byte minimum boundary) must appear verbatim in `build_client_request`
@@ -725,7 +743,7 @@ mod parse_response {
             &[0x09, 0x04, 0x00, 0x06, 1, 2][..],       // unaligned
             &[0x09, 0x04, 0x00, 0x0C, 1, 2, 3, 4][..], // overflow
         ] {
-            let bad_pkt = seal_with_plaintext(bad_pt);
+            let bad_pkt = seal_reply_with_plaintext(&s2c, bad_pt);
             assert!(
                 matches!(
                     parse_server_response(&bad_pkt, &UID, CLIENT_TX, &s2c),
@@ -734,11 +752,31 @@ mod parse_response {
                 "bad encrypted plaintext {bad_pt:?} must fail with InvalidExtensionLength",
             );
         }
-        let trunc_pkt = seal_with_plaintext(&[0x09, 0x04]);
+        let trunc_pkt = seal_reply_with_plaintext(&s2c, &[0x09, 0x04]);
         assert!(matches!(
             parse_server_response(&trunc_pkt, &UID, CLIENT_TX, &s2c),
             Err(NtpError::TruncatedExtension),
         ));
+    }
+
+    /// Mixed undersized (< 12 octets) and oversized (> `MAX_COOKIE_LEN`)
+    /// encrypted cookies in one reply increment their respective drop
+    /// counters independently while conforming cookies still land.
+    #[test]
+    fn parse_response_counts_undersized_and_oversized_cookies_independently() {
+        let (_, s2c) = fresh_keys();
+        let min_cookie = [0x55u8; MIN_REQUEST_COOKIE_LEN];
+        let over_cookie = vec![0xDDu8; crate::nts::cookies::MAX_COOKIE_LEN + 1];
+        let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &min_cookie);
+        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x44]);
+        plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &over_cookie));
+        let pkt = seal_reply_with_plaintext(&s2c, &plaintext);
+        let parsed = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
+            .expect("mixed undersized and oversized cookies must keep sample");
+        assert_eq!(parsed.fresh_cookies.len(), 1);
+        assert_eq!(&*parsed.fresh_cookies[0], &min_cookie);
+        assert_eq!(parsed.undersized_cookies_dropped, 1);
+        assert_eq!(parsed.oversized_cookies_dropped, 1);
     }
 
     /// RFC 8915 §5.3 says "the Unique Identifier extension field"

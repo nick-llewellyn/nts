@@ -29,8 +29,9 @@ pub const ENCRYPTED_EXT_MIN_TOTAL: usize = EXT_HEADER_LEN;
 /// extension minus 4-octet header = 12 octets). Shorter encrypted cookie
 /// bodies would be zero-padded by [`encode_extension`] on the next request,
 /// mutating the opaque token, so [`parse_server_response`] skips them
-/// without rejecting the authenticated time sample.
-const MIN_REQUEST_COOKIE_LEN: usize = EXT_MIN_TOTAL - EXT_HEADER_LEN;
+/// without rejecting the authenticated time sample and records the count on
+/// [`ServerResponse::undersized_cookies_dropped`].
+pub const MIN_REQUEST_COOKIE_LEN: usize = EXT_MIN_TOTAL - EXT_HEADER_LEN;
 
 /// RFC 5905 §7.3 extension-field header length (Field Type + Length).
 pub const EXT_HEADER_LEN: usize = 4;
@@ -447,8 +448,9 @@ pub struct RawExt {
 /// [`parse_server_response`] over AEAD `Zeroizing` plaintext) validate every
 /// extension header before allocating any copy, so a truncated or malformed
 /// trailing extension never drops previously copied cookie bytes without
-/// zeroizing them, and non-cookie or oversized encrypted extensions are never
-/// copied out of the `Zeroizing` plaintext buffer at all.
+/// zeroizing them, and non-cookie, undersized, or oversized encrypted
+/// extensions are never copied out of the `Zeroizing` plaintext buffer at
+/// all.
 fn parse_extension_slices(bytes: &[u8], min_total: usize) -> Result<Vec<(u16, &[u8])>, NtpError> {
     let min_total = min_total.max(EXT_HEADER_LEN);
     let mut out = Vec::new();
@@ -716,6 +718,17 @@ pub struct ServerResponse {
     /// re-running NTS-KE. The count keeps that degradation observable
     /// rather than silent.
     pub oversized_cookies_dropped: usize,
+    /// Count of encrypted NTS Cookie extensions dropped for being shorter
+    /// than [`MIN_REQUEST_COOKIE_LEN`] (12 octets).
+    ///
+    /// RFC 8915 §5.6 allows encrypted extension fields as short as 4 octets
+    /// (0-byte body), but sending such a cookie back in an unencrypted
+    /// RFC 7822 §7.5 client-request `NTS_COOKIE` extension would force
+    /// [`encode_extension`] to zero-pad it to 12 octets and mutate the
+    /// opaque token. Skipping these cookies preserves the authenticated
+    /// time sample while keeping cookie-jar starvation observable via a
+    /// separate counter from [`Self::oversized_cookies_dropped`].
+    pub undersized_cookies_dropped: usize,
 }
 
 impl std::fmt::Debug for ServerResponse {
@@ -733,6 +746,10 @@ impl std::fmt::Debug for ServerResponse {
                 &format_args!("<redacted; {} cookies>", self.fresh_cookies.len()),
             )
             .field("oversized_cookies_dropped", &self.oversized_cookies_dropped)
+            .field(
+                "undersized_cookies_dropped",
+                &self.undersized_cookies_dropped,
+            )
             .finish()
     }
 }
@@ -914,19 +931,21 @@ pub fn parse_server_response(
     // RFC 7822's 16-octet minimum: any multiple-of-4 length ≥ 4 octets
     // (`ENCRYPTED_EXT_MIN_TOTAL`) is valid here. A malformed trailing
     // extension still returns `Err` without ever having allocated (or
-    // dropped unwiped) an earlier cookie's `Vec<u8>`, and non-cookie or
-    // oversized encrypted extensions never leave the `Zeroizing` plaintext
-    // buffer at all. Accepted cookies are copied once via `to_vec()`
-    // (growth-free exact allocation) and wrapped immediately in
-    // `Zeroizing`.
+    // dropped unwiped) an earlier cookie's `Vec<u8>`, and non-cookie,
+    // undersized, or oversized encrypted extensions never leave the
+    // `Zeroizing` plaintext buffer at all. Accepted cookies are copied once
+    // via `to_vec()` (growth-free exact allocation) and wrapped immediately
+    // in `Zeroizing`.
     // Drop oversized cookies (> MAX_COOKIE_LEN) and undersized cookies
     // (< MIN_REQUEST_COOKIE_LEN, which RFC 7822 outer padding in
     // `build_client_request` would alter by appending zero bytes) rather
     // than failing the packet — see
-    // `ServerResponse::oversized_cookies_dropped` for why the sample is
-    // still worth keeping.
+    // `ServerResponse::oversized_cookies_dropped` and
+    // `ServerResponse::undersized_cookies_dropped` for why the sample is
+    // still worth keeping and why both counts are kept distinct.
     let encrypted_exts = parse_extension_slices(&plaintext, ENCRYPTED_EXT_MIN_TOTAL)?;
     let mut oversized_cookies_dropped = 0usize;
+    let mut undersized_cookies_dropped = 0usize;
     let fresh_cookies = encrypted_exts
         .into_iter()
         .filter_map(|(field_type, body)| {
@@ -934,6 +953,7 @@ pub fn parse_server_response(
                 return None;
             }
             if body.len() < MIN_REQUEST_COOKIE_LEN {
+                undersized_cookies_dropped += 1;
                 return None;
             }
             if body.len() > crate::nts::cookies::MAX_COOKIE_LEN {
@@ -949,6 +969,7 @@ pub fn parse_server_response(
         unique_id: uid_slice.to_vec(),
         fresh_cookies,
         oversized_cookies_dropped,
+        undersized_cookies_dropped,
     })
 }
 

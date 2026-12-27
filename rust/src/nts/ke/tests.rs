@@ -6114,70 +6114,7 @@ pub(crate) mod loopback_preferred_aeads {
         spawn_ke_reply_server_with_post_action(reply, LoopbackPostReply::CleanCloseNotify)
     }
 
-    /// Thread-scoped log capture `(target, message)` for verifying handshake
-    /// log output without interfering with parallel unit tests.
-    fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(String, String)>)
-    where
-        F: FnOnce() -> R,
-    {
-        use std::cell::RefCell;
-        use std::sync::Once;
-
-        thread_local! {
-            static THREAD_LOGS: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
-        }
-
-        struct ThreadCaptureLogger;
-
-        static INIT: Once = Once::new();
-        static LOGGER: ThreadCaptureLogger = ThreadCaptureLogger;
-
-        impl log::Log for ThreadCaptureLogger {
-            fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-                THREAD_LOGS.with(|cell| cell.try_borrow().is_ok_and(|slot| slot.is_some()))
-            }
-
-            fn log(&self, record: &log::Record<'_>) {
-                if !self.enabled(record.metadata()) {
-                    return;
-                }
-                let target = record.target().to_owned();
-                let message = format!("{}", record.args());
-                THREAD_LOGS.with(|cell| {
-                    if let Ok(mut slot) = cell.try_borrow_mut() {
-                        if let Some(buf) = slot.as_mut() {
-                            buf.push((target, message));
-                        }
-                    }
-                });
-            }
-
-            fn flush(&self) {}
-        }
-
-        struct CaptureGuard;
-        impl Drop for CaptureGuard {
-            fn drop(&mut self) {
-                THREAD_LOGS.with(|cell| {
-                    *cell.borrow_mut() = None;
-                });
-            }
-        }
-
-        INIT.call_once(|| {
-            log::set_logger(&LOGGER).expect("install test log capture logger");
-            log::set_max_level(log::LevelFilter::Trace);
-        });
-
-        THREAD_LOGS.with(|cell| {
-            *cell.borrow_mut() = Some(Vec::new());
-        });
-        let guard = CaptureGuard;
-        let result = f();
-        let captured = THREAD_LOGS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
-        drop(guard);
-        (result, captured)
-    }
+    use crate::nts::test_helpers::capture_thread_logs;
 
     /// End-to-end loopback regression for `nts-lge4.11`: a real TLS 1.3
     /// NTS-KE server returning a `Server` record with a newline must fail
