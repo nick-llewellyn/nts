@@ -973,39 +973,71 @@ def _normalize_proguard_member(stmt: str) -> str:
 
 
 def parse_proguard_keep_rules(rules_text: str) -> dict[str, set[str]]:
-    """Parse `-keep class <fqcn> { <members...> }` rules (comment-stripped)."""
+    """Parse unconditional `-keep class <fqcn> { <members...> }` rules (comment-stripped).
+
+    Excludes conditional rules preceded by `-if ...` and rules weakened by
+    shrink/obfuscation/optimization modifiers (e.g. `,allowshrinking`,
+    `,allowobfuscation`), since neither guarantees unconditional JNI protection
+    across arbitrary consuming apps.
+    """
     clean_lines = [line.split("#", 1)[0] for line in rules_text.splitlines()]
     clean = "\n".join(clean_lines)
 
-    kept: dict[str, set[str]] = {}
+    # Locate every top-level `-<directive>[,<mod>...]` token at brace depth 0.
+    directive_re = re.compile(r"(?<!\S)-([A-Za-z][A-Za-z0-9_-]*)((?:,[A-Za-z0-9_-]+)*)(?=\s|$|\{)")
+    directives: list[tuple[int, int, str, str]] = []
+    depth = 0
     i = 0
     n = len(clean)
-    keep_re = re.compile(r"-keep\s+class\s+([A-Za-z0-9_$.*]+)\s*\{")
-    while True:
-        m = keep_re.search(clean, i)
-        if not m:
-            break
-        cls = m.group(1)
-        brace_start = m.end() - 1
-        depth = 0
-        j = brace_start
-        while j < n:
-            if clean[j] == "{":
-                depth += 1
-            elif clean[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        if depth != 0:
-            raise ValueError(f"unclosed -keep block for {cls}")
-        body = clean[brace_start + 1 : j]
+    while i < n:
+        ch = clean[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            if depth == 0:
+                raise ValueError("unexpected '}' outside ProGuard block")
+            depth -= 1
+            i += 1
+        elif depth == 0 and ch == "-":
+            m = directive_re.match(clean, i)
+            if m:
+                directives.append((m.start(), m.end(), m.group(1), m.group(2)))
+                i = m.end()
+                continue
+            i += 1
+        else:
+            i += 1
+    if depth != 0:
+        raise ValueError("unclosed '{' in ProGuard rules")
+
+    kept: dict[str, set[str]] = {}
+    pending_if = False
+    for idx, (_, body_start, name, mods) in enumerate(directives):
+        body_end = directives[idx + 1][0] if idx + 1 < len(directives) else n
+        body_text = clean[body_start:body_end]
+
+        if name == "if":
+            pending_if = True
+            continue
+        is_conditional = pending_if
+        pending_if = False
+        if is_conditional:
+            continue
+
+        mod_list = [m for m in mods.split(",") if m]
+        if name != "keep" or any(m != "includedescriptorclasses" for m in mod_list):
+            continue
+
+        m_cls = re.fullmatch(r"\s*class\s+([A-Za-z0-9_$.*]+)\s*\{([^{}]*)\}\s*", body_text, re.S)
+        if not m_cls:
+            continue
+        cls = m_cls.group(1)
         members = kept.setdefault(cls, set())
-        for stmt in body.split(";"):
+        for stmt in m_cls.group(2).split(";"):
             norm = _normalize_proguard_member(stmt)
             if norm:
                 members.add(norm)
-        i = j + 1
 
     return kept
 
@@ -1713,7 +1745,43 @@ def run_rules_negative_tests() -> int:
     if sample_desc != expected_sample_desc:
         raise AssertionError(f"Kotlin boxed descriptor mismatch: got {sample_desc!r}, expected {expected_sample_desc!r}")
 
-    return 14
+    # 15. Conditional `-if` before verifier `-keep` block (e.g. example-only class guard).
+    rules_if_cond = _sub_once(
+        _FIXTURE_RULES,
+        r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+        r"-if class com.nts.example.MainActivity\n\1",
+        "conditional -if keep",
+    )
+    expect_reject(
+        "conditional -if keep on AndroidCertVerifier in consumer-rules.pro",
+        lambda: validate_consumer_rules(base_contract, rules_if_cond),
+    )
+
+    # 16. Conditional `-if ... { ... }` block before verifier `-keep` block.
+    rules_if_block = _sub_once(
+        _FIXTURE_RULES,
+        r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+        r"-if class com.nts.example.MainActivity {\n    void onCreate(android.os.Bundle);\n}\n\1",
+        "conditional -if block keep",
+    )
+    expect_reject(
+        "conditional -if { ... } keep on AndroidCertVerifier in consumer-rules.pro",
+        lambda: validate_consumer_rules(base_contract, rules_if_block),
+    )
+
+    # 17. Weakened `-keep,allowshrinking` on verifier class.
+    rules_allowshrink = _sub_once(
+        _FIXTURE_RULES,
+        r"-keep(\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+        r"-keep,allowshrinking\1",
+        "allowshrinking keep",
+    )
+    expect_reject(
+        "weakened -keep,allowshrinking on AndroidCertVerifier in consumer-rules.pro",
+        lambda: validate_consumer_rules(base_contract, rules_allowshrink),
+    )
+
+    return 17
 
 
 def _resolve_nm_tool(explicit_nm: str | None) -> str:
