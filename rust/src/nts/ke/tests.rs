@@ -1465,6 +1465,101 @@ mod validate_response {
         }
     }
 
+    /// RFC 8915 §4.1.7 — a non-empty Server record that is not a valid
+    /// ASCII domain name, IPv4 dotted-decimal address, or IPv6 text
+    /// address (without brackets or zone ID) must be rejected as
+    /// `KeError::InvalidServer`, with no raw server bytes echoed into
+    /// the rendered diagnostic.
+    #[test]
+    fn validate_response_rejects_invalid_server_records() {
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let invalid_hosts = [
+            "ntp.example.com\nforged=1",
+            "ntp.example.com\r\nforged=1",
+            "ntp.example.com\0",
+            "ntp\texample.com",
+            "ntp.example.com\x1b[31m",
+            "bad host",
+            " ntp.example.com",
+            "[::1]",
+            "fe80::1%eth0",
+            "http://ntp.example.com",
+            "ntp.example.com:123",
+            "ntp.example.com/path",
+            "b\u{fc}cher.de",
+            "a..b.example.com",
+            "-lead.example.com",
+            "trail-.example.com",
+            ".",
+            "999.1.1.1",
+            "1.2.3",
+            long_label.as_str(),
+        ];
+        for bad in invalid_hosts {
+            let mut records = well_formed_response();
+            records.insert(2, rec(false, RecordKind::Server(bad.to_owned())));
+            match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
+                Err(err @ KeError::InvalidServer) => {
+                    let rendered = err.to_string();
+                    assert!(
+                        !rendered.contains('\n')
+                            && !rendered.contains('\r')
+                            && !rendered.contains('\0')
+                            && !rendered.contains("forged"),
+                        "InvalidServer Display must not echo attacker-controlled payload: {rendered:?}"
+                    );
+                }
+                other => panic!("host {bad:?}: expected InvalidServer, got {other:?}"),
+            }
+        }
+    }
+
+    /// RFC 8915 §4.1.7 — valid ASCII domain names, punycode A-labels,
+    /// IPv4 addresses, and unbracketed IPv6 addresses are accepted, and
+    /// `validate_response` agrees with `ServerName::try_from` across
+    /// non-empty inputs (matching caller-host validation in `api::nts`).
+    #[test]
+    fn validate_response_server_record_agrees_with_server_name_parser() {
+        let longest_label = format!("{}.example.com", "a".repeat(63));
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let cases = [
+            ("ntp.alt.example", true),
+            ("ntp.alt.example.", true),
+            ("xn--bcher-kva.de", true),
+            ("UPPER.Example.COM", true),
+            ("192.0.2.1", true),
+            ("::1", true),
+            ("2001:db8::1", true),
+            (longest_label.as_str(), true),
+            ("[::1]", false),
+            ("fe80::1%eth0", false),
+            ("ntp.example.com\nforged=1", false),
+            ("bad host", false),
+            ("ntp.example.com:123", false),
+            ("b\u{fc}cher.de", false),
+            (long_label.as_str(), false),
+        ];
+        for (host, expected_ok) in cases {
+            assert_eq!(
+                ServerName::try_from(host).is_ok(),
+                expected_ok,
+                "ServerName::try_from expectation mismatch for {host:?}",
+            );
+            let mut records = well_formed_response();
+            records.insert(2, rec(false, RecordKind::Server(host.to_owned())));
+            let res = validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records);
+            assert_eq!(
+                res.is_ok(),
+                expected_ok,
+                "validate_response disagreed with ServerName::try_from for {host:?}: {res:?}",
+            );
+            if let Ok(partial) = res {
+                assert_eq!(partial.ntpv4_host, host);
+                assert!(partial.ntpv4_server_record);
+            }
+        }
+    }
+
     /// RFC 8915 §4.1.7 — port 0 is not a routable UDP destination.
     /// Distinct from an absent Port record, which falls back to
     /// [`DEFAULT_NTPV4_PORT`]; the explicit zero is a malformation.
@@ -5734,5 +5829,93 @@ pub(crate) mod loopback_preferred_aeads {
             other => panic!("corrupt TLS record must map to NtsError::KeProtocol, got {other:?}"),
         }
         server.join().expect("corrupt-record loopback server");
+    }
+
+    /// Spawn a loopback TLS 1.3 NTS-KE server that reads one client request
+    /// and writes `reply` verbatim before closing cleanly.
+    pub(crate) fn spawn_raw_ke_reply_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
+        let leaf_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
+        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .expect("test cert and key load");
+        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept client");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = stream.read(&mut chunk).expect("read client KE request");
+                assert!(n > 0, "client closed before full KE request");
+                req_buf.extend_from_slice(&chunk[..n]);
+                if crate::nts::records::parse_message(&req_buf).is_ok() {
+                    break;
+                }
+            }
+            stream.write_all(&reply).expect("write KE reply");
+            stream.flush().expect("flush KE reply");
+            conn.send_close_notify();
+            let _ = conn.write_tls(&mut tcp);
+        });
+        (port, handle)
+    }
+
+    /// End-to-end loopback regression for `nts-lge4.11`: a real TLS 1.3
+    /// NTS-KE server returning a `Server` record with a newline must fail
+    /// `perform_handshake` as `KeError::InvalidServer` ->
+    /// `NtsError::KeProtocol` with `trust_backend` attached and without
+    /// echoing the injected payload into the error message.
+    #[test]
+    fn loopback_invalid_server_record_surfaces_as_ke_protocol() {
+        let reply = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            ),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(vec![0xAB; 16]))),
+            Record::new(
+                false,
+                RecordKind::Server("ntp.example.test\nforged=1".to_owned()),
+            ),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        let (port, server) = spawn_raw_ke_reply_server(reply);
+
+        let clock = SequentialReader::bind();
+        let req = make_loopback_ke_request(port, decode_hex(TEST_CA_DER_HEX));
+        let err = perform_handshake(&req, &clock)
+            .expect_err("newline in Server record must fail handshake");
+        assert!(
+            matches!(err.error, KeError::InvalidServer),
+            "expected KeError::InvalidServer, got {err:?}",
+        );
+        match crate::api::nts::NtsError::from(err) {
+            crate::api::nts::NtsError::KeProtocol {
+                message,
+                trust_backend,
+            } => {
+                assert!(!message.contains('\n'), "newline leaked: {message:?}");
+                assert!(!message.contains("forged"), "payload leaked: {message:?}");
+                assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+            }
+            other => {
+                panic!("invalid Server record must map to NtsError::KeProtocol, got {other:?}")
+            }
+        }
+        server
+            .join()
+            .expect("invalid-server-record loopback server");
     }
 }

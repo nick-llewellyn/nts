@@ -1127,7 +1127,7 @@ pub enum KeError {
     /// on-path tamper) downgrade the client to an algorithm it
     /// would otherwise reject.
     DuplicateAeadAlgorithm,
-    /// RFC 8915 §4.1.6 — the NTPv4 Server Negotiation record
+    /// RFC 8915 §4.1.7 — the NTPv4 Server Negotiation record
     /// redirects the NTP phase to a different host. An empty body
     /// names no host at all, so honouring it would hand an empty
     /// string to the resolver and surface the malformation as an
@@ -1137,6 +1137,16 @@ pub enum KeError {
     /// [`crate::api::nts::NtsServerSpec`] already enforces for the
     /// caller-supplied KE host.
     EmptyServer,
+    /// RFC 8915 §4.1.7 — the NTPv4 Server Negotiation record body
+    /// must be an IPv4 dotted-decimal address, an IPv6 text address
+    /// (without brackets or zone identifier), or an ASCII domain name.
+    /// Validated with [`ServerName::try_from`] (the same parser used
+    /// for the caller's KE host) so control characters, newlines,
+    /// whitespace, non-ASCII UTF-8, URLs, and malformed hostnames are
+    /// rejected before key export, logging, or NTP I/O. Carries no raw
+    /// payload so attacker-controlled bytes never reach error strings
+    /// or log lines.
+    InvalidServer,
     /// RFC 8915 §4.1.7 — the NTPv4 Port Negotiation record redirects
     /// the NTP phase to a different port. Port 0 is not a routable
     /// UDP destination, so honouring it would surface as a connect
@@ -1340,6 +1350,9 @@ impl std::fmt::Display for KeError {
             ),
             Self::EmptyServer => f.write_str(
                 "server sent an empty NTPv4 Server Negotiation record (RFC 8915 §4.1.6)",
+            ),
+            Self::InvalidServer => f.write_str(
+                "server sent an invalid NTPv4 Server Negotiation record (RFC 8915 §4.1.7)",
             ),
             Self::ZeroPort => f.write_str(
                 "server sent NTPv4 Port Negotiation record with port 0 (RFC 8915 §4.1.7)",
@@ -1675,21 +1688,27 @@ pub(crate) fn validate_response(
     if cookies.is_empty() {
         return Err(KeError::NoCookies);
     }
-    // RFC 8915 §4.1.6 / §4.1.7 — the Server and Port records redirect
+    // RFC 8915 §4.1.7 / §4.1.8 — the Server and Port records redirect
     // the NTP phase away from the KE endpoint. Only the *redirected*
     // values are checked here: the fallbacks are a `request_host` the
-    // API layer already validated as non-empty and the constant
-    // [`DEFAULT_NTPV4_PORT`]. An empty host or port 0 taken raw would
-    // reach the resolver or the UDP socket and fail there, turning a
-    // protocol violation into an opaque `Network`/timeout long after
-    // the handshake succeeded; rejecting before any post-handshake I/O
-    // keeps the same contract the KE host itself is held to.
+    // API layer already validated and the constant [`DEFAULT_NTPV4_PORT`].
+    // An empty or malformed host (control characters, newlines,
+    // whitespace, non-ASCII, bracketed IPv6, zone IDs, URLs) or port 0
+    // taken raw would reach logs, error messages, or the NTP resolver /
+    // UDP socket; rejecting here before key export, logging, or any
+    // post-handshake I/O keeps the same host contract the caller-supplied
+    // KE host is held to.
     let redirect_host = records.iter().find_map(|r| match &r.kind {
         RecordKind::Server(s) => Some(s.clone()),
         _ => None,
     });
-    if redirect_host.as_deref().is_some_and(str::is_empty) {
-        return Err(KeError::EmptyServer);
+    if let Some(host) = redirect_host.as_deref() {
+        if host.is_empty() {
+            return Err(KeError::EmptyServer);
+        }
+        if ServerName::try_from(host).is_err() {
+            return Err(KeError::InvalidServer);
+        }
     }
     let ntpv4_server_record = redirect_host.is_some();
     let ntpv4_host = redirect_host.unwrap_or_else(|| request_host.to_owned());
@@ -2768,8 +2787,8 @@ where
     // `ntp_host` / `ntp_port` are emitted as separate `key=value`
     // pairs rather than a combined `host:port` token because
     // `partial.ntpv4_host` can be an IPv6 literal (RFC 8915 §4.1.7
-    // `Server` record carries an arbitrary host string), and a flat
-    // `host:port` join makes the address-vs-port boundary
+    // `Server` record carries a validated DNS name or IP literal), and
+    // a flat `host:port` join makes the address-vs-port boundary
     // unparseable for log scrapers when the host itself contains
     // colons (e.g. `2001:db8::1` + port `4460`).
     log::info!(

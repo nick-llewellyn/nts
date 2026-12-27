@@ -204,6 +204,20 @@ tarball.
   `TrustMode.platformWithFallback` and `TrustMode.platformOnly`
   ([#532](https://github.com/nick-llewellyn/nts/pull/532),
   [#534](https://github.com/nick-llewellyn/nts/pull/534)).
+- **NTS-KE now validates RFC 8915 §4.1.7 `Server` redirect records
+  before logging or NTP I/O, and the README's untrusted-host guidance
+  now covers redirects and DNS rebinding.** Previously,
+  `validate_response` checked only that a `Server` record was non-empty,
+  allowing control characters, newlines, whitespace, non-ASCII text, and
+  malformed hosts to reach log lines, error messages, and the NTP
+  resolver. Non-empty `Server` records are now validated with the same
+  `ServerName::try_from` parser used for the caller's host and rejected
+  as `NtsError.keProtocol` (with a fixed message that never echoes raw
+  server bytes) before key export, logging, or any NTP lookup/UDP I/O.
+  `README.md` no longer recommends pre-resolving hostnames to block
+  private ranges (which does not stop DNS rebinding) and explains how an
+  untrusted NTS-KE server can still redirect UDP NTP via its `Server`
+  and `Port` records.
 
 ### Changed
 

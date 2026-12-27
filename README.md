@@ -763,33 +763,55 @@ forgery (SSRF) surface and apply the validation your threat model
 requires *before* dispatching into this library. Reasonable
 controls include:
 
-- **Allowlist** — pin the set of acceptable hosts at the
-  application layer (e.g. against a curated catalog like the one
-  the [Flutter showcase](https://github.com/nick-llewellyn/nts/blob/main/example/assets/nts-sources.yml) ships). Most
-  consumer-facing apps that need authenticated time can ship with a
-  fixed allowlist and never resolve attacker-controlled hostnames
-  at all.
-- **Reject private-range resolution** — if you do accept arbitrary
-  hostnames, resolve them yourself first, refuse the call if the
-  resolved address falls in an RFC 1918 / RFC 4193 / loopback /
-  link-local range, and only then pass the (resolved, validated)
-  hostname through. This is a textbook SSRF mitigation; this
-  library cannot apply it on your behalf because legitimate
-  on-premise deployments routinely point at RFC 1918 hostnames
-  (a stratum-1 GPS receiver on a corporate VLAN) and the library
-  has no way to tell those apart from a callsite that's being
-  exploited.
-- **Malformed names are refused for you** — a host that cannot be a
-  TLS server name (whitespace, a URL or `host:port`, a non-ASCII name
-  that is not punycode, a bracketed IPv6 literal) is rejected as
-  `NtsError.invalidSpec` before any DNS lookup or connection (new in
-  13.0; earlier releases reported these as `NtsError.keProtocol`).
-  That is syntax only: it says nothing about *which* valid names are
-  acceptable, which is the allowlist's job.
-- **Constrain the port** — the wrapper rejects ports outside
-  `1..65535` as `NtsError.invalidSpec`, but every value inside that
-  range is reachable. If your threat model requires it, gate the
-  port at the application layer before the call.
+- **Allowlist trusted NTS servers** — pin the set of acceptable
+  servers at the application layer (e.g. against a curated catalog like
+  the one the [Flutter showcase](https://github.com/nick-llewellyn/nts/blob/main/example/assets/nts-sources.yml)
+  ships). Most consumer-facing apps that need authenticated time can
+  ship with a fixed allowlist and never contact attacker-controlled
+  hosts at all. You must trust the NTS-KE server itself, not only its
+  initial address: after completing TLS, an NTS-KE server can send
+  RFC 8915 `Server` (§4.1.7) and `Port` (§4.1.8) negotiation records
+  that redirect the subsequent UDP NTP exchange to *any* syntactically
+  valid hostname or IP address (including private RFC 1918 / RFC 4193,
+  loopback, or link-local addresses) and *any* UDP port `1..65535`.
+- **Pre-resolving a hostname does not prevent SSRF or DNS rebinding** —
+  resolving a caller-supplied hostname beforehand, checking that the
+  result is public, and then passing the hostname into this library is
+  *not* sufficient. The library resolves the hostname again for TCP
+  NTS-KE (and resolves any redirected `Server` record again for UDP
+  NTP), so an attacker-controlled DNS zone can return a public address
+  to your pre-check and a private or loopback address to the library's
+  lookup (DNS rebinding). Passing an IP literal only works when the
+  server's TLS certificate carries an IP SAN, and still cannot stop an
+  untrusted KE server from redirecting the UDP phase via its `Server`
+  and `Port` records.
+- **Enforce egress controls at the network layer** — if your threat
+  model requires accepting untrusted or semi-trusted NTS hosts, enforce
+  destination IP and port restrictions (blocking loopback, RFC 1918,
+  RFC 4193, link-local, and cloud metadata ranges for both TCP NTS-KE
+  and UDP NTP) at the firewall, VPC, or OS network-policy layer. This
+  library cannot block private ranges on your behalf because legitimate
+  on-premise deployments routinely point at RFC 1918 NTS/NTP hosts (for
+  example, a stratum-1 GPS receiver on a corporate VLAN) and the
+  library cannot distinguish those from an exploited callsite.
+- **Malformed names are refused for you (syntax only)** — a
+  caller-supplied host that cannot be a TLS server name (empty,
+  whitespace, control characters, a URL or `host:port`, a non-ASCII
+  name that is not punycode, a bracketed IPv6 literal, or an IPv6 zone
+  identifier) is rejected as `NtsError.invalidSpec` before any DNS
+  lookup or connection (new in 13.0; earlier releases reported these as
+  `NtsError.keProtocol`). A server-sent `Server` redirect record is
+  validated with the same parser and rejected as `NtsError.keProtocol`
+  before any logging or NTP I/O (without echoing raw server bytes), and
+  a `Port` redirect of `0` is rejected as `NtsError.keProtocol`. That
+  is syntax only: it says nothing about *which* valid names or
+  addresses are acceptable.
+- **Port checks gate only the KE handshake** — the wrapper rejects
+  caller-supplied ports outside `1..65535` as `NtsError.invalidSpec`,
+  and gating the port at the application layer constrains only the
+  initial TCP NTS-KE connection. An untrusted KE server can still
+  redirect the UDP NTP exchange to any port `1..65535` via its `Port`
+  record.
 
 The bounded DNS worker pool (`kDefaultDnsConcurrencyCap = 4`, see
 the [API summary](#api-summary) section) bounds the *amplification*

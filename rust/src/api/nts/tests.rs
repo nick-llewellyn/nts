@@ -531,6 +531,77 @@ fn handshake_time_invalid_server_name_maps_to_invalid_spec() {
     }
 }
 
+/// Unlike `KeError::InvalidServerName` (bad caller input -> `InvalidSpec`),
+/// a malformed `Server` redirect record sent by the NTS-KE server is a
+/// server protocol violation and must map to `NtsError::KeProtocol` with
+/// trust-backend attribution, before any NTP resolution or I/O.
+#[test]
+fn invalid_server_record_maps_to_ke_protocol_before_ntp_io() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_raw_ke_reply_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+
+    match NtsError::from(KeError::InvalidServer) {
+        NtsError::KeProtocol {
+            message,
+            trust_backend: None,
+        } => {
+            assert!(message.contains("§4.1.7"), "{message}");
+        }
+        other => panic!("expected KeProtocol, got {other:?}"),
+    }
+
+    let reply = serialize_message(&[
+        Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+        Record::new(true, RecordKind::AeadAlgorithm(vec![AES_SIV_CMAC_256])),
+        Record::new(
+            false,
+            RecordKind::NewCookie(zeroize::Zeroizing::new(vec![0xCC; 16])),
+        ),
+        Record::new(
+            false,
+            RecordKind::Server("ntp.example.test\nforged=1".to_owned()),
+        ),
+        Record::new(true, RecordKind::EndOfMessage),
+    ]);
+    let (port, server) = spawn_raw_ke_reply_server(reply);
+
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
+    let res = nts_query_inner_using(
+        &table,
+        spec,
+        5_000,
+        64,
+        policy,
+        false,
+        Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
+        |_host, _port| panic!("NTP DNS lookup must not run after an invalid Server record"),
+    );
+    match res {
+        Err(NtsError::KeProtocol {
+            message,
+            trust_backend,
+        }) => {
+            assert!(!message.contains('\n'), "newline leaked: {message:?}");
+            assert!(!message.contains("forged"), "payload leaked: {message:?}");
+            assert_eq!(trust_backend, Some(TrustBackend::Custom));
+        }
+        other => panic!("expected KeProtocol before NTP I/O, got {other:?}"),
+    }
+    assert!(
+        lock_recover(&table.map).is_empty(),
+        "invalid Server record must not install a cached session"
+    );
+    server.join().expect("server thread");
+}
+
 /// `None` and any in-range non-negative epoch-ms value for both `Exact`
 /// and `AtLeast` must pass `validate_verification_time`. The year-9999
 /// ceiling is inclusive.
