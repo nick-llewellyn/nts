@@ -824,7 +824,7 @@ skipped unless the diff actually requires them. Filters and gates:
 | `dart` | `lib/**`, `test/**`, `example/**`, `pubspec.yaml`, `analysis_options.yaml`, `sonar-project.properties`, `tool/**/*.dart`, `dart_test.yaml` | `build` (whole job), Dart coverage upload step |
 | `ci` | `.github/workflows/**` | `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, `cargo-deny`, Dart coverage upload |
 | `hooks` | `tool/hooks/**` | `hooks-syntax`, `hooks-behaviour` |
-| `android` | `android/**`, `example/android/**`, `example/pubspec.yaml`, `tool/test_android_kgp_gate.sh`, `tool/test_revocation_check.sh` | `android-kgp-gate` |
+| `android` | `android/**`, `example/android/**`, `example/pubspec.yaml`, `tool/check_android_jni_contract.py`, `tool/test_android_kgp_gate.sh`, `tool/test_revocation_check.sh` | `android-kgp-gate` |
 | `docs` | `**.md`, `tool/check_doc_snippets.dart` | `doc-snippets` |
 
 `pubspec.yaml` lives in the `rust` filter because the
