@@ -6016,7 +6016,8 @@ pub(crate) mod loopback_preferred_aeads {
     /// echoing the injected payload into either the error message or any
     /// emitted log record. A valid redirect serves as a positive control
     /// proving the log capture observes `ntp_host=...` whenever `INFO`
-    /// logs are compiled in (`log::STATIC_MAX_LEVEL >= LevelFilter::Info`).
+    /// logs are compiled in (`log::STATIC_MAX_LEVEL >= LevelFilter::Info`),
+    /// falling back to a `WARN`-level probe under release `log-strip`.
     #[test]
     fn loopback_invalid_server_record_surfaces_as_ke_protocol() {
         let clock = SequentialReader::bind();
@@ -6047,6 +6048,19 @@ pub(crate) mod loopback_preferred_aeads {
                     target == "nts::ke" && msg.contains(&format!("ntp_host={valid_host}"))
                 }),
                 "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
+            );
+        } else if log::STATIC_MAX_LEVEL >= log::LevelFilter::Warn {
+            // Under default `--release` `log-strip`, `INFO` logs are compiled
+            // out; verify `capture_thread_logs` still captures `WARN` records
+            // so any future `warn!`/`error!` leak before validation is caught.
+            let (_, warn_logs) = capture_thread_logs(|| {
+                log::warn!(target: "nts::ke", "capture-probe");
+            });
+            assert!(
+                warn_logs
+                    .iter()
+                    .any(|(target, msg)| target == "nts::ke" && msg == "capture-probe"),
+                "log capture WARN probe failed under release log-strip: {warn_logs:?}",
             );
         }
         valid_server
