@@ -94,6 +94,12 @@ class StaticMethodContract:
 
 
 @dataclasses.dataclass(frozen=True)
+class BootstrapCallContract:
+    method_name: str
+    jni_descriptor: str
+
+
+@dataclasses.dataclass(frozen=True)
 class NativeExportContract:
     symbol: str
     class_name: str
@@ -103,6 +109,8 @@ class NativeExportContract:
     jni_descriptor: str
     java_return: str
     java_params: tuple[str, ...]
+    c_return: str
+    c_params: tuple[str, ...]
 
     @property
     def proguard_signature(self) -> str:
@@ -113,6 +121,7 @@ class NativeExportContract:
 @dataclasses.dataclass(frozen=True)
 class AndroidJniContract:
     native_exports: tuple[NativeExportContract, ...]
+    bootstrap_calls: tuple[BootstrapCallContract, ...]
     verifier_class: str
     static_methods: tuple[StaticMethodContract, ...]
     plugin_class: str
@@ -448,6 +457,224 @@ def parse_pubspec_android_plugin(pubspec_text: str) -> str:
     return f"{pkg}.{plugin_cls}"
 
 
+def _strip_rust_generics(type_str: str) -> str:
+    """Remove balanced `<...>` generic/lifetime parameter lists from a Rust type."""
+    out: list[str] = []
+    depth = 0
+    for ch in type_str:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            if depth == 0:
+                raise ValueError(f"unbalanced '>' in Rust type {type_str!r}")
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    if depth != 0:
+        raise ValueError(f"unbalanced '<' in Rust type {type_str!r}")
+    return "".join(out)
+
+
+def _normalize_rust_type_base(param_decl: str) -> str:
+    """Extract normalized Rust type name from `pattern: Type` (dropping generics and jni:: prefixes)."""
+    if ":" not in param_decl:
+        raise ValueError(f"malformed Rust parameter declaration: {param_decl!r}")
+    _, raw_type = param_decl.split(":", 1)
+    t = _strip_rust_generics(raw_type).strip()
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s*::\s*", "::", t)
+    ptr_prefix = ""
+    if t.startswith("*mut "):
+        ptr_prefix = "*mut "
+        t = t[len("*mut ") :].strip()
+    elif t.startswith("*const "):
+        ptr_prefix = "*const "
+        t = t[len("*const ") :].strip()
+    for prefix in ("jni::objects::", "jni::sys::", "jni::", "sys::"):
+        if t.startswith(prefix):
+            t = t[len(prefix) :]
+            break
+    return ptr_prefix + t
+
+
+def _split_jni_param_descriptors(jni_descriptor: str) -> tuple[list[str], str]:
+    """Split a JVM method descriptor `(args)ret` into (list_of_arg_descriptors, ret_descriptor)."""
+    m = re.fullmatch(r"\(([^)]*)\)(.+)", jni_descriptor)
+    if not m:
+        raise ValueError(f"malformed JVM method descriptor: {jni_descriptor!r}")
+    raw_args, ret = m.group(1), m.group(2)
+    args: list[str] = []
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        start = i
+        while i < n and raw_args[i] == "[":
+            i += 1
+        if i >= n:
+            raise ValueError(f"truncated array descriptor in {jni_descriptor!r}")
+        if raw_args[i] == "L":
+            end = raw_args.find(";", i)
+            if end < 0:
+                raise ValueError(f"unterminated object descriptor in {jni_descriptor!r}")
+            i = end + 1
+        elif raw_args[i] in "ZBCSIJFD":
+            i += 1
+        else:
+            raise ValueError(f"unexpected descriptor char {raw_args[i]!r} in {jni_descriptor!r}")
+        args.append(raw_args[start:i])
+    return args, ret
+
+
+_RUST_PRIMITIVE_JNI_TYPES: dict[str, tuple[str, str, str]] = {
+    "jboolean": ("Z", "boolean", "jboolean"),
+    "jbyte": ("B", "byte", "jbyte"),
+    "jchar": ("C", "char", "jchar"),
+    "jshort": ("S", "short", "jshort"),
+    "jint": ("I", "int", "jint"),
+    "jlong": ("J", "long", "jlong"),
+    "jfloat": ("F", "float", "jfloat"),
+    "jdouble": ("D", "double", "jdouble"),
+}
+
+
+def _validate_rust_jni_return(symbol: str, rust_ret: str) -> tuple[str, str, str]:
+    """Validate a Rust `extern "system" fn Java_*` return type -> (jni_desc, java_type, c_type)."""
+    norm = _normalize_rust_type_base(f"ret: {rust_ret}")
+    if norm in ("()", "void"):
+        return "V", "void", "void"
+    if norm in _RUST_PRIMITIVE_JNI_TYPES:
+        return _RUST_PRIMITIVE_JNI_TYPES[norm]
+    raise ValueError(f"unsupported Rust JNI export return type {rust_ret!r} (normalized {norm!r}) on {symbol}")
+
+
+def _validate_rust_jni_export_params(
+    symbol: str,
+    rust_params: list[str],
+    kt_param_descs: list[str],
+) -> tuple[str, ...]:
+    """Validate Rust JNI envelope and argument types against Kotlin's JVM descriptors.
+
+    Returns the corresponding C JNI parameter list (e.g. `("JNIEnv *env", "jclass cls", "jobject arg0")`).
+    """
+    if len(rust_params) < 2:
+        raise ValueError(f"JNI export {symbol} has fewer than 2 envelope parameters: {rust_params}")
+
+    env_base = _normalize_rust_type_base(rust_params[0])
+    if env_base not in ("EnvUnowned", "JNIEnv", "Env", "*mut JNIEnv"):
+        raise ValueError(
+            f"JNI export {symbol} parameter 0 must be a JNI environment type "
+            f"(EnvUnowned/JNIEnv/Env/*mut JNIEnv), got {rust_params[0]!r}"
+        )
+
+    cls_base = _normalize_rust_type_base(rust_params[1])
+    if cls_base not in ("JClass", "jclass"):
+        raise ValueError(
+            f"JNI export {symbol} parameter 1 for static native method must be JClass/jclass, "
+            f"got {rust_params[1]!r}"
+        )
+
+    rust_java_params = rust_params[2:]
+    if len(rust_java_params) != len(kt_param_descs):
+        raise ValueError(
+            f"JNI export {symbol} takes {len(rust_java_params)} Java arg(s) in Rust, "
+            f"but Kotlin declares {len(kt_param_descs)}: {kt_param_descs}"
+        )
+
+    c_params: list[str] = ["JNIEnv *env", "jclass cls"]
+    for idx, (rparam, kt_desc) in enumerate(zip(rust_java_params, kt_param_descs)):
+        rbase = _normalize_rust_type_base(rparam)
+        if rbase in _RUST_PRIMITIVE_JNI_TYPES:
+            expected_desc, _, c_type = _RUST_PRIMITIVE_JNI_TYPES[rbase]
+            if kt_desc != expected_desc:
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has incompatible Rust type {rparam!r} "
+                    f"(JVM {expected_desc}) vs Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"{c_type} arg{idx}")
+        elif rbase in ("JObject", "jobject"):
+            if not (kt_desc.startswith("L") and kt_desc.endswith(";")):
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has Rust object type {rparam!r} "
+                    f"incompatible with Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"jobject arg{idx}")
+        elif rbase in ("JString", "jstring"):
+            if kt_desc != "Ljava/lang/String;":
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has Rust string type {rparam!r} "
+                    f"incompatible with Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"jstring arg{idx}")
+        elif rbase in ("JClass", "jclass"):
+            if kt_desc != "Ljava/lang/Class;":
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has Rust class type {rparam!r} "
+                    f"incompatible with Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"jclass arg{idx}")
+        elif rbase in ("JByteArray", "jbyteArray"):
+            if kt_desc != "[B":
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has Rust byte[] type {rparam!r} "
+                    f"incompatible with Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"jbyteArray arg{idx}")
+        elif rbase in ("JObjectArray", "jobjectArray"):
+            if not (kt_desc.startswith("[L") or kt_desc.startswith("[[")):
+                raise ValueError(
+                    f"JNI export {symbol} arg {idx} has Rust object-array type {rparam!r} "
+                    f"incompatible with Kotlin descriptor {kt_desc!r}"
+                )
+            c_params.append(f"jobjectArray arg{idx}")
+        else:
+            raise ValueError(
+                f"JNI export {symbol} arg {idx} has unsupported Rust JNI type {rparam!r} "
+                f"(normalized {rbase!r}) against Kotlin descriptor {kt_desc!r}"
+            )
+
+    return tuple(c_params)
+
+
+def _extract_jni_call_sig(inner: str, call_kind: str) -> tuple[str, str, str, tuple[str, ...]]:
+    """Parse `(method_name, jni_desc, java_ret, java_params)` from a call_*_method argument list."""
+    name_matches = re.findall(r'jni_str!\s*\(\s*"([^"]+)"\s*\)', inner)
+    if len(name_matches) != 1:
+        raise ValueError(f"expected 1 jni_str! in {call_kind}, got {name_matches}: {inner!r}")
+    method_name = name_matches[0]
+
+    sig_m = re.search(r"jni_sig!\s*\(", inner)
+    if not sig_m:
+        raise ValueError(f"missing jni_sig! in {call_kind}({method_name!r})")
+    sig_inner, _ = _extract_balanced_parens(inner, sig_m.end() - 1)
+    sig_parts = re.fullmatch(r"\s*\(([^)]*)\)\s*->\s*(.+?)\s*", sig_inner, re.S)
+    if not sig_parts:
+        raise ValueError(f"could not parse jni_sig!({sig_inner!r}) for {method_name!r}")
+
+    raw_params = [p.strip() for p in sig_parts.group(1).split(",") if p.strip()]
+    param_descs: list[str] = []
+    param_javas: list[str] = []
+    for p in raw_params:
+        pdesc, pjava = jni_sig_type_to_jvm(p)
+        param_descs.append(pdesc)
+        param_javas.append(pjava)
+    ret_desc, ret_java = jni_sig_type_to_jvm(sig_parts.group(2))
+    jni_desc = f"({''.join(param_descs)}){ret_desc}"
+    return method_name, jni_desc, ret_java, tuple(param_javas)
+
+
+def validate_bootstrap_calls(contract: AndroidJniContract) -> None:
+    """Validate that Rust's JNI bootstrap `call_method` names and descriptors match Android/JDK APIs."""
+    expected = (
+        BootstrapCallContract("getClassLoader", "()Ljava/lang/ClassLoader;"),
+        BootstrapCallContract("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+    )
+    if contract.bootstrap_calls != expected:
+        raise ValueError(
+            f"unexpected JNI bootstrap call_method sequence in android_init.rs: "
+            f"expected {expected!r}, got {contract.bootstrap_calls!r}"
+        )
+
+
 def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_text: str) -> AndroidJniContract:
     """Parse the authoritative Android JNI contract from Rust, PlatformInit.kt, and pubspec.yaml."""
     clean = strip_c_like_comments(rust_src, nested_block=True, rust_raw_strings=True)
@@ -467,15 +694,12 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
         fq_class, method_name = demangle_jni_symbol(symbol)
         params_str, close_idx = _extract_balanced_parens(clean, m.end() - 1)
         rust_params = _split_top_level(params_str)
-        if len(rust_params) < 2:
-            raise ValueError(f"JNI export {symbol} has fewer than 2 envelope parameters: {rust_params}")
-        java_param_count = len(rust_params) - 2
 
         ret_m = re.match(r"\s*(?:->\s*([A-Za-z0-9_:<>()]+))?\s*\{", clean[close_idx + 1 :])
         if not ret_m:
             raise ValueError(f"could not parse return type for JNI export {symbol}")
         rust_ret = (ret_m.group(1) or "()").strip()
-        ret_desc, ret_java = jni_sig_type_to_jvm(rust_ret)
+        ret_desc, ret_java, c_ret = _validate_rust_jni_return(symbol, rust_ret)
 
         key = (fq_class, method_name)
         if key not in kt_externals:
@@ -484,12 +708,9 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
                 f"which was not found in PlatformInit.kt (found: {sorted(kt_externals)})"
             )
         kt_vis, kt_desc, kt_ret_java, kt_params = kt_externals[key]
-        if len(kt_params) != java_param_count:
-            raise ValueError(
-                f"JNI export {symbol} takes {java_param_count} Java arg(s) in Rust, "
-                f"but PlatformInit.kt declares {len(kt_params)}: {kt_params}"
-            )
-        if kt_ret_java != ret_java or not kt_desc.endswith(f"){ret_desc}"):
+        kt_param_descs, kt_ret_desc = _split_jni_param_descriptors(kt_desc)
+        c_params = _validate_rust_jni_export_params(symbol, rust_params, kt_param_descs)
+        if kt_ret_java != ret_java or kt_ret_desc != ret_desc:
             raise ValueError(
                 f"JNI export {symbol} returns {ret_java} ({ret_desc}) in Rust, "
                 f"but PlatformInit.kt declares {kt_ret_java} ({kt_desc})"
@@ -501,10 +722,12 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
                 class_name=fq_class,
                 method_name=method_name,
                 visibility=kt_vis,
-                rust_param_count=java_param_count,
+                rust_param_count=len(kt_param_descs),
                 jni_descriptor=kt_desc,
                 java_return=ret_java,
                 java_params=kt_params,
+                c_return=c_ret,
+                c_params=c_params,
             )
         )
 
@@ -517,9 +740,19 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
     if extra_kt:
         raise ValueError(f"PlatformInit.kt declares external fun(s) with no Rust JNI export: {sorted(extra_kt)}")
 
-    # 2. Target class resolved via `class_loader.loadClass(env.new_string("..."))`.
-    if not re.search(r'jni_str!\s*\(\s*"loadClass"\s*\)', clean):
-        raise ValueError("expected class_loader.loadClass lookup in android_init.rs")
+    # 2. Bootstrap `call_method` invocations (`context.getClassLoader()` and `classLoader.loadClass(...)`).
+    bootstrap_calls: list[BootstrapCallContract] = []
+    for m in re.finditer(r"\.\s*call_method\s*\(", clean):
+        inner, _ = _extract_balanced_parens(clean, m.end() - 1)
+        bm_name, bm_desc, _, _ = _extract_jni_call_sig(inner, "call_method")
+        bootstrap_calls.append(BootstrapCallContract(method_name=bm_name, jni_descriptor=bm_desc))
+    if len(bootstrap_calls) != 2:
+        raise ValueError(
+            f"expected exactly 2 bootstrap call_method sites (getClassLoader, loadClass) in android_init.rs, "
+            f"got {bootstrap_calls!r}"
+        )
+
+    # 3. Target class resolved via `class_loader.loadClass(env.new_string("..."))`.
     load_classes: list[str] = []
     for m in re.finditer(r'env\s*\.\s*new_string\s*\(\s*"([^"]+)"\s*\)', clean):
         cand = m.group(1)
@@ -529,40 +762,18 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
         raise ValueError(f"expected exactly 1 Java class loaded via env.new_string in android_init.rs, got {load_classes}")
     verifier_class = load_classes[0]
 
-    # 3. Every `call_static_method(..., jni_str!(...), jni_sig!(...), ...)` call.
+    # 4. Every `call_static_method(..., jni_str!(...), jni_sig!(...), ...)` call.
     static_methods: list[StaticMethodContract] = []
     seen_methods: dict[tuple[str, str], StaticMethodContract] = {}
     for m in re.finditer(r"\.\s*call_static_method\s*\(", clean):
         inner, _ = _extract_balanced_parens(clean, m.end() - 1)
-        name_matches = re.findall(r'jni_str!\s*\(\s*"([^"]+)"\s*\)', inner)
-        if len(name_matches) != 1:
-            raise ValueError(f"expected 1 jni_str! in call_static_method, got {name_matches}: {inner!r}")
-        method_name = name_matches[0]
-
-        sig_m = re.search(r"jni_sig!\s*\(", inner)
-        if not sig_m:
-            raise ValueError(f"missing jni_sig! in call_static_method({method_name!r})")
-        sig_inner, _ = _extract_balanced_parens(inner, sig_m.end() - 1)
-        sig_parts = re.fullmatch(r"\s*\(([^)]*)\)\s*->\s*(.+?)\s*", sig_inner, re.S)
-        if not sig_parts:
-            raise ValueError(f"could not parse jni_sig!({sig_inner!r}) for {method_name!r}")
-
-        raw_params = [p.strip() for p in sig_parts.group(1).split(",") if p.strip()]
-        param_descs: list[str] = []
-        param_javas: list[str] = []
-        for p in raw_params:
-            pdesc, pjava = jni_sig_type_to_jvm(p)
-            param_descs.append(pdesc)
-            param_javas.append(pjava)
-        ret_desc, ret_java = jni_sig_type_to_jvm(sig_parts.group(2))
-        jni_desc = f"({''.join(param_descs)}){ret_desc}"
-
+        method_name, jni_desc, ret_java, param_javas = _extract_jni_call_sig(inner, "call_static_method")
         entry = StaticMethodContract(
             class_name=verifier_class,
             method_name=method_name,
             jni_descriptor=jni_desc,
             java_return=ret_java,
-            java_params=tuple(param_javas),
+            java_params=param_javas,
         )
         key = (verifier_class, method_name)
         if key in seen_methods and seen_methods[key] != entry:
@@ -576,6 +787,7 @@ def parse_rust_jni_contract(rust_src: str, platform_init_kt_src: str, pubspec_te
 
     return AndroidJniContract(
         native_exports=tuple(native_exports),
+        bootstrap_calls=tuple(bootstrap_calls),
         verifier_class=verifier_class,
         static_methods=tuple(static_methods),
         plugin_class=plugin_class,
@@ -939,48 +1151,94 @@ def run_rules_negative_tests(
     rules_text: str,
     contract: AndroidJniContract,
 ) -> int:
-    """Prove mutations in Rust, Kotlin PlatformInit, or consumer-rules.pro fail validation."""
+    """Prove mutations in Rust, Kotlin PlatformInit, or consumer-rules.pro fail validation.
+
+    Strip comments from source inputs before applying regex mutations so harmless
+    documentation edits (e.g. `// jlong, jlong`) can never hijack a mutation.
+    """
+    clean_rust = strip_c_like_comments(rust_src, nested_block=True, rust_raw_strings=True)
+    clean_kt = strip_c_like_comments(platform_init_kt, nested_block=True, rust_raw_strings=False)
+    clean_rules = "\n".join(line.split("#", 1)[0] for line in rules_text.splitlines())
+
     # 1. Renamed static method in Rust (`verifyCertificateChain` -> `verifyCertRenamed`).
-    rust_renamed = _sub_once(rust_src, r'jni_str!\("verifyCertificateChain"\)', 'jni_str!("verifyCertRenamed")', "rust rename")
+    rust_renamed = _sub_once(clean_rust, r'jni_str!\("verifyCertificateChain"\)', 'jni_str!("verifyCertRenamed")', "rust rename")
     expect_reject(
         "renamed static method in android_init.rs",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_renamed, platform_init_kt, pubspec_text), rules_text),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_renamed, clean_kt, pubspec_text), clean_rules),
     )
 
     # 2. Mutated JNI parameter type in Rust (`jlong, jlong` -> `jint, jlong`).
-    rust_sig = _sub_once(rust_src, r"jlong,\s*jlong", "jint, jlong", "rust param type")
+    rust_sig = _sub_once(clean_rust, r"jlong,\s*jlong", "jint, jlong", "rust param type")
     expect_reject(
         "changed parameter type in android_init.rs",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_sig, platform_init_kt, pubspec_text), rules_text),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_sig, clean_kt, pubspec_text), clean_rules),
     )
 
     # 3. Renamed Rust JNI export (`pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit`).
     rust_export = _sub_once(
-        rust_src,
+        clean_rust,
         r'(pub\s+extern\s+"system"\s+fn\s+)Java_com_nllewellyn_nts_PlatformInit_nativeInit',
         r"\1Java_com_nllewellyn_nts_PlatformInit_nativeInitRenamed",
         "rust export rename",
     )
     expect_reject(
         "renamed Java_* export in android_init.rs",
-        lambda: parse_rust_jni_contract(rust_export, platform_init_kt, pubspec_text),
+        lambda: parse_rust_jni_contract(rust_export, clean_kt, pubspec_text),
     )
 
-    # 4. Changed Kotlin external fun parameter type in PlatformInit.kt.
+    # 4. Incompatible Rust native argument type (`context: JObject<'local>` -> `context: jboolean`).
+    rust_bad_arg = _sub_once(clean_rust, r"(context\s*:\s*)JObject<[^>]+>", r"\1jboolean", "rust native arg type")
+    expect_reject(
+        "incompatible Rust native argument type (jboolean vs Context)",
+        lambda: parse_rust_jni_contract(rust_bad_arg, clean_kt, pubspec_text),
+    )
+
+    # 5. Incompatible Rust JNI envelope parameter type (`_class: JClass<'local>` -> `_class: f64`).
+    rust_bad_env = _sub_once(clean_rust, r"(_class\s*:\s*)JClass<[^>]+>", r"\1f64", "rust envelope class type")
+    expect_reject(
+        "incompatible Rust JNI envelope parameter type (_class: f64)",
+        lambda: parse_rust_jni_contract(rust_bad_env, clean_kt, pubspec_text),
+    )
+
+    # 6. Drifted Rust `loadClass` return descriptor (`java.lang.Class` -> `java.lang.ClassLoader`).
+    rust_bad_load_cls = _sub_once(
+        clean_rust,
+        r"(jni_sig!\s*\(\s*\(\s*java\.lang\.String\s*\)\s*->\s*)java\.lang\.Class\b",
+        r"\1java.lang.ClassLoader",
+        "rust loadClass return descriptor",
+    )
+    expect_reject(
+        "drifted loadClass return descriptor in android_init.rs",
+        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_load_cls, clean_kt, pubspec_text)),
+    )
+
+    # 7. Drifted Rust `getClassLoader` method name.
+    rust_bad_get_cl = _sub_once(
+        clean_rust,
+        r'jni_str!\s*\(\s*"getClassLoader"\s*\)',
+        'jni_str!("getClassLoaderBroken")',
+        "rust getClassLoader name",
+    )
+    expect_reject(
+        "drifted getClassLoader name in android_init.rs",
+        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_get_cl, clean_kt, pubspec_text)),
+    )
+
+    # 8. Changed Kotlin external fun parameter type in PlatformInit.kt.
     kt_bad_param = _sub_once(
-        platform_init_kt,
+        clean_kt,
         r"(external\s+fun\s+nativeInit\(\s*context:\s*)Context\)",
         r"\1String)",
         "kt param",
     )
     expect_reject(
         "changed PlatformInit.kt external fun parameter type",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_src, kt_bad_param, pubspec_text), rules_text),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(clean_rust, kt_bad_param, pubspec_text), clean_rules),
     )
 
-    # 5. Dropped verifyCertificateChain keep member in consumer-rules.pro.
+    # 9. Dropped verifyCertificateChain keep member in consumer-rules.pro.
     rules_drop_verify = _sub_once(
-        rules_text,
+        clean_rules,
         r"^[ \t]*public static java\.lang\.String verifyCertificateChain[^\n]*\n?",
         "",
         "drop verify keep",
@@ -990,9 +1248,9 @@ def run_rules_negative_tests(
         lambda: validate_consumer_rules(contract, rules_drop_verify),
     )
 
-    # 6. Mutated parameter type in consumer-rules.pro (`byte[][]` -> `byte[]`).
+    # 10. Mutated parameter type in consumer-rules.pro (`byte[][]` -> `byte[]`).
     rules_bad_sig = _sub_once(
-        rules_text,
+        clean_rules,
         r"(verifyCertificateChain\([^\n]*?)byte\[\]\[\]",
         r"\1byte[]",
         "rules param type",
@@ -1002,9 +1260,9 @@ def run_rules_negative_tests(
         lambda: validate_consumer_rules(contract, rules_bad_sig),
     )
 
-    # 7. Commented-out verifyCertificateChain keep rule in consumer-rules.pro.
+    # 11. Commented-out verifyCertificateChain keep rule in consumer-rules.pro.
     rules_commented = _sub_once(
-        rules_text,
+        clean_rules,
         r"^([ \t]*)(public static java\.lang\.String verifyCertificateChain)",
         r"\1# \2",
         "commented keep rule",
@@ -1014,14 +1272,14 @@ def run_rules_negative_tests(
         lambda: validate_consumer_rules(contract, rules_commented),
     )
 
-    # 8. Removed PlatformInit -keep block in consumer-rules.pro.
-    rules_no_pi = _sub_once(rules_text, r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}", "", "drop PlatformInit")
+    # 12. Removed PlatformInit -keep block in consumer-rules.pro.
+    rules_no_pi = _sub_once(clean_rules, r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}", "", "drop PlatformInit")
     expect_reject(
         "removed PlatformInit block in consumer-rules.pro",
         lambda: validate_consumer_rules(contract, rules_no_pi),
     )
 
-    return 8
+    return 12
 
 
 def _resolve_nm_tool(explicit_nm: str | None) -> str:
@@ -1069,6 +1327,7 @@ def cmd_emit_jni_spec(args: argparse.Namespace) -> int:
     payload = {
         "verifier_class": contract.verifier_class,
         "plugin_class": contract.plugin_class,
+        "bootstrap_calls": [dataclasses.asdict(b) for b in contract.bootstrap_calls],
         "native_exports": [dataclasses.asdict(e) for e in contract.native_exports],
         "static_methods": [dataclasses.asdict(m) for m in contract.static_methods],
     }
@@ -1078,10 +1337,12 @@ def cmd_emit_jni_spec(args: argparse.Namespace) -> int:
 
 def cmd_check_rules(args: argparse.Namespace) -> int:
     contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    validate_bootstrap_calls(contract)
     validate_consumer_rules(contract, rules_text)
     neg_count = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
     print(
         f"Android JNI rules contract verified: {len(contract.native_exports)} native export(s), "
+        f"{len(contract.bootstrap_calls)} bootstrap lookup(s), "
         f"{len(contract.static_methods)} static method(s) on {contract.verifier_class}, "
         f"plugin {contract.plugin_class} ({neg_count} negative self-tests passed)"
     )
@@ -1090,6 +1351,7 @@ def cmd_check_rules(args: argparse.Namespace) -> int:
 
 def cmd_check_apk(args: argparse.Namespace) -> int:
     contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    validate_bootstrap_calls(contract)
     validate_consumer_rules(contract, rules_text)
     rules_neg = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
 

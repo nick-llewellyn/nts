@@ -57,12 +57,19 @@ import json, sys
 
 spec = json.load(open(sys.argv[1], encoding="utf-8"))
 export = spec["native_exports"][0]
+bootstrap_calls = spec["bootstrap_calls"]
+if len(bootstrap_calls) != 2:
+    raise SystemExit(f"expected 2 bootstrap calls in jni_spec.json, got {bootstrap_calls}")
+get_cl_call, load_cls_call = bootstrap_calls
 verifier_cls = spec["verifier_class"]
 methods = spec["static_methods"]
 by_name = {m["method_name"]: m for m in methods}
 
 def c_str(s: str) -> str:
     return json.dumps(s)
+
+c_param_list = ", ".join(export["c_params"])
+context_arg = export["c_params"][2].split()[-1]
 
 checks = []
 for m in methods:
@@ -82,19 +89,19 @@ print(f'''#include <jni.h>
 #include <stdio.h>
 #include <string.h>
 
-JNIEXPORT jboolean JNICALL {export["symbol"]}(
-    JNIEnv *env, jclass cls, jobject context) {{
+JNIEXPORT {export["c_return"]} JNICALL {export["symbol"]}(
+    {c_param_list}) {{
     (void)cls;
-    if (context == NULL) return JNI_FALSE;
+    if ({context_arg} == NULL) return JNI_FALSE;
 
-    jclass ctx_cls = (*env)->GetObjectClass(env, context);
-    jmethodID get_cl = (*env)->GetMethodID(env, ctx_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jclass ctx_cls = (*env)->GetObjectClass(env, {context_arg});
+    jmethodID get_cl = (*env)->GetMethodID(env, ctx_cls, {c_str(get_cl_call["method_name"])}, {c_str(get_cl_call["jni_descriptor"])});
     if (get_cl == NULL) {{
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
         return JNI_FALSE;
     }}
-    jobject loader = (*env)->CallObjectMethod(env, context, get_cl);
+    jobject loader = (*env)->CallObjectMethod(env, {context_arg}, get_cl);
     if (loader == NULL || (*env)->ExceptionCheck(env)) {{
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
@@ -102,7 +109,7 @@ JNIEXPORT jboolean JNICALL {export["symbol"]}(
     }}
 
     jclass loader_cls = (*env)->GetObjectClass(env, loader);
-    jmethodID load_cls = (*env)->GetMethodID(env, loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jmethodID load_cls = (*env)->GetMethodID(env, loader_cls, {c_str(load_cls_call["method_name"])}, {c_str(load_cls_call["jni_descriptor"])});
     if (load_cls == NULL) {{
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
