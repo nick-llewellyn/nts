@@ -205,6 +205,13 @@ tarball.
   ([#532](https://github.com/nick-llewellyn/nts/pull/532),
   [#534](https://github.com/nick-llewellyn/nts/pull/534)).
 
+### Changed
+
+- **Native Assets build hook (`hook/build.dart`) now passes `--locked`
+  to `cargo build`.** Consumer builds fail fast if `rust/Cargo.toml` and
+  the shipped `rust/Cargo.lock` ever diverge, instead of resolving
+  unpinned crate versions on the consumer's machine.
+
 ## 13.1.0
 
 ### Breaking

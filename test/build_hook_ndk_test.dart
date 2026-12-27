@@ -426,8 +426,11 @@ void main() {
             expect(builder.assetName, 'src/ffi/frb_generated.io.dart');
             expect(builder.buildMode, mode);
             expect(builder.enableDefaultFeatures, mode == BuildMode.release);
-            // The hook relies on this experimental RustBuilder field to
-            // pass deployment versions through to Cargo.
+            // The hook relies on these experimental RustBuilder fields to
+            // pin Cargo's lockfile and pass deployment versions through to
+            // Cargo.
+            // ignore: experimental_member_use
+            expect(builder.extraCargoBuildArgs, ['--locked']);
             // ignore: experimental_member_use
             expect(builder.extraCargoEnvironmentVariables, {
               if (os == OS.iOS) 'IPHONEOS_DEPLOYMENT_TARGET': '16.4',
