@@ -95,6 +95,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Pin the pub cache to one path on both legs. Left unset, pub
       # defaults to `~/.pub-cache` on Linux but `%LOCALAPPDATA%\Pub\

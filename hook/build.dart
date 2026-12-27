@@ -6,7 +6,7 @@
 // `cargo build --release` + `DYLD_LIBRARY_PATH=…` dance that the example
 // app currently documents in its README.
 //
-// Behaviour summary: invoke `cargo build [--release] --target <triple>`
+// Behaviour summary: invoke `cargo build [--release] --locked --target <triple>`
 // against `rust/` and emit the `cdylib` (`.dylib` on Apple, `.so` on
 // Linux/Android, `.dll` on Windows) keyed off the host/target the SDK
 // requested. The release/debug split is driven by the `verbose_logs`
@@ -133,6 +133,9 @@ Future<void> runBuildHook(
       // about the production-vs-development trade-off.
       buildMode: verboseLogs ? BuildMode.debug : BuildMode.release,
       enableDefaultFeatures: !verboseLogs,
+      // Refuse to resolve unpinned crate versions if `rust/Cargo.toml`
+      // and `rust/Cargo.lock` ever diverge on a consumer's machine.
+      extraCargoBuildArgs: const ['--locked'],
       extraCargoEnvironmentVariables: appleDeploymentTargetEnv(
         input.config.code,
         environment: environment,

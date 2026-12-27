@@ -109,6 +109,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # cargo-fuzz requires nightly for the sanitizer-coverage
       # instrumentation `cargo fuzz {build,run}` injects into the
@@ -232,6 +234,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Explicit stable install (same pinned action as `ci.yml`)
       # rather than relying on whatever toolchain happens to be
