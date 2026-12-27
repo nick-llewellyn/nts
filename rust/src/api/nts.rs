@@ -5754,7 +5754,7 @@ fn log_cookie_drops(response: &crate::nts::ntp::ServerResponse, host: &str, port
     if response.oversized_cookies_dropped > 0 {
         log::warn!(
             target: "nts::ntp",
-            "server sent {} cookie(s) over the {}-byte cap; dropped: host={host}:{port} kept={}",
+            "server sent {} cookie(s) over the {}-byte cap; dropped: host={host} port={port} kept={}",
             response.oversized_cookies_dropped,
             crate::nts::cookies::MAX_COOKIE_LEN,
             response.fresh_cookies.len(),
@@ -5763,7 +5763,7 @@ fn log_cookie_drops(response: &crate::nts::ntp::ServerResponse, host: &str, port
     if response.undersized_cookies_dropped > 0 {
         log::warn!(
             target: "nts::ntp",
-            "server sent {} cookie(s) below the {}-byte minimum; dropped: host={host}:{port} kept={}",
+            "server sent {} cookie(s) below the {}-byte minimum; dropped: host={host} port={port} kept={}",
             response.undersized_cookies_dropped,
             crate::nts::ntp::MIN_REQUEST_COOKIE_LEN,
             response.fresh_cookies.len(),
@@ -6320,7 +6320,7 @@ where
         }));
     }
 
-    log_cookie_drops(&response, &spec.host, spec.port);
+    log_cookie_drops(&response, &ctx.ntpv4_host, ctx.ntpv4_port);
 
     let fresh_count = response.fresh_cookies.len() as u32;
     table.deposit_cookies(&key, session_generation, response.fresh_cookies);

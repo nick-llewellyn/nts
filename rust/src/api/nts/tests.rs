@@ -13565,13 +13565,14 @@ fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_byt
         "missing aggregate undersized drop message: {:?}",
         under_logs[0].2,
     );
-    assert!(under_logs[0].2.contains("host=ntp.under.example:123"));
+    assert!(under_logs[0].2.contains("host=ntp.under.example port=123"));
     assert!(under_logs[0].2.contains("kept=1"));
     assert_no_cookie_leak(&under_logs);
 
-    // Oversized drops only -> single aggregate WARN with existing wording.
+    // Oversized drops only -> single aggregate WARN with existing wording
+    // (IPv6 literal stays unambiguous with separate host/port fields).
     let (_, over_logs) = capture_thread_logs(|| {
-        super::log_cookie_drops(&base_response(2, 0), "ntp.over.example", 123);
+        super::log_cookie_drops(&base_response(2, 0), "2001:db8::1", 123);
     });
     assert_eq!(
         over_logs.len(),
@@ -13588,7 +13589,7 @@ fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_byt
         "missing aggregate oversized drop message: {:?}",
         over_logs[0].2,
     );
-    assert!(over_logs[0].2.contains("host=ntp.over.example:123"));
+    assert!(over_logs[0].2.contains("host=2001:db8::1 port=123"));
     assert!(over_logs[0].2.contains("kept=1"));
     assert_no_cookie_leak(&over_logs);
 
