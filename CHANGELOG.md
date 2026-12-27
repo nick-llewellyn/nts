@@ -117,6 +117,39 @@ tarball.
   `TrustMode.custom`, and non-Android platforms are unchanged
   ([#532](https://github.com/nick-llewellyn/nts/pull/532),
   [#534](https://github.com/nick-llewellyn/nts/pull/534)).
+- **Android: the plugin no longer bundles the `rustls-platform-verifier`
+  AAR or merges `android.permission.INTERNET` into consuming apps.**
+  Because Android TLS verification now uses `AndroidCertVerifier`
+  directly, `android/build.gradle.kts` no longer injects upstream's
+  GitHub `maven-archive` repository or fetches
+  `org.rustls:rustls-platform-verifier@aar`, and
+  `rustls-platform-verifier` is now gated off Android targets in
+  `rust/Cargo.toml`. The CCADB cleartext-CRL `network_security_config.xml`
+  is now shipped directly in the plugin under
+  `android/src/main/res/xml/network_security_config.xml` and wired in
+  `android/src/main/AndroidManifest.xml`, preserving the existing
+  override behaviour. Compared to the previous AAR's 376-host policy,
+  the bundled allow-list expands to 393 hosts (+17 newly added CCADB
+  CRL hosts, 0 removed) while keeping
+  `<base-config cleartextTrafficPermitted="false" />`. Because Android's
+  `android:networkSecurityConfig` applies app-wide, cleartext HTTP to
+  those 393 listed CRL hosts and their subdomains
+  (`includeSubdomains="true"`) is permitted from any code in the
+  consuming app, not only CRL downloads; review
+  `android/src/main/res/xml/network_security_config.xml` or supply your
+  own config with `tools:replace="android:networkSecurityConfig"` if you
+  need a stricter app-wide policy. Release Android apps that previously
+  relied on the upstream AAR's manifest to merge `INTERNET` must now
+  declare
+  `<uses-permission android:name="android.permission.INTERNET" />` in
+  their own `android/app/src/main/AndroidManifest.xml` (Flutter debug
+  and profile builds already include it). An app missing `INTERNET`
+  still builds and installs cleanly, so omitting it causes release-only
+  runtime failures (typically `NtsError.network` on DNS or socket calls)
+  that can look like a network outage rather than a manifest problem.
+  Host apps using `RepositoriesMode.PREFER_SETTINGS` no longer need a
+  custom `org.rustls` Maven entry for `:nts`
+  ([#535](https://github.com/nick-llewellyn/nts/pull/535)).
 - **Native ABI change for separately built libraries.** The new
   `kissCode` field changes the layout of an error that crosses the
   bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`

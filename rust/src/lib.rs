@@ -85,7 +85,7 @@ pub mod __internal_fuzz {
     }
 }
 
-// Android-only: exports a JNI symbol that bootstraps `rustls-platform-verifier`
+// Android-only: exports a JNI symbol that bootstraps `AndroidCertVerifier`
 // against the Android system trust store. The matching Kotlin caller
 // (`com.nllewellyn.nts.PlatformInit`) ships inside the `nts` Flutter
 // plugin's Android library module (`<plugin>/android/`) and is invoked

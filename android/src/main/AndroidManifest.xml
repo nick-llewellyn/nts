@@ -1,20 +1,23 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!--
-        Minimum manifest stub required by the Android Gradle Plugin for
-        a `com.android.library` module. The `nts` plugin itself contributes
-        no components, permissions, or queries to the host application; the
-        runtime contract is purely a `FlutterPlugin` (`NtsPlugin`) loaded
-        by `GeneratedPluginRegistrant` and two JNI Kotlin counterparts of
-        `rust/src/android_init.rs`: `PlatformInit`, which calls into Rust,
-        and `AndroidCertVerifier`, which Rust calls.
+        Android library manifest for the `nts` Flutter plugin.
 
-        The `INTERNET` permission required for NTS-KE (TCP/4460) and NTPv4
-        (UDP/123) is not declared here: it belongs in the host
-        application's manifest, which is also where users see and audit
-        it. The companion `rustls-platform-verifier` AAR's own manifest
-        does merge it into the host app, together with an
-        `android:networkSecurityConfig` that permits cleartext HTTP to the
-        CRL distribution hosts upstream lists (see the `dependencies`
-        block in `build.gradle.kts`).
+        Contributes no components, queries, or permissions: the `INTERNET`
+        permission required for NTS-KE (TCP/4460), NTPv4 (UDP/123), and
+        revocation fetches belongs in the host application's manifest,
+        where users see and audit it.
+
+        Sets `android:networkSecurityConfig="@xml/network_security_config"`
+        (bundled under `res/xml/network_security_config.xml`) to keep
+        cleartext traffic disabled by default while permitting cleartext
+        HTTP only to the CCADB CRL distribution hosts used by
+        `AndroidCertVerifier` / `RevocationCheck`. A host app with its own
+        `res/xml/network_security_config.xml` overrides this resource
+        without a merge conflict; a differently named config overrides it
+        via `tools:replace="android:networkSecurityConfig"`.
     -->
+    <application
+        android:networkSecurityConfig="@xml/network_security_config"
+        tools:targetApi="24" />
 </manifest>

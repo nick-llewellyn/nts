@@ -116,7 +116,6 @@ log = "0.4"
 # `aws-lc-rs/prebuilt-nasm` for Windows MSVC builds.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 rustls-pki-types = "1"
-rustls-platform-verifier = "0.7"
 webpki-roots = "1.0"
 # `zeroize` ≥ 1.8 is load-bearing for the security posture of the
 # `Zeroizing<Vec<u8>>` wrappers in `src/nts/{ke,cookies,ntp}.rs`
@@ -129,6 +128,13 @@ webpki-roots = "1.0"
 # project-wide convention and the residual reallocation-history
 # caveat the crate's own docstring flags.
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
+
+# Non-Android platforms: OS trust-store verification via
+# `rustls-platform-verifier` (Apple Security.framework, Windows CryptoAPI,
+# Linux system roots). Android uses our own Conscrypt-backed
+# `AndroidCertVerifier` over JNI (`src/android_init.rs`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier = "0.7"
 
 # Android-only: JNI handles for calling `com.nllewellyn.nts.AndroidCertVerifier`
 # from Rust during TLS verification, initialized once from

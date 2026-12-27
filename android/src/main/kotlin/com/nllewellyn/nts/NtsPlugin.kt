@@ -33,7 +33,7 @@ class NtsPlugin : FlutterPlugin {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        // No-op. `rustls-platform-verifier` has no teardown API; the
+        // No-op. The Android verifier bridge has no teardown API; the
         // captured `GlobalRef` is released when the process exits. The
         // initialized flag inside `PlatformInit` is intentionally not
         // reset here so subsequent engine attaches (e.g. plugin

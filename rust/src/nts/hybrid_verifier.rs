@@ -6,8 +6,8 @@
 //!
 //! # Why
 //!
-//! On Android, CRLs are served over cleartext HTTP. The companion AAR's
-//! merged `network_security_config.xml` permits the CCADB CRL hosts it knows,
+//! On Android, CRLs are served over cleartext HTTP. The plugin's bundled
+//! `network_security_config.xml` permits the CCADB CRL hosts it lists,
 //! so the Conscrypt CRL check normally succeeds in tens of milliseconds
 //! without touching OpenJDK's `X509Factory.intern(X509CRL)` lock. It can still
 //! fail to retrieve a CRL when the host app supplies its own

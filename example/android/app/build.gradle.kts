@@ -5,12 +5,11 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// The `org.rustls:rustls-platform-verifier` AAR Maven repo, the AAR
-// `implementation` dep, and the matching ProGuard / R8 keep rules are
-// all contributed by the `nts` plugin's own Android module
-// (`<plugin>/android/build.gradle.kts` + `consumer-rules.pro`). Nothing
-// more is needed here: the plugin loader picks them up automatically
-// from the path `nts: { path: ../ }` declaration in `example/pubspec.yaml`.
+// The ProGuard / R8 keep rules, Android verifier classes, and CCADB CRL
+// `network_security_config.xml` are all contributed by the `nts` plugin's
+// own Android module (`<plugin>/android/`). Nothing more is needed here:
+// the plugin loader picks them up automatically from the path
+// `nts: { path: ../ }` declaration in `example/pubspec.yaml`.
 
 // `android { ... }` is the classic extension-function accessor; it is
 // deprecated once `android.newDsl=true` (the AGP 9 default). See
@@ -43,13 +42,12 @@ configure<ApplicationExtension> {
             signingConfig = signingConfigs.getByName("debug")
 
             // R8 / shrinking is enabled to keep release APKs lean. Keep
-            // rules covering the `rustls-platform-verifier` AAR
-            // (`org.rustls.platformverifier.**`) and the JNI shim
-            // (`com.nllewellyn.nts.PlatformInit`) are auto-merged from
-            // the `nts` plugin's `consumer-rules.pro`, so this app's
-            // `proguard-rules.pro` only needs to carry rules specific
-            // to the example itself (currently none beyond the default
-            // optimize file).
+            // rules covering our JNI bootstrap (`com.nllewellyn.nts.PlatformInit`),
+            // verifier (`com.nllewellyn.nts.AndroidCertVerifier`), and
+            // `FlutterPlugin` are auto-merged from the `nts` plugin's
+            // `consumer-rules.pro`, so this app's `proguard-rules.pro`
+            // only needs to carry rules specific to the example itself
+            // (currently none beyond the default optimize file).
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
