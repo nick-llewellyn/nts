@@ -531,6 +531,219 @@ fn handshake_time_invalid_server_name_maps_to_invalid_spec() {
     }
 }
 
+/// Unlike `KeError::InvalidServerName` (bad caller input -> `InvalidSpec`),
+/// a malformed `Server` redirect record sent by the NTS-KE server is a
+/// server protocol violation and must map to `NtsError::KeProtocol` with
+/// trust-backend attribution, before any NTP resolution or I/O.
+#[test]
+fn invalid_server_record_maps_to_ke_protocol_before_ntp_io() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_raw_ke_reply_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+
+    match NtsError::from(KeError::InvalidServer) {
+        NtsError::KeProtocol {
+            message,
+            trust_backend: None,
+        } => {
+            assert!(message.contains("§4.1.7"), "{message}");
+        }
+        other => panic!("expected KeProtocol, got {other:?}"),
+    }
+
+    let reply = serialize_message(&[
+        Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+        Record::new(true, RecordKind::AeadAlgorithm(vec![AES_SIV_CMAC_256])),
+        Record::new(
+            false,
+            RecordKind::NewCookie(zeroize::Zeroizing::new(vec![0xCC; 16])),
+        ),
+        Record::new(
+            false,
+            RecordKind::Server("ntp.example.test\nforged=1".to_owned()),
+        ),
+        Record::new(true, RecordKind::EndOfMessage),
+    ]);
+    let (port, server) = spawn_raw_ke_reply_server(reply);
+
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
+    let res = nts_query_inner_using(
+        &table,
+        spec,
+        5_000,
+        64,
+        policy,
+        false,
+        Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
+        |_host, _port| panic!("NTP DNS lookup must not run after an invalid Server record"),
+    );
+    match res {
+        Err(NtsError::KeProtocol {
+            message,
+            trust_backend,
+        }) => {
+            assert!(!message.contains('\n'), "newline leaked: {message:?}");
+            assert!(!message.contains("forged"), "payload leaked: {message:?}");
+            assert_eq!(trust_backend, Some(TrustBackend::Custom));
+        }
+        other => panic!("expected KeProtocol before NTP I/O, got {other:?}"),
+    }
+    assert!(
+        lock_recover(&table.map).is_empty(),
+        "invalid Server record must not install a cached session"
+    );
+    server.join().expect("server thread");
+}
+
+/// `ntsWarmCookies` / `NtsClient.warmCookies` must also reject a malformed
+/// RFC 8915 §4.1.7 `Server` record as `NtsError::KeProtocol` with
+/// `trust_backend` attached, zero leaked payload bytes, and no cached
+/// session installed.
+#[test]
+fn warm_cookies_invalid_server_record_maps_to_ke_protocol() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_raw_ke_reply_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+
+    let reply = serialize_message(&[
+        Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+        Record::new(true, RecordKind::AeadAlgorithm(vec![AES_SIV_CMAC_256])),
+        Record::new(
+            false,
+            RecordKind::NewCookie(zeroize::Zeroizing::new(vec![0xCC; 16])),
+        ),
+        Record::new(
+            false,
+            RecordKind::Server("ntp.example.test\nforged=1".to_owned()),
+        ),
+        Record::new(true, RecordKind::EndOfMessage),
+    ]);
+    let (port, server) = spawn_raw_ke_reply_server(reply);
+
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
+    let res = nts_warm_cookies_inner(
+        &table,
+        spec,
+        5_000,
+        64,
+        policy,
+        false,
+        Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
+    );
+    match res {
+        Err(NtsError::KeProtocol {
+            message,
+            trust_backend,
+        }) => {
+            assert!(!message.contains('\n'), "newline leaked: {message:?}");
+            assert!(!message.contains("forged"), "payload leaked: {message:?}");
+            assert!(
+                !message.contains("ntp.example.test"),
+                "host prefix leaked: {message:?}"
+            );
+            assert_eq!(trust_backend, Some(TrustBackend::Custom));
+        }
+        other => panic!("expected KeProtocol from warm_cookies, got {other:?}"),
+    }
+    assert!(
+        lock_recover(&table.map).is_empty(),
+        "invalid Server record must not install a cached session during warm_cookies"
+    );
+    server.join().expect("server thread");
+}
+
+/// End-to-end loopback regression for the 254-byte absolute FQDN boundary
+/// (255 DNS wire octets per RFC 1035 §2.3.4): `nts_query_inner_using` must
+/// accept the redirect, cache the session, and pass the exact 254-byte host
+/// with its trailing root dot verbatim to the NTP DNS lookup closure.
+#[test]
+fn max_length_absolute_fqdn_server_record_reaches_ntp_lookup_verbatim() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_raw_ke_reply_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+
+    let max_abs_fqdn = format!(
+        "{}.{}.{}.{}.",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61),
+    );
+    assert_eq!(max_abs_fqdn.len(), 254);
+
+    let reply = serialize_message(&[
+        Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+        Record::new(true, RecordKind::AeadAlgorithm(vec![AES_SIV_CMAC_256])),
+        Record::new(
+            false,
+            RecordKind::NewCookie(zeroize::Zeroizing::new(vec![0xDD; 16])),
+        ),
+        Record::new(false, RecordKind::Server(max_abs_fqdn.clone())),
+        Record::new(false, RecordKind::Port(4123)),
+        Record::new(true, RecordKind::EndOfMessage),
+    ]);
+    let (port, server) = spawn_raw_ke_reply_server(reply);
+
+    let observed: Arc<Mutex<Option<(String, u16)>>> = Arc::new(Mutex::new(None));
+    let observed_for_lookup = Arc::clone(&observed);
+    let table = SessionTable::new();
+    let spec = NtsServerSpec {
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
+    let res = nts_query_inner_using(
+        &table,
+        spec,
+        5_000,
+        64,
+        policy,
+        false,
+        Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
+        move |host, ntp_port| {
+            *lock_recover(&observed_for_lookup) = Some((host.to_owned(), ntp_port));
+            Err(std::io::Error::other(
+                "stop after capturing redirected NTP host",
+            ))
+        },
+    );
+    match res {
+        Err(NtsError::Network { trust_backend, .. }) => {
+            assert_eq!(trust_backend, Some(TrustBackend::Custom));
+        }
+        other => {
+            panic!("expected Network error from injected NTP lookup closure, got {other:?}")
+        }
+    }
+    assert_eq!(
+        *lock_recover(&observed),
+        Some((max_abs_fqdn.clone(), 4123)),
+        "254-byte absolute FQDN redirect must reach NTP lookup with trailing dot preserved",
+    );
+    let cached_hosts: Vec<String> = lock_recover(&table.map)
+        .values()
+        .map(|s| s.ntpv4_host.clone())
+        .collect();
+    assert_eq!(cached_hosts, vec![max_abs_fqdn]);
+    server.join().expect("server thread");
+}
+
 /// `None` and any in-range non-negative epoch-ms value for both `Exact`
 /// and `AtLeast` must pass `validate_verification_time`. The year-9999
 /// ceiling is inclusive.

@@ -34,7 +34,7 @@ use super::records::{
 /// RFC 8915 §5.1 fixed exporter label.
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-network-time-security";
 
-/// RFC 8915 §4.1.6 — default NTPv4 port when the server omits a Port record.
+/// RFC 8915 §4.1.8 — default NTPv4 port when the server omits a Port record.
 const DEFAULT_NTPV4_PORT: u16 = 123;
 
 /// IANA "NTS Key Establishment" ALPN protocol identifier (RFC 8915 §4).
@@ -1127,7 +1127,7 @@ pub enum KeError {
     /// on-path tamper) downgrade the client to an algorithm it
     /// would otherwise reject.
     DuplicateAeadAlgorithm,
-    /// RFC 8915 §4.1.6 — the NTPv4 Server Negotiation record
+    /// RFC 8915 §4.1.7 — the NTPv4 Server Negotiation record
     /// redirects the NTP phase to a different host. An empty body
     /// names no host at all, so honouring it would hand an empty
     /// string to the resolver and surface the malformation as an
@@ -1137,21 +1137,31 @@ pub enum KeError {
     /// [`crate::api::nts::NtsServerSpec`] already enforces for the
     /// caller-supplied KE host.
     EmptyServer,
-    /// RFC 8915 §4.1.7 — the NTPv4 Port Negotiation record redirects
+    /// RFC 8915 §4.1.7 — the NTPv4 Server Negotiation record body
+    /// must be an IPv4 dotted-decimal address, an IPv6 text address
+    /// (without brackets or zone identifier), or an ASCII domain name.
+    /// Validated via [`is_valid_server_record`] (`ServerName::try_from`
+    /// plus the 254-byte absolute-FQDN trailing-dot boundary case) so
+    /// control characters, newlines, whitespace, non-ASCII UTF-8, URLs,
+    /// and malformed hostnames are rejected before key export, logging
+    /// of the redirect value, or NTP I/O. Carries no raw payload so
+    /// attacker-controlled bytes never reach error strings or log lines.
+    InvalidServer,
+    /// RFC 8915 §4.1.8 — the NTPv4 Port Negotiation record redirects
     /// the NTP phase to a different port. Port 0 is not a routable
     /// UDP destination, so honouring it would surface as a connect
     /// or send failure after the handshake rather than as a protocol
     /// violation. Same rationale and same contract as
     /// [`Self::EmptyServer`].
     ZeroPort,
-    /// RFC 8915 §4.1.6 — at most one NTPv4 Server Negotiation record
+    /// RFC 8915 §4.1.7 — at most one NTPv4 Server Negotiation record
     /// may appear in a response. Same threat shape as
     /// [`Self::DuplicateNextProtocol`]: the `find_map` walk below
     /// would silently pin the first-seen host, hiding an ambiguity
     /// that is either a server bug or an on-path attempt to steer
     /// the NTP phase to an attacker-chosen endpoint.
     DuplicateServer,
-    /// RFC 8915 §4.1.7 — at most one NTPv4 Port Negotiation record
+    /// RFC 8915 §4.1.8 — at most one NTPv4 Port Negotiation record
     /// may appear in a response. Same rationale as
     /// [`Self::DuplicateServer`].
     DuplicatePort,
@@ -1339,18 +1349,21 @@ impl std::fmt::Display for KeError {
                 "response contains more than one AEAD Algorithm record (RFC 8915 §4.1.5)",
             ),
             Self::EmptyServer => f.write_str(
-                "server sent an empty NTPv4 Server Negotiation record (RFC 8915 §4.1.6)",
+                "server sent an empty NTPv4 Server Negotiation record (RFC 8915 §4.1.7)",
+            ),
+            Self::InvalidServer => f.write_str(
+                "server sent an invalid NTPv4 Server Negotiation record (RFC 8915 §4.1.7)",
             ),
             Self::ZeroPort => f.write_str(
-                "server sent NTPv4 Port Negotiation record with port 0 (RFC 8915 §4.1.7)",
+                "server sent NTPv4 Port Negotiation record with port 0 (RFC 8915 §4.1.8)",
             ),
             Self::DuplicateServer => f.write_str(
                 "response contains more than one NTPv4 Server Negotiation record \
-                 (RFC 8915 §4.1.6)",
+                 (RFC 8915 §4.1.7)",
             ),
             Self::DuplicatePort => f.write_str(
                 "response contains more than one NTPv4 Port Negotiation record \
-                 (RFC 8915 §4.1.7)",
+                 (RFC 8915 §4.1.8)",
             ),
             Self::ResponseTooLarge { received, cap } => write!(
                 f,
@@ -1595,6 +1608,27 @@ fn select_aead(
     Ok(aead_id)
 }
 
+/// Returns `true` when `host` is a valid non-empty RFC 8915 §4.1.7 NTPv4
+/// Server Negotiation host (IPv4 dotted-decimal, IPv6 text without brackets
+/// or zone ID, or ASCII DNS name).
+fn is_valid_server_record(host: &str) -> bool {
+    if ServerName::try_from(host).is_ok() {
+        return true;
+    }
+    // RFC 1035 §2.3.4 / RFC 8915 §4.1.7: a maximum-length DNS name is 255
+    // wire octets, which is 253 text bytes without a trailing root dot and
+    // 254 text bytes with one (for example, label lengths 63.63.63.61.).
+    // `rustls-pki-types` checks `len <= 253` before stripping the trailing
+    // dot, so accept the 254-byte boundary case iff stripping the single
+    // trailing `.` yields a `ServerName::DnsName` (never an `IpAddress`
+    // and never a double trailing dot `..`).
+    host.len() == 254
+        && host
+            .strip_suffix('.')
+            .filter(|s| !s.ends_with('.'))
+            .is_some_and(|s| matches!(ServerName::try_from(s), Ok(ServerName::DnsName(_))))
+}
+
 pub(crate) fn validate_response(
     request_host: &str,
     offered_aead: &[u16],
@@ -1675,21 +1709,29 @@ pub(crate) fn validate_response(
     if cookies.is_empty() {
         return Err(KeError::NoCookies);
     }
-    // RFC 8915 §4.1.6 / §4.1.7 — the Server and Port records redirect
+    // RFC 8915 §4.1.7 / §4.1.8 — the Server and Port records redirect
     // the NTP phase away from the KE endpoint. Only the *redirected*
     // values are checked here: the fallbacks are a `request_host` the
-    // API layer already validated as non-empty and the constant
-    // [`DEFAULT_NTPV4_PORT`]. An empty host or port 0 taken raw would
-    // reach the resolver or the UDP socket and fail there, turning a
-    // protocol violation into an opaque `Network`/timeout long after
-    // the handshake succeeded; rejecting before any post-handshake I/O
-    // keeps the same contract the KE host itself is held to.
+    // API layer already validated and the constant [`DEFAULT_NTPV4_PORT`].
+    // An empty or malformed host (control characters, newlines,
+    // whitespace, non-ASCII, bracketed IPv6, zone IDs, URLs) or port 0
+    // taken raw would reach logs, error messages, or the NTP resolver /
+    // UDP socket; rejecting here before key export, logging of the
+    // redirect value, or any post-handshake I/O aligns with the
+    // caller-supplied KE host syntax rules (plus the intentional
+    // 254-byte absolute-FQDN trailing-dot exception in
+    // [`is_valid_server_record`]).
     let redirect_host = records.iter().find_map(|r| match &r.kind {
         RecordKind::Server(s) => Some(s.clone()),
         _ => None,
     });
-    if redirect_host.as_deref().is_some_and(str::is_empty) {
-        return Err(KeError::EmptyServer);
+    if let Some(host) = redirect_host.as_deref() {
+        if host.is_empty() {
+            return Err(KeError::EmptyServer);
+        }
+        if !is_valid_server_record(host) {
+            return Err(KeError::InvalidServer);
+        }
     }
     let ntpv4_server_record = redirect_host.is_some();
     let ntpv4_host = redirect_host.unwrap_or_else(|| request_host.to_owned());
@@ -2768,8 +2810,8 @@ where
     // `ntp_host` / `ntp_port` are emitted as separate `key=value`
     // pairs rather than a combined `host:port` token because
     // `partial.ntpv4_host` can be an IPv6 literal (RFC 8915 §4.1.7
-    // `Server` record carries an arbitrary host string), and a flat
-    // `host:port` join makes the address-vs-port boundary
+    // `Server` record carries a validated DNS name or IP literal), and
+    // a flat `host:port` join makes the address-vs-port boundary
     // unparseable for log scrapers when the host itself contains
     // colons (e.g. `2001:db8::1` + port `4460`).
     log::info!(

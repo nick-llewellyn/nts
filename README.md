@@ -763,33 +763,84 @@ forgery (SSRF) surface and apply the validation your threat model
 requires *before* dispatching into this library. Reasonable
 controls include:
 
-- **Allowlist** — pin the set of acceptable hosts at the
-  application layer (e.g. against a curated catalog like the one
-  the [Flutter showcase](https://github.com/nick-llewellyn/nts/blob/main/example/assets/nts-sources.yml) ships). Most
-  consumer-facing apps that need authenticated time can ship with a
-  fixed allowlist and never resolve attacker-controlled hostnames
-  at all.
-- **Reject private-range resolution** — if you do accept arbitrary
-  hostnames, resolve them yourself first, refuse the call if the
-  resolved address falls in an RFC 1918 / RFC 4193 / loopback /
-  link-local range, and only then pass the (resolved, validated)
-  hostname through. This is a textbook SSRF mitigation; this
-  library cannot apply it on your behalf because legitimate
-  on-premise deployments routinely point at RFC 1918 hostnames
-  (a stratum-1 GPS receiver on a corporate VLAN) and the library
-  has no way to tell those apart from a callsite that's being
-  exploited.
-- **Malformed names are refused for you** — a host that cannot be a
-  TLS server name (whitespace, a URL or `host:port`, a non-ASCII name
-  that is not punycode, a bracketed IPv6 literal) is rejected as
-  `NtsError.invalidSpec` before any DNS lookup or connection (new in
-  13.0; earlier releases reported these as `NtsError.keProtocol`).
-  That is syntax only: it says nothing about *which* valid names are
-  acceptable, which is the allowlist's job.
-- **Constrain the port** — the wrapper rejects ports outside
-  `1..65535` as `NtsError.invalidSpec`, but every value inside that
-  range is reachable. If your threat model requires it, gate the
-  port at the application layer before the call.
+- **Allowlist trusted NTS servers** — pin the set of acceptable
+  servers at the application layer (e.g. against a curated catalog like
+  the one the [Flutter showcase](https://github.com/nick-llewellyn/nts/blob/main/example/assets/nts-sources.yml)
+  ships). Most consumer-facing apps that need authenticated time can
+  ship with a fixed allowlist and never contact attacker-controlled
+  hosts at all. You must trust the NTS-KE server itself, not only its
+  initial address: after completing TLS, an NTS-KE server can send
+  RFC 8915 `Server` (§4.1.7) and `Port` (§4.1.8) negotiation records
+  that redirect the subsequent UDP NTP exchange to *any* syntactically
+  valid hostname or IP address (including private RFC 1918 / RFC 4193,
+  loopback, or link-local addresses) and *any* UDP port `1..65535`.
+- **Pre-resolving a hostname does not prevent SSRF or DNS rebinding** —
+  resolving a caller-supplied hostname beforehand, checking that the
+  result is public, and then passing the hostname into this library is
+  *not* sufficient. The library resolves the hostname again for TCP
+  NTS-KE (and resolves any redirected `Server` record again for UDP
+  NTP), so an attacker-controlled DNS zone can return a public address
+  to your pre-check and a private or loopback address to the library's
+  lookup (DNS rebinding). Passing an IP literal only works when the
+  server's TLS certificate carries an IP SAN, and still cannot stop an
+  untrusted KE server from redirecting the UDP phase via its `Server`
+  and `Port` records.
+- **Enforce egress controls at the host and network layers (operator-
+  controlled hosts)** — on servers, containers, and managed desktop or
+  MDM devices where you control the host network policy and your threat
+  model requires accepting untrusted or semi-trusted NTS hosts, block
+  forbidden destination ranges (loopback, RFC 1918, RFC 4193,
+  link-local, and cloud metadata ranges) and ports across *all*
+  outbound traffic the library initiates: TCP NTS-KE, UDP NTP, and —
+  when the selected `TrustMode` and OS verifier perform online
+  revocation checks (`TrustMode.platformOnly` /
+  `TrustMode.platformWithFallback`, not `TrustMode.custom` or
+  `TrustMode.bundledOnly`) — HTTP(S) certificate-revocation requests
+  (CRL downloads, OCSP requests, and any HTTP redirects followed during
+  revocation checks, such as Android's `RevocationCheck`). Blocking
+  loopback destinations (`127.0.0.0/8`, `::1`, and IPv4-mapped
+  `::ffff:127.0.0.0/104`) requires **host-local** firewall or OS
+  network-policy enforcement — VPC or network-edge rules cannot see
+  traffic sent to the process's own loopback interface and are only a
+  supplemental control for non-loopback private, link-local, and
+  metadata egress. Allowlisting trusted KE hosts alone does not
+  guarantee destination isolation: both the initial KE hostname and any
+  hostname returned in a trusted server's `Server` record are resolved
+  via the system resolver on each lookup, so a poisoned or
+  attacker-controlled DNS response can still direct outbound TCP or UDP
+  packets to loopback or private addresses (TLS verification catches KE
+  impersonation only after TCP connects, and AEAD rejects spoofed NTP
+  replies only after UDP is sent). Hard destination isolation therefore
+  requires trusted DNS resolution plus host-local/network destination
+  enforcement — controls that unmanaged consumer mobile apps (iOS and
+  Android) generally cannot provide, so allowlisting removes
+  attacker-chosen hostnames rather than isolating network destinations. This library cannot block
+  private ranges on your behalf because legitimate on-premise
+  deployments routinely point at RFC 1918 NTS/NTP hosts (for example,
+  a stratum-1 GPS receiver on a corporate VLAN) and the library cannot
+  distinguish those from an exploited callsite.
+- **Malformed names are refused for you (syntax only)** — empty or
+  whitespace-only caller-supplied hosts, and non-blank hosts that
+  cannot be a TLS server name (whitespace, control characters, a URL
+  or `host:port`, a non-ASCII name that is not punycode, a bracketed
+  IPv6 literal, or an IPv6 zone identifier), are rejected as
+  `NtsError.invalidSpec` before any DNS lookup or connection (malformed
+  non-blank names moved from `NtsError.keProtocol` to
+  `NtsError.invalidSpec` in 13.0; blank hosts already returned
+  `NtsError.invalidSpec`). A server-sent `Server` redirect record is
+  validated with the same DNS/IP syntax rules (also permitting valid
+  254-byte absolute FQDNs with a trailing root dot): invalid redirects
+  are rejected as `NtsError.keProtocol` before the redirect value is
+  logged or NTP I/O starts (without echoing raw server bytes), and a
+  `Port` redirect of `0` is rejected as `NtsError.keProtocol`. That is
+  syntax only: valid redirects are accepted, and syntax checks say
+  nothing about *which* valid names or addresses are acceptable.
+- **Port checks gate only the KE handshake** — the wrapper rejects
+  caller-supplied ports outside `1..65535` as `NtsError.invalidSpec`,
+  and gating the port at the application layer constrains only the
+  initial TCP NTS-KE connection. An untrusted KE server can still
+  redirect the UDP NTP exchange to any port `1..65535` via its `Port`
+  record.
 
 The bounded DNS worker pool (`kDefaultDnsConcurrencyCap = 4`, see
 the [API summary](#api-summary) section) bounds the *amplification*
