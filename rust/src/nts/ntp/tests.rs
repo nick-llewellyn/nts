@@ -684,11 +684,13 @@ mod parse_response {
         // without outer RFC 7822 zero-padding altering its bytes.
         for harvested in parsed.fresh_cookies {
             let expected_bytes = harvested.to_vec();
+            let mut req_nonce = vec![0u8; c2s.nonce_len()];
+            getrandom::fill(&mut req_nonce).expect("generate test nonce");
             let req = ClientRequest {
                 unique_id: UID.to_vec(),
                 cookie: harvested,
                 placeholder_count: 0,
-                nonce: vec![0x42; c2s.nonce_len()],
+                nonce: req_nonce,
                 transmit_timestamp: CLIENT_TX,
             };
             let wire_req = build_client_request(&req, &c2s).expect("build request with cookie");
