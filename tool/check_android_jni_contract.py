@@ -1882,11 +1882,15 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     # 5b. Renamed verifier static method in DEX (derived dynamically from contract).
     target_sm = contract.static_methods[-1]
     target_sm_sig = f"{target_sm.method_name}{target_sm.jni_descriptor}"
+    existing_sm_names = {m.method_name for m in contract.static_methods}
+    mut_name = "a"
+    while mut_name in existing_sm_names:
+        mut_name += "_mut"
     mut_rename = dict(class_dex_code)
     mut_rename[contract.verifier_class] = _mutate_dex_method_header(
         class_dex_code[contract.verifier_class],
         target_sm_sig,
-        lambda toks: " ".join([*toks[:-1], f"a{target_sm.jni_descriptor}"]),
+        lambda toks: " ".join([*toks[:-1], f"{mut_name}{target_sm.jni_descriptor}"]),
         "dex rename verifier static method",
     )
     expect_reject(
@@ -1896,11 +1900,15 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     dex_neg += 1
 
     # 5c. Changed descriptor on verifier static method in DEX.
+    existing_sm_descs = {m.jni_descriptor for m in contract.static_methods if m.method_name == target_sm.method_name}
+    mut_desc = "(I)V"
+    while mut_desc in existing_sm_descs:
+        mut_desc = mut_desc[:-2] + "I)V"
     mut_sig = dict(class_dex_code)
     mut_sig[contract.verifier_class] = _mutate_dex_method_header(
         class_dex_code[contract.verifier_class],
         target_sm_sig,
-        lambda toks: " ".join([*toks[:-1], f"{target_sm.method_name}(I)V"]),
+        lambda toks: " ".join([*toks[:-1], f"{target_sm.method_name}{mut_desc}"]),
         "dex changed verifier descriptor",
     )
     expect_reject(
