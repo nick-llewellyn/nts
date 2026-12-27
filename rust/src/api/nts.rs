@@ -5750,24 +5750,22 @@ fn fresh_request_uid_and_nonce(nonce_len: usize) -> Result<([u8; UID_LEN], Vec<u
 /// than the placeholder count implies (and may drain to empty, forcing
 /// fresh NTS-KE handshakes), so both aggregate counts are logged per
 /// response without ever logging cookie bytes.
-fn log_cookie_drops(response: &crate::nts::ntp::ServerResponse, key: &str) {
+fn log_cookie_drops(response: &crate::nts::ntp::ServerResponse, host: &str, port: u16) {
     if response.oversized_cookies_dropped > 0 {
         log::warn!(
             target: "nts::ntp",
-            "server sent {} cookie(s) over the {}-byte cap; dropped: host={} kept={}",
+            "server sent {} cookie(s) over the {}-byte cap; dropped: host={host}:{port} kept={}",
             response.oversized_cookies_dropped,
             crate::nts::cookies::MAX_COOKIE_LEN,
-            key,
             response.fresh_cookies.len(),
         );
     }
     if response.undersized_cookies_dropped > 0 {
         log::warn!(
             target: "nts::ntp",
-            "server sent {} cookie(s) below the {}-byte minimum; dropped: host={} kept={}",
+            "server sent {} cookie(s) below the {}-byte minimum; dropped: host={host}:{port} kept={}",
             response.undersized_cookies_dropped,
             crate::nts::ntp::MIN_REQUEST_COOKIE_LEN,
-            key,
             response.fresh_cookies.len(),
         );
     }
@@ -6322,7 +6320,7 @@ where
         }));
     }
 
-    log_cookie_drops(&response, &key);
+    log_cookie_drops(&response, &spec.host, spec.port);
 
     let fresh_count = response.fresh_cookies.len() as u32;
     table.deposit_cookies(&key, session_generation, response.fresh_cookies);

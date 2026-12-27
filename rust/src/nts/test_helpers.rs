@@ -171,12 +171,12 @@ pub(crate) fn craft_unauthenticated_ntsn(uid_extension: Option<&[u8]>) -> Vec<u8
     packet
 }
 
-/// Thread-scoped log capture `(target, message)` shared across unit test
-/// modules in the `nts_rust` test binary. Keeping a single `log::set_logger`
-/// installation here prevents `SetLoggerError` panics when multiple test
-/// modules inspect log records in the same binary.
+/// Thread-scoped log capture `(level, target, message)` shared across unit
+/// test modules in the `nts_rust` test binary. Keeping a single
+/// `log::set_logger` installation here prevents `SetLoggerError` panics when
+/// multiple test modules inspect log records in the same binary.
 #[cfg(test)]
-pub(crate) fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(String, String)>)
+pub(crate) fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(log::Level, String, String)>)
 where
     F: FnOnce() -> R,
 {
@@ -184,7 +184,8 @@ where
     use std::sync::Once;
 
     thread_local! {
-        static THREAD_LOGS: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+        static THREAD_LOGS: RefCell<Option<Vec<(log::Level, String, String)>>> =
+            const { RefCell::new(None) };
     }
 
     struct ThreadCaptureLogger;
@@ -201,12 +202,13 @@ where
             if !self.enabled(record.metadata()) {
                 return;
             }
+            let level = record.level();
             let target = record.target().to_owned();
             let message = format!("{}", record.args());
             THREAD_LOGS.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
                     if let Some(buf) = slot.as_mut() {
-                        buf.push((target, message));
+                        buf.push((level, target, message));
                     }
                 }
             });

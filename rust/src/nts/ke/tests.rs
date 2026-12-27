@@ -6151,8 +6151,10 @@ pub(crate) mod loopback_preferred_aeads {
         assert_eq!(outcome.ntpv4_host, valid_host);
         if log::STATIC_MAX_LEVEL >= log::LevelFilter::Info {
             assert!(
-                valid_logs.iter().any(|(target, msg)| {
-                    target == "nts::ke" && msg.contains(&format!("ntp_host={valid_host}"))
+                valid_logs.iter().any(|(level, target, msg)| {
+                    *level == log::Level::Info
+                        && target == "nts::ke"
+                        && msg.contains(&format!("ntp_host={valid_host}"))
                 }),
                 "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
             );
@@ -6164,9 +6166,9 @@ pub(crate) mod loopback_preferred_aeads {
                 log::warn!(target: "nts::ke", "capture-probe");
             });
             assert!(
-                warn_logs
-                    .iter()
-                    .any(|(target, msg)| target == "nts::ke" && msg == "capture-probe"),
+                warn_logs.iter().any(|(level, target, msg)| {
+                    *level == log::Level::Warn && target == "nts::ke" && msg == "capture-probe"
+                }),
                 "log capture WARN probe failed under release log-strip: {warn_logs:?}",
             );
         }
@@ -6203,14 +6205,16 @@ pub(crate) mod loopback_preferred_aeads {
         assert!(
             bad_logs
                 .iter()
-                .all(|(_, msg)| !msg.contains(sentinel) && !msg.contains(bad_prefix)),
+                .all(|(_, _, msg)| !msg.contains(sentinel) && !msg.contains(bad_prefix)),
             "injected Server payload leaked into handshake logs: {bad_logs:?}",
         );
         assert!(
             bad_logs
                 .iter()
-                .filter(|(target, _)| target.starts_with("nts::") || target.starts_with("nts_rust"))
-                .all(|(_, msg)| !msg.contains('\n') && !msg.contains("ntp_host=")),
+                .filter(|(_, target, _)| {
+                    target.starts_with("nts::") || target.starts_with("nts_rust")
+                })
+                .all(|(_, _, msg)| !msg.contains('\n') && !msg.contains("ntp_host=")),
             "unexpected nts log line emitted for invalid Server record: {bad_logs:?}",
         );
         match crate::api::nts::NtsError::from(err) {

@@ -13508,6 +13508,27 @@ fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_byt
     use zeroize::Zeroizing;
 
     let secret_marker = b"COOKIE-SECRET-MARKER-DO-NOT-LOG";
+    let secret_debug = format!("{secret_marker:?}");
+    let secret_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        secret_marker[0], secret_marker[1], secret_marker[2], secret_marker[3],
+    );
+    let assert_no_cookie_leak = |records: &[(log::Level, String, String)]| {
+        for (_, _, msg) in records {
+            assert!(
+                !msg.contains("COOKIE-SECRET-MARKER"),
+                "ASCII cookie marker leaked into log: {msg:?}",
+            );
+            assert!(
+                !msg.contains(&secret_debug),
+                "Debug byte-list cookie representation leaked into log: {msg:?}",
+            );
+            assert!(
+                !msg.to_ascii_lowercase().contains(&secret_hex),
+                "hex cookie prefix leaked into log: {msg:?}",
+            );
+        }
+    };
     let base_response = |oversized: usize, undersized: usize| ServerResponse {
         header: NtpHeader::client_request(0),
         unique_id: vec![0xAA; 32],
@@ -13518,73 +13539,74 @@ fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_byt
 
     // Zero drops -> no warnings.
     let (_, clean_logs) = capture_thread_logs(|| {
-        super::log_cookie_drops(&base_response(0, 0), "ntp.example:123");
+        super::log_cookie_drops(&base_response(0, 0), "ntp.example", 123);
     });
     assert!(
         clean_logs.is_empty(),
         "zero drops must not emit logs: {clean_logs:?}",
     );
 
-    // Undersized drops only -> single aggregate warning naming minimum,
+    // Undersized drops only -> single aggregate WARN naming minimum,
     // host, kept count, and never leaking cookie bytes.
     let (_, under_logs) = capture_thread_logs(|| {
-        super::log_cookie_drops(&base_response(0, 3), "ntp.under.example:123");
+        super::log_cookie_drops(&base_response(0, 3), "ntp.under.example", 123);
     });
     assert_eq!(
         under_logs.len(),
         1,
         "expected 1 undersized warning, got {under_logs:?}",
     );
-    assert_eq!(under_logs[0].0, "nts::ntp");
+    assert_eq!(under_logs[0].0, log::Level::Warn);
+    assert_eq!(under_logs[0].1, "nts::ntp");
     assert!(
-        under_logs[0].1.contains(&format!(
+        under_logs[0].2.contains(&format!(
             "3 cookie(s) below the {MIN_REQUEST_COOKIE_LEN}-byte minimum"
         )),
         "missing aggregate undersized drop message: {:?}",
-        under_logs[0].1,
+        under_logs[0].2,
     );
-    assert!(under_logs[0].1.contains("host=ntp.under.example:123"));
-    assert!(under_logs[0].1.contains("kept=1"));
-    assert!(!under_logs[0].1.contains("COOKIE-SECRET-MARKER"));
+    assert!(under_logs[0].2.contains("host=ntp.under.example:123"));
+    assert!(under_logs[0].2.contains("kept=1"));
+    assert_no_cookie_leak(&under_logs);
 
-    // Oversized drops only -> single aggregate warning with existing wording.
+    // Oversized drops only -> single aggregate WARN with existing wording.
     let (_, over_logs) = capture_thread_logs(|| {
-        super::log_cookie_drops(&base_response(2, 0), "ntp.over.example:123");
+        super::log_cookie_drops(&base_response(2, 0), "ntp.over.example", 123);
     });
     assert_eq!(
         over_logs.len(),
         1,
         "expected 1 oversized warning, got {over_logs:?}",
     );
-    assert_eq!(over_logs[0].0, "nts::ntp");
+    assert_eq!(over_logs[0].0, log::Level::Warn);
+    assert_eq!(over_logs[0].1, "nts::ntp");
     assert!(
-        over_logs[0].1.contains(&format!(
+        over_logs[0].2.contains(&format!(
             "2 cookie(s) over the {}-byte cap",
             crate::nts::cookies::MAX_COOKIE_LEN
         )),
         "missing aggregate oversized drop message: {:?}",
-        over_logs[0].1,
+        over_logs[0].2,
     );
-    assert!(over_logs[0].1.contains("host=ntp.over.example:123"));
-    assert!(over_logs[0].1.contains("kept=1"));
-    assert!(!over_logs[0].1.contains("COOKIE-SECRET-MARKER"));
+    assert!(over_logs[0].2.contains("host=ntp.over.example:123"));
+    assert!(over_logs[0].2.contains("kept=1"));
+    assert_no_cookie_leak(&over_logs);
 
-    // Both drops in one response -> two independent aggregate warnings.
+    // Both drops in one response -> two independent aggregate WARNs.
     let (_, both_logs) = capture_thread_logs(|| {
-        super::log_cookie_drops(&base_response(1, 2), "ntp.both.example:123");
+        super::log_cookie_drops(&base_response(1, 2), "ntp.both.example", 123);
     });
     assert_eq!(
         both_logs.len(),
         2,
         "expected 2 independent warnings, got {both_logs:?}",
     );
+    assert!(both_logs.iter().all(|(lvl, _, _)| *lvl == log::Level::Warn));
     assert!(both_logs
         .iter()
-        .any(|(t, m)| t == "nts::ntp" && m.contains("1 cookie(s) over the")));
+        .any(|(_, t, m)| t == "nts::ntp" && m.contains("1 cookie(s) over the")));
     assert!(both_logs
         .iter()
-        .any(|(t, m)| t == "nts::ntp" && m.contains("2 cookie(s) below the")));
-    assert!(both_logs
-        .iter()
-        .all(|(_, m)| !m.contains("COOKIE-SECRET-MARKER")));
+        .any(|(_, t, m)| t == "nts::ntp" && m.contains("2 cookie(s) below the")));
+    assert_no_cookie_leak(&both_logs);
 }
