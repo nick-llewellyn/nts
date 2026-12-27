@@ -424,27 +424,26 @@ def parse_kotlin_external_methods(
 
 
 def parse_pubspec_android_plugin(pubspec_text: str) -> str:
-    """Extract `<package>.<pluginClass>` from pubspec.yaml's Android plugin stanza."""
-    # Parse line-by-line under flutter -> plugin -> platforms -> android.
-    lines = pubspec_text.splitlines()
-    in_android = False
-    android_indent: int | None = None
+    """Extract `<package>.<pluginClass>` from pubspec.yaml's `flutter.plugin.platforms.android` stanza."""
+    path_stack: list[tuple[int, str]] = []
     pkg = None
     plugin_cls = None
-    for raw in lines:
+    for raw in pubspec_text.splitlines():
         stripped = raw.split("#", 1)[0].rstrip()
         if not stripped.strip():
             continue
         indent = len(stripped) - len(stripped.lstrip(" "))
         content = stripped.strip()
-        if content == "android:":
-            in_android = True
-            android_indent = indent
+        if content.startswith("-"):
             continue
-        if in_android and android_indent is not None:
-            if indent <= android_indent:
-                in_android = False
-                continue
+        while path_stack and path_stack[-1][0] >= indent:
+            path_stack.pop()
+        if content.endswith(":"):
+            key = content[:-1].strip()
+            path_stack.append((indent, key))
+            continue
+        cur_path = [k for _, k in path_stack]
+        if cur_path == ["flutter", "plugin", "platforms", "android"]:
             m = re.match(r"^(package|pluginClass)\s*:\s*([^\s]+)\s*$", content)
             if m:
                 key, val = m.group(1), m.group(2).strip("'\"")
@@ -909,9 +908,10 @@ def validate_dex_contract(
             "defined un-obfuscated (expected R8 release build with isMinifyEnabled=true)"
         )
 
-    # 2. Confirm legacy rustls-platform-verifier AAR class is absent.
-    if "org.rustls.platformverifier.CertificateVerifier" in defined_classes:
-        raise ValueError("unexpected rustls-platform-verifier AAR class present in APK")
+    # 2. Confirm no legacy rustls-platform-verifier AAR classes remain in the APK.
+    aar_classes = sorted(c for c in defined_classes if c.startswith("org.rustls.platformverifier."))
+    if aar_classes:
+        raise ValueError(f"unexpected rustls-platform-verifier AAR class(es) present in APK: {aar_classes}")
 
     # 3. Check native exports (`PlatformInit.nativeInit`).
     for exp in contract.native_exports:
@@ -939,7 +939,7 @@ def validate_dex_contract(
         if "public" not in mods or "static" not in mods:
             raise ValueError(f"DEX method {sm.class_name}.{sig} missing public/static modifiers: {sorted(mods)}")
 
-    # 5. Check FlutterPlugin class + public zero-arg constructor (`NtsPlugin.<init>()V`) and onAttachedToEngine.
+    # 5. Check FlutterPlugin class + public zero-arg constructor (`NtsPlugin.<init>()V`) and public instance onAttachedToEngine.
     if contract.plugin_class not in defined_classes:
         raise ValueError(f"missing kept FlutterPlugin class in release APK: {contract.plugin_class}")
     plugin_methods = parse_dex_method_lines(class_dex_code.get(contract.plugin_class, ""))
@@ -947,9 +947,14 @@ def validate_dex_contract(
         raise ValueError(
             f"missing kept public <init>()V on {contract.plugin_class}; found {sorted(plugin_methods)}"
         )
-    if not any(sig.startswith("onAttachedToEngine(") for sig in plugin_methods):
+    attached = [
+        (sig, mods)
+        for sig, mods in plugin_methods.items()
+        if sig.startswith("onAttachedToEngine(") and "public" in mods and "static" not in mods
+    ]
+    if not attached:
         raise ValueError(
-            f"missing kept onAttachedToEngine on {contract.plugin_class}; found {sorted(plugin_methods)}"
+            f"missing kept public instance onAttachedToEngine on {contract.plugin_class}; found {sorted(plugin_methods)}"
         )
 
 
@@ -969,8 +974,13 @@ def validate_elf_jni_exports(contract: AndroidJniContract, nm_defined_dyn_output
             )
 
 
-def resolve_manifest_nsc_file(manifest_str: str, resources_str: str) -> str:
-    """Resolve the APK manifest's android:networkSecurityConfig reference to its compiled XML path."""
+def resolve_manifest_nsc_files(manifest_str: str, resources_str: str) -> list[str]:
+    """Resolve all compiled XML resource files for the manifest's `android:networkSecurityConfig`.
+
+    Collects every config qualifier variant (e.g. `()`, `(v24)`, `(v28)`) under
+    the referenced resource ID so a version-qualified override cannot bypass
+    policy validation on newer Android releases.
+    """
     mroot = ET.fromstring(manifest_str)
     apps = mroot.findall("application")
     if len(apps) != 1:
@@ -978,33 +988,65 @@ def resolve_manifest_nsc_file(manifest_str: str, resources_str: str) -> str:
     cfg_ref = apps[0].attrib.get(f"{ANDROID_NS}networkSecurityConfig")
     if not cfg_ref:
         raise ValueError("APK merged manifest <application> missing android:networkSecurityConfig")
-    res_map: dict[str, tuple[str, str]] = {}
+
+    res_map: dict[str, tuple[str, list[str]]] = {}
     cur_id: str | None = None
     cur_name: str | None = None
     for line in resources_str.splitlines():
         m = re.match(r"^\s*resource\s+(0x[0-9a-fA-F]+)\s+(\S+)", line)
         if m:
             cur_id, cur_name = m.group(1).lower(), m.group(2)
+            res_map.setdefault(cur_id, (cur_name, []))
+            continue
+        if re.match(r"^\s*(?:Package\b|type\s+)", line):
+            cur_id = None
+            cur_name = None
             continue
         if cur_id is not None and cur_name is not None:
-            fm = re.search(r"\(file\)\s+(\S+)\s+type=XML", line)
+            fm = re.search(r"\(file\)\s+(\S+)\s+type=(\S+)", line)
             if fm:
-                res_map[cur_id] = (cur_name, fm.group(1))
-                cur_id = None
+                if fm.group(2) != "XML" and cur_name == "xml/network_security_config":
+                    raise ValueError(f"non-XML resource variant for {cur_name}: {line.strip()}")
+                if fm.group(2) == "XML":
+                    res_map[cur_id][1].append(fm.group(1))
+
     if cfg_ref.startswith("@ref/0x"):
         rid = cfg_ref[len("@ref/") :].lower()
-        if rid not in res_map:
+        if rid not in res_map or not res_map[rid][1]:
             raise ValueError(f"manifest networkSecurityConfig {cfg_ref} not found in APK resources")
-        rname, rfile = res_map[rid]
+        rname, rfiles = res_map[rid]
         if rname != "xml/network_security_config":
-            raise ValueError(f"manifest points to {rname} ({rfile}), expected xml/network_security_config")
-        return rfile
+            raise ValueError(f"manifest points to {rname} ({rfiles}), expected xml/network_security_config")
+        return rfiles
     if cfg_ref == "@xml/network_security_config":
-        matches = [rf for rn, rf in res_map.values() if rn == "xml/network_security_config"]
+        matches = [rfiles for rn, rfiles in res_map.values() if rn == "xml/network_security_config" and rfiles]
         if len(matches) != 1:
             raise ValueError(f"expected 1 xml/network_security_config resource, got {matches}")
         return matches[0]
     raise ValueError(f"unexpected android:networkSecurityConfig reference {cfg_ref!r}")
+
+
+def _parse_aapt2_bool(raw_rhs: str, label: str) -> bool:
+    """Parse an aapt2 xmltree boolean attribute value (e.g. `false`, `(type 0x12)0x0`, `0xffffffff`)."""
+    val = re.sub(r"^\(type\s+0x[0-9a-fA-F]+\)", "", raw_rhs.strip()).split("(")[0].strip().lower()
+    if val in ("true", "-1", "0xffffffff"):
+        return True
+    if val in ("false", "0", "0x0"):
+        return False
+    raise ValueError(f"unexpected APK boolean value for {label}: {raw_rhs!r}")
+
+
+def parse_source_nsc_domains(src_nsc_path: str) -> list[tuple[str, bool]]:
+    """Extract ordered `(host, includeSubdomains)` entries faithfully from source `network_security_config.xml`."""
+    src_root = ET.parse(src_nsc_path).getroot()
+    expected: list[tuple[str, bool]] = []
+    for d in src_root.findall("./domain-config/domain"):
+        host = (d.text or "").strip()
+        raw_inc = d.attrib.get("includeSubdomains")
+        if raw_inc not in ("true", "false"):
+            raise ValueError(f"source XML domain {host!r} has invalid includeSubdomains={raw_inc!r}")
+        expected.append((host, raw_inc == "true"))
+    return expected
 
 
 def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]) -> None:
@@ -1012,11 +1054,12 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
     stack: list[tuple[int, str]] = []
     root_seen = False
     root_children: list[str] = []
-    base_clear: str | None = None
-    dom_clear: str | None = None
+    base_clear: bool | None = None
+    dom_clear: bool | None = None
     apk_domains: list[tuple[str, bool]] = []
     cur_domain_inc: bool | None = None
     cur_domain_attrs: set[str] = set()
+    cur_domain_has_text = False
     for raw in tree_str.splitlines():
         if not raw.strip():
             continue
@@ -1044,6 +1087,7 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
                     raise ValueError(f"unexpected element <{tag}> inside APK <domain-config>")
                 cur_domain_inc = None
                 cur_domain_attrs = set()
+                cur_domain_has_text = False
             else:
                 raise ValueError(f"unexpected nested APK element <{tag}> inside <{parent}>")
             stack.append((indent, tag))
@@ -1051,37 +1095,44 @@ def validate_apk_xmltree(tree_str: str, expected_domains: list[tuple[str, bool]]
             if not stack:
                 raise ValueError(f"attribute outside element: {s}")
             cur_tag = stack[-1][1]
-            attr_name = s[3:].split("=", 1)[0].split("(")[0].strip()
-            attr_val = s.split("=", 1)[1].split("(")[0].strip()
+            if "=" not in s[3:]:
+                raise ValueError(f"malformed APK attribute line: {s}")
+            lhs, rhs = s[3:].split("=", 1)
+            attr_name = lhs.split("(")[0].strip()
             if cur_tag == "base-config":
                 if attr_name != "cleartextTrafficPermitted" or base_clear is not None:
                     raise ValueError(f"unexpected APK <base-config> attribute {attr_name}")
-                base_clear = attr_val
+                base_clear = _parse_aapt2_bool(rhs, "<base-config cleartextTrafficPermitted>")
             elif cur_tag == "domain-config":
                 if attr_name != "cleartextTrafficPermitted" or dom_clear is not None:
                     raise ValueError(f"unexpected APK <domain-config> attribute {attr_name}")
-                dom_clear = attr_val
+                dom_clear = _parse_aapt2_bool(rhs, "<domain-config cleartextTrafficPermitted>")
             elif cur_tag == "domain":
                 if attr_name != "includeSubdomains" or attr_name in cur_domain_attrs:
                     raise ValueError(f"unexpected APK <domain> attribute {attr_name}")
                 cur_domain_attrs.add(attr_name)
-                cur_domain_inc = attr_val in ("true", "-1", "0xffffffff")
+                cur_domain_inc = _parse_aapt2_bool(rhs, "<domain includeSubdomains>")
             else:
                 raise ValueError(f"unexpected attribute {attr_name} on <{cur_tag}>")
         elif s.startswith("T: "):
             if not stack or stack[-1][1] != "domain":
                 raise ValueError(f"unexpected text node outside <domain>: {s}")
+            if cur_domain_has_text:
+                raise ValueError(f"duplicate text node inside <domain>: {s}")
             m = re.match(r"T:\s+'([^']+)'", s)
             if not m:
                 raise ValueError(f"unparsed domain text line: {s}")
             if cur_domain_attrs != {"includeSubdomains"} or cur_domain_inc is None:
                 raise ValueError(f"missing includeSubdomains on domain {m.group(1)}")
+            cur_domain_has_text = True
             apk_domains.append((m.group(1), cur_domain_inc))
+        else:
+            raise ValueError(f"unexpected xmltree line in APK network_security_config: {s!r}")
     if root_children != ["base-config", "domain-config"]:
         raise ValueError(f"expected APK root children [base-config, domain-config], got {root_children}")
-    if base_clear not in ("false", "0", "0x0"):
+    if base_clear is not False:
         raise ValueError(f"unexpected APK base-config cleartext={base_clear}")
-    if dom_clear not in ("true", "-1", "0xffffffff"):
+    if dom_clear is not True:
         raise ValueError(f"unexpected APK domain-config cleartext={dom_clear}")
     if apk_domains != expected_domains:
         raise ValueError(f"APK domain policy mismatch: apk={len(apk_domains)} expected={len(expected_domains)}")
@@ -1501,19 +1552,22 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
         nm_output = subprocess.check_output([nm_tool, "-D", "--defined-only", so_path], text=True)
     validate_elf_jni_exports(contract, nm_output)
 
-    # 4. Verify merged manifest `android:networkSecurityConfig` & 1:1 xmltree parity.
+    # 4. Verify merged manifest `android:networkSecurityConfig` & 1:1 xmltree parity across all config variants.
     manifest_str = subprocess.check_output([apkanalyzer, "manifest", "print", apk_path], text=True)
     resources_str = subprocess.check_output([aapt2, "dump", "resources", apk_path], text=True)
-    resolved_file = resolve_manifest_nsc_file(manifest_str, resources_str)
-    src_root = ET.parse(src_nsc).getroot()
-    expected_domains = [((d.text or "").strip(), True) for d in src_root.findall("./domain-config/domain")]
-    tree_str = subprocess.check_output([aapt2, "dump", "xmltree", apk_path, "--file", resolved_file], text=True)
-    validate_apk_xmltree(tree_str, expected_domains)
+    resolved_files = resolve_manifest_nsc_files(manifest_str, resources_str)
+    expected_domains = parse_source_nsc_domains(src_nsc)
+    tree_str = ""
+    for rf in resolved_files:
+        rf_tree = subprocess.check_output([aapt2, "dump", "xmltree", apk_path, "--file", rf], text=True)
+        validate_apk_xmltree(rf_tree, expected_domains)
+        if not tree_str:
+            tree_str = rf_tree
 
-    # 5. Negative self-tests for DEX contract, R8 guard, ELF export, and manifest/xmltree.
+    # 5. Negative & positive self-tests for DEX contract, R8 guard, ELF export, and manifest/xmltree.
     dex_neg = 0
 
-    # 5a. Unminified APK guard (internal RevocationCheck left un-obfuscated).
+    # 5a. Unminified APK guard (internal RevocationCheck left un-obfuscated) + stray AAR class guard.
     expect_reject(
         "unminified APK leaving RevocationCheck un-obfuscated",
         lambda: validate_dex_contract(
@@ -1522,7 +1576,15 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
             class_dex_code,
         ),
     )
-    dex_neg += 1
+    expect_reject(
+        "stray org.rustls.platformverifier.* AAR class in DEX",
+        lambda: validate_dex_contract(
+            contract,
+            defined_classes | {"org.rustls.platformverifier.SomeAarHelper"},
+            class_dex_code,
+        ),
+    )
+    dex_neg += 2
 
     # 5b. Renamed verifier static method in DEX (derived dynamically from contract).
     target_sm = contract.static_methods[-1]
@@ -1601,7 +1663,7 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     )
     dex_neg += 1
 
-    # 5g. Manifest pointing to a different XML config.
+    # 5g. Manifest pointing to a different XML config & multi-qualifier resource override detection.
     alt_manifest = _sub_once(
         manifest_str,
         r'android:networkSecurityConfig="[^"]+"',
@@ -1613,11 +1675,20 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     )
     expect_reject(
         "manifest pointing to different config",
-        lambda: resolve_manifest_nsc_file(alt_manifest, alt_resources),
+        lambda: resolve_manifest_nsc_files(alt_manifest, alt_resources),
     )
+    multi_res = _sub_once(
+        resources_str,
+        r"(xml/network_security_config\n\s*\(\)\s+\(file\)\s+\S+\s+type=XML)",
+        r"\1\n      (v24) (file) res/xml/nsc_v24_override.xml type=XML",
+        "multi-qualifier nsc resource",
+    )
+    multi_resolved = resolve_manifest_nsc_files(manifest_str, multi_res)
+    if len(multi_resolved) != 2 or "res/xml/nsc_v24_override.xml" not in multi_resolved:
+        raise AssertionError(f"multi-qualifier resource self-test failed: got {multi_resolved}")
     dex_neg += 1
 
-    # 5h-5j. Unpinned APK trust-anchors / debug-overrides elements.
+    # 5h-5k. Unpinned APK trust-anchors / debug-overrides elements + invalid boolean + positive typed-bool/false parity.
     expect_reject(
         "APK base-config with trust-anchors",
         lambda: validate_apk_xmltree(inject_xmltree_child(tree_str, "base-config", "trust-anchors"), expected_domains),
@@ -1633,12 +1704,38 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
             expected_domains,
         ),
     )
-    dex_neg += 3
+    bad_bool_tree = (
+        "E: network-security-config (line=2)\n"
+        "    E: base-config (line=3)\n"
+        "      A: cleartextTrafficPermitted=false\n"
+        "    E: domain-config (line=4)\n"
+        "      A: cleartextTrafficPermitted=true\n"
+        "        E: domain (line=5)\n"
+        "          A: includeSubdomains=notabool\n"
+        "            T: 'crl.example.test'\n"
+    )
+    expect_reject(
+        "APK domain with invalid boolean includeSubdomains",
+        lambda: validate_apk_xmltree(bad_bool_tree, [("crl.example.test", False)]),
+    )
+    # Positive check: typed aapt2 booleans & includeSubdomains="false" match faithfully.
+    typed_false_tree = (
+        "E: network-security-config (line=2)\n"
+        "    E: base-config (line=3)\n"
+        "      A: cleartextTrafficPermitted=(type 0x12)0x0\n"
+        "    E: domain-config (line=4)\n"
+        "      A: cleartextTrafficPermitted=(type 0x12)0xffffffff\n"
+        "        E: domain (line=5)\n"
+        "          A: includeSubdomains=(type 0x12)0x0\n"
+        "            T: 'crl.example.test'\n"
+    )
+    validate_apk_xmltree(typed_false_tree, [("crl.example.test", False)])
+    dex_neg += 4
 
     print(
         f"Release APK JNI, R8 & policy verified: {args.native_lib} exports {contract.native_exports[0].symbol}, "
         f"{len(contract.static_methods)} verifier methods + nativeInit + {contract.plugin_class} kept after R8, "
-        f"manifest -> {resolved_file} ({len(expected_domains)} CRL domains 1:1), "
+        f"manifest -> {', '.join(resolved_files)} ({len(expected_domains)} CRL domains 1:1), "
         f"{rules_neg} rules + {dex_neg} APK negative self-tests passed"
     )
     return 0
