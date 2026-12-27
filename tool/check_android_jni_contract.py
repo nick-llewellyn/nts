@@ -1144,139 +1144,229 @@ def _sub_once(text: str, pattern: str, replacement: str, label: str) -> str:
     return mutated
 
 
-def run_rules_negative_tests(
-    rust_src: str,
-    platform_init_kt: str,
-    pubspec_text: str,
-    rules_text: str,
-    contract: AndroidJniContract,
-) -> int:
-    """Prove mutations in Rust, Kotlin PlatformInit, or consumer-rules.pro fail validation.
+_FIXTURE_RUST = """
+fn load(env: &mut Env<'_>, context: &JObject<'_>) -> jni::errors::Result<()> {
+    let class_loader = env
+        .call_method(
+            context,
+            jni_str!("getClassLoader"),
+            jni_sig!(() -> java.lang.ClassLoader),
+            &[],
+        )?
+        .l()?;
+    let class_name = env.new_string("com.nllewellyn.nts.AndroidCertVerifier")?;
+    let loaded = env
+        .call_method(
+            &class_loader,
+            jni_str!("loadClass"),
+            jni_sig!((java.lang.String) -> java.lang.Class),
+            &[JValue::from(&class_name)],
+        )?
+        .l()?;
+    let class = env.cast_local::<JClass>(loaded)?;
+    let _ = env.call_static_method(
+        &class,
+        jni_str!("isAvailable"),
+        jni_sig!(() -> jboolean),
+        &[],
+    )?;
+    let _ = env.call_static_method(
+        &class,
+        jni_str!("verifyCertificateChain"),
+        jni_sig!((java.lang.String, byte[], jlong, jlong, byte[][]) -> java.lang.String),
+        &[],
+    )?;
+    Ok(())
+}
 
-    Strip comments from source inputs before applying regex mutations so harmless
-    documentation edits (e.g. `// jlong, jlong`) can never hijack a mutation.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    context: JObject<'local>,
+) -> jboolean {
+    0
+}
+"""
+
+_FIXTURE_KT = """
+package com.nllewellyn.nts
+
+import android.content.Context
+
+object PlatformInit {
+    @JvmStatic
+    private external fun nativeInit(context: Context): Boolean
+}
+"""
+
+_FIXTURE_PUBSPEC = """
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.nllewellyn.nts
+        pluginClass: NtsPlugin
+"""
+
+_FIXTURE_RULES = """
+-keep class com.nllewellyn.nts.PlatformInit {
+    private static native boolean nativeInit(android.content.Context);
+}
+-keep class com.nllewellyn.nts.AndroidCertVerifier {
+    public static boolean isAvailable();
+    public static java.lang.String verifyCertificateChain(java.lang.String, byte[], long, long, byte[][]);
+}
+-keep class com.nllewellyn.nts.NtsPlugin { *; }
+"""
+
+
+def run_rules_negative_tests() -> int:
+    """Prove parser & rule validation accept harmless edits and reject contract drift.
+
+    Uses a self-contained canonical fixture so harmless formatting, comment,
+    trailing-comma, or unused-identifier edits in live repo sources can never
+    cause self-test setup failures.
     """
-    clean_rust = strip_c_like_comments(rust_src, nested_block=True, rust_raw_strings=True)
-    clean_kt = strip_c_like_comments(platform_init_kt, nested_block=True, rust_raw_strings=False)
-    clean_rules = "\n".join(line.split("#", 1)[0] for line in rules_text.splitlines())
+    base_contract = parse_rust_jni_contract(_FIXTURE_RUST, _FIXTURE_KT, _FIXTURE_PUBSPEC)
+    validate_bootstrap_calls(base_contract)
+    validate_consumer_rules(base_contract, _FIXTURE_RULES)
+
+    # Positive resilience check: harmless inline comments, renamed unused params,
+    # and Kotlin trailing commas preserve the exact parsed contract.
+    harmless_rust = (
+        "// jlong, jlong\n"
+        + _FIXTURE_RUST.replace(
+            'jni_str!("verifyCertificateChain")',
+            'jni_str!(/* keep */ "verifyCertificateChain")',
+            1,
+        ).replace("_class: JClass<'local>", "cls: JClass<'local>", 1)
+    )
+    harmless_kt = _FIXTURE_KT.replace("nativeInit(context: Context)", "nativeInit(context: Context,)", 1)
+    harmless_rules = "# public static java.lang.String verifyCertificateChain(java.lang.String, byte[], long, long, byte[][]);\n" + _FIXTURE_RULES
+    harmless_contract = parse_rust_jni_contract(harmless_rust, harmless_kt, _FIXTURE_PUBSPEC)
+    if harmless_contract != base_contract:
+        raise AssertionError(f"harmless edits altered parsed contract: {harmless_contract} != {base_contract}")
+    validate_bootstrap_calls(harmless_contract)
+    validate_consumer_rules(harmless_contract, harmless_rules)
 
     # 1. Renamed static method in Rust (`verifyCertificateChain` -> `verifyCertRenamed`).
-    rust_renamed = _sub_once(clean_rust, r'jni_str!\("verifyCertificateChain"\)', 'jni_str!("verifyCertRenamed")', "rust rename")
+    rust_renamed = _sub_once(_FIXTURE_RUST, r'jni_str!\("verifyCertificateChain"\)', 'jni_str!("verifyCertRenamed")', "rust rename")
     expect_reject(
         "renamed static method in android_init.rs",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_renamed, clean_kt, pubspec_text), clean_rules),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_renamed, _FIXTURE_KT, _FIXTURE_PUBSPEC), _FIXTURE_RULES),
     )
 
     # 2. Mutated JNI parameter type in Rust (`jlong, jlong` -> `jint, jlong`).
-    rust_sig = _sub_once(clean_rust, r"jlong,\s*jlong", "jint, jlong", "rust param type")
+    rust_sig = _sub_once(_FIXTURE_RUST, r"jlong,\s*jlong", "jint, jlong", "rust param type")
     expect_reject(
         "changed parameter type in android_init.rs",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_sig, clean_kt, pubspec_text), clean_rules),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(rust_sig, _FIXTURE_KT, _FIXTURE_PUBSPEC), _FIXTURE_RULES),
     )
 
     # 3. Renamed Rust JNI export (`pub extern "system" fn Java_com_nllewellyn_nts_PlatformInit_nativeInit`).
     rust_export = _sub_once(
-        clean_rust,
+        _FIXTURE_RUST,
         r'(pub\s+extern\s+"system"\s+fn\s+)Java_com_nllewellyn_nts_PlatformInit_nativeInit',
         r"\1Java_com_nllewellyn_nts_PlatformInit_nativeInitRenamed",
         "rust export rename",
     )
     expect_reject(
         "renamed Java_* export in android_init.rs",
-        lambda: parse_rust_jni_contract(rust_export, clean_kt, pubspec_text),
+        lambda: parse_rust_jni_contract(rust_export, _FIXTURE_KT, _FIXTURE_PUBSPEC),
     )
 
     # 4. Incompatible Rust native argument type (`context: JObject<'local>` -> `context: jboolean`).
-    rust_bad_arg = _sub_once(clean_rust, r"(context\s*:\s*)JObject<[^>]+>", r"\1jboolean", "rust native arg type")
+    rust_bad_arg = _sub_once(_FIXTURE_RUST, r"(context\s*:\s*)JObject<[^>]+>", r"\1jboolean", "rust native arg type")
     expect_reject(
         "incompatible Rust native argument type (jboolean vs Context)",
-        lambda: parse_rust_jni_contract(rust_bad_arg, clean_kt, pubspec_text),
+        lambda: parse_rust_jni_contract(rust_bad_arg, _FIXTURE_KT, _FIXTURE_PUBSPEC),
     )
 
     # 5. Incompatible Rust JNI envelope parameter type (`_class: JClass<'local>` -> `_class: f64`).
-    rust_bad_env = _sub_once(clean_rust, r"(_class\s*:\s*)JClass<[^>]+>", r"\1f64", "rust envelope class type")
+    rust_bad_env = _sub_once(_FIXTURE_RUST, r"(_class\s*:\s*)JClass<[^>]+>", r"\1f64", "rust envelope class type")
     expect_reject(
         "incompatible Rust JNI envelope parameter type (_class: f64)",
-        lambda: parse_rust_jni_contract(rust_bad_env, clean_kt, pubspec_text),
+        lambda: parse_rust_jni_contract(rust_bad_env, _FIXTURE_KT, _FIXTURE_PUBSPEC),
     )
 
     # 6. Drifted Rust `loadClass` return descriptor (`java.lang.Class` -> `java.lang.ClassLoader`).
     rust_bad_load_cls = _sub_once(
-        clean_rust,
+        _FIXTURE_RUST,
         r"(jni_sig!\s*\(\s*\(\s*java\.lang\.String\s*\)\s*->\s*)java\.lang\.Class\b",
         r"\1java.lang.ClassLoader",
         "rust loadClass return descriptor",
     )
     expect_reject(
         "drifted loadClass return descriptor in android_init.rs",
-        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_load_cls, clean_kt, pubspec_text)),
+        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_load_cls, _FIXTURE_KT, _FIXTURE_PUBSPEC)),
     )
 
     # 7. Drifted Rust `getClassLoader` method name.
     rust_bad_get_cl = _sub_once(
-        clean_rust,
+        _FIXTURE_RUST,
         r'jni_str!\s*\(\s*"getClassLoader"\s*\)',
         'jni_str!("getClassLoaderBroken")',
         "rust getClassLoader name",
     )
     expect_reject(
         "drifted getClassLoader name in android_init.rs",
-        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_get_cl, clean_kt, pubspec_text)),
+        lambda: validate_bootstrap_calls(parse_rust_jni_contract(rust_bad_get_cl, _FIXTURE_KT, _FIXTURE_PUBSPEC)),
     )
 
     # 8. Changed Kotlin external fun parameter type in PlatformInit.kt.
     kt_bad_param = _sub_once(
-        clean_kt,
+        _FIXTURE_KT,
         r"(external\s+fun\s+nativeInit\(\s*context:\s*)Context\)",
         r"\1String)",
         "kt param",
     )
     expect_reject(
         "changed PlatformInit.kt external fun parameter type",
-        lambda: validate_consumer_rules(parse_rust_jni_contract(clean_rust, kt_bad_param, pubspec_text), clean_rules),
+        lambda: validate_consumer_rules(parse_rust_jni_contract(_FIXTURE_RUST, kt_bad_param, _FIXTURE_PUBSPEC), _FIXTURE_RULES),
     )
 
     # 9. Dropped verifyCertificateChain keep member in consumer-rules.pro.
     rules_drop_verify = _sub_once(
-        clean_rules,
+        _FIXTURE_RULES,
         r"^[ \t]*public static java\.lang\.String verifyCertificateChain[^\n]*\n?",
         "",
         "drop verify keep",
     )
     expect_reject(
         "removed verifyCertificateChain rule in consumer-rules.pro",
-        lambda: validate_consumer_rules(contract, rules_drop_verify),
+        lambda: validate_consumer_rules(base_contract, rules_drop_verify),
     )
 
     # 10. Mutated parameter type in consumer-rules.pro (`byte[][]` -> `byte[]`).
     rules_bad_sig = _sub_once(
-        clean_rules,
+        _FIXTURE_RULES,
         r"(verifyCertificateChain\([^\n]*?)byte\[\]\[\]",
         r"\1byte[]",
         "rules param type",
     )
     expect_reject(
         "changed signature in consumer-rules.pro",
-        lambda: validate_consumer_rules(contract, rules_bad_sig),
+        lambda: validate_consumer_rules(base_contract, rules_bad_sig),
     )
 
     # 11. Commented-out verifyCertificateChain keep rule in consumer-rules.pro.
     rules_commented = _sub_once(
-        clean_rules,
+        _FIXTURE_RULES,
         r"^([ \t]*)(public static java\.lang\.String verifyCertificateChain)",
         r"\1# \2",
         "commented keep rule",
     )
     expect_reject(
         "commented-out keep rule in consumer-rules.pro",
-        lambda: validate_consumer_rules(contract, rules_commented),
+        lambda: validate_consumer_rules(base_contract, rules_commented),
     )
 
     # 12. Removed PlatformInit -keep block in consumer-rules.pro.
-    rules_no_pi = _sub_once(clean_rules, r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}", "", "drop PlatformInit")
+    rules_no_pi = _sub_once(_FIXTURE_RULES, r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}", "", "drop PlatformInit")
     expect_reject(
         "removed PlatformInit block in consumer-rules.pro",
-        lambda: validate_consumer_rules(contract, rules_no_pi),
+        lambda: validate_consumer_rules(base_contract, rules_no_pi),
     )
 
     return 12
@@ -1335,11 +1425,28 @@ def cmd_emit_jni_spec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mutate_dex_method_header(dex_text: str, target_sig: str, transform, label: str) -> str:
+    """Mutate the single `.method ... <target_sig>` header line in `apkanalyzer dex code` output."""
+    lines = dex_text.splitlines()
+    hits = 0
+    for idx, line in enumerate(lines):
+        tokens = line.strip().split()
+        if len(tokens) >= 2 and tokens[0] == ".method" and tokens[-1] == target_sig:
+            new_line = transform(tokens)
+            if new_line == line:
+                raise AssertionError(f"negative self-test setup failed ({label}): header transform was a no-op")
+            lines[idx] = new_line
+            hits += 1
+    if hits != 1:
+        raise AssertionError(f"negative self-test setup failed ({label}): matched {hits} headers for {target_sig!r}")
+    return "\n".join(lines) + "\n"
+
+
 def cmd_check_rules(args: argparse.Namespace) -> int:
-    contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    contract, _, _, _, rules_text = load_contract_from_repo(args.repo_root)
     validate_bootstrap_calls(contract)
     validate_consumer_rules(contract, rules_text)
-    neg_count = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
+    neg_count = run_rules_negative_tests()
     print(
         f"Android JNI rules contract verified: {len(contract.native_exports)} native export(s), "
         f"{len(contract.bootstrap_calls)} bootstrap lookup(s), "
@@ -1350,10 +1457,10 @@ def cmd_check_rules(args: argparse.Namespace) -> int:
 
 
 def cmd_check_apk(args: argparse.Namespace) -> int:
-    contract, rust_src, platform_init_kt, pubspec_text, rules_text = load_contract_from_repo(args.repo_root)
+    contract, _, _, _, rules_text = load_contract_from_repo(args.repo_root)
     validate_bootstrap_calls(contract)
     validate_consumer_rules(contract, rules_text)
-    rules_neg = run_rules_negative_tests(rust_src, platform_init_kt, pubspec_text, rules_text, contract)
+    rules_neg = run_rules_negative_tests()
 
     apk_path = args.apk
     apkanalyzer = args.apkanalyzer
@@ -1417,73 +1524,80 @@ def cmd_check_apk(args: argparse.Namespace) -> int:
     )
     dex_neg += 1
 
-    # 5b. Renamed verifyCertificateChain in DEX.
+    # 5b. Renamed verifier static method in DEX (derived dynamically from contract).
+    target_sm = contract.static_methods[-1]
+    target_sm_sig = f"{target_sm.method_name}{target_sm.jni_descriptor}"
     mut_rename = dict(class_dex_code)
-    mut_rename[contract.verifier_class] = _sub_once(
+    mut_rename[contract.verifier_class] = _mutate_dex_method_header(
         class_dex_code[contract.verifier_class],
-        r"verifyCertificateChain\(",
-        "a(",
-        "dex rename verifyCertificateChain",
+        target_sm_sig,
+        lambda toks: " ".join([*toks[:-1], f"a{target_sm.jni_descriptor}"]),
+        "dex rename verifier static method",
     )
     expect_reject(
-        "R8-obfuscated verifyCertificateChain in DEX",
+        f"R8-obfuscated {target_sm.method_name} in DEX",
         lambda: validate_dex_contract(contract, defined_classes, mut_rename),
     )
     dex_neg += 1
 
-    # 5c. Changed parameter descriptor in DEX (JJ -> IJ).
+    # 5c. Changed descriptor on verifier static method in DEX.
     mut_sig = dict(class_dex_code)
-    mut_sig[contract.verifier_class] = _sub_once(
+    mut_sig[contract.verifier_class] = _mutate_dex_method_header(
         class_dex_code[contract.verifier_class],
-        r"\[BJJ\[\[B",
-        "[BIJ[[B",
-        "dex param descriptor",
+        target_sm_sig,
+        lambda toks: " ".join([*toks[:-1], f"{target_sm.method_name}(I)V"]),
+        "dex changed verifier descriptor",
     )
     expect_reject(
-        "changed verifyCertificateChain DEX descriptor",
+        f"changed {target_sm.method_name} DEX descriptor",
         lambda: validate_dex_contract(contract, defined_classes, mut_sig),
     )
     dex_neg += 1
 
-    # 5d. Missing `static` modifier on isAvailable in DEX.
+    # 5d. Missing `static` modifier on verifier static method in DEX.
+    first_sm = contract.static_methods[0]
+    first_sm_sig = f"{first_sm.method_name}{first_sm.jni_descriptor}"
     mut_nonstatic = dict(class_dex_code)
-    mut_nonstatic[contract.verifier_class] = _sub_once(
+    mut_nonstatic[contract.verifier_class] = _mutate_dex_method_header(
         class_dex_code[contract.verifier_class],
-        r"(\.method[^\n]*?)\bstatic\s+([^\n]*isAvailable\(\)Z)",
-        r"\1\2",
-        "dex non-static isAvailable",
+        first_sm_sig,
+        lambda toks: " ".join([t for t in toks[:-1] if t != "static"] + [toks[-1]]),
+        "dex non-static verifier method",
     )
     expect_reject(
-        "non-static isAvailable in DEX",
+        f"non-static {first_sm.method_name} in DEX",
         lambda: validate_dex_contract(contract, defined_classes, mut_nonstatic),
     )
     dex_neg += 1
 
-    # 5e. Missing `native` modifier on PlatformInit.nativeInit in DEX.
-    pi_cls = contract.native_exports[0].class_name
+    # 5e. Missing `native` modifier on PlatformInit native export in DEX.
+    first_exp = contract.native_exports[0]
+    first_exp_sig = f"{first_exp.method_name}{first_exp.jni_descriptor}"
     mut_nonnative = dict(class_dex_code)
-    mut_nonnative[pi_cls] = _sub_once(
-        class_dex_code[pi_cls],
-        r"(\.method[^\n]*?)\bnative\s+([^\n]*nativeInit\()",
-        r"\1\2",
-        "dex non-native nativeInit",
+    mut_nonnative[first_exp.class_name] = _mutate_dex_method_header(
+        class_dex_code[first_exp.class_name],
+        first_exp_sig,
+        lambda toks: " ".join([t for t in toks[:-1] if t != "native"] + [toks[-1]]),
+        "dex non-native export method",
     )
     expect_reject(
-        "non-native nativeInit in DEX",
+        f"non-native {first_exp.method_name} in DEX",
         lambda: validate_dex_contract(contract, defined_classes, mut_nonnative),
     )
     dex_neg += 1
 
-    # 5f. Missing Rust JNI export symbol in libnts_rust.so.
-    nm_stripped = _sub_once(
-        nm_output,
-        rf"[^\n]*{re.escape(contract.native_exports[0].symbol)}[^\n]*\n?",
-        "",
-        "nm drop export",
-    )
+    # 5f. Missing Rust JNI export symbol in libnts_rust.so (token-based filter).
+    nm_lines = nm_output.splitlines()
+    nm_kept = [
+        line
+        for line in nm_lines
+        if not (len(line.strip().split()) >= 3 and line.strip().split()[2].split("@", 1)[0] == first_exp.symbol)
+    ]
+    if len(nm_kept) == len(nm_lines):
+        raise AssertionError(f"negative self-test setup failed: symbol {first_exp.symbol} not found in nm output")
     expect_reject(
         "missing Java_* export in libnts_rust.so",
-        lambda: validate_elf_jni_exports(contract, nm_stripped),
+        lambda: validate_elf_jni_exports(contract, "\n".join(nm_kept) + "\n"),
     )
     dex_neg += 1
 
