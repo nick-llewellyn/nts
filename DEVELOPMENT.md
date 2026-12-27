@@ -684,9 +684,11 @@ Android builds do not fetch a third-party binary AAR from GitHub:
      `(domain, includeSubdomains)` set, update the host-count references
      in `DEVELOPMENT.md` and `README.md`, and record any added or
      removed app-wide cleartext destinations in `CHANGELOG.md`.
-  3. Run `sh tool/test_android_kgp_gate.sh` and inspect a fresh arm64
-     release APK build with
-     `python3 tool/check_android_jni_contract.py check-apk`.
+  3. Run `sh tool/test_android_kgp_gate.sh`, build a fresh arm64 release
+     APK (`cd example && flutter build apk --release --target-platform
+     android-arm64`), and inspect it with
+     `python3 tool/check_android_jni_contract.py check-apk --apk example/build/app/outputs/flutter-apk/app-release.apk --apkanalyzer "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" --aapt2 <path-to-aapt2>`
+     (matching the `android-kgp-gate` step in `.github/workflows/ci.yml`).
 
 ### Dependency audit (`audit.yml`)
 
