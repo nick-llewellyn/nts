@@ -265,6 +265,19 @@ tarball.
   directly over borrowed slices from `Zeroizing` plaintext before
   copying accepted cookies into `Zeroizing<Vec<u8>>`
   ([#542](https://github.com/nick-llewellyn/nts/pull/542)).
+- **NTP reply parsing now accepts short encrypted extension fields
+  (RFC 8915 §5.6) and ignores unauthenticated trailing extension fields
+  after the Authenticator (RFC 8915 §5.7).** Previously, authenticated
+  replies containing an encrypted extension field shorter than 16
+  octets or any unauthenticated extension field after the NTS
+  Authenticator were discarded (causing queries to wait out the
+  remaining budget and fail with `NtsError.ntpProtocol`). Decrypted
+  extension fields now use a 4-octet minimum (multiple of 4) while
+  unencrypted outer extension fields keep the 16-octet RFC 7822
+  minimum, and well-formed unauthenticated extension fields following
+  the Authenticator are ignored without affecting Unique Identifier
+  matching, AAD coverage, or harvested cookies
+  ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
 
 ### Changed
 

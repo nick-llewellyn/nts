@@ -432,40 +432,50 @@ mod parse_response {
     /// Authenticator extension is the AAD/ciphertext boundary
     /// rather than ntpd-rs's flat `ExtensionFieldData` slot model.
     ///
-    /// Scoped to the AAD-vs-encrypted distinction. The third
-    /// position called out in the bd issue — a cookie inserted
-    /// *after* the Authenticator — is rejected by
-    /// `parse_response_rejects_extension_after_authenticator` as
-    /// `AuthenticatorNotLast` *before* the cookie sweep ever runs,
-    /// so it cannot reach the cookie list and is excluded here to
-    /// keep this test focused on the source-of-cookies invariant.
+    /// Scoped to the source-of-cookies invariant across all three
+    /// positions a cookie extension can occupy on the wire: in the
+    /// cleartext AAD before the Authenticator, encrypted inside the
+    /// Authenticator plaintext, and unauthenticated after the
+    /// Authenticator (which RFC 8915 §5.7 requires clients to ignore).
+    /// Only the encrypted cookie may enter `fresh_cookies`, and an
+    /// oversized unauthenticated trailing cookie must not increment
+    /// `oversized_cookies_dropped`.
     #[test]
     fn parse_response_only_returns_cookies_from_decrypted_body() {
         let (_, s2c) = fresh_keys();
         let aead_cookie = [1u8; 16];
         let aad_cookie = [2u8; 16];
-        let packet = craft_response_with(
+        let trailing_cookie = [3u8; 16];
+        let oversized_trailing_cookie = [4u8; crate::nts::cookies::MAX_COOKIE_LEN + 4];
+        let mut packet = craft_response_with(
             &UID,
             &[&aead_cookie],
             &s2c,
             &[(ext_type::NTS_COOKIE, &aad_cookie)],
             |_| {},
         );
+        packet.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &trailing_cookie));
+        packet.extend_from_slice(&encode_extension(
+            ext_type::NTS_COOKIE,
+            &oversized_trailing_cookie,
+        ));
         let parsed = parse_server_response(&packet, &UID, CLIENT_TX, &s2c).unwrap();
         assert_eq!(
             parsed.fresh_cookies.len(),
             1,
-            "AAD-only NTS_COOKIE leaked into the fresh-cookie list (got {:?})",
+            "unencrypted NTS_COOKIE leaked into the fresh-cookie list (got {:?})",
             parsed.fresh_cookies,
         );
         assert_eq!(
             *parsed.fresh_cookies[0],
             aead_cookie.to_vec(),
             "fresh cookie is not the AEAD-internal one; \
-             observed {:?}, expected the AEAD body and never the AAD-only \
-             value {:?}",
+             observed {:?}, expected the AEAD body and never AAD/trailing values",
             parsed.fresh_cookies[0],
-            aad_cookie,
+        );
+        assert_eq!(
+            parsed.oversized_cookies_dropped, 0,
+            "trailing unauthenticated cookie must not count as oversized_cookies_dropped",
         );
     }
 
@@ -516,16 +526,180 @@ mod parse_response {
         }
     }
 
+    /// RFC 8915 §5.7 (`nts-lge4.9`): unauthenticated extension fields
+    /// appearing after the NTS Authenticator must be ignored rather than
+    /// rejecting the authenticated reply, and must never affect `header`,
+    /// `unique_id`, `fresh_cookies`, or `oversized_cookies_dropped`.
     #[test]
-    fn parse_response_rejects_extension_after_authenticator() {
+    fn parse_response_ignores_unauthenticated_extensions_after_authenticator() {
         let (_, s2c) = fresh_keys();
-        let mut packet = craft_response(&UID, &[&[0xAA; 64]], &s2c);
-        // Append a stray Unique Identifier extension after the Authenticator.
-        packet.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &[0xEE; 32]));
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::AuthenticatorNotLast) => {}
-            other => panic!("expected AuthenticatorNotLast, got {other:?}"),
+        let cookie = [0xAAu8; 64];
+        let base = craft_response(&UID, &[&cookie], &s2c);
+        let baseline = parse_server_response(&base, &UID, CLIENT_TX, &s2c).unwrap();
+
+        // 1. 28-octet unknown extension after the Authenticator (exact repro).
+        let mut with_unknown = base.clone();
+        with_unknown.extend_from_slice(&encode_extension(0x0904, &[0x77; 24]));
+        assert_eq!(with_unknown.len() - base.len(), 28);
+        let parsed_unknown = parse_server_response(&with_unknown, &UID, CLIENT_TX, &s2c)
+            .expect("28-octet trailing extension after Authenticator must be ignored");
+        assert_eq!(parsed_unknown.header, baseline.header);
+        assert_eq!(parsed_unknown.unique_id, baseline.unique_id);
+        assert_eq!(parsed_unknown.fresh_cookies, baseline.fresh_cookies);
+        assert_eq!(parsed_unknown.oversized_cookies_dropped, 0);
+
+        // 2. Trailing UID, cookie, oversized cookie, and second Authenticator
+        //    after a valid Authenticator are all unauthenticated and ignored.
+        let mut with_many = base;
+        with_many.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &[0xEE; 32]));
+        with_many.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &[0xBB; 32]));
+        with_many.extend_from_slice(&encode_extension(
+            ext_type::NTS_COOKIE,
+            &[0xCC; crate::nts::cookies::MAX_COOKIE_LEN + 8],
+        ));
+        with_many.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &[0xDD; 24]));
+        let parsed_many = parse_server_response(&with_many, &UID, CLIENT_TX, &s2c)
+            .expect("multiple trailing extensions after Authenticator must be ignored");
+        assert_eq!(parsed_many.header, baseline.header);
+        assert_eq!(parsed_many.unique_id, UID.to_vec());
+        assert_eq!(parsed_many.fresh_cookies, baseline.fresh_cookies);
+        assert_eq!(parsed_many.oversized_cookies_dropped, 0);
+    }
+
+    /// RFC 8915 §5.7 security boundary: an unauthenticated `UNIQUE_IDENTIFIER`
+    /// placed *after* the Authenticator must never satisfy the required
+    /// authenticated Unique Identifier check when no UID precedes the
+    /// Authenticator.
+    #[test]
+    fn parse_response_rejects_missing_authenticated_uid_even_with_trailing_uid() {
+        let (_, s2c) = fresh_keys();
+        let mut header = NtpHeader::client_request(0);
+        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+        header.stratum = 1;
+        header.origin_timestamp = CLIENT_TX;
+        let mut pkt = header.to_bytes().to_vec();
+        let mut nonce = vec![0u8; s2c.nonce_len()];
+        getrandom::fill(&mut nonce).expect("generate test nonce");
+        let plaintext = encode_extension(ext_type::NTS_COOKIE, &[0xAA; 24]);
+        let ct = s2c
+            .seal_packet(&pkt, &nonce, &plaintext)
+            .expect("seal reply without UID in AAD");
+        let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+        pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+        // Splice a matching UID only *after* the Authenticator.
+        pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+
+        assert!(matches!(
+            parse_server_response(&pkt, &UID, CLIENT_TX, &s2c),
+            Err(NtpError::MissingUniqueIdentifier),
+        ));
+    }
+
+    /// Outer cleartext extension fields after the Authenticator are still
+    /// framed per RFC 7822 §7.5 (minimum 16 octets, multiple of 4, complete):
+    /// truncated or sub-16-octet trailing bytes fail as unauthenticated wire
+    /// framing errors (never rekey signals).
+    #[test]
+    fn parse_response_rejects_malformed_trailing_extension_after_authenticator() {
+        let (_, s2c) = fresh_keys();
+        let base = craft_response(&UID, &[&[0xAA; 32]], &s2c);
+
+        let mut truncated = base.clone();
+        truncated.extend_from_slice(&[0x09, 0x04]);
+        let err = parse_server_response(&truncated, &UID, CLIENT_TX, &s2c)
+            .expect_err("truncated trailing extension must fail");
+        assert!(matches!(err, NtpError::TruncatedExtension));
+        assert!(!err.is_authenticated() && !err.is_rekey_signal());
+
+        let mut short_cleartext = base;
+        short_cleartext.extend_from_slice(&[0x09, 0x04, 0x00, 0x08, 1, 2, 3, 4]);
+        let err = parse_server_response(&short_cleartext, &UID, CLIENT_TX, &s2c)
+            .expect_err("8-octet cleartext trailing extension violates RFC 7822");
+        assert!(matches!(err, NtpError::InvalidExtensionLength));
+        assert!(!err.is_authenticated() && !err.is_rekey_signal());
+    }
+
+    /// RFC 8915 §5.6 (`nts-lge4.9`): encrypted extension fields inside the
+    /// Authenticator plaintext may be arbitrarily short (minimum 4 octets,
+    /// multiple of 4), whereas cleartext outer extensions still require the
+    /// 16-octet RFC 7822 minimum. Invalid lengths (0, unaligned, overflow,
+    /// truncated) inside the plaintext must still fail cleanly without looping.
+    #[test]
+    fn parse_response_accepts_short_encrypted_extensions_and_rejects_invalid_lengths() {
+        let (_, s2c) = fresh_keys();
+        let seal_with_plaintext = |plaintext: &[u8]| -> Vec<u8> {
+            let mut header = NtpHeader::client_request(0);
+            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+            header.stratum = 1;
+            header.origin_timestamp = CLIENT_TX;
+            let mut pkt = header.to_bytes().to_vec();
+            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+            let mut nonce = vec![0u8; s2c.nonce_len()];
+            getrandom::fill(&mut nonce).expect("generate test nonce");
+            let ct = s2c
+                .seal_packet(&pkt, &nonce, plaintext)
+                .expect("seal reply");
+            let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+            pkt
+        };
+
+        // 1. Valid reply holding a normal cookie plus 4-, 8-, and 12-octet
+        //    unknown encrypted extensions, and a short 8-octet encrypted cookie.
+        let cookie = [0xAAu8; 24];
+        let short_cookie_body = [0x11u8, 0x22, 0x33, 0x44];
+        let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &cookie);
+        // 8-octet encrypted extension (exact repro).
+        plaintext.extend_from_slice(&[0x09, 0x04, 0x00, 0x08, 1, 2, 3, 4]);
+        // 4-octet empty encrypted extension.
+        plaintext.extend_from_slice(&[0x09, 0x05, 0x00, 0x04]);
+        // 12-octet encrypted extension.
+        plaintext.extend_from_slice(&[0x09, 0x06, 0x00, 0x0C, 5, 6, 7, 8, 9, 10, 11, 12]);
+        // 8-octet encrypted NTS_COOKIE (4-byte header + 4-byte cookie body).
+        plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08]);
+        plaintext.extend_from_slice(&short_cookie_body);
+
+        let pkt = seal_with_plaintext(&plaintext);
+        let parsed = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
+            .expect("4-, 8-, and 12-octet encrypted extensions must be accepted");
+        assert_eq!(parsed.fresh_cookies.len(), 2);
+        assert_eq!(&*parsed.fresh_cookies[0], &cookie);
+        assert_eq!(&*parsed.fresh_cookies[1], &short_cookie_body);
+
+        // 2. Cleartext `parse_extensions` must still enforce RFC 7822 >= 16.
+        for short_cleartext in [
+            &[0x09u8, 0x04, 0x00, 0x04][..],
+            &[0x09, 0x04, 0x00, 0x08, 1, 2, 3, 4][..],
+            &[0x09, 0x04, 0x00, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8][..],
+        ] {
+            assert!(matches!(
+                parse_extensions(short_cleartext),
+                Err(NtpError::InvalidExtensionLength),
+            ));
         }
+
+        // 3. Invalid encrypted extension lengths must still be rejected
+        //    (including len == 0 so the loop can never spin).
+        for bad_pt in [
+            &[0x09u8, 0x04, 0x00, 0x00][..],           // len == 0
+            &[0x09, 0x04, 0x00, 0x02][..],             // len < 4
+            &[0x09, 0x04, 0x00, 0x06, 1, 2][..],       // unaligned
+            &[0x09, 0x04, 0x00, 0x0C, 1, 2, 3, 4][..], // overflow
+        ] {
+            let bad_pkt = seal_with_plaintext(bad_pt);
+            assert!(
+                matches!(
+                    parse_server_response(&bad_pkt, &UID, CLIENT_TX, &s2c),
+                    Err(NtpError::InvalidExtensionLength),
+                ),
+                "bad encrypted plaintext {bad_pt:?} must fail with InvalidExtensionLength",
+            );
+        }
+        let trunc_pkt = seal_with_plaintext(&[0x09, 0x04]);
+        assert!(matches!(
+            parse_server_response(&trunc_pkt, &UID, CLIENT_TX, &s2c),
+            Err(NtpError::TruncatedExtension),
+        ));
     }
 
     /// RFC 8915 §5.3 says "the Unique Identifier extension field"
@@ -1206,7 +1380,8 @@ mod encrypted_extension_zeroization {
         valid.extend_from_slice(&encode_extension(0x0904, &other_body));
 
         let range = valid.as_ptr_range();
-        let slices = parse_extension_slices(&valid).expect("valid extensions must parse");
+        let slices = parse_extension_slices(&valid, ENCRYPTED_EXT_MIN_TOTAL)
+            .expect("valid extensions must parse");
         assert_eq!(slices.len(), 2);
         assert_eq!(slices[0].0, ext_type::NTS_COOKIE);
         assert_eq!(slices[0].1, &cookie_body);
@@ -1224,15 +1399,23 @@ mod encrypted_extension_zeroization {
         let mut truncated = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
         truncated.extend_from_slice(&[0x02, 0x04]);
         assert!(matches!(
-            parse_extension_slices(&truncated),
+            parse_extension_slices(&truncated, ENCRYPTED_EXT_MIN_TOTAL),
             Err(NtpError::TruncatedExtension)
         ));
 
-        // Valid cookie followed by an invalid-length (< 16) extension.
+        // Valid cookie followed by an unaligned-length encrypted extension.
         let mut bad_len = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
-        bad_len.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0, 0, 0, 0]);
+        bad_len.extend_from_slice(&[0x02, 0x04, 0x00, 0x06, 0, 0]);
         assert!(matches!(
-            parse_extension_slices(&bad_len),
+            parse_extension_slices(&bad_len, ENCRYPTED_EXT_MIN_TOTAL),
+            Err(NtpError::InvalidExtensionLength)
+        ));
+
+        // Cleartext minimum (16) still rejects an 8-octet trailing extension.
+        let mut short_cleartext = encode_extension(ext_type::NTS_COOKIE, &cookie_body);
+        short_cleartext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0, 0, 0, 0]);
+        assert!(matches!(
+            parse_extension_slices(&short_cleartext, EXT_MIN_TOTAL),
             Err(NtpError::InvalidExtensionLength)
         ));
     }
@@ -1249,7 +1432,8 @@ mod encrypted_extension_zeroization {
         truncated_pt.extend_from_slice(&[0x02, 0x04]);
 
         let mut bad_len_pt = cookie_ext;
-        bad_len_pt.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0, 0, 0, 0]);
+        // Length 6 is not a multiple of 4 (RFC 8915 §5.6).
+        bad_len_pt.extend_from_slice(&[0x02, 0x04, 0x00, 0x06, 0, 0]);
 
         for (plaintext, is_truncated) in [(truncated_pt, true), (bad_len_pt, false)] {
             let mut header = NtpHeader::client_request(0);
