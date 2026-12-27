@@ -34,7 +34,7 @@ use super::records::{
 /// RFC 8915 §5.1 fixed exporter label.
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-network-time-security";
 
-/// RFC 8915 §4.1.6 — default NTPv4 port when the server omits a Port record.
+/// RFC 8915 §4.1.8 — default NTPv4 port when the server omits a Port record.
 const DEFAULT_NTPV4_PORT: u16 = 123;
 
 /// IANA "NTS Key Establishment" ALPN protocol identifier (RFC 8915 §4).
@@ -1143,25 +1143,25 @@ pub enum KeError {
     /// Validated with [`ServerName::try_from`] (the same parser used
     /// for the caller's KE host) so control characters, newlines,
     /// whitespace, non-ASCII UTF-8, URLs, and malformed hostnames are
-    /// rejected before key export, logging, or NTP I/O. Carries no raw
-    /// payload so attacker-controlled bytes never reach error strings
-    /// or log lines.
+    /// rejected before key export, logging of the redirect value, or
+    /// NTP I/O. Carries no raw payload so attacker-controlled bytes
+    /// never reach error strings or log lines.
     InvalidServer,
-    /// RFC 8915 §4.1.7 — the NTPv4 Port Negotiation record redirects
+    /// RFC 8915 §4.1.8 — the NTPv4 Port Negotiation record redirects
     /// the NTP phase to a different port. Port 0 is not a routable
     /// UDP destination, so honouring it would surface as a connect
     /// or send failure after the handshake rather than as a protocol
     /// violation. Same rationale and same contract as
     /// [`Self::EmptyServer`].
     ZeroPort,
-    /// RFC 8915 §4.1.6 — at most one NTPv4 Server Negotiation record
+    /// RFC 8915 §4.1.7 — at most one NTPv4 Server Negotiation record
     /// may appear in a response. Same threat shape as
     /// [`Self::DuplicateNextProtocol`]: the `find_map` walk below
     /// would silently pin the first-seen host, hiding an ambiguity
     /// that is either a server bug or an on-path attempt to steer
     /// the NTP phase to an attacker-chosen endpoint.
     DuplicateServer,
-    /// RFC 8915 §4.1.7 — at most one NTPv4 Port Negotiation record
+    /// RFC 8915 §4.1.8 — at most one NTPv4 Port Negotiation record
     /// may appear in a response. Same rationale as
     /// [`Self::DuplicateServer`].
     DuplicatePort,
@@ -1349,21 +1349,21 @@ impl std::fmt::Display for KeError {
                 "response contains more than one AEAD Algorithm record (RFC 8915 §4.1.5)",
             ),
             Self::EmptyServer => f.write_str(
-                "server sent an empty NTPv4 Server Negotiation record (RFC 8915 §4.1.6)",
+                "server sent an empty NTPv4 Server Negotiation record (RFC 8915 §4.1.7)",
             ),
             Self::InvalidServer => f.write_str(
                 "server sent an invalid NTPv4 Server Negotiation record (RFC 8915 §4.1.7)",
             ),
             Self::ZeroPort => f.write_str(
-                "server sent NTPv4 Port Negotiation record with port 0 (RFC 8915 §4.1.7)",
+                "server sent NTPv4 Port Negotiation record with port 0 (RFC 8915 §4.1.8)",
             ),
             Self::DuplicateServer => f.write_str(
                 "response contains more than one NTPv4 Server Negotiation record \
-                 (RFC 8915 §4.1.6)",
+                 (RFC 8915 §4.1.7)",
             ),
             Self::DuplicatePort => f.write_str(
                 "response contains more than one NTPv4 Port Negotiation record \
-                 (RFC 8915 §4.1.7)",
+                 (RFC 8915 §4.1.8)",
             ),
             Self::ResponseTooLarge { received, cap } => write!(
                 f,
@@ -1695,9 +1695,9 @@ pub(crate) fn validate_response(
     // An empty or malformed host (control characters, newlines,
     // whitespace, non-ASCII, bracketed IPv6, zone IDs, URLs) or port 0
     // taken raw would reach logs, error messages, or the NTP resolver /
-    // UDP socket; rejecting here before key export, logging, or any
-    // post-handshake I/O keeps the same host contract the caller-supplied
-    // KE host is held to.
+    // UDP socket; rejecting here before key export, logging of the
+    // redirect value, or any post-handshake I/O keeps the same host
+    // contract the caller-supplied KE host is held to.
     let redirect_host = records.iter().find_map(|r| match &r.kind {
         RecordKind::Server(s) => Some(s.clone()),
         _ => None,

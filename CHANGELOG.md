@@ -157,6 +157,31 @@ tarball.
   `libnts_rust` separately, rebuild it from the matching 14.0 sources and
   deploy both together
   ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+- **NTS-KE now rejects malformed RFC 8915 §4.1.7 `Server` redirect
+  records as `NtsError.keProtocol` before the redirect value is logged
+  or NTP I/O starts.** Previously, `validate_response` checked only
+  that a `Server` record was non-empty, so `ntsWarmCookies` accepted
+  non-empty malformed redirects (such as control characters, newlines,
+  whitespace, non-ASCII UTF-8, bracketed IPv6 literals, zone
+  identifiers, or URLs) and cached a session, and `ntsQuery` /
+  `ntsGetTime` could later surface a downstream `NtsError.network` or
+  DNS timeout after logging the raw value. Non-empty `Server` records
+  are now validated with the same `ServerName::try_from` parser used
+  for the caller's host: invalid redirects fail immediately with
+  `NtsError.keProtocol` (using a fixed message that never echoes raw
+  server bytes) without caching a session or starting NTP I/O
+  ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
+
+  **Caller impact / migration:**
+  - `ntsWarmCookies` now fails with `NtsError.keProtocol` instead of
+    succeeding and caching a session when a peer sends a non-empty
+    malformed `Server` record.
+  - `ntsQuery`, `ntsGetTime`, and `ntsGetTimeStrict` fail with
+    `NtsError.keProtocol` on invalid `Server` redirects rather than
+    proceeding to DNS resolution (`NtsError.network` / `Timeout`).
+  - Adjacent `EmptyServer`, `DuplicateServer`, `ZeroPort`, and
+    `DuplicatePort` diagnostic messages now cite RFC 8915 §4.1.7
+    (Server) and §4.1.8 (Port) consistently.
 
 ### Added
 
@@ -204,20 +229,13 @@ tarball.
   `TrustMode.platformWithFallback` and `TrustMode.platformOnly`
   ([#532](https://github.com/nick-llewellyn/nts/pull/532),
   [#534](https://github.com/nick-llewellyn/nts/pull/534)).
-- **NTS-KE now validates RFC 8915 §4.1.7 `Server` redirect records
-  before logging or NTP I/O, and the README's untrusted-host guidance
-  now covers redirects and DNS rebinding.** Previously,
-  `validate_response` checked only that a `Server` record was non-empty,
-  allowing control characters, newlines, whitespace, non-ASCII text, and
-  malformed hosts to reach log lines, error messages, and the NTP
-  resolver. Non-empty `Server` records are now validated with the same
-  `ServerName::try_from` parser used for the caller's host and rejected
-  as `NtsError.keProtocol` (with a fixed message that never echoes raw
-  server bytes) before key export, logging, or any NTP lookup/UDP I/O.
-  `README.md` no longer recommends pre-resolving hostnames to block
-  private ranges (which does not stop DNS rebinding) and explains how an
-  untrusted NTS-KE server can still redirect UDP NTP via its `Server`
-  and `Port` records.
+- `README.md`'s untrusted-host security guidance no longer recommends
+  pre-resolving hostnames to block private ranges (which does not stop
+  DNS rebinding), explains how an untrusted NTS-KE server can redirect
+  UDP NTP via `Server` and `Port` records, and documents host-local
+  egress controls covering TCP NTS-KE, UDP NTP, and HTTP(S)
+  certificate-revocation traffic
+  ([#541](https://github.com/nick-llewellyn/nts/pull/541)).
 
 ### Changed
 

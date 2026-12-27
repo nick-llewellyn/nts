@@ -1449,7 +1449,7 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.6 — a Server record with an empty body names no
+    /// RFC 8915 §4.1.7 — a Server record with an empty body names no
     /// host. Taken raw it would reach the resolver as an empty string
     /// and fail there, so the violation must surface as a KE protocol
     /// error before any post-handshake I/O. The `request_host` passed
@@ -1560,7 +1560,7 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.7 — port 0 is not a routable UDP destination.
+    /// RFC 8915 §4.1.8 — port 0 is not a routable UDP destination.
     /// Distinct from an absent Port record, which falls back to
     /// [`DEFAULT_NTPV4_PORT`]; the explicit zero is a malformation.
     #[test]
@@ -1573,7 +1573,7 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.6 — two Server records leave the NTP endpoint
+    /// RFC 8915 §4.1.7 — two Server records leave the NTP endpoint
     /// ambiguous. The duplicate carries a *different* host so a
     /// regression that silently took the first occurrence would still
     /// produce a plausible outcome rather than an obvious one; only
@@ -1595,7 +1595,7 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.7 — symmetric to the Server case above.
+    /// RFC 8915 §4.1.8 — symmetric to the Server case above.
     #[test]
     fn validate_response_rejects_duplicate_port() {
         let mut records = well_formed_response();

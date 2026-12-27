@@ -785,27 +785,38 @@ controls include:
   server's TLS certificate carries an IP SAN, and still cannot stop an
   untrusted KE server from redirecting the UDP phase via its `Server`
   and `Port` records.
-- **Enforce egress controls at the network layer** — if your threat
-  model requires accepting untrusted or semi-trusted NTS hosts, enforce
-  destination IP and port restrictions (blocking loopback, RFC 1918,
-  RFC 4193, link-local, and cloud metadata ranges for both TCP NTS-KE
-  and UDP NTP) at the firewall, VPC, or OS network-policy layer. This
-  library cannot block private ranges on your behalf because legitimate
-  on-premise deployments routinely point at RFC 1918 NTS/NTP hosts (for
-  example, a stratum-1 GPS receiver on a corporate VLAN) and the
-  library cannot distinguish those from an exploited callsite.
-- **Malformed names are refused for you (syntax only)** — a
-  caller-supplied host that cannot be a TLS server name (empty,
-  whitespace, control characters, a URL or `host:port`, a non-ASCII
-  name that is not punycode, a bracketed IPv6 literal, or an IPv6 zone
-  identifier) is rejected as `NtsError.invalidSpec` before any DNS
-  lookup or connection (new in 13.0; earlier releases reported these as
-  `NtsError.keProtocol`). A server-sent `Server` redirect record is
-  validated with the same parser and rejected as `NtsError.keProtocol`
-  before any logging or NTP I/O (without echoing raw server bytes), and
-  a `Port` redirect of `0` is rejected as `NtsError.keProtocol`. That
-  is syntax only: it says nothing about *which* valid names or
-  addresses are acceptable.
+- **Enforce egress controls at the host and network layers** — if your
+  threat model requires accepting untrusted or semi-trusted NTS hosts,
+  block forbidden destination ranges (loopback, RFC 1918, RFC 4193,
+  link-local, and cloud metadata ranges) and ports across *all*
+  outbound traffic the library initiates: TCP NTS-KE, UDP NTP, and
+  HTTP(S) certificate-revocation requests (CRL downloads, OCSP
+  requests, and any HTTP redirects followed during revocation checks,
+  such as Android's `RevocationCheck`). Blocking loopback destinations
+  (`127.0.0.1`, `::1`) requires **host-local** firewall or OS
+  network-policy enforcement — VPC or network-edge rules cannot see
+  traffic sent to the process's own loopback interface and are only a
+  supplemental control for non-loopback private, link-local, and
+  metadata egress. This library cannot block private ranges on your
+  behalf because legitimate on-premise deployments routinely point at
+  RFC 1918 NTS/NTP hosts (for example, a stratum-1 GPS receiver on a
+  corporate VLAN) and the library cannot distinguish those from an
+  exploited callsite.
+- **Malformed names are refused for you (syntax only)** — empty or
+  whitespace-only caller-supplied hosts, and non-blank hosts that
+  cannot be a TLS server name (whitespace, control characters, a URL
+  or `host:port`, a non-ASCII name that is not punycode, a bracketed
+  IPv6 literal, or an IPv6 zone identifier), are rejected as
+  `NtsError.invalidSpec` before any DNS lookup or connection (malformed
+  non-blank names moved from `NtsError.keProtocol` to
+  `NtsError.invalidSpec` in 13.0; blank hosts already returned
+  `NtsError.invalidSpec`). A server-sent `Server` redirect record is
+  validated with the same parser: invalid redirects are rejected as
+  `NtsError.keProtocol` before the redirect value is logged or NTP I/O
+  starts (without echoing raw server bytes), and a `Port` redirect of
+  `0` is rejected as `NtsError.keProtocol`. That is syntax only: valid
+  redirects are accepted, and syntax checks say nothing about *which*
+  valid names or addresses are acceptable.
 - **Port checks gate only the KE handshake** — the wrapper rejects
   caller-supplied ports outside `1..65535` as `NtsError.invalidSpec`,
   and gating the port at the application layer constrains only the
