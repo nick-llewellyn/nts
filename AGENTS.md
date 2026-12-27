@@ -1886,11 +1886,17 @@ of these.
 
 3. **Construct secret-bearing vectors without growth.** Use
    `slice.to_vec()`, `existing.clone()`, or `vec![0u8; N]` — never
-   `push` / `extend` / `reserve` on a vector that will become a
-   secret. Reallocation during growth leaves intermediate copies in
-   the allocator that `Zeroize` cannot reach. The `zeroize` crate's
-   own docstring flags this: *"Cannot ensure that previous
-   reallocations did not leave values on the heap."*
+   unbounded `push` / `extend` / `reserve` on a vector that will
+   become a secret. Reallocation during growth leaves intermediate
+   copies in the allocator that `Zeroize` cannot reach. The `zeroize`
+   crate's own docstring flags this: *"Cannot ensure that previous
+   reallocations did not leave values on the heap."* The sole
+   permitted append exception is a streaming accumulator (such as
+   `read_ke_message_capped` in `rust/src/nts/ke.rs`) that allocates
+   its full fixed ceiling once up front
+   (`Zeroizing::new(Vec::with_capacity(cap))`) before storing any
+   secret bytes and rejects every append whose post-append length
+   would exceed `cap`, guaranteeing zero reallocation.
 
 4. **Prefer fixed-size arrays when the length is known statically.**
    `SivKey`, `SivKey512`, and `Aes128GcmSivKey` in `nts/aead.rs` wrap

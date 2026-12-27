@@ -6349,7 +6349,9 @@ pub(crate) mod loopback_preferred_aeads {
                     drop(tcp);
                 }
                 LoopbackPostReply::HoldOpen(release_rx) => {
-                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("client must finish at End of Message before server closes TLS");
                     conn.send_close_notify();
                     let _ = conn.write_tls(&mut tcp);
                 }
@@ -6479,7 +6481,9 @@ pub(crate) mod loopback_preferred_aeads {
             ),
             "expected BodyLengthMismatch, got {err3:?}",
         );
-        let _ = release_tx.send(());
+        release_tx
+            .send(())
+            .expect("trailing-bytes server must still be holding TLS open");
         s3.join().expect("trailing-bytes server");
     }
 }
