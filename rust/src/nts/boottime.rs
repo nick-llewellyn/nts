@@ -801,6 +801,7 @@ impl SequentialReader {
     /// to a fresh reading. Composes [`instant`](Self::instant) with
     /// [`BootInstant::checked_duration_since`], so a fault on either
     /// step is reported and never collapsed to zero.
+    #[cfg(test)]
     pub(crate) fn elapsed_since(&self, earlier: BootInstant) -> Result<Duration, ClockFault> {
         self.instant()?.checked_duration_since(earlier)
     }

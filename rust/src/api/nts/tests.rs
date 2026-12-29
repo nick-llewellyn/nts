@@ -17,8 +17,8 @@ fn worker_budget_counts_queue_time_and_does_not_reanchor_on_admission() {
             let budget = NtsWorkerBudget::new(60).unwrap();
             assert_eq!(budget.pending_micros().unwrap(), Some(40_000));
             let clock = SequentialReader::bind();
-            let (start, total) = CallBudget::Queued(&budget).admit(&clock).unwrap();
-            assert_eq!(start.checked_add(total).unwrap().micros(), 100_060_000);
+            let deadline = CallBudget::Queued(&budget).admit(&clock).unwrap();
+            assert_eq!(deadline.micros(), 100_060_000);
             assert_eq!(budget.pending_micros().unwrap(), None);
         },
     );
@@ -224,8 +224,8 @@ fn worker_budget_accepts_equal_readings_across_polls_and_admission() {
             assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
             assert_eq!(budget.pending_micros().unwrap(), Some(20_000));
             let worker = SequentialReader::bind();
-            let (start, total) = CallBudget::Queued(&budget).admit(&worker).unwrap();
-            assert_eq!(start.checked_add(total).unwrap().micros(), 100_060_000);
+            let deadline = CallBudget::Queued(&budget).admit(&worker).unwrap();
+            assert_eq!(deadline.micros(), 100_060_000);
             assert_eq!(budget.pending_micros().unwrap(), None);
         },
     );
@@ -974,42 +974,6 @@ fn validate_verification_time_rejects_above_maximum() {
         let err = validate_verification_time(Some(vt)).unwrap_err();
         assert!(matches!(err, NtsError::InvalidSpec(_)), "{vt:?} -> {err:?}");
     }
-}
-
-/// Full truth table for `verification_time_satisfies`: ensures weaker,
-/// unpinned, or differently-pinned cached sessions never satisfy a
-/// stricter caller.
-#[test]
-fn verification_time_satisfies_truth_table() {
-    let t1 = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
-    let t2 = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
-    let exact1 = Some(VerificationTimePolicy::Exact(t1));
-    let exact2 = Some(VerificationTimePolicy::Exact(t2));
-    let floor1 = Some(VerificationTimePolicy::AtLeast(t1));
-    let floor2 = Some(VerificationTimePolicy::AtLeast(t2));
-
-    // required = None
-    assert!(verification_time_satisfies(None, None));
-    assert!(!verification_time_satisfies(exact1, None));
-    assert!(!verification_time_satisfies(floor1, None));
-
-    // required = Exact
-    assert!(!verification_time_satisfies(None, exact1));
-    assert!(verification_time_satisfies(exact1, exact1));
-    assert!(!verification_time_satisfies(exact2, exact1));
-    assert!(!verification_time_satisfies(floor1, exact1));
-    assert!(!verification_time_satisfies(floor2, exact1));
-
-    // required = AtLeast (strictly requires the exact matching floor: neither
-    // a lower floor nor a higher floor satisfies a different floor, since a
-    // higher floor could accept a cert whose notBefore is not yet valid at the
-    // lower floor under a rolled-back clock)
-    assert!(!verification_time_satisfies(None, floor1));
-    assert!(!verification_time_satisfies(exact1, floor1));
-    assert!(!verification_time_satisfies(exact2, floor1));
-    assert!(verification_time_satisfies(floor1, floor1));
-    assert!(!verification_time_satisfies(floor2, floor1));
-    assert!(!verification_time_satisfies(floor1, floor2));
 }
 
 /// Pins the FFI-default behaviour for `dns_concurrency_cap`: a `0`
@@ -1870,13 +1834,14 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
             from_server_record: false,
         },
         jar: CookieJar::new(),
-        trust_backend: TrustBackend::Platform,
-        ke_warnings: Vec::new(),
-        tls_key_exchange_group: None,
-        tls_cipher_suite: None,
+        meta: HandshakeMeta {
+            trust_backend: TrustBackend::Platform,
+            ke_warnings: Vec::new(),
+            tls_key_exchange_group: None,
+            tls_cipher_suite: None,
+        },
         atime: SequentialReader::bind().instant().expect("test clock"),
         retire_on_android_platform_init: false,
-        verification_time: None,
         peer_chain: None,
     }
 }
@@ -2854,8 +2819,6 @@ mod receive_loop {
                 let req = SentRequest {
                     clock: &clock,
                     socket: &client,
-                    started,
-                    timeout,
                     deadline,
                     sent_at: started,
                     send_at: AwakeInstant::now(),
@@ -3182,23 +3145,23 @@ fn bind_connected_udp_socket_timeouts_reflect_remaining_budget() {
     );
 }
 
-/// Send-side counterpart of
-/// `arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor`.
-/// Since 9.2 the T1 stamp and the C2S AEAD seal sit between the bind
-/// and the `send`, so the bind-time write timeout is stale by
-/// however long the worker was preempted across them. Asserts the
-/// re-arm shrinks the write timeout to track the call-wide anchor.
+/// Send-side counterpart of `udp_deadline_arm_read_shrinks_read_timeout`.
+/// Asserts `UdpDeadline::arm_write` shrinks the write timeout to track the
+/// call-wide anchor.
 #[test]
 fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
+    let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
     socket
         .set_write_timeout(Some(bind_time_value))
         .expect("seed initial write_timeout");
 
+    let clock = SequentialReader::bind();
     let total = Duration::from_millis(500);
-    let elapsed = Duration::from_millis(200);
-    let remaining = arm_send_against_call_deadline(&socket, total, elapsed)
+    let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
+    let remaining = dl
+        .arm_write(&socket)
         .expect("non-zero remaining must yield Ok");
 
     let write_t = socket
@@ -3215,9 +3178,8 @@ fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
          the seeded bind-time value {bind_time_value:?}",
     );
     assert!(
-        write_t < total,
-        "re-armed write_timeout {write_t:?} must be strictly less than \
-         the call-wide budget {total:?} once {elapsed:?} has elapsed",
+        write_t <= total,
+        "re-armed write_timeout {write_t:?} must not exceed total {total:?}",
     );
     assert!(
         write_t > Duration::ZERO,
@@ -3226,22 +3188,20 @@ fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
     );
 }
 
-/// Expired-budget arm of `arm_send_against_call_deadline`. A budget
-/// exhausted by the seal (or by preemption across it) must fail with
-/// `Timeout(Ntp)` rather than putting a packet on the wire the caller
-/// has already stopped waiting for, and must leave the socket
-/// untouched so the phase tag is the same either side of the syscall.
+/// Expired-budget arm of `UdpDeadline::arm_write`. Must fail with
+/// `Timeout(Ntp)` and leave the socket untouched.
 #[test]
 fn arm_send_against_call_deadline_short_circuits_after_expiry() {
+    let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let initial = Duration::from_secs(5);
     socket
         .set_write_timeout(Some(initial))
         .expect("seed initial write_timeout");
 
-    let total = Duration::from_millis(100);
-    let elapsed = Duration::from_millis(150);
-    match arm_send_against_call_deadline(&socket, total, elapsed) {
+    let clock = SequentialReader::bind();
+    let dl = UdpDeadline::at(&clock, BootInstant::from_micros(0));
+    match dl.arm_write(&socket) {
         Err(NtsError::Timeout {
             phase: TimeoutPhase::Ntp,
             trust_backend: None,
@@ -3258,28 +3218,22 @@ fn arm_send_against_call_deadline_short_circuits_after_expiry() {
     );
 }
 
-/// Companion to `bind_connected_udp_socket_timeouts_reflect_remaining_budget`
-/// for the post-bind portion of `nts_query`. The UDP socket
-/// emerges from `bind_connected_udp_using` with a read timeout sized to
-/// the budget remaining at *bind* completion; without re-arming
-/// before recv, a slow `send` or scheduling delay between bind
-/// and recv would let recv block for that full bind-time budget
-/// on top of the time already spent, overshooting the documented
-/// single wall-clock budget on `timeout_ms`. Drives the helper
-/// directly with a UDP socket pre-armed to a wide read_timeout
-/// (mirroring the bind-time value) and asserts the re-arm
-/// shrinks the timeout to track the call-wide deadline anchor.
+/// Asserts `UdpDeadline::arm_read` shrinks the read timeout to track the
+/// call-wide deadline anchor.
 #[test]
 fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
+    let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
     socket
         .set_read_timeout(Some(bind_time_value))
         .expect("seed initial read_timeout");
 
+    let clock = SequentialReader::bind();
     let total = Duration::from_millis(500);
-    let elapsed = Duration::from_millis(200);
-    let remaining = arm_recv_against_call_deadline(&socket, total, elapsed)
+    let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
+    let remaining = dl
+        .arm_read(&socket)
         .expect("non-zero remaining must yield Ok");
 
     let read_t = socket
@@ -3296,9 +3250,8 @@ fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
          the seeded bind-time value {bind_time_value:?}",
     );
     assert!(
-        read_t < total,
-        "re-armed read_timeout {read_t:?} must be strictly less than \
-         the call-wide budget {total:?} once {elapsed:?} has elapsed",
+        read_t <= total,
+        "re-armed read_timeout {read_t:?} must not exceed total {total:?}",
     );
     assert!(
         read_t > Duration::ZERO,
@@ -3307,24 +3260,20 @@ fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
     );
 }
 
-/// Expired-budget arm of `arm_recv_against_call_deadline`. Once
-/// the call-wide deadline has lapsed, the helper must
-/// short-circuit with `Timeout(Ntp)` rather than handing back a
-/// zero-length `Duration` (which `set_read_timeout` would reject
-/// on most platforms) or letting the socket be re-armed at all —
-/// the latter would drop the phase-tagged failure shape callers
-/// rely on for attribution.
+/// Expired-budget arm of `UdpDeadline::arm_read`. Must fail with
+/// `Timeout(Ntp)` and leave the socket untouched.
 #[test]
 fn arm_recv_against_call_deadline_short_circuits_after_expiry() {
+    let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let initial = Duration::from_secs(5);
     socket
         .set_read_timeout(Some(initial))
         .expect("seed initial read_timeout");
 
-    let total = Duration::from_millis(100);
-    let elapsed = Duration::from_millis(150);
-    match arm_recv_against_call_deadline(&socket, total, elapsed) {
+    let clock = SequentialReader::bind();
+    let dl = UdpDeadline::at(&clock, BootInstant::from_micros(0));
+    match dl.arm_read(&socket) {
         Err(NtsError::Timeout {
             phase: TimeoutPhase::Ntp,
             trust_backend: None,
@@ -3540,40 +3489,38 @@ fn from_ke_error_io_routes_to_network_with_diagnostic() {
 /// a fresh `timeout` for the UDP leg.
 #[test]
 fn remaining_budget_or_ntp_timeout_short_circuits_when_elapsed_meets_total() {
-    let total = Duration::from_millis(100);
-    // Slack remaining: helper hands the difference back unchanged.
-    let r = remaining_budget_or_ntp_timeout(total, Duration::from_millis(40))
-        .expect("non-zero slack must propagate");
-    assert_eq!(r, Duration::from_millis(60));
-
-    // Budget exactly consumed: short-circuit with Timeout(Ntp).
-    match remaining_budget_or_ntp_timeout(total, total) {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Ntp,
-            trust_backend: None,
-        }) => {}
-        other => panic!("elapsed == total must yield Timeout(Ntp), got {other:?}"),
-    }
-
-    // Budget overrun: same short-circuit, no panic on saturating sub.
-    match remaining_budget_or_ntp_timeout(total, total + Duration::from_millis(50)) {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Ntp,
-            trust_backend: None,
-        }) => {}
-        other => panic!("elapsed > total must yield Timeout(Ntp), got {other:?}"),
-    }
-
-    // Sub-microsecond slack still propagates as Ok.
-    #[expect(
-        clippy::unchecked_time_subtraction,
-        reason = "test-local: `total` is a locally-constructed Duration \
-                  well above 1 ns; underflow is impossible by construction"
-    )]
-    let nearly = total - Duration::from_nanos(1);
-    let r = remaining_budget_or_ntp_timeout(total, nearly)
-        .expect("one-nanosecond slack must propagate");
-    assert_eq!(r, Duration::from_nanos(1));
+    use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
+    let _shared = test_sync::shared();
+    let sample = |sec| Ok(RawSample::Linux { sec, nsec: 0 });
+    let clock = SequentialReader::bind();
+    with_raw_override(
+        {
+            let mut readings = [100, 100, 101].into_iter();
+            move || sample(readings.next().unwrap())
+        },
+        || {
+            let dl = UdpDeadline::at(&clock, BootInstant::from_micros(100_000_000));
+            assert!(matches!(
+                dl.remaining_or_timeout(TimeoutPhase::Ntp),
+                Err(NtsError::Timeout {
+                    phase: TimeoutPhase::Ntp,
+                    trust_backend: None,
+                })
+            ));
+            assert!(matches!(
+                dl.remaining_or_timeout(TimeoutPhase::Ntp),
+                Err(NtsError::Timeout {
+                    phase: TimeoutPhase::Ntp,
+                    trust_backend: None,
+                })
+            ));
+            let ok = UdpDeadline::at(&clock, BootInstant::from_micros(101_000_001));
+            assert_eq!(
+                ok.remaining_or_timeout(TimeoutPhase::Ntp).unwrap(),
+                Duration::from_micros(1)
+            );
+        },
+    );
 }
 
 // --- per-instance NtsClient / SessionTable cache layer ----------
@@ -4938,7 +4885,7 @@ fn ke_warnings_propagate_to_cached_session_queries() {
                              _r: Option<&PhaseReporter>| {
         calls_inner.fetch_add(1, Ordering::SeqCst);
         let mut s = make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 2);
-        s.ke_warnings = vec![0x1234, 0x5678];
+        s.meta.ke_warnings = vec![0x1234, 0x5678];
         Ok((s, KePhaseTimings::default()))
     };
 
@@ -4953,7 +4900,7 @@ fn ke_warnings_propagate_to_cached_session_queries() {
         )
         .unwrap_or_else(|e| panic!("first checkout failed: {e:?}"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(first.ke_warnings, vec![0x1234, 0x5678]);
+    assert_eq!(first.meta.ke_warnings, vec![0x1234, 0x5678]);
 
     let (second, _) = table
         .checkout_with(
@@ -4970,7 +4917,7 @@ fn ke_warnings_propagate_to_cached_session_queries() {
         "second checkout should be served from the cached session"
     );
     assert_eq!(
-        second.ke_warnings,
+        second.meta.ke_warnings,
         vec![0x1234, 0x5678],
         "cached-session query must report the original handshake's warnings"
     );
@@ -4995,8 +4942,8 @@ fn tls_telemetry_propagates_to_cached_session_queries() {
                              _r: Option<&PhaseReporter>| {
         calls_inner.fetch_add(1, Ordering::SeqCst);
         let mut s = make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 2);
-        s.tls_key_exchange_group = Some(0x11ec);
-        s.tls_cipher_suite = Some(0x1302);
+        s.meta.tls_key_exchange_group = Some(0x11ec);
+        s.meta.tls_cipher_suite = Some(0x1302);
         Ok((s, KePhaseTimings::default()))
     };
 
@@ -5011,8 +4958,8 @@ fn tls_telemetry_propagates_to_cached_session_queries() {
         )
         .unwrap_or_else(|e| panic!("first checkout failed: {e:?}"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(first.tls_key_exchange_group, Some(0x11ec));
-    assert_eq!(first.tls_cipher_suite, Some(0x1302));
+    assert_eq!(first.meta.tls_key_exchange_group, Some(0x11ec));
+    assert_eq!(first.meta.tls_cipher_suite, Some(0x1302));
 
     let (second, _) = table
         .checkout_with(
@@ -5025,12 +4972,12 @@ fn tls_telemetry_propagates_to_cached_session_queries() {
         .unwrap_or_else(|e| panic!("second checkout failed: {e:?}"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        second.tls_key_exchange_group,
+        second.meta.tls_key_exchange_group,
         Some(0x11ec),
         "cached-session query must preserve the original handshake's TLS key-exchange group",
     );
     assert_eq!(
-        second.tls_cipher_suite,
+        second.meta.tls_cipher_suite,
         Some(0x1302),
         "cached-session query must preserve the original handshake's TLS cipher suite",
     );
@@ -5053,8 +5000,8 @@ fn tls_telemetry_propagates_to_warm_cookies_singleflight_waiter() {
             .wait_release(Duration::from_secs(5))
             .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
         let mut s = make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4);
-        s.tls_key_exchange_group = Some(0x11ec);
-        s.tls_cipher_suite = Some(0x1302);
+        s.meta.tls_key_exchange_group = Some(0x11ec);
+        s.meta.tls_cipher_suite = Some(0x1302);
         Ok((s, KePhaseTimings::default()))
     };
 
@@ -5101,15 +5048,15 @@ fn tls_telemetry_propagates_to_warm_cookies_singleflight_waiter() {
 
     let leader_res = leader.join().expect("leader").expect("leader ok");
     let waiter_res = waiter.join().expect("waiter").expect("waiter ok");
-    assert_eq!(leader_res.tls_key_exchange_group, Some(0x11ec));
-    assert_eq!(leader_res.tls_cipher_suite, Some(0x1302));
+    assert_eq!(leader_res.meta.tls_key_exchange_group, Some(0x11ec));
+    assert_eq!(leader_res.meta.tls_cipher_suite, Some(0x1302));
     assert_eq!(
-        waiter_res.tls_key_exchange_group,
+        waiter_res.meta.tls_key_exchange_group,
         Some(0x11ec),
         "singleflight warm-cookies waiter must inherit leader's TLS key-exchange group",
     );
     assert_eq!(
-        waiter_res.tls_cipher_suite,
+        waiter_res.meta.tls_cipher_suite,
         Some(0x1302),
         "singleflight warm-cookies waiter must inherit leader's TLS cipher suite",
     );
@@ -5142,30 +5089,7 @@ fn ke_warnings_empty_when_server_sends_none() {
             &do_handshake,
         )
         .unwrap_or_else(|e| panic!("checkout failed: {e:?}"));
-    assert!(ctx.ke_warnings.is_empty());
-}
-
-/// Host attribution for the `nts::ke` warning log. The warnings come
-/// from the KE peer, so `host=` always names `spec.host`; the
-/// redirect target is a separate machine that emitted nothing and is
-/// only mentioned when it actually diverges, so the common
-/// non-redirect case does not print the same host twice.
-///
-/// This pins the helper rather than the emitted string — the crate
-/// has no log-capture harness, and the substantive property is which
-/// host each key names, not the format.
-#[test]
-fn ke_warning_redirect_note_names_only_a_diverging_ntp_host() {
-    assert_eq!(
-        ke_warning_redirect_note("ke.example.test", "ke.example.test"),
-        "",
-        "no Server record: the NTP host is the KE host, so no second label"
-    );
-    assert_eq!(
-        ke_warning_redirect_note("ke.example.test", "ntp.alt.example.test"),
-        " ntp_host=ntp.alt.example.test",
-        "redirected: the target is labelled ntp_host, never host"
-    );
+    assert!(ctx.meta.ke_warnings.is_empty());
 }
 
 // ------------------------------------------------------------------
@@ -5344,7 +5268,7 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
         next_session_generation(),
         4,
     );
-    session.trust_backend = TrustBackend::PlatformWithHybridFallback;
+    session.meta.trust_backend = TrustBackend::PlatformWithHybridFallback;
     table.install(&spec, session);
     let clock = SequentialReader::bind();
     let (ctx, _) = table
@@ -5357,7 +5281,10 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
             None,
         )
         .expect("cache hit");
-    assert_eq!(ctx.trust_backend, TrustBackend::PlatformWithHybridFallback);
+    assert_eq!(
+        ctx.meta.trust_backend,
+        TrustBackend::PlatformWithHybridFallback
+    );
 }
 
 /// `nts-upv` acceptance criterion: N concurrent
@@ -5695,7 +5622,7 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
                 next_session_generation(),
                 DELIVERED,
             );
-            (s.tls_key_exchange_group, s.tls_cipher_suite) = EXPECTED_TLS;
+            (s.meta.tls_key_exchange_group, s.meta.tls_cipher_suite) = EXPECTED_TLS;
             Ok((s, KePhaseTimings::default()))
         }
     };
@@ -5756,15 +5683,15 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
     );
     assert_eq!(
         (
-            query_outcome.tls_key_exchange_group,
-            query_outcome.tls_cipher_suite
+            query_outcome.meta.tls_key_exchange_group,
+            query_outcome.meta.tls_cipher_suite
         ),
         EXPECTED_TLS,
     );
     assert_eq!(
         (
-            warm_outcome.tls_key_exchange_group,
-            warm_outcome.tls_cipher_suite
+            warm_outcome.meta.tls_key_exchange_group,
+            warm_outcome.meta.tls_cipher_suite
         ),
         EXPECTED_TLS,
         "warm waiter must inherit the query leader's TLS telemetry",
@@ -6202,7 +6129,7 @@ fn run_leader_with_faulting_install_read(
               _r: Option<&PhaseReporter>| {
             let mut session =
                 make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4);
-            session.trust_backend = backend;
+            session.meta.trust_backend = backend;
             handshaken.store(true, Ordering::SeqCst);
             Ok((session, KePhaseTimings::default()))
         }
@@ -6654,7 +6581,7 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     // Pre-install a session with one cookie so the checkout phase
     // returns a cache hit and bypasses establish_session (no network).
     let mut session = make_test_session_with_cookies(host, 4460, next_session_generation(), 1);
-    session.trust_backend = TrustBackend::Custom;
+    session.meta.trust_backend = TrustBackend::Custom;
     table.install(&spec, session);
 
     let initial = nts_trust_status();
@@ -6698,7 +6625,7 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
         port: 4460,
     };
     let mut session2 = make_test_session_with_cookies(host2, 4460, next_session_generation(), 1);
-    session2.trust_backend = TrustBackend::Custom;
+    session2.meta.trust_backend = TrustBackend::Custom;
     table.install(&spec2, session2);
 
     let before_custom_client = nts_trust_status();
@@ -7541,10 +7468,12 @@ fn query_context_cookie_is_zeroizing_wrapped() {
             from_server_record: false,
         },
         aead_id: AES_SIV_CMAC_256,
-        trust_backend: super::TrustBackend::Platform,
-        ke_warnings: Vec::new(),
-        tls_key_exchange_group: None,
-        tls_cipher_suite: None,
+        meta: HandshakeMeta {
+            trust_backend: super::TrustBackend::Platform,
+            ke_warnings: Vec::new(),
+            tls_key_exchange_group: None,
+            tls_cipher_suite: None,
+        },
     };
     assert_zeroizing_vec(&ctx.cookie);
 }
@@ -8439,7 +8368,7 @@ fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
     let pre_gen = next_session_generation();
     let mut pre_session =
         make_test_session_with_cookies("pre-jni-bootstrap.test", 4460, pre_gen, 4);
-    pre_session.trust_backend = TrustBackend::WebpkiRoots;
+    pre_session.meta.trust_backend = TrustBackend::WebpkiRoots;
     pre_session.retire_on_android_platform_init = true;
     table.install(&spec, pre_session);
 
@@ -8460,7 +8389,7 @@ fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
         handshake_calls.fetch_add(1, Ordering::Relaxed);
         let mut upgraded =
             make_test_session_with_cookies("pre-jni-bootstrap.test", 4460, post_gen, 4);
-        upgraded.trust_backend = TrustBackend::Platform;
+        upgraded.meta.trust_backend = TrustBackend::Platform;
         upgraded.retire_on_android_platform_init = false;
         Ok((upgraded, KePhaseTimings::default()))
     };
@@ -8470,7 +8399,7 @@ fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
         .checkout_with_android_init(&clock, &spec, deadline, 4, &fake_handshake, &|| false)
         .expect("cache hit before JNI init");
     assert_eq!(ctx_before.session_generation, pre_gen);
-    assert_eq!(ctx_before.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(ctx_before.meta.trust_backend, TrustBackend::WebpkiRoots);
     assert_eq!(handshake_calls.load(Ordering::Relaxed), 0);
 
     // Once Android JNI bootstrap succeeds, the pre-init session is retired and
@@ -8479,7 +8408,7 @@ fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
         .checkout_with_android_init(&clock, &spec, deadline, 4, &fake_handshake, &|| true)
         .expect("re-handshake after JNI init");
     assert_eq!(ctx_after.session_generation, post_gen);
-    assert_eq!(ctx_after.trust_backend, TrustBackend::Platform);
+    assert_eq!(ctx_after.meta.trust_backend, TrustBackend::Platform);
     assert_eq!(handshake_calls.load(Ordering::Relaxed), 1);
 
     // Subsequent checkouts reuse the upgraded session without re-handshaking.
@@ -8500,7 +8429,7 @@ fn checkout_keeps_post_init_webpki_session_when_android_init_is_ready() {
     };
     let gen = next_session_generation();
     let mut session = make_test_session_with_cookies("post-jni-webpki.test", 4460, gen, 4);
-    session.trust_backend = TrustBackend::WebpkiRoots;
+    session.meta.trust_backend = TrustBackend::WebpkiRoots;
     session.retire_on_android_platform_init = false;
     table.install(&spec, session);
 
@@ -8522,7 +8451,7 @@ fn checkout_keeps_post_init_webpki_session_when_android_init_is_ready() {
         .checkout_with_android_init(&clock, &spec, deadline, 4, &unexpected_handshake, &|| true)
         .expect("cache hit must not retire post-init webpki session");
     assert_eq!(ctx.session_generation, gen);
-    assert_eq!(ctx.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(ctx.meta.trust_backend, TrustBackend::WebpkiRoots);
 }
 
 fn test_deadline_5s(clock: &SequentialReader) -> BootInstant {
@@ -8690,11 +8619,11 @@ fn checkout_post_init_waiters_discard_pre_init_ok_session_and_collapse_onto_one_
 
     let (leader_ctx, _) = leader.join().expect("leader").expect("pre-init leader ok");
     assert_eq!(leader_ctx.session_generation, pre_gen);
-    assert_eq!(leader_ctx.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(leader_ctx.meta.trust_backend, TrustBackend::WebpkiRoots);
     for waiter in waiters {
         let (ctx, _) = waiter.join().expect("waiter").expect("post-init waiter ok");
         assert_eq!(ctx.session_generation, post_gen);
-        assert_eq!(ctx.trust_backend, TrustBackend::Platform);
+        assert_eq!(ctx.meta.trust_backend, TrustBackend::Platform);
     }
     assert_eq!(pre_calls.load(Ordering::SeqCst), 1);
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
@@ -8761,7 +8690,7 @@ fn checkout_post_init_waiter_retries_after_pre_init_leader_error() {
         .expect("waiter thread")
         .expect("post-init waiter retries after UnknownIssuer and succeeds");
     assert_eq!(waiter_ctx.session_generation, post_gen);
-    assert_eq!(waiter_ctx.trust_backend, TrustBackend::Platform);
+    assert_eq!(waiter_ctx.meta.trust_backend, TrustBackend::Platform);
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -8853,11 +8782,11 @@ fn warm_cookies_post_init_waiter_retries_after_pre_init_webpki_or_error() {
             ));
         } else {
             let warm = leader_res.expect("pre-init warm ok");
-            assert_eq!(warm.trust_backend, TrustBackend::WebpkiRoots);
+            assert_eq!(warm.meta.trust_backend, TrustBackend::WebpkiRoots);
             assert_eq!(warm.fresh_cookies, 3);
         }
         let waiter_warm = waiter.join().expect("waiter").expect("post-init warm ok");
-        assert_eq!(waiter_warm.trust_backend, TrustBackend::Platform);
+        assert_eq!(waiter_warm.meta.trust_backend, TrustBackend::Platform);
         assert_eq!(waiter_warm.fresh_cookies, 8);
         assert_eq!(post_calls.load(Ordering::SeqCst), 1);
     }
@@ -8865,14 +8794,14 @@ fn warm_cookies_post_init_waiter_retries_after_pre_init_webpki_or_error() {
 
 fn pre_init_webpki_session(host: &str, gen: u64, cookies: usize) -> Session {
     let mut s = make_test_session_with_cookies(host, 4460, gen, cookies);
-    s.trust_backend = TrustBackend::WebpkiRoots;
+    s.meta.trust_backend = TrustBackend::WebpkiRoots;
     s.retire_on_android_platform_init = true;
     s
 }
 
 fn platform_session(host: &str, gen: u64, cookies: usize) -> Session {
     let mut s = make_test_session_with_cookies(host, 4460, gen, cookies);
-    s.trust_backend = TrustBackend::Platform;
+    s.meta.trust_backend = TrustBackend::Platform;
     s
 }
 
@@ -8895,11 +8824,11 @@ fn run_sf_op(
     if is_warm {
         table
             .warm_cookies_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|w| w.trust_backend)
+            .map(|w| w.meta.trust_backend)
     } else {
         table
             .checkout_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|(q, _)| q.trust_backend)
+            .map(|(q, _)| q.meta.trust_backend)
     }
 }
 
@@ -8928,7 +8857,7 @@ fn assert_no_retry_case(
                 return Err(classify_ke_failure(&lm, err_fn()));
             }
             let mut s = make_test_session_with_cookies(host, 4460, 1, 5);
-            s.trust_backend = TrustBackend::WebpkiRoots;
+            s.meta.trust_backend = TrustBackend::WebpkiRoots;
             Ok((s, KePhaseTimings::default()))
         };
         run_sf_op(&lt, &clock, &ls, is_warm, &hs, &|| false)
@@ -9128,12 +9057,12 @@ fn run_warm_delayed_post_init_case(retry_succeeds: bool) {
     let delayed_res = delayed.join().expect("delayed waiter");
     if retry_succeeds {
         assert_eq!(
-            fast_res.expect("fast ok").trust_backend,
+            fast_res.expect("fast ok").meta.trust_backend,
             TrustBackend::Platform
         );
         let dw = delayed_res.expect("delayed ok");
         assert_eq!(
-            (dw.trust_backend, dw.fresh_cookies),
+            (dw.meta.trust_backend, dw.fresh_cookies),
             (TrustBackend::Platform, 7)
         );
     } else {
@@ -9275,11 +9204,11 @@ fn run_sf_op_with_dl(
     if is_warm {
         table
             .warm_cookies_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|w| w.trust_backend)
+            .map(|w| w.meta.trust_backend)
     } else {
         table
             .checkout_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|(q, _)| q.trust_backend)
+            .map(|(q, _)| q.meta.trust_backend)
     }
 }
 
@@ -9770,7 +9699,7 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
     w2_rel.release();
     let w2_res = w2.join().expect("w2").expect("delayed adopted ok");
     assert_eq!(
-        (w2_res.trust_backend, w2_res.fresh_cookies),
+        (w2_res.meta.trust_backend, w2_res.fresh_cookies),
         (TrustBackend::Platform, 6)
     );
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
@@ -10301,7 +10230,6 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
                 },
             )?;
             assert!(session.retire_on_android_platform_init);
-            assert_eq!(session.verification_time, None);
             session.jar.put_many(vec![Zeroizing::new(vec![0xBB; 16])]);
             Ok((session, timings))
         } else {
@@ -10315,12 +10243,12 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
         })
     };
     let (ctx1, _) = checkout_now().expect("pre-init loopback checkout");
-    assert_eq!(ctx1.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(ctx1.meta.trust_backend, TrustBackend::WebpkiRoots);
     ok_server.join().expect("ok loopback server");
 
     // Pre-init follow-up MUST hit cache (proves retirement, not policy miss).
     let (ctx_cached, _) = checkout_now().expect("pre-init follow-up checkout hits cache");
-    assert_eq!(ctx_cached.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(ctx_cached.meta.trust_backend, TrustBackend::WebpkiRoots);
     assert_eq!(hs_calls.load(Ordering::SeqCst), 1);
 
     // Replenish one cookie so post-init checkout has a non-empty jar to retire.
@@ -10329,7 +10257,7 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
 
     init_ready.store(true, Ordering::SeqCst);
     let (ctx2, _) = checkout_now().expect("post-init checkout retires loopback pre-init session");
-    assert_eq!(ctx2.trust_backend, TrustBackend::Platform);
+    assert_eq!(ctx2.meta.trust_backend, TrustBackend::Platform);
     assert_eq!(hs_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -10383,7 +10311,10 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
         )
         .err()
         .expect("establish_session must surface loopback TLS failure");
-        assert_eq!(slot_err.retry_on_android_platform_init, uninit_jni);
+        assert_eq!(
+            slot_err.kind == SlotFailureKind::RetryOnAndroidInit,
+            uninit_jni
+        );
         assert!(matches!(
             slot_err.error,
             NtsError::KeProtocol {
@@ -10496,7 +10427,7 @@ fn checkout_never_ready_waiter_does_not_reuse_completed_successor_error() {
         .join()
         .expect("w2")
         .expect("never-ready sibling runs its own handshake instead of inheriting timeout");
-    assert_eq!(ctx2.trust_backend, TrustBackend::WebpkiRoots);
+    assert_eq!(ctx2.meta.trust_backend, TrustBackend::WebpkiRoots);
     assert_eq!(attempt_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -10604,7 +10535,7 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
         .join()
         .expect("w2")
         .expect("post-init waiter replaces completed pre-init timeout successor");
-    assert_eq!(ctx2.trust_backend, TrustBackend::Platform);
+    assert_eq!(ctx2.meta.trust_backend, TrustBackend::Platform);
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -10774,7 +10705,7 @@ fn spawn_failing_post_init_retry_waiter(
             .checkout_with_android_init(&clock, &spec, test_deadline_5s(&clock), 4, &hs, &|| {
                 init_ready.load(Ordering::SeqCst)
             })
-            .map(|(c, _)| c.trust_backend)
+            .map(|(c, _)| c.meta.trust_backend)
     })
 }
 
@@ -11120,17 +11051,6 @@ fn unrelated_waiter_does_not_retry_non_retry_slot_no_attempt_deadline() {
     run_unrelated_non_retry_no_attempt_case(true);
 }
 
-fn make_policy_session(
-    host: &str,
-    generation: u64,
-    cookies: usize,
-    verification_time: Option<VerificationTimePolicy>,
-) -> Session {
-    let mut s = make_test_session_with_cookies(host, 123, generation, cookies);
-    s.verification_time = verification_time;
-    s
-}
-
 mod floor_revalidation {
     use super::*;
     use crate::nts::ke::tests::loopback_preferred_aeads::{
@@ -11159,12 +11079,12 @@ mod floor_revalidation {
             host: "127.0.0.1".into(),
             port: 4460,
         };
-        let mut s = make_policy_session(&spec.host, 71, 2, floor(START));
+        let mut s = make_test_session_with_cookies(&spec.host, 123, 71, 2);
         s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
             test_leaf_der(),
         )]));
-        s.trust_backend = TrustBackend::WebpkiRoots;
-        table.install(&spec, s);
+        s.meta.trust_backend = TrustBackend::WebpkiRoots;
+        table.install_with_policy(&spec, floor(START), s);
         let target = SessionKey::new(session_key(&spec), floor(START + 1));
         (Arc::new(table), spec, target)
     }
@@ -11227,7 +11147,7 @@ mod floor_revalidation {
                         },
                     )
                 },
-                &|| false,
+                || false,
             )
             .unwrap()
     }
@@ -11270,8 +11190,11 @@ mod floor_revalidation {
                     assert_eq!(ctx.session_generation == first.session_generation, opt_in);
                     if opt_in {
                         assert_eq!(timing, KePhaseTimings::default());
-                        assert_eq!(ctx.tls_key_exchange_group, first.tls_key_exchange_group);
-                        assert_eq!(ctx.tls_cipher_suite, first.tls_cipher_suite);
+                        assert_eq!(
+                            ctx.meta.tls_key_exchange_group,
+                            first.meta.tls_key_exchange_group
+                        );
+                        assert_eq!(ctx.meta.tls_cipher_suite, first.meta.tls_cipher_suite);
                     }
                     previous = ctx.session_generation;
                 }
@@ -11348,7 +11271,7 @@ mod floor_revalidation {
                             loopback_floor_handshake,
                         )
                     },
-                    &|| false,
+                    || false,
                 )
                 .unwrap();
             assert_eq!(warm.fresh_cookies, 1);
@@ -11401,13 +11324,13 @@ mod floor_revalidation {
         // The lower floor was established later, but still before the query.
         // Comparing generation numbers to the failed one would miss it.
         for (at, generation) in [(START + 1, failed), (START, sibling)] {
-            let mut s = make_policy_session(&spec.host, generation, 2, floor(at));
+            let mut s = make_test_session_with_cookies(&spec.host, 123, generation, 2);
             s.ntpv4_port = udp.local_addr().unwrap().port();
-            s.trust_backend = TrustBackend::WebpkiRoots;
+            s.meta.trust_backend = TrustBackend::WebpkiRoots;
             s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
                 test_leaf_der(),
             )]));
-            client.table.install(&spec, s);
+            client.table.install_with_policy(&spec, floor(at), s);
         }
         expect_loopback_auth_failure(
             &client,
@@ -11456,11 +11379,11 @@ mod floor_revalidation {
                 requested,
                 &|s, _, _, _| {
                     Ok((
-                        make_policy_session(&s.host, 72, 3, requested),
+                        make_test_session_with_cookies(&s.host, 123, 72, 3),
                         KePhaseTimings::default(),
                     ))
                 },
-                &|| false,
+                || false,
             )
             .unwrap();
         assert_eq!(warm.fresh_cookies, 3);
@@ -11472,7 +11395,7 @@ mod floor_revalidation {
                 4,
                 requested,
                 &|_, _, _, _| panic!("exact hit should use the warm result"),
-                &|| false,
+                || false,
             )
             .unwrap();
         assert_eq!(ctx.session_generation, 72);
@@ -11499,11 +11422,11 @@ mod floor_revalidation {
                 expired,
                 &|s, _, _, _| {
                     Ok((
-                        make_policy_session(&s.host, 72, 2, expired),
+                        make_test_session_with_cookies(&s.host, 123, 72, 2),
                         KePhaseTimings::default(),
                     ))
                 },
-                &|| false,
+                || false,
             )
             .unwrap();
         assert_eq!(ctx.session_generation, 72);
@@ -11520,26 +11443,22 @@ mod floor_revalidation {
         let _shared = crate::nts::boottime::test_sync::shared();
         let clock = SequentialReader::bind();
         let bundled = TrustBackend::WebpkiRoots;
-        // Vary one field at a time on an otherwise eligible source. Keep the
-        // map key fixed so the last case tests the stored policy independently.
-        for (backend, retire, policy) in [
-            (TrustBackend::Platform, false, floor(START)),
-            (bundled, true, floor(START)),
-            (bundled, false, floor(START - 1)),
-        ] {
+        // Vary one field at a time on an otherwise eligible source. Policy
+        // mismatch is unrepresentable once `SessionKey::verification_time` is
+        // the single source of truth.
+        for (backend, retire) in [(TrustBackend::Platform, false), (bundled, true)] {
             let (table, spec, target) = fixture();
             let source = SessionKey::new(session_key(&spec), floor(START));
             {
                 let mut map = lock_recover(&table.map);
                 let session = map.get_mut(&source).unwrap();
-                session.trust_backend = backend;
+                session.meta.trust_backend = backend;
                 session.retire_on_android_platform_init = retire;
-                session.verification_time = policy;
             }
             let draw = table
                 .revalidated_draw(&clock, test_deadline_5s(&clock), &spec, &target)
                 .unwrap();
-            assert!(draw.is_none(), "{backend:?}, retire={retire}, {policy:?}");
+            assert!(draw.is_none(), "{backend:?}, retire={retire}");
             assert_eq!(lock_recover(&table.map)[&source].cookies_remaining(), 2);
         }
     }
@@ -11601,7 +11520,7 @@ mod floor_revalidation {
                 4,
                 policy,
                 &|_, _, _, _| panic!("unexpected KE"),
-                &|| false,
+                || false,
             )
             .unwrap()
             .0
@@ -11636,9 +11555,10 @@ mod floor_revalidation {
             );
         }
         assert_eq!(lock_recover(&table.map)[&key].cookies_remaining(), 2);
-        table.install(
+        table.install_with_policy(
             &spec,
-            make_policy_session(&spec.host, 72, 1, floor(START + 2)),
+            floor(START + 2),
+            make_test_session_with_cookies(&spec.host, 123, 72, 1),
         );
         table.evict_session(&host, 71, Some(72));
         let map = lock_recover(&table.map);
@@ -11654,10 +11574,10 @@ mod floor_revalidation {
         let host = session_key(&spec);
         let original = SessionKey::new(host.clone(), floor(START));
         let newer = SessionKey::new(host.clone(), floor(START + 1));
-        let mut session = make_policy_session(&spec.host, 72, 2, newer.verification_time);
-        session.trust_backend = TrustBackend::WebpkiRoots;
+        let mut session = make_test_session_with_cookies(&spec.host, 123, 72, 2);
+        session.meta.trust_backend = TrustBackend::WebpkiRoots;
         session.peer_chain = lock_recover(&table.map)[&original].peer_chain.clone();
-        table.install(&spec, session);
+        table.install_with_policy(&spec, newer.verification_time, session);
         assert_eq!(hit(&table, &spec, floor(START + 2)).session_generation, 72);
         lock_recover(&table.map).get_mut(&newer).unwrap().peer_chain = Some(Arc::from([]));
         let clock = SequentialReader::bind();
@@ -11670,7 +11590,11 @@ mod floor_revalidation {
         assert!(draw().is_none());
         lock_recover(&table.map).get_mut(&newer).unwrap().peer_chain = None;
         assert_eq!(draw().unwrap().session_generation, 71);
-        table.install(&spec, make_policy_session(&spec.host, 73, 1, floor(START)));
+        table.install_with_policy(
+            &spec,
+            floor(START),
+            make_test_session_with_cookies(&spec.host, 123, 73, 1),
+        );
         table.deposit_cookies(&host, 71, vec![Zeroizing::new(vec![0; 16])]);
         table.evict_session(&host, 71, Some(72));
         assert_eq!(lock_recover(&table.map)[&original].cookies_remaining(), 1);
@@ -11691,14 +11615,14 @@ mod floor_revalidation {
                 };
                 let evidence = lock_recover(&table.map)[&source].peer_chain.clone();
                 let session = |generation| {
-                    let mut s = make_policy_session(&spec.host, generation, 2, floor(START));
-                    s.trust_backend = TrustBackend::WebpkiRoots;
+                    let mut s = make_test_session_with_cookies(&spec.host, 123, generation, 2);
+                    s.meta.trust_backend = TrustBackend::WebpkiRoots;
                     s.peer_chain = evidence.clone();
                     s
                 };
                 let sibling = next_session_generation();
-                table.install(&other, session(sibling));
-                table.install(&spec, session(next_session_generation()));
+                table.install_with_policy(&other, floor(START), session(sibling));
+                table.install_with_policy(&spec, floor(START), session(next_session_generation()));
                 // The new KE has returned but has not yet been installed.
                 let pending = Cell::new(Some(session(0)));
                 let cutoff = next_session_generation();
@@ -11723,7 +11647,7 @@ mod floor_revalidation {
                             4,
                             floor(START),
                             &handshake,
-                            &|| false,
+                            || false,
                         )
                         .unwrap();
                 } else {
@@ -11735,7 +11659,7 @@ mod floor_revalidation {
                             4,
                             floor(START),
                             &handshake,
-                            &|| false,
+                            || false,
                         )
                         .unwrap();
                 }
@@ -11827,7 +11751,7 @@ mod floor_revalidation {
             };
             table.install(
                 &unrelated,
-                make_policy_session(&unrelated.host, 80, 1, None),
+                make_test_session_with_cookies(&unrelated.host, 123, 80, 1),
             );
             // Leave a single cookie. Pause the verifier after its verdict but
             // before it can re-lock the map, while another caller runs.
@@ -11856,19 +11780,25 @@ mod floor_revalidation {
                 Race::Invalidate => assert!(table.invalidate(&spec)),
                 Race::Clear => table.clear(),
                 Race::Replace => {
-                    table.install(&spec, make_policy_session(&spec.host, 72, 1, floor(START)));
+                    table.install_with_policy(
+                        &spec,
+                        floor(START),
+                        make_test_session_with_cookies(&spec.host, 123, 72, 1),
+                    );
                 }
-                Race::InstallTarget => table.install(
+                Race::InstallTarget => table.install_with_policy(
                     &spec,
-                    make_policy_session(&spec.host, 73, 1, target.verification_time),
+                    target.verification_time,
+                    make_test_session_with_cookies(&spec.host, 123, 73, 1),
                 ),
                 Race::LastCookie => {
                     assert_eq!(hit(&table, &spec, floor(START + 2)).session_generation, 71);
                 }
                 Race::SiblingRekey => {
-                    table.install(
+                    table.install_with_policy(
                         &spec,
-                        make_policy_session(&spec.host, 72, 1, floor(START + 2)),
+                        floor(START + 2),
+                        make_test_session_with_cookies(&spec.host, 123, 72, 1),
                     );
                     table.evict_session(&session_key(&spec), 72, Some(73));
                 }
@@ -11937,9 +11867,10 @@ mod floor_revalidation {
                 let other = table.clone();
                 let endpoint = spec.clone();
                 AFTER_FLOOR_CHECK.set(Some(Box::new(move || {
-                    other.install(
+                    other.install_with_policy(
                         &endpoint,
-                        make_policy_session(&endpoint.host, 72, 1, requested),
+                        requested,
+                        make_test_session_with_cookies(&endpoint.host, 123, 72, 1),
                     );
                 })));
                 BEFORE_QUERY_ELECTION.set(Some(Box::new(move || seconds.set(105))));
@@ -11950,7 +11881,7 @@ mod floor_revalidation {
                     4,
                     requested,
                     &|_, _, _, _| panic!("expired fallback must not start KE"),
-                    &|| false,
+                    || false,
                 );
                 assert!(matches!(
                     result,
@@ -12020,11 +11951,11 @@ mod floor_revalidation {
                             assert_eq!(d, deadline);
                             assert_eq!(clock.remaining_until(d).unwrap(), Duration::from_secs(4));
                             Ok((
-                                make_policy_session(&s.host, 72, 1, requested),
+                                make_test_session_with_cookies(&s.host, 123, 72, 1),
                                 KePhaseTimings::default(),
                             ))
                         },
-                        &|| false,
+                        || false,
                     );
                     match elapsed {
                         0 => assert!(matches!(
@@ -12086,7 +12017,7 @@ fn session_table_cache_enforces_verification_time_policy() {
          -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
             let n = calls.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             Ok((
-                make_policy_session(&s.host, n, 4, policy),
+                make_test_session_with_cookies(&s.host, 123, n, 4),
                 KePhaseTimings::default(),
             ))
         };
@@ -12098,7 +12029,7 @@ fn session_table_cache_enforces_verification_time_policy() {
                 4,
                 policy,
                 &hs,
-                &|| false,
+                || false,
             )
             .expect("checkout")
             .0
@@ -12133,7 +12064,11 @@ fn session_table_cache_enforces_verification_time_policy() {
     // On a fresh table seeded ONLY with Exact(floor2), AtLeast(floor1) MUST
     // NOT reuse Exact(floor2) even though floor2 > floor1.
     let exact_only_table = SessionTable::new();
-    exact_only_table.install(&spec, make_policy_session(&spec.host, 99, 4, exact_2));
+    exact_only_table.install_with_policy(
+        &spec,
+        exact_2,
+        make_test_session_with_cookies(&spec.host, 123, 99, 4),
+    );
     let exact_only_calls = AtomicUsize::new(0);
     let hs = |s: &NtsServerSpec,
               _: BootInstant,
@@ -12142,7 +12077,7 @@ fn session_table_cache_enforces_verification_time_policy() {
      -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
         exact_only_calls.fetch_add(1, Ordering::SeqCst);
         Ok((
-            make_policy_session(&s.host, 100, 4, at_least_1),
+            make_test_session_with_cookies(&s.host, 123, 100, 4),
             KePhaseTimings::default(),
         ))
     };
@@ -12154,7 +12089,7 @@ fn session_table_cache_enforces_verification_time_policy() {
             4,
             at_least_1,
             &hs,
-            &|| false,
+            || false,
         )
         .expect("atLeast must not reuse Exact cache");
     assert_eq!(exact_only_calls.load(Ordering::SeqCst), 1);
@@ -12199,7 +12134,7 @@ fn singleflight_coalesces_matching_at_least_floor() {
             e1.release();
             r1.wait_release(Duration::from_secs(5)).expect("release");
             Ok((
-                make_policy_session(&s.host, 10, 4, floor),
+                make_test_session_with_cookies(&s.host, 123, 10, 4),
                 KePhaseTimings::default(),
             ))
         };
@@ -12210,7 +12145,7 @@ fn singleflight_coalesces_matching_at_least_floor() {
             4,
             floor,
             &hs,
-            &|| false,
+            || false,
         )
     });
 
@@ -12239,7 +12174,7 @@ fn singleflight_coalesces_matching_at_least_floor() {
             4,
             floor,
             &hs,
-            &|| false,
+            || false,
         )
     });
 
@@ -12296,7 +12231,7 @@ fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
             4,
             None,
             &hs,
-            &|| false,
+            || false,
         )
     });
 
@@ -12313,7 +12248,7 @@ fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
      -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
         al_calls.fetch_add(1, Ordering::SeqCst);
         Ok((
-            make_policy_session(&s.host, 20, 4, floor),
+            make_test_session_with_cookies(&s.host, 123, 20, 4),
             KePhaseTimings::default(),
         ))
     };
@@ -12325,7 +12260,7 @@ fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
             4,
             floor,
             &hs_al,
-            &|| false,
+            || false,
         )
         .expect("AtLeast caller must succeed independently of in-flight unpinned failure");
     assert_eq!(al_calls.load(Ordering::SeqCst), 1);
@@ -12369,7 +12304,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
             e1.release();
             r1.wait_release(Duration::from_secs(5)).expect("release");
             Ok((
-                make_policy_session(&s.host, 30, 4, floor1),
+                make_test_session_with_cookies(&s.host, 123, 30, 4),
                 KePhaseTimings::default(),
             ))
         };
@@ -12380,7 +12315,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
             4,
             floor1,
             &hs,
-            &|| false,
+            || false,
         )
     });
 
@@ -12397,7 +12332,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
      -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
         high_calls.fetch_add(1, Ordering::SeqCst);
         Ok((
-            make_policy_session(&s.host, 31, 6, floor2),
+            make_test_session_with_cookies(&s.host, 123, 31, 6),
             KePhaseTimings::default(),
         ))
     };
@@ -12409,7 +12344,7 @@ fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
             4,
             floor2,
             &hs_high,
-            &|| false,
+            || false,
         )
         .expect("higher-floor warm must run its own handshake");
     assert_eq!(high_calls.load(Ordering::SeqCst), 1);
@@ -12454,11 +12389,11 @@ fn checkout_rechecks_a_missed_session_after_election() {
                 &|_, _, _, _| {
                     count.fetch_add(1, Ordering::SeqCst);
                     Ok((
-                        make_policy_session(&s.host, 40, 4, policy),
+                        make_test_session_with_cookies(&s.host, 123, 40, 4),
                         KePhaseTimings::default(),
                     ))
                 },
-                &|| false,
+                || false,
             )
             .unwrap();
         assert_eq!(ctx.session_generation, 40);
@@ -12475,11 +12410,11 @@ fn checkout_rechecks_a_missed_session_after_election() {
             &|_, _, _, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok((
-                    make_policy_session(&spec.host, 41, 4, policy),
+                    make_test_session_with_cookies(&spec.host, 123, 41, 4),
                     KePhaseTimings::default(),
                 ))
             },
-            &|| false,
+            || false,
         )
         .unwrap();
     assert_eq!(ctx.session_generation, 40);
@@ -12905,7 +12840,7 @@ fn spawn_blocking_policy_leader(
                 .wait_release(Duration::from_secs(5))
                 .expect("release");
             Ok((
-                make_policy_session(&sp.host, generation, 4, policy),
+                make_test_session_with_cookies(&sp.host, 123, generation, 4),
                 KePhaseTimings::default(),
             ))
         };
@@ -12916,7 +12851,7 @@ fn spawn_blocking_policy_leader(
             4,
             policy,
             &hs,
-            &|| false,
+            || false,
         )
     })
 }
@@ -12989,7 +12924,7 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
             4,
             floor2,
             &hs,
-            &|| {
+            || {
                 // Phase A probes readiness before acquiring the map lock.
                 if !first_lookup.replace(false) {
                     awake.send(()).unwrap();
@@ -13034,7 +12969,7 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
             4,
             floor2,
             &|_, _, _, _| panic!("delayed caller must hit Leader A's still-cached session"),
-            &|| false,
+            || false,
         )
         .expect("delayed AtLeast caller hits gen 40");
     assert_eq!(ctx_delayed.session_generation, 40);
@@ -13055,8 +12990,15 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
         Duration::from_secs(1_800_000_000),
     )));
     let table = SessionTable::new();
-    table.install(&spec, make_policy_session(&spec.host, 100, 1, None));
-    table.install(&spec, make_policy_session(&spec.host, 101, 1, floor));
+    table.install(
+        &spec,
+        make_test_session_with_cookies(&spec.host, 123, 100, 1),
+    );
+    table.install_with_policy(
+        &spec,
+        floor,
+        make_test_session_with_cookies(&spec.host, 123, 101, 1),
+    );
 
     // Deposit targets only gen 101 (AtLeast), leaving gen 100 (None) at 1 cookie.
     table.deposit_cookies(&host_port, 101, vec![Zeroizing::new(vec![9, 9])]);
@@ -13085,7 +13027,10 @@ fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate
     }
 
     // Re-install unpinned, then verify `invalidate(spec)` drops BOTH policies.
-    table.install(&spec, make_policy_session(&spec.host, 102, 1, None));
+    table.install(
+        &spec,
+        make_test_session_with_cookies(&spec.host, 123, 102, 1),
+    );
     assert!(table.invalidate(&spec));
     assert!(!table.invalidate(&spec));
     assert!(table.map.lock().expect("table lock").is_empty());
@@ -13115,8 +13060,15 @@ fn check_invalidation_order(clear: bool, immediate: bool) {
         Duration::from_secs(123),
     )));
     let key = SessionKey::new(session_key(&spec), floor);
-    table.install(&spec, make_policy_session(&spec.host, 38, 2, None));
-    table.install(&other, make_policy_session(&other.host, 39, 2, floor));
+    table.install(
+        &spec,
+        make_test_session_with_cookies(&spec.host, 123, 38, 2),
+    );
+    table.install_with_policy(
+        &other,
+        floor,
+        make_test_session_with_cookies(&other.host, 123, 39, 2),
+    );
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(BoundedRelease::new());
     let release = BoundedRelease::new();
@@ -13209,7 +13161,7 @@ fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
                         entered.send(()).unwrap();
                         gate.wait_release(Duration::from_secs(5)).unwrap();
                         Ok((
-                            make_policy_session(&sp.host, 40, 2, None),
+                            make_test_session_with_cookies(&sp.host, 123, 40, 2),
                             KePhaseTimings::default(),
                         ))
                     })
@@ -13245,7 +13197,7 @@ fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
                                 Duration::from_secs(1)
                             );
                             Ok((
-                                make_policy_session(&sp.host, 41, 2, None),
+                                make_test_session_with_cookies(&sp.host, 123, 41, 2),
                                 KePhaseTimings::default(),
                             ))
                         })
@@ -13297,7 +13249,7 @@ fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
             tx.send(()).unwrap();
             gate.wait_release(Duration::from_secs(5)).unwrap();
             Ok((
-                make_policy_session(&sp.host, 40, 2, None),
+                make_test_session_with_cookies(&sp.host, 123, 40, 2),
                 KePhaseTimings::default(),
             ))
         })
@@ -13307,7 +13259,10 @@ fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
     // No cached entry, but this must still retire the active handshake.
     assert!(!table.invalidate(&spec));
-    table.install(&spec, make_policy_session(&spec.host, 41, 3, None));
+    table.install(
+        &spec,
+        make_test_session_with_cookies(&spec.host, 123, 41, 3),
+    );
     release.release();
     assert_eq!(warm.join().unwrap(), 2);
     assert_eq!(
@@ -13533,7 +13488,7 @@ fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
             port: 4460,
         };
         let key = SessionKey::unpinned(&session_key(&spec));
-        let mut original = make_policy_session(&spec.host, 1, 2, None);
+        let mut original = make_test_session_with_cookies(&spec.host, 123, 1, 2);
         original.atime = clock.instant().unwrap();
         lock_recover(&table.map).insert(key.clone(), original);
         for i in 1..=64 {
@@ -13550,11 +13505,11 @@ fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
                     floor,
                     &|sp, _, _, _| {
                         Ok((
-                            make_policy_session(&sp.host, i + 1, 2, floor),
+                            make_test_session_with_cookies(&sp.host, 123, i + 1, 2),
                             KePhaseTimings::default(),
                         ))
                     },
-                    &|| false,
+                    || false,
                 )
                 .unwrap();
             let map = lock_recover(&table.map);
@@ -13576,7 +13531,10 @@ fn checkout_retires_foreign_generation_session_and_rehandshakes() {
         port: 4460,
     };
     let table = SessionTable::new();
-    table.install(&spec, make_policy_session(&spec.host, 200, 4, None));
+    table.install(
+        &spec,
+        make_test_session_with_cookies(&spec.host, 123, 200, 4),
+    );
 
     // Advance the clock generation so the cached entry's `atime` is foreign.
     crate::nts::boottime::invalidate_generation();
@@ -13590,7 +13548,7 @@ fn checkout_retires_foreign_generation_session_and_rehandshakes() {
      -> Result<(Session, KePhaseTimings), HandshakeSlotErr> {
         calls.fetch_add(1, Ordering::SeqCst);
         Ok((
-            make_policy_session(&s.host, 201, 4, None),
+            make_test_session_with_cookies(&s.host, 123, 201, 4),
             KePhaseTimings::default(),
         ))
     };
@@ -13602,7 +13560,7 @@ fn checkout_retires_foreign_generation_session_and_rehandshakes() {
             4,
             None,
             &hs,
-            &|| false,
+            || false,
         )
         .expect("foreign-generation entry must be retired and re-handshaken");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
