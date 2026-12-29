@@ -265,6 +265,28 @@ tarball.
   directly over borrowed slices from `Zeroizing` plaintext before
   copying accepted cookies into `Zeroizing<Vec<u8>>`
   ([#542](https://github.com/nick-llewellyn/nts/pull/542)).
+- **NTP reply parsing now accepts short encrypted extension fields
+  (RFC 8915 §5.6) and ignores unauthenticated trailing extension fields
+  after the Authenticator (RFC 8915 §5.7).** Previously, authenticated
+  replies containing an encrypted extension field shorter than 16
+  octets or any unauthenticated extension field after the NTS
+  Authenticator were discarded (causing queries to wait out the
+  remaining budget and fail with `NtsError.ntpProtocol`). Decrypted
+  extension fields now use a 4-octet minimum (multiple of 4) while
+  unencrypted outer extension fields keep the 16-octet RFC 7822
+  minimum (encrypted cookies shorter than 12 octets are skipped without
+  rejecting the time sample, counted on
+  `ServerResponse::undersized_cookies_dropped`, and logged as an
+  aggregate warning per response since RFC 7822 outer padding on the
+  next request would alter them), and well-formed unauthenticated
+  extension fields following the Authenticator are ignored without
+  affecting Unique Identifier matching, AAD coverage, or harvested
+  cookies. The `nts::ntp` cookie-drop warning (both oversized and
+  undersized) now attributes drops to the NTP endpoint using separate
+  `host=<ntpv4_host> port=<ntpv4_port>` fields rather than the previous
+  `host=<KE host:port>` layout, so log filters matching the old
+  `host=<KE host:port>` format should be updated
+  ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
 
 ### Changed
 

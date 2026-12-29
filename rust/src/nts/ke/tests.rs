@@ -6114,70 +6114,7 @@ pub(crate) mod loopback_preferred_aeads {
         spawn_ke_reply_server_with_post_action(reply, LoopbackPostReply::CleanCloseNotify)
     }
 
-    /// Thread-scoped log capture `(target, message)` for verifying handshake
-    /// log output without interfering with parallel unit tests.
-    fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(String, String)>)
-    where
-        F: FnOnce() -> R,
-    {
-        use std::cell::RefCell;
-        use std::sync::Once;
-
-        thread_local! {
-            static THREAD_LOGS: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
-        }
-
-        struct ThreadCaptureLogger;
-
-        static INIT: Once = Once::new();
-        static LOGGER: ThreadCaptureLogger = ThreadCaptureLogger;
-
-        impl log::Log for ThreadCaptureLogger {
-            fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-                THREAD_LOGS.with(|cell| cell.try_borrow().is_ok_and(|slot| slot.is_some()))
-            }
-
-            fn log(&self, record: &log::Record<'_>) {
-                if !self.enabled(record.metadata()) {
-                    return;
-                }
-                let target = record.target().to_owned();
-                let message = format!("{}", record.args());
-                THREAD_LOGS.with(|cell| {
-                    if let Ok(mut slot) = cell.try_borrow_mut() {
-                        if let Some(buf) = slot.as_mut() {
-                            buf.push((target, message));
-                        }
-                    }
-                });
-            }
-
-            fn flush(&self) {}
-        }
-
-        struct CaptureGuard;
-        impl Drop for CaptureGuard {
-            fn drop(&mut self) {
-                THREAD_LOGS.with(|cell| {
-                    *cell.borrow_mut() = None;
-                });
-            }
-        }
-
-        INIT.call_once(|| {
-            log::set_logger(&LOGGER).expect("install test log capture logger");
-            log::set_max_level(log::LevelFilter::Trace);
-        });
-
-        THREAD_LOGS.with(|cell| {
-            *cell.borrow_mut() = Some(Vec::new());
-        });
-        let guard = CaptureGuard;
-        let result = f();
-        let captured = THREAD_LOGS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
-        drop(guard);
-        (result, captured)
-    }
+    use crate::nts::test_helpers::capture_thread_logs;
 
     /// End-to-end loopback regression for `nts-lge4.11`: a real TLS 1.3
     /// NTS-KE server returning a `Server` record with a newline must fail
@@ -6214,8 +6151,10 @@ pub(crate) mod loopback_preferred_aeads {
         assert_eq!(outcome.ntpv4_host, valid_host);
         if log::STATIC_MAX_LEVEL >= log::LevelFilter::Info {
             assert!(
-                valid_logs.iter().any(|(target, msg)| {
-                    target == "nts::ke" && msg.contains(&format!("ntp_host={valid_host}"))
+                valid_logs.iter().any(|(level, target, msg)| {
+                    *level == log::Level::Info
+                        && target == "nts::ke"
+                        && msg.contains(&format!("ntp_host={valid_host}"))
                 }),
                 "log capture positive control failed to observe nts::ke ntp_host={valid_host} in {valid_logs:?}",
             );
@@ -6227,9 +6166,9 @@ pub(crate) mod loopback_preferred_aeads {
                 log::warn!(target: "nts::ke", "capture-probe");
             });
             assert!(
-                warn_logs
-                    .iter()
-                    .any(|(target, msg)| target == "nts::ke" && msg == "capture-probe"),
+                warn_logs.iter().any(|(level, target, msg)| {
+                    *level == log::Level::Warn && target == "nts::ke" && msg == "capture-probe"
+                }),
                 "log capture WARN probe failed under release log-strip: {warn_logs:?}",
             );
         }
@@ -6266,14 +6205,16 @@ pub(crate) mod loopback_preferred_aeads {
         assert!(
             bad_logs
                 .iter()
-                .all(|(_, msg)| !msg.contains(sentinel) && !msg.contains(bad_prefix)),
+                .all(|(_, _, msg)| !msg.contains(sentinel) && !msg.contains(bad_prefix)),
             "injected Server payload leaked into handshake logs: {bad_logs:?}",
         );
         assert!(
             bad_logs
                 .iter()
-                .filter(|(target, _)| target.starts_with("nts::") || target.starts_with("nts_rust"))
-                .all(|(_, msg)| !msg.contains('\n') && !msg.contains("ntp_host=")),
+                .filter(|(_, target, _)| {
+                    target.starts_with("nts::") || target.starts_with("nts_rust")
+                })
+                .all(|(_, _, msg)| !msg.contains('\n') && !msg.contains("ntp_host=")),
             "unexpected nts log line emitted for invalid Server record: {bad_logs:?}",
         );
         match crate::api::nts::NtsError::from(err) {

@@ -20,9 +20,11 @@
 //! would mean extending the `AeadKey` algorithm-dispatch enum with a
 //! fuzz-only variant — which `AeadKey::from_keying_material`'s docs
 //! pin as intentionally not extended. The post-AEAD surface this
-//! forgoes is small and covered elsewhere: `parse_extensions` on the
-//! decrypted plaintext is the sibling `parse_extensions` target's
-//! whole input space, and the remaining post-AEAD arms are simple
+//! forgoes is small and covered elsewhere: decrypted plaintext extension
+//! parsing (RFC 8915 §5.6 4-octet minimum, `ENCRYPTED_EXT_MIN_TOTAL`) is
+//! exercised directly by the sibling `parse_extensions` fuzz target via
+//! `parse_encrypted_extensions` alongside the 16-octet outer
+//! `parse_extensions` sweep, and the remaining post-AEAD arms are simple
 //! field checks pinned by unit tests.
 //!
 //! Property under test: `parse_server_response` must never panic,

@@ -5740,27 +5740,35 @@ fn fresh_request_uid_and_nonce(nonce_len: usize) -> Result<([u8; UID_LEN], Vec<u
     Ok((uid, nonce))
 }
 
-/// Warn when the server issued cookies past
-/// [`crate::nts::cookies::MAX_COOKIE_LEN`].
+/// Warn when the server issued cookies outside the accepted length bounds
+/// ([`crate::nts::ntp::MIN_REQUEST_COOKIE_LEN`]..=[`crate::nts::cookies::MAX_COOKIE_LEN`]).
 ///
-/// `parse_server_response` filters those entries rather than failing
-/// the packet: the sample is AEAD-authenticated and sound, and
-/// discarding it would trade a real synchronisation for cookies the
-/// client is free to ignore. The trade-off is that the pool refills
-/// slower than the placeholder count implies, so the drop is logged
-/// rather than left silent.
-fn log_oversized_cookie_drops(response: &crate::nts::ntp::ServerResponse, key: &str) {
-    if response.oversized_cookies_dropped == 0 {
-        return;
+/// `parse_server_response` filters oversized and undersized cookies rather
+/// than failing the packet: the sample is AEAD-authenticated and sound,
+/// and discarding it would trade a real synchronisation for cookies the
+/// client is free to ignore. The trade-off is that the pool refills slower
+/// than the placeholder count implies (and may drain to empty, forcing
+/// fresh NTS-KE handshakes), so both aggregate counts are logged per
+/// response without ever logging cookie bytes.
+fn log_cookie_drops(response: &crate::nts::ntp::ServerResponse, host: &str, port: u16) {
+    if response.oversized_cookies_dropped > 0 {
+        log::warn!(
+            target: "nts::ntp",
+            "server sent {} cookie(s) over the {}-byte cap; dropped: host={host} port={port} kept={}",
+            response.oversized_cookies_dropped,
+            crate::nts::cookies::MAX_COOKIE_LEN,
+            response.fresh_cookies.len(),
+        );
     }
-    log::warn!(
-        target: "nts::ntp",
-        "server sent {} cookie(s) over the {}-byte cap; dropped: host={} kept={}",
-        response.oversized_cookies_dropped,
-        crate::nts::cookies::MAX_COOKIE_LEN,
-        key,
-        response.fresh_cookies.len(),
-    );
+    if response.undersized_cookies_dropped > 0 {
+        log::warn!(
+            target: "nts::ntp",
+            "server sent {} cookie(s) below the {}-byte minimum; dropped: host={host} port={port} kept={}",
+            response.undersized_cookies_dropped,
+            crate::nts::ntp::MIN_REQUEST_COOKIE_LEN,
+            response.fresh_cookies.len(),
+        );
+    }
 }
 
 /// How long a query keeps listening after a reply that asks for a new
@@ -6312,7 +6320,7 @@ where
         }));
     }
 
-    log_oversized_cookie_drops(&response, &key);
+    log_cookie_drops(&response, &ctx.ntpv4_host, ctx.ntpv4_port);
 
     let fresh_count = response.fresh_cookies.len() as u32;
     table.deposit_cookies(&key, session_generation, response.fresh_cookies);

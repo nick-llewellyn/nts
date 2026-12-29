@@ -170,3 +170,73 @@ pub(crate) fn craft_unauthenticated_ntsn(uid_extension: Option<&[u8]>) -> Vec<u8
     }
     packet
 }
+
+/// Thread-scoped log capture `(level, target, message)` shared across unit
+/// test modules in the `nts_rust` test binary. Keeping a single
+/// `log::set_logger` installation here prevents `SetLoggerError` panics when
+/// multiple test modules inspect log records in the same binary.
+#[cfg(test)]
+pub(crate) fn capture_thread_logs<F, R>(f: F) -> (R, Vec<(log::Level, String, String)>)
+where
+    F: FnOnce() -> R,
+{
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    thread_local! {
+        static THREAD_LOGS: RefCell<Option<Vec<(log::Level, String, String)>>> =
+            const { RefCell::new(None) };
+    }
+
+    struct ThreadCaptureLogger;
+
+    static INIT: Once = Once::new();
+    static LOGGER: ThreadCaptureLogger = ThreadCaptureLogger;
+
+    impl log::Log for ThreadCaptureLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            THREAD_LOGS.with(|cell| cell.try_borrow().is_ok_and(|slot| slot.is_some()))
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            let level = record.level();
+            let target = record.target().to_owned();
+            let message = format!("{}", record.args());
+            THREAD_LOGS.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if let Some(buf) = slot.as_mut() {
+                        buf.push((level, target, message));
+                    }
+                }
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            THREAD_LOGS.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    INIT.call_once(|| {
+        log::set_logger(&LOGGER).expect("install test log capture logger");
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+
+    THREAD_LOGS.with(|cell| {
+        *cell.borrow_mut() = Some(Vec::new());
+    });
+    let guard = CaptureGuard;
+    let result = f();
+    let captured = THREAD_LOGS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+    drop(guard);
+    (result, captured)
+}

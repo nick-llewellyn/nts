@@ -13496,3 +13496,254 @@ fn frb_sse_decode_verification_time_matches_canonical_wire_frames() {
         );
     }
 }
+
+/// Pin that `log_cookie_drops` logs aggregate `WARN` records on `nts::ntp`
+/// for both oversized (> `MAX_COOKIE_LEN`) and undersized
+/// (< `MIN_REQUEST_COOKIE_LEN`) encrypted cookies independently, stays
+/// silent when neither counter is non-zero, and never logs cookie bytes.
+#[test]
+fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_bytes() {
+    use crate::nts::ntp::{NtpHeader, ServerResponse, MIN_REQUEST_COOKIE_LEN};
+    use crate::nts::test_helpers::capture_thread_logs;
+    use zeroize::Zeroizing;
+
+    let secret_marker = b"COOKIE-SECRET-MARKER-DO-NOT-LOG";
+    let secret_debug = format!("{secret_marker:?}");
+    let secret_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        secret_marker[0], secret_marker[1], secret_marker[2], secret_marker[3],
+    );
+    let assert_no_cookie_leak = |records: &[(log::Level, String, String)]| {
+        for (_, _, msg) in records {
+            assert!(
+                !msg.contains("COOKIE-SECRET-MARKER"),
+                "ASCII cookie marker leaked into log: {msg:?}",
+            );
+            assert!(
+                !msg.contains(&secret_debug),
+                "Debug byte-list cookie representation leaked into log: {msg:?}",
+            );
+            assert!(
+                !msg.to_ascii_lowercase().contains(&secret_hex),
+                "hex cookie prefix leaked into log: {msg:?}",
+            );
+        }
+    };
+    let base_response = |oversized: usize, undersized: usize| ServerResponse {
+        header: NtpHeader::client_request(0),
+        unique_id: vec![0xAA; 32],
+        fresh_cookies: vec![Zeroizing::new(secret_marker.to_vec())],
+        oversized_cookies_dropped: oversized,
+        undersized_cookies_dropped: undersized,
+    };
+
+    // Zero drops -> no warnings.
+    let (_, clean_logs) = capture_thread_logs(|| {
+        super::log_cookie_drops(&base_response(0, 0), "ntp.example", 123);
+    });
+    assert!(
+        clean_logs.is_empty(),
+        "zero drops must not emit logs: {clean_logs:?}",
+    );
+
+    // Undersized drops only -> single aggregate WARN naming minimum,
+    // host, kept count, and never leaking cookie bytes.
+    let (_, under_logs) = capture_thread_logs(|| {
+        super::log_cookie_drops(&base_response(0, 3), "ntp.under.example", 123);
+    });
+    assert_eq!(
+        under_logs.len(),
+        1,
+        "expected 1 undersized warning, got {under_logs:?}",
+    );
+    assert_eq!(under_logs[0].0, log::Level::Warn);
+    assert_eq!(under_logs[0].1, "nts::ntp");
+    assert!(
+        under_logs[0].2.contains(&format!(
+            "3 cookie(s) below the {MIN_REQUEST_COOKIE_LEN}-byte minimum"
+        )),
+        "missing aggregate undersized drop message: {:?}",
+        under_logs[0].2,
+    );
+    assert!(under_logs[0].2.contains("host=ntp.under.example port=123"));
+    assert!(under_logs[0].2.contains("kept=1"));
+    assert_no_cookie_leak(&under_logs);
+
+    // Oversized drops only -> single aggregate WARN with existing wording
+    // (IPv6 literal stays unambiguous with separate host/port fields).
+    let (_, over_logs) = capture_thread_logs(|| {
+        super::log_cookie_drops(&base_response(2, 0), "2001:db8::1", 123);
+    });
+    assert_eq!(
+        over_logs.len(),
+        1,
+        "expected 1 oversized warning, got {over_logs:?}",
+    );
+    assert_eq!(over_logs[0].0, log::Level::Warn);
+    assert_eq!(over_logs[0].1, "nts::ntp");
+    assert!(
+        over_logs[0].2.contains(&format!(
+            "2 cookie(s) over the {}-byte cap",
+            crate::nts::cookies::MAX_COOKIE_LEN
+        )),
+        "missing aggregate oversized drop message: {:?}",
+        over_logs[0].2,
+    );
+    assert!(over_logs[0].2.contains("host=2001:db8::1 port=123"));
+    assert!(over_logs[0].2.contains("kept=1"));
+    assert_no_cookie_leak(&over_logs);
+
+    // Both drops in one response -> two independent aggregate WARNs.
+    let (_, both_logs) = capture_thread_logs(|| {
+        super::log_cookie_drops(&base_response(1, 2), "ntp.both.example", 123);
+    });
+    assert_eq!(
+        both_logs.len(),
+        2,
+        "expected 2 independent warnings, got {both_logs:?}",
+    );
+    assert!(both_logs.iter().all(|(lvl, _, _)| *lvl == log::Level::Warn));
+    assert!(both_logs
+        .iter()
+        .any(|(_, t, m)| t == "nts::ntp" && m.contains("1 cookie(s) over the")));
+    assert!(both_logs
+        .iter()
+        .any(|(_, t, m)| t == "nts::ntp" && m.contains("2 cookie(s) below the")));
+    assert_no_cookie_leak(&both_logs);
+}
+
+/// Build an authenticated NTP reply for `req` (sealed under the all-zero S2C
+/// key of [`make_test_session`]) containing 1 conforming cookie, 1 undersized
+/// (4-byte) cookie, and 1 oversized cookie (`MAX_COOKIE_LEN + 1` bytes).
+fn seal_mixed_cookie_drop_reply(req: &[u8]) -> Vec<u8> {
+    use crate::nts::ntp::{
+        encode_authenticator_body, encode_extension, ext_type, mode, parse_extensions, NtpHeader,
+        HEADER_LEN, VERSION_4,
+    };
+
+    let req_hdr_bytes: [u8; HEADER_LEN] = req[..HEADER_LEN].try_into().expect("NTP header");
+    let req_t1 = NtpHeader::from_bytes(&req_hdr_bytes).transmit_timestamp;
+    let req_uid = parse_extensions(&req[HEADER_LEN..])
+        .expect("parse request extensions")
+        .into_iter()
+        .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
+        .expect("request UID")
+        .body;
+
+    let s2c = AeadKey::from_keying_material(aead_ids::AES_SIV_CMAC_256, &[0u8; 32])
+        .expect("S2C key matching make_test_session");
+    let mut reply_hdr = NtpHeader::client_request(0xCAFE_BABE_1234_5678);
+    reply_hdr.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+    reply_hdr.stratum = 1;
+    reply_hdr.origin_timestamp = req_t1;
+    reply_hdr.receive_timestamp = 0xCAFE_BABE_1234_0000;
+    reply_hdr.transmit_timestamp = 0xCAFE_BABE_1234_5678;
+
+    let mut packet = reply_hdr.to_bytes().to_vec();
+    packet.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &req_uid));
+
+    let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &[0x42u8; 16]);
+    plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x44]);
+    let oversized = vec![0xDDu8; crate::nts::cookies::MAX_COOKIE_LEN + 1];
+    plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &oversized));
+
+    let mut nonce = vec![0u8; s2c.nonce_len()];
+    getrandom::fill(&mut nonce).expect("generate reply nonce");
+    let ct = s2c.seal_packet(&packet, &nonce, &plaintext).expect("seal");
+    let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+    packet.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+    packet
+}
+
+/// Loopback regression for `nts_query_inner`: when a cached session's KE
+/// endpoint (`spec.host`/`spec.port`) differs from its redirected NTPv4
+/// endpoint (`ctx.ntpv4_host`/`ctx.ntpv4_port`), cookie-drop `WARN` logs
+/// must attribute the drops to the NTP endpoint rather than the KE endpoint.
+#[test]
+fn query_cookie_drop_warning_logs_ntp_endpoint_not_ke_endpoint() {
+    use crate::nts::ntp::MIN_REQUEST_COOKIE_LEN;
+    use crate::nts::test_helpers::capture_thread_logs;
+    use std::net::UdpSocket;
+    use std::thread;
+
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let server = UdpSocket::bind("127.0.0.1:0").expect("bind loopback NTP server");
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set server read timeout");
+    let ntp_port = server.local_addr().expect("server local addr").port();
+
+    let ke_host = "ke.redirect.example";
+    let ke_port: u16 = if ntp_port == 4460 { 4461 } else { 4460 };
+
+    let client = NtsClient::new();
+    let key = SessionKey::unpinned(&format!("{ke_host}:{ke_port}"));
+    let mut session = make_test_session("127.0.0.1", ntp_port, next_session_generation());
+    session.jar.put_many([vec![0xEF; 64]]);
+    lock_recover(&client.table.map).insert(key, session);
+
+    let handler = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, src) = server.recv_from(&mut buf).expect("server recv_from");
+        let reply = seal_mixed_cookie_drop_reply(&buf[..n]);
+        server.send_to(&reply, src).expect("send reply");
+    });
+
+    let (result, logs) = capture_thread_logs(|| {
+        client.query(
+            NtsServerSpec {
+                host: ke_host.to_owned(),
+                port: ke_port,
+            },
+            2_000,
+            64,
+            None,
+        )
+    });
+    handler.join().expect("server thread panicked");
+
+    let sample = result.expect("query with mixed cookie drops must still succeed");
+    assert_eq!(sample.fresh_cookies, 1);
+
+    let ntp_warns: Vec<&str> = logs
+        .iter()
+        .filter(|(lvl, target, _)| *lvl == log::Level::Warn && target == "nts::ntp")
+        .map(|(_, _, msg)| msg.as_str())
+        .collect();
+    assert_eq!(
+        ntp_warns.len(),
+        2,
+        "expected both undersized and oversized nts::ntp warnings, got {ntp_warns:?}",
+    );
+    let expected_endpoint = format!("host=127.0.0.1 port={ntp_port} ");
+    let expected_port_field = format!("port={ntp_port}");
+    let ke_port_field = format!("port={ke_port}");
+    assert!(
+        ntp_warns.iter().any(|m| m.contains(&format!(
+            "1 cookie(s) below the {MIN_REQUEST_COOKIE_LEN}-byte minimum"
+        ))),
+        "missing undersized warning in {ntp_warns:?}",
+    );
+    assert!(
+        ntp_warns.iter().any(|m| m.contains(&format!(
+            "1 cookie(s) over the {}-byte cap",
+            crate::nts::cookies::MAX_COOKIE_LEN
+        ))),
+        "missing oversized warning in {ntp_warns:?}",
+    );
+    for msg in &ntp_warns {
+        let tokens: Vec<&str> = msg.split_whitespace().collect();
+        assert!(
+            msg.contains(&expected_endpoint) && tokens.contains(&expected_port_field.as_str()),
+            "warning must attribute drops to NTP endpoint ({expected_endpoint}): {msg:?}",
+        );
+        assert!(
+            tokens.contains(&"kept=1"),
+            "missing kept count token: {msg:?}",
+        );
+        assert!(
+            !msg.contains(ke_host) && !tokens.contains(&ke_port_field.as_str()),
+            "warning must not attribute NTP reply to KE endpoint ({ke_host}:{ke_port}): {msg:?}",
+        );
+    }
+}

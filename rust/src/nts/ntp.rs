@@ -16,8 +16,22 @@ use super::aead::{AeadError, AeadKey, TAG_LEN};
 /// Length of the fixed NTPv4 header preceding any extensions (RFC 5905 §7.3).
 pub const HEADER_LEN: usize = 48;
 
-/// RFC 7822 §7.5 minimum extension-field length (header + padded body).
+/// RFC 7822 §7.5 minimum unencrypted NTPv4 extension-field length (header + padded body).
 pub const EXT_MIN_TOTAL: usize = 16;
+
+/// RFC 8915 §5.6 minimum encrypted extension-field length inside the NTS
+/// Authenticator plaintext (4-octet header; zero-length body permitted,
+/// total must remain a multiple of 4 octets).
+pub const ENCRYPTED_EXT_MIN_TOTAL: usize = EXT_HEADER_LEN;
+
+/// Minimum cookie body length that can be echoed verbatim in an unencrypted
+/// RFC 7822 §7.5 client-request `NTS_COOKIE` extension (16-octet outer
+/// extension minus 4-octet header = 12 octets). Shorter encrypted cookie
+/// bodies would be zero-padded by [`encode_extension`] on the next request,
+/// mutating the opaque token, so [`parse_server_response`] skips them
+/// without rejecting the authenticated time sample and records the count on
+/// [`ServerResponse::undersized_cookies_dropped`].
+pub const MIN_REQUEST_COOKIE_LEN: usize = EXT_MIN_TOTAL - EXT_HEADER_LEN;
 
 /// RFC 5905 §7.3 extension-field header length (Field Type + Length).
 pub const EXT_HEADER_LEN: usize = 4;
@@ -188,7 +202,6 @@ pub enum NtpError {
     /// invariant load-bearing for every caller.
     DuplicateUniqueIdentifier,
     MissingAuthenticator,
-    AuthenticatorNotLast,
     MalformedAuthenticator,
     EmptyNonce,
     /// Server's `origin_timestamp` did not echo the client's `transmit_timestamp`.
@@ -269,7 +282,6 @@ impl NtpError {
             | Self::UniqueIdentifierMismatch
             | Self::DuplicateUniqueIdentifier
             | Self::MissingAuthenticator
-            | Self::AuthenticatorNotLast
             | Self::MalformedAuthenticator
             | Self::EmptyNonce
             | Self::StaleCookie
@@ -307,7 +319,6 @@ impl NtpError {
             | Self::UniqueIdentifierMismatch
             | Self::DuplicateUniqueIdentifier
             | Self::MissingAuthenticator
-            | Self::AuthenticatorNotLast
             | Self::MalformedAuthenticator
             | Self::EmptyNonce
             | Self::OriginTimestampMismatch { .. }
@@ -332,7 +343,6 @@ impl std::fmt::Display for NtpError {
                 f.write_str("response carries more than one Unique Identifier extension")
             }
             Self::MissingAuthenticator => f.write_str("response lacks Authenticator extension"),
-            Self::AuthenticatorNotLast => f.write_str("Authenticator must be last extension"),
             Self::MalformedAuthenticator => f.write_str("Authenticator body malformed"),
             Self::EmptyNonce => f.write_str("nonce must be non-empty"),
             Self::OriginTimestampMismatch { expected, actual } => write!(
@@ -430,15 +440,19 @@ pub struct RawExt {
 /// Validate a sequence of NTPv4 extension fields starting at `bytes[0]` and
 /// return borrowed `(field_type, body)` slices pointing into `bytes`.
 ///
-/// Each header is validated (`length` must be a multiple of 4, ≥ 16, and
-/// within remaining bytes). Returning borrowed slices lets callers on
-/// secret-bearing buffers (such as [`parse_server_response`] over AEAD
-/// `Zeroizing` plaintext) validate every extension header before allocating
-/// any copy, so a truncated or malformed trailing extension never drops
-/// previously copied cookie bytes without zeroizing them, and non-cookie or
-/// oversized encrypted extensions are never copied out of the `Zeroizing`
-/// plaintext buffer at all.
-fn parse_extension_slices(bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtpError> {
+/// Each header is validated (`length` must be a multiple of 4, at least
+/// `min_total` — [`EXT_MIN_TOTAL`] (16) for cleartext RFC 7822 extension
+/// fields or [`ENCRYPTED_EXT_MIN_TOTAL`] (4) for decrypted RFC 8915 §5.6
+/// encrypted extension fields — and within remaining bytes). Returning
+/// borrowed slices lets callers on secret-bearing buffers (such as
+/// [`parse_server_response`] over AEAD `Zeroizing` plaintext) validate every
+/// extension header before allocating any copy, so a truncated or malformed
+/// trailing extension never drops previously copied cookie bytes without
+/// zeroizing them, and non-cookie, undersized, or oversized encrypted
+/// extensions are never copied out of the `Zeroizing` plaintext buffer at
+/// all.
+fn parse_extension_slices(bytes: &[u8], min_total: usize) -> Result<Vec<(u16, &[u8])>, NtpError> {
+    let min_total = min_total.max(EXT_HEADER_LEN);
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -447,7 +461,7 @@ fn parse_extension_slices(bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtpError> {
         }
         let ft = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
         let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-        if len < EXT_MIN_TOTAL || !len.is_multiple_of(4) || pos + len > bytes.len() {
+        if len < min_total || !len.is_multiple_of(4) || pos + len > bytes.len() {
             return Err(NtpError::InvalidExtensionLength);
         }
         out.push((ft, &bytes[pos + EXT_HEADER_LEN..pos + len]));
@@ -456,19 +470,28 @@ fn parse_extension_slices(bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtpError> {
     Ok(out)
 }
 
-/// Parse a sequence of NTPv4 extension fields starting at `bytes[0]`.
+/// Parse a sequence of unencrypted NTPv4 extension fields starting at `bytes[0]`.
 ///
-/// Each header is validated (`length` must be a multiple of 4, ≥ 16, and within
-/// remaining bytes). The decoded `body` includes whatever padding was on the
-/// wire — the caller decides how to interpret it per extension type.
+/// Each header is validated per RFC 7822 §7.5 (`length` must be a multiple of
+/// 4, ≥ 16, and within remaining bytes). The decoded `body` includes whatever
+/// padding was on the wire — the caller decides how to interpret it per
+/// extension type.
 pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
-    Ok(parse_extension_slices(bytes)?
+    Ok(parse_extension_slices(bytes, EXT_MIN_TOTAL)?
         .into_iter()
         .map(|(field_type, body)| RawExt {
             field_type,
             body: body.to_vec(),
         })
         .collect())
+}
+
+/// Fuzz-only entry point exercising [`parse_extension_slices`] with the
+/// RFC 8915 §5.6 4-octet minimum ([`ENCRYPTED_EXT_MIN_TOTAL`]) used for
+/// decrypted Authenticator plaintext in [`parse_server_response`].
+#[cfg(feature = "__internal-fuzz")]
+pub(crate) fn parse_encrypted_extensions(bytes: &[u8]) -> Result<(), NtpError> {
+    parse_extension_slices(bytes, ENCRYPTED_EXT_MIN_TOTAL).map(|_| ())
 }
 
 /// Encode an NTS Authenticator extension body (RFC 8915 §5.6).
@@ -703,6 +726,17 @@ pub struct ServerResponse {
     /// re-running NTS-KE. The count keeps that degradation observable
     /// rather than silent.
     pub oversized_cookies_dropped: usize,
+    /// Count of encrypted NTS Cookie extensions dropped for being shorter
+    /// than [`MIN_REQUEST_COOKIE_LEN`] (12 octets).
+    ///
+    /// RFC 8915 §5.6 allows encrypted extension fields as short as 4 octets
+    /// (0-byte body), but sending such a cookie back in an unencrypted
+    /// RFC 7822 §7.5 client-request `NTS_COOKIE` extension would force
+    /// [`encode_extension`] to zero-pad it to 12 octets and mutate the
+    /// opaque token. Skipping these cookies preserves the authenticated
+    /// time sample while keeping cookie-jar starvation observable via a
+    /// separate counter from [`Self::oversized_cookies_dropped`].
+    pub undersized_cookies_dropped: usize,
 }
 
 impl std::fmt::Debug for ServerResponse {
@@ -720,6 +754,10 @@ impl std::fmt::Debug for ServerResponse {
                 &format_args!("<redacted; {} cookies>", self.fresh_cookies.len()),
             )
             .field("oversized_cookies_dropped", &self.oversized_cookies_dropped)
+            .field(
+                "undersized_cookies_dropped",
+                &self.undersized_cookies_dropped,
+            )
             .finish()
     }
 }
@@ -759,10 +797,10 @@ pub fn parse_server_response(
         });
     }
 
-    let extensions = parse_extensions(&bytes[HEADER_LEN..])?;
+    let extensions = parse_extension_slices(&bytes[HEADER_LEN..], EXT_MIN_TOTAL)?;
     let auth_idx = match extensions
         .iter()
-        .position(|ext| ext.field_type == ext_type::NTS_AUTHENTICATOR)
+        .position(|(ft, _)| *ft == ext_type::NTS_AUTHENTICATOR)
     {
         Some(idx) => idx,
         None => {
@@ -786,18 +824,24 @@ pub fn parse_server_response(
             // `parse_response_rejects_post_seal_kod_tamper_as_aead_failure`.
             if header.stratum == STRATUM_KISS_OF_DEATH
                 && header.reference_id == *b"NTSN"
-                && extensions.iter().any(|ext| {
-                    ext.field_type == ext_type::UNIQUE_IDENTIFIER && ext.body == expected_uid
-                })
+                && extensions
+                    .iter()
+                    .any(|(ft, body)| *ft == ext_type::UNIQUE_IDENTIFIER && *body == expected_uid)
             {
                 return Err(NtpError::StaleCookie);
             }
             return Err(NtpError::MissingAuthenticator);
         }
     };
-    if auth_idx + 1 != extensions.len() {
-        return Err(NtpError::AuthenticatorNotLast);
-    }
+
+    // RFC 8915 §5.7: any extension fields appearing *after* the NTS
+    // Authenticator are unauthenticated and MUST be ignored rather than
+    // causing the authenticated reply to be rejected. Scope every
+    // authenticated check (UID uniqueness/matching and AAD extent) strictly
+    // to `authenticated_exts` (`extensions[..auth_idx]`) so trailing
+    // unauthenticated fields can never satisfy a missing UID, trigger a
+    // false duplicate-UID error, alter AAD bounds, or enter `fresh_cookies`.
+    let authenticated_exts = &extensions[..auth_idx];
 
     // RFC 8915 §5.3 mandates "the" Unique Identifier extension
     // (singular). Count UID extensions in the AAD (everything before
@@ -808,25 +852,23 @@ pub fn parse_server_response(
     // attacker who could splice in a second UID extension confuse
     // downstream UID-correlation logic into associating the response
     // with the wrong outstanding request.
-    let uid_count = extensions[..auth_idx]
+    let uid_count = authenticated_exts
         .iter()
-        .filter(|ext| ext.field_type == ext_type::UNIQUE_IDENTIFIER)
+        .filter(|(ft, _)| *ft == ext_type::UNIQUE_IDENTIFIER)
         .count();
     if uid_count > 1 {
         return Err(NtpError::DuplicateUniqueIdentifier);
     }
 
-    let unique_id = extensions
+    let uid_slice = authenticated_exts
         .iter()
-        .find(|ext| ext.field_type == ext_type::UNIQUE_IDENTIFIER)
-        .ok_or(NtpError::MissingUniqueIdentifier)?
-        .body
-        .clone();
-    if unique_id != expected_uid {
+        .find_map(|(ft, body)| (*ft == ext_type::UNIQUE_IDENTIFIER).then_some(*body))
+        .ok_or(NtpError::MissingUniqueIdentifier)?;
+    if uid_slice != expected_uid {
         return Err(NtpError::UniqueIdentifierMismatch);
     }
 
-    let auth_body = parse_authenticator_body(&extensions[auth_idx].body)?;
+    let auth_body = parse_authenticator_body(extensions[auth_idx].1)?;
     // Every supported AEAD carries a `TAG_LEN`-byte authentication tag.
     // Reject shorter ciphertexts here as a malformed packet before
     // calling `open_packet`, which would report `AeadError::OpenFailed`
@@ -836,9 +878,9 @@ pub fn parse_server_response(
         return Err(NtpError::MalformedAuthenticator);
     }
     let aad_end = HEADER_LEN
-        + extensions[..auth_idx]
+        + authenticated_exts
             .iter()
-            .map(|ext| EXT_HEADER_LEN + ext.body.len())
+            .map(|(_, body)| EXT_HEADER_LEN + body.len())
             .sum::<usize>();
     let aad = &bytes[..aad_end];
     // Wrap the AEAD-decrypted body immediately: it carries the fresh
@@ -893,21 +935,33 @@ pub fn parse_server_response(
 
     // Validate every encrypted extension header directly over borrowed
     // slices into `Zeroizing`-wrapped `plaintext` before allocating any
-    // cookie copy. A malformed trailing extension therefore returns `Err`
-    // without ever having allocated (or dropped unwiped) an earlier
-    // cookie's `Vec<u8>`, and non-cookie or oversized encrypted extensions
-    // never leave the `Zeroizing` plaintext buffer at all. Accepted
-    // cookies are copied once via `to_vec()` (growth-free exact
-    // allocation) and wrapped immediately in `Zeroizing`.
-    // Drop oversized cookies rather than failing the packet — see
-    // `ServerResponse::oversized_cookies_dropped` for why the sample is
-    // still worth keeping.
-    let encrypted_exts = parse_extension_slices(&plaintext)?;
+    // cookie copy. RFC 8915 §5.6 exempts encrypted extension fields from
+    // RFC 7822's 16-octet minimum: any multiple-of-4 length ≥ 4 octets
+    // (`ENCRYPTED_EXT_MIN_TOTAL`) is valid here. A malformed trailing
+    // extension still returns `Err` without ever having allocated (or
+    // dropped unwiped) an earlier cookie's `Vec<u8>`, and non-cookie,
+    // undersized, or oversized encrypted extensions never leave the
+    // `Zeroizing` plaintext buffer at all. Accepted cookies are copied once
+    // via `to_vec()` (growth-free exact allocation) and wrapped immediately
+    // in `Zeroizing`.
+    // Drop oversized cookies (> MAX_COOKIE_LEN) and undersized cookies
+    // (< MIN_REQUEST_COOKIE_LEN, which RFC 7822 outer padding in
+    // `build_client_request` would alter by appending zero bytes) rather
+    // than failing the packet — see
+    // `ServerResponse::oversized_cookies_dropped` and
+    // `ServerResponse::undersized_cookies_dropped` for why the sample is
+    // still worth keeping and why both counts are kept distinct.
+    let encrypted_exts = parse_extension_slices(&plaintext, ENCRYPTED_EXT_MIN_TOTAL)?;
     let mut oversized_cookies_dropped = 0usize;
+    let mut undersized_cookies_dropped = 0usize;
     let fresh_cookies = encrypted_exts
         .into_iter()
         .filter_map(|(field_type, body)| {
             if field_type != ext_type::NTS_COOKIE {
+                return None;
+            }
+            if body.len() < MIN_REQUEST_COOKIE_LEN {
+                undersized_cookies_dropped += 1;
                 return None;
             }
             if body.len() > crate::nts::cookies::MAX_COOKIE_LEN {
@@ -920,9 +974,10 @@ pub fn parse_server_response(
 
     Ok(ServerResponse {
         header,
-        unique_id,
+        unique_id: uid_slice.to_vec(),
         fresh_cookies,
         oversized_cookies_dropped,
+        undersized_cookies_dropped,
     })
 }
 
