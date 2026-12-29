@@ -1874,7 +1874,7 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         ke_warnings: Vec::new(),
         tls_key_exchange_group: None,
         tls_cipher_suite: None,
-        atime: BootInstant::now(),
+        atime: SequentialReader::bind().instant().expect("test clock"),
         retire_on_android_platform_init: false,
         verification_time: None,
         peer_chain: None,
@@ -6501,7 +6501,7 @@ fn trust_backend_round_trips_through_internal() {
         TrustBackend::WebpkiRoots,
         TrustBackend::Custom,
     ] {
-        let internal: crate::nts::trust_state::InternalTrustBackend = variant.into();
+        let internal: crate::nts::trust_state::KeTrustBackend = variant.into();
         let back: TrustBackend = internal.into();
         assert_eq!(back, variant, "variant {variant:?} did not round-trip");
     }
@@ -7558,7 +7558,7 @@ fn query_context_cookie_is_zeroizing_wrapped() {
 /// CSPRNG UID, must never trip the replay guard.
 #[test]
 fn seen_uid_cache_accepts_distinct_uids() {
-    let base = BootInstant::now();
+    let base = SequentialReader::bind().instant().expect("test clock");
     let mut cache = SeenUidCache::new();
     assert_eq!(cache.note(&[0x01u8; UID_LEN], base), Ok(true));
     assert_eq!(cache.note(&[0x02u8; UID_LEN], base), Ok(true));
@@ -7573,7 +7573,7 @@ fn seen_uid_cache_accepts_distinct_uids() {
 /// its stale cookies are deposited.
 #[test]
 fn seen_uid_cache_rejects_duplicate_within_ttl() {
-    let base = BootInstant::now();
+    let base = SequentialReader::bind().instant().expect("test clock");
     let mut cache = SeenUidCache::new();
     let uid = [0xABu8; UID_LEN];
     assert_eq!(
@@ -7582,7 +7582,7 @@ fn seen_uid_cache_rejects_duplicate_within_ttl() {
         "first sighting must be accepted"
     );
     assert_eq!(
-        cache.note(&uid, base + Duration::from_millis(1)),
+        cache.note(&uid, base.checked_add(Duration::from_millis(1)).unwrap()),
         Ok(false),
         "duplicate UID within TTL must be rejected as a replay",
     );
@@ -7591,9 +7591,12 @@ fn seen_uid_cache_rejects_duplicate_within_ttl() {
     // the `BootInstant` arithmetic trips
     // clippy::unchecked_time_subtraction.
     let just_inside = base
-        + SEEN_UID_TTL
-            .checked_sub(Duration::from_millis(1))
-            .expect("TTL exceeds 1ms");
+        .checked_add(
+            SEEN_UID_TTL
+                .checked_sub(Duration::from_millis(1))
+                .expect("TTL exceeds 1ms"),
+        )
+        .unwrap();
     assert_eq!(
         cache.note(&uid, just_inside),
         Ok(false),
@@ -7606,12 +7609,12 @@ fn seen_uid_cache_rejects_duplicate_within_ttl() {
 /// does not retain UIDs forever.
 #[test]
 fn seen_uid_cache_reaccepts_after_ttl_expiry() {
-    let base = BootInstant::now();
+    let base = SequentialReader::bind().instant().expect("test clock");
     let mut cache = SeenUidCache::new();
     let uid = [0xCDu8; UID_LEN];
     assert_eq!(cache.note(&uid, base), Ok(true));
     assert_eq!(
-        cache.note(&uid, base + SEEN_UID_TTL),
+        cache.note(&uid, base.checked_add(SEEN_UID_TTL).unwrap()),
         Ok(true),
         "a UID whose prior sighting has aged past the TTL must be accepted again",
     );
@@ -7635,7 +7638,7 @@ fn seen_uid_cache_ages_across_a_suspend_gap() {
     assert_eq!(cache.note(&uid, base), Ok(true));
     // Four hours of suspend: `Instant` would have advanced by ~0 here,
     // keeping the entry live; the boot clock advances in full.
-    let after_sleep = base + Duration::from_secs(4 * 3600);
+    let after_sleep = base.checked_add(Duration::from_secs(4 * 3600)).unwrap();
     assert_eq!(
         cache.note(&uid, after_sleep),
         Ok(true),
@@ -7660,7 +7663,10 @@ fn seen_uid_cache_reports_regressed_now_and_inserts_nothing() {
     let base = BootInstant::from_micros(10_000_000);
     let mut cache = SeenUidCache::new();
     let uid = [0xEFu8; UID_LEN];
-    assert_eq!(cache.note(&uid, base + SEEN_UID_TTL), Ok(true));
+    assert_eq!(
+        cache.note(&uid, base.checked_add(SEEN_UID_TTL).unwrap()),
+        Ok(true)
+    );
     let earlier = [0x01u8; UID_LEN];
     assert!(
         matches!(
@@ -7710,7 +7716,7 @@ fn seen_uid_cache_retires_foreign_generation_entries() {
 /// recent `SEEN_UID_CAP` UIDs are retained.
 #[test]
 fn seen_uid_cache_enforces_capacity_bound() {
-    let base = BootInstant::now();
+    let base = SequentialReader::bind().instant().expect("test clock");
     let mut cache = SeenUidCache::new();
     let total = SEEN_UID_CAP + 5;
     let uids: Vec<[u8; UID_LEN]> = (0..total)
@@ -7752,7 +7758,7 @@ fn seen_uid_cache_enforces_capacity_bound() {
 /// than on the insertion path.
 #[test]
 fn seen_uid_cache_replay_at_capacity_does_not_evict() {
-    let base = BootInstant::now();
+    let base = SequentialReader::bind().instant().expect("test clock");
     let mut cache = SeenUidCache::new();
     let uids: Vec<[u8; UID_LEN]> = (0..SEEN_UID_CAP)
         .map(|i| {
@@ -8554,13 +8560,6 @@ fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_err
         None,
         false,
     );
-    let io_cert_uninit = KeFailure::with_backend_and_uninit_jni(
-        KeError::Io(std::io::Error::other(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::UnknownIssuer,
-        ))),
-        Some(KeTrustBackend::WebpkiRoots),
-        true,
-    );
     let io_cert_post = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, false);
     let tls_cert_uninit = unknown_issuer_ke_failure(KeTrustBackend::WebpkiRoots, true);
     let expired = KeFailure::with_backend_and_uninit_jni(
@@ -8595,8 +8594,7 @@ fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_err
     let retry = |m: &KeTrustMode, f: &KeFailure| should_retry_ke_failure_on_android_init(m, f);
     assert!(retry(&KeTrustMode::PlatformOnly, &unavail_uninit));
     assert!(!retry(&KeTrustMode::PlatformOnly, &unavail_post));
-    assert!(!retry(&KeTrustMode::PlatformOnly, &io_cert_uninit));
-    assert!(retry(&KeTrustMode::PlatformWithFallback, &io_cert_uninit));
+    assert!(!retry(&KeTrustMode::PlatformOnly, &tls_cert_uninit));
     assert!(retry(&KeTrustMode::PlatformWithFallback, &tls_cert_uninit));
     assert!(!retry(&KeTrustMode::PlatformWithFallback, &io_cert_post));
     assert!(!retry(&KeTrustMode::PlatformWithFallback, &expired));
@@ -8607,8 +8605,8 @@ fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_err
     ));
     assert!(!retry(&KeTrustMode::PlatformWithFallback, &proto_err));
     assert!(!retry(&KeTrustMode::PlatformWithFallback, &tcp_reset));
-    assert!(!retry(&KeTrustMode::BundledOnly, &io_cert_uninit));
-    assert!(!retry(&custom, &io_cert_uninit));
+    assert!(!retry(&KeTrustMode::BundledOnly, &tls_cert_uninit));
+    assert!(!retry(&custom, &tls_cert_uninit));
 }
 
 #[test]

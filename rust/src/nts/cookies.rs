@@ -158,6 +158,7 @@ impl CookieJar {
         }
     }
 
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity.get()
     }
@@ -223,6 +224,7 @@ impl CookieJar {
     /// drop, so an authentication-failure-driven pool invalidation
     /// does not leave the rejected cookies recoverable in freed
     /// allocations.
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.inner.clear();
     }

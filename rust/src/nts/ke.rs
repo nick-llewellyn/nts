@@ -12,11 +12,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::aead::AeadKey;
 use super::boottime::{BootInstant, ClockFault, SequentialReader};
-use super::dns::{resolve_with_global, system_lookup, SPAWN_FAILED_PREFIX};
+use super::dns::{resolve_with_global, system_lookup, DnsError};
 use super::hybrid_verifier::{
-    DeadlineBudget, PreEpochSafeTimeProvider, VerificationTimePolicy, VerifierTimedOut,
+    build_webpki_verifier, DeadlineBudget, PreEpochSafeTimeProvider, VerificationTimePolicy,
+    VerifierTimedOut,
 };
+pub(crate) use super::trust_state::KeTrustBackend;
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
@@ -164,23 +167,6 @@ impl<'a> Deadline<'a> {
         Ok(remaining)
     }
 
-    /// Phase-aware variant of [`Deadline::apply_to`]. Translates a
-    /// budget-exhausted result directly into `KeError::PhaseTimeout`
-    /// so the caller does not have to rely on the
-    /// `io::ErrorKind::TimedOut → NtsError::Timeout` round-trip
-    /// (which loses phase attribution).
-    fn apply_to_with_phase(
-        &self,
-        tcp: &TcpStream,
-        phase: KeTimeoutPhase,
-    ) -> Result<Duration, KeError> {
-        let remaining = self.check_or_timeout(phase)?;
-        tcp.set_read_timeout(Some(remaining)).map_err(KeError::Io)?;
-        tcp.set_write_timeout(Some(remaining))
-            .map_err(KeError::Io)?;
-        Ok(remaining)
-    }
-
     /// Yield the remaining budget when there is still time on the
     /// clock and `KeError::PhaseTimeout(phase)` once it has elapsed.
     /// Used immediately before a blocking step so an already-blown
@@ -195,31 +181,14 @@ impl<'a> Deadline<'a> {
     }
 }
 
-/// Translate an `io::Error` raised inside the bounded DNS resolver
-/// into the matching [`KeError::PhaseTimeout`] tag. `WouldBlock` is
-/// the resolver-refusal signal, split by message prefix into the
-/// cap-saturation shape published by
-/// [`crate::nts::dns::try_acquire_slot`] and the thread-spawn refusal
-/// marked with [`SPAWN_FAILED_PREFIX`]; `TimedOut` is the
-/// budget-exceeded signal from `recv_timeout`. Anything else is a
-/// real lookup failure (NXDOMAIN, network unreachable, …) and stays
-/// as `KeError::Io` so the `From<KeError> for NtsError` mapping can
-/// route it onto `NtsError::Network` with the diagnostic preserved.
-///
-/// The prefix match is deliberate: the OS reports a refused
-/// `thread::Builder::spawn` as `EAGAIN` (→ `WouldBlock`) or `ENOMEM`
-/// (→ `OutOfMemory`), so keying off `ErrorKind` alone would both
-/// conflate the `EAGAIN` case with cap saturation and let the `ENOMEM`
-/// case fall through to `KeError::Io` and reach Dart mislabelled as a
-/// network failure. The resolver normalises the kind so both land here.
-fn dns_error_to_ke(e: std::io::Error) -> KeError {
-    match e.kind() {
-        std::io::ErrorKind::WouldBlock if e.to_string().starts_with(SPAWN_FAILED_PREFIX) => {
-            KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed)
-        }
-        std::io::ErrorKind::WouldBlock => KeError::PhaseTimeout(KeTimeoutPhase::DnsSaturation),
-        std::io::ErrorKind::TimedOut => KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout),
-        _ => KeError::Io(e),
+/// Translate a typed [`DnsError`] from the bounded DNS resolver into
+/// the matching [`KeError::PhaseTimeout`] tag or `KeError::Io`.
+fn dns_error_to_ke(e: DnsError) -> KeError {
+    match e {
+        DnsError::SpawnFailed(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed),
+        DnsError::Saturation(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsSaturation),
+        DnsError::Timeout(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout),
+        DnsError::Io(io_err) => KeError::Io(io_err),
     }
 }
 
@@ -552,19 +521,6 @@ pub enum KeTrustMode {
     /// `Vec<u8>` → `CustomRootsBytes` conversion happens once at the
     /// `From<TrustMode>` boundary in `crate::api::nts`.
     Custom(CustomRootsBytes),
-}
-
-/// Trust-anchor backend that authenticated this handshake's TLS chain.
-/// Populated by [`perform_handshake`] from the `build_tls_config`
-/// resolution and (on Android) from the per-handshake hybrid-fallback
-/// observation. Mirrors [`crate::api::nts::TrustBackend`] across the
-/// protocol-layer boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KeTrustBackend {
-    Platform,
-    PlatformWithHybridFallback,
-    WebpkiRoots,
-    Custom,
 }
 
 /// Cryptographic posture enforced during an NTS-KE handshake.
@@ -1201,10 +1157,7 @@ pub enum KeError {
 
 impl KeError {
     /// Returns `true` when this failure is a trust-anchor certificate
-    /// rejection (`rustls::CertificateError::UnknownIssuer`), surfaced as
-    /// [`KeError::Tls`] (the normal path now that [`phase_io_to_ke`]
-    /// unwraps `rustls::Error`) or defensively when wrapped inside a
-    /// [`KeError::Io`] error.
+    /// rejection (`rustls::CertificateError::UnknownIssuer`).
     ///
     /// Trust-source-independent certificate errors (such as `Expired`,
     /// `NotValidYet`, `NotValidForName`, or `BadSignature`) return `false`
@@ -1212,20 +1165,12 @@ impl KeError {
     /// not cure them.
     #[must_use]
     pub fn is_unknown_issuer_error(&self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::Tls(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::UnknownIssuer,
-            )) => true,
-            Self::Io(io_err) => matches!(
-                io_err
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
-                Some(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::UnknownIssuer
-                ))
-            ),
-            _ => false,
-        }
+            ))
+        )
     }
 }
 
@@ -1449,30 +1394,6 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
 /// (`AEAD_AES_SIV_CMAC_256` ID 15 and `AEAD_AES_128_GCM_SIV` ID 30).
 pub(crate) const STRICT_256BIT_AEAD_IDS: &[u16] = &[aead::AES_SIV_CMAC_512, aead::AES_256_GCM_SIV];
 
-/// AEAD key length in octets per RFC 8915 §5.1 (SIV-CMAC family) and
-/// RFC 8452 §4 (GCM-SIV).
-///
-/// Entries match exactly the IDs we both *offer* in the KE handshake
-/// (see [`OFFERED_AEAD_IDS`]) and can *construct* in the AEAD layer
-/// (`AeadKey::from_keying_material` in `crate::nts::aead`). The
-/// 384-bit SIV-CMAC variant (IANA ID 16) is deliberately absent:
-/// although it is a valid IANA registry value and used by
-/// [`exporter_context`] for context-string round-trips, the AEAD
-/// constructor does not implement it, so listing it here would let
-/// `validate_response` accept an offered AEAD that derivation
-/// immediately fails on. Any future expansion must update all three
-/// surfaces (`OFFERED_AEAD_IDS`, this table, and the AEAD
-/// constructor) together; the invariant tests in this module fail
-/// otherwise.
-fn aead_key_len(id: u16) -> Option<usize> {
-    match id {
-        aead::AES_SIV_CMAC_256 | aead::AES_256_GCM_SIV => Some(32),
-        aead::AES_SIV_CMAC_512 => Some(64),
-        aead::AES_128_GCM_SIV => Some(16),
-        _ => None,
-    }
-}
-
 /// Build the 5-octet RFC 8915 §5.1 exporter context for the given direction.
 ///
 /// `s2c == false` → C2S (last byte 0x00).
@@ -1505,85 +1426,136 @@ fn build_request(aead_algorithms: &[u16]) -> Vec<u8> {
 // only a thin shim that discards the `KeOutcomePartial` payload
 // (which stays private), so widening from `fn` to `pub(crate)` does
 // not enlarge the cross-module API surface for ordinary builds.
-/// First-pass scan over a parsed response: surface fatal records
-/// (`Error`, unknown-critical) and log diagnostic deviations
-/// (non-critical `Error`, unknown non-critical drops) before
-/// `validate_response` proceeds to the structural checks.
-///
-/// Extracted from [`validate_response`] purely to keep the latter
-/// under the `clippy::too_many_lines` cap; behaviour is identical to
-/// running the loop inline.
-fn scan_for_fatal_or_log_deviations(records: &[Record]) -> Result<(), KeError> {
-    for r in records {
-        if let RecordKind::Error(code) = r.kind {
-            // RFC 8915 §4.1.3 requires the Error record to carry the
-            // Critical bit. A non-critical Error record is a protocol
-            // violation; the response is still failed (fail-safe — an
-            // Error record means something went wrong server-side
-            // regardless of the bit), but the violation is logged so
-            // operators can detect non-conforming servers without
-            // having to inspect packet captures.
-            if !r.critical {
-                log::warn!(
-                    target: "nts::ke",
-                    "NTS-KE Error record received without Critical bit \
-                     (RFC 8915 §4.1.3 requires Critical): code={code}",
-                );
-            }
-            return Err(KeError::ServerError(code));
-        }
-        if let RecordKind::Unknown {
-            record_type: t,
-            body,
-        } = &r.kind
-        {
-            if r.critical {
-                return Err(KeError::UnknownCritical(*t));
-            }
-            // RFC 8915 §4 — unknown non-critical records MUST be
-            // ignored. Correct behaviour, but logging the drop helps
-            // operators notice a server that has started emitting a
-            // new record type over time.
-            log::debug!(
-                target: "nts::ke",
-                "ignoring unknown non-critical NTS-KE record \
-                 (RFC 8915 §4): type={t} body_len={}",
-                body.len(),
-            );
-        }
-    }
-    Ok(())
+enum RecordSlot<T> {
+    Missing,
+    One(T),
+    Duplicate,
 }
 
-/// Resolves the negotiated AEAD identifier from the response records.
+impl<T> RecordSlot<T> {
+    fn insert(&mut self, value: T) {
+        match self {
+            Self::Missing => *self = Self::One(value),
+            Self::One(_) | Self::Duplicate => *self = Self::Duplicate,
+        }
+    }
+
+    fn into_option(self, dup_err: KeError) -> Result<Option<T>, KeError> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::One(v) => Ok(Some(v)),
+            Self::Duplicate => Err(dup_err),
+        }
+    }
+}
+
+struct ExtractedRecords<'a> {
+    next_proto: RecordSlot<(bool, &'a [u16])>,
+    aead: RecordSlot<(bool, &'a [u16])>,
+    redirect_host: RecordSlot<&'a str>,
+    redirect_port: RecordSlot<u16>,
+    cookies: Vec<Zeroizing<Vec<u8>>>,
+    warnings: Vec<WarningCode>,
+}
+
+/// Single-pass extraction over parsed NTS-KE response records.
 ///
-/// RFC 8915 §4.1.5 — unlike NextProtocol (§4.1.2), the Critical bit on
-/// the AeadAlgorithm record MAY be set; the spec does not require it.
-/// Conforming servers exist on both sides of that choice, so the bit is
-/// observed and logged rather than enforced — rejecting a cleared bit
-/// is a hard interop failure against public pools such as `ntp.br`. No
-/// downgrade surface is opened: the record travels inside the TLS
-/// channel, and the selected ID is validated against `offered_aead`
-/// before it is returned.
-///
-/// An empty record signals refusal, distinct from [`KeError::MissingAead`].
-/// A server may choose any offered ID, but never a list of choices.
-///
-/// Split out of [`validate_response`] to keep that function under the
-/// `clippy::too_many_lines` cap; behaviour is identical to running the
-/// checks inline.
-fn select_aead(
+/// Fatal `Error` and unknown-critical records return immediately so they
+/// always outrank duplicate/missing/invalid checks, matching RFC 8915 §4
+/// precedence across the full record list.
+fn extract_response_records(records: &[Record]) -> Result<ExtractedRecords<'_>, KeError> {
+    let mut out = ExtractedRecords {
+        next_proto: RecordSlot::Missing,
+        aead: RecordSlot::Missing,
+        redirect_host: RecordSlot::Missing,
+        redirect_port: RecordSlot::Missing,
+        cookies: Vec::new(),
+        warnings: Vec::new(),
+    };
+    for r in records {
+        match &r.kind {
+            RecordKind::Error(code) => {
+                if !r.critical {
+                    log::warn!(
+                        target: "nts::ke",
+                        "NTS-KE Error record received without Critical bit \
+                         (RFC 8915 §4.1.3 requires Critical): code={code}",
+                    );
+                }
+                return Err(KeError::ServerError(*code));
+            }
+            RecordKind::Unknown {
+                record_type: t,
+                body,
+            } => {
+                if r.critical {
+                    return Err(KeError::UnknownCritical(*t));
+                }
+                log::debug!(
+                    target: "nts::ke",
+                    "ignoring unknown non-critical NTS-KE record \
+                     (RFC 8915 §4): type={t} body_len={}",
+                    body.len(),
+                );
+            }
+            RecordKind::NextProtocol(v) => out.next_proto.insert((r.critical, v.as_slice())),
+            RecordKind::AeadAlgorithm(v) => out.aead.insert((r.critical, v.as_slice())),
+            RecordKind::Server(s) => out.redirect_host.insert(s.as_str()),
+            RecordKind::Port(p) => out.redirect_port.insert(*p),
+            RecordKind::NewCookie(b) => out.cookies.push(b.clone()),
+            RecordKind::Warning(c) => out.warnings.push(*c),
+            RecordKind::EndOfMessage => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `true` when `host` is a valid non-empty RFC 8915 §4.1.7 NTPv4
+/// Server Negotiation host (IPv4 dotted-decimal, IPv6 text without brackets
+/// or zone ID, or ASCII DNS name).
+fn is_valid_server_record(host: &str) -> bool {
+    if ServerName::try_from(host).is_ok() {
+        return true;
+    }
+    // RFC 1035 §2.3.4 / RFC 8915 §4.1.7: accept the 254-byte trailing-dot
+    // root-FQDN boundary case rejected by `rustls-pki-types`'s pre-strip
+    // length check, never accepting `..` or IP literals.
+    host.len() == 254
+        && host
+            .strip_suffix('.')
+            .filter(|s| !s.ends_with('.'))
+            .is_some_and(|s| matches!(ServerName::try_from(s), Ok(ServerName::DnsName(_))))
+}
+
+pub(crate) fn validate_response(
     request_host: &str,
     offered_aead: &[u16],
     records: &[Record],
-) -> Result<u16, KeError> {
-    let (aead_critical, aead_body) = records
-        .iter()
-        .find_map(|r| match &r.kind {
-            RecordKind::AeadAlgorithm(v) => Some((r.critical, v.as_slice())),
-            _ => None,
-        })
-        .ok_or(KeError::MissingAead)?;
+) -> Result<KeOutcomePartial, KeError> {
+    let extracted = extract_response_records(records)?;
+    let next_proto = extracted
+        .next_proto
+        .into_option(KeError::DuplicateNextProtocol)?;
+    let aead = extracted
+        .aead
+        .into_option(KeError::DuplicateAeadAlgorithm)?;
+    let redirect_host = extracted
+        .redirect_host
+        .into_option(KeError::DuplicateServer)?;
+    let redirect_port = extracted
+        .redirect_port
+        .into_option(KeError::DuplicatePort)?;
+    let (np_critical, next_proto) = next_proto.ok_or(KeError::MissingNextProtocol)?;
+    if !np_critical {
+        return Err(KeError::NonCriticalNextProtocol);
+    }
+    match next_proto {
+        [] => return Err(KeError::NoCommonProtocol),
+        [NEXT_PROTO_NTPV4] => {}
+        [id] => return Err(KeError::UnofferedProtocol(*id)),
+        _ => return Err(KeError::MultipleProtocolIds),
+    }
+    let (aead_critical, aead_body) = aead.ok_or(KeError::MissingAead)?;
     if !aead_critical {
         log::debug!(
             target: "nts::ke",
@@ -1598,133 +1570,13 @@ fn select_aead(
         [id] => *id,
         _ => return Err(KeError::MultipleAeadIds),
     };
-    if !offered_aead.contains(&aead_id) {
+    if !offered_aead.contains(&aead_id) || AeadKey::key_len(aead_id).is_none() {
         return Err(KeError::UnsupportedAead(aead_id));
     }
-    if aead_key_len(aead_id).is_none() {
-        return Err(KeError::UnsupportedAead(aead_id));
-    }
-    Ok(aead_id)
-}
-
-/// Returns `true` when `host` is a valid non-empty RFC 8915 §4.1.7 NTPv4
-/// Server Negotiation host (IPv4 dotted-decimal, IPv6 text without brackets
-/// or zone ID, or ASCII DNS name).
-fn is_valid_server_record(host: &str) -> bool {
-    if ServerName::try_from(host).is_ok() {
-        return true;
-    }
-    // RFC 1035 §2.3.4 / RFC 8915 §4.1.7: a maximum-length DNS name is 255
-    // wire octets, which is 253 text bytes without a trailing root dot and
-    // 254 text bytes with one (for example, label lengths 63.63.63.61.).
-    // `rustls-pki-types` checks `len <= 253` before stripping the trailing
-    // dot, so accept the 254-byte boundary case iff stripping the single
-    // trailing `.` yields a `ServerName::DnsName` (never an `IpAddress`
-    // and never a double trailing dot `..`).
-    host.len() == 254
-        && host
-            .strip_suffix('.')
-            .filter(|s| !s.ends_with('.'))
-            .is_some_and(|s| matches!(ServerName::try_from(s), Ok(ServerName::DnsName(_))))
-}
-
-pub(crate) fn validate_response(
-    request_host: &str,
-    offered_aead: &[u16],
-    records: &[Record],
-) -> Result<KeOutcomePartial, KeError> {
-    scan_for_fatal_or_log_deviations(records)?;
-    // RFC 8915 §§4.1.2, 4.1.5, 4.1.7 and 4.1.8: exactly one NextProtocol,
-    // exactly one AEAD Algorithm when NTPv4 is selected, and at most
-    // one of each redirect.
-    // Detect duplicates before the `find_map` walks below — those would
-    // otherwise silently take the first occurrence and mask the
-    // violation, allowing a duplicate record (server bug or on-path
-    // tamper) to seed a downgrade or endpoint-steering attack the typed
-    // `Duplicate*` variants make visible to the caller.
-    let mut np_seen = 0usize;
-    let mut aead_seen = 0usize;
-    let mut server_seen = 0usize;
-    let mut port_seen = 0usize;
-    for r in records {
-        match &r.kind {
-            RecordKind::NextProtocol(_) => np_seen += 1,
-            RecordKind::AeadAlgorithm(_) => aead_seen += 1,
-            RecordKind::Server(_) => server_seen += 1,
-            RecordKind::Port(_) => port_seen += 1,
-            _ => {}
-        }
-    }
-    if np_seen > 1 {
-        return Err(KeError::DuplicateNextProtocol);
-    }
-    if aead_seen > 1 {
-        return Err(KeError::DuplicateAeadAlgorithm);
-    }
-    if server_seen > 1 {
-        return Err(KeError::DuplicateServer);
-    }
-    if port_seen > 1 {
-        return Err(KeError::DuplicatePort);
-    }
-    // RFC 8915 §4.1.2 — the NextProtocol record MUST carry the Critical
-    // bit. We capture the bit alongside the value (rather than checking
-    // for presence first and the bit second) so a non-critical record is
-    // surfaced via its dedicated error variant instead of being silently
-    // ignored as if it were absent — that would collapse a downgrade
-    // attempt into the indistinguishable "missing record" path.
-    let (np_critical, next_proto) = records
-        .iter()
-        .find_map(|r| match &r.kind {
-            RecordKind::NextProtocol(v) => Some((r.critical, v.as_slice())),
-            _ => None,
-        })
-        .ok_or(KeError::MissingNextProtocol)?;
-    if !np_critical {
-        return Err(KeError::NonCriticalNextProtocol);
-    }
-    // §4.1.2 allows a subset. build_request offers only NTPv4, so we
-    // accept exactly [0] for success, not a list that merely contains it.
-    match next_proto {
-        [] => return Err(KeError::NoCommonProtocol),
-        [NEXT_PROTO_NTPV4] => {}
-        [id] => return Err(KeError::UnofferedProtocol(*id)),
-        _ => return Err(KeError::MultipleProtocolIds),
-    }
-    let aead_id = select_aead(request_host, offered_aead, records)?;
-    // `b: &Zeroizing<Vec<u8>>`; `b.clone()` delegates to the inner
-    // `Vec<u8>::clone()` and re-wraps in `Zeroizing`, so each cloned
-    // cookie inherits the wipe-on-drop discipline. Carrying the
-    // wrapper through the collection (instead of cloning into a
-    // plain `Vec<u8>`) closes the liveness exposure tracked as bd
-    // nts-8ey.
-    let cookies: Vec<Zeroizing<Vec<u8>>> = records
-        .iter()
-        .filter_map(|r| match &r.kind {
-            RecordKind::NewCookie(b) => Some(b.clone()),
-            _ => None,
-        })
-        .collect();
-    if cookies.is_empty() {
+    if extracted.cookies.is_empty() {
         return Err(KeError::NoCookies);
     }
-    // RFC 8915 §4.1.7 / §4.1.8 — the Server and Port records redirect
-    // the NTP phase away from the KE endpoint. Only the *redirected*
-    // values are checked here: the fallbacks are a `request_host` the
-    // API layer already validated and the constant [`DEFAULT_NTPV4_PORT`].
-    // An empty or malformed host (control characters, newlines,
-    // whitespace, non-ASCII, bracketed IPv6, zone IDs, URLs) or port 0
-    // taken raw would reach logs, error messages, or the NTP resolver /
-    // UDP socket; rejecting here before key export, logging of the
-    // redirect value, or any post-handshake I/O aligns with the
-    // caller-supplied KE host syntax rules (plus the intentional
-    // 254-byte absolute-FQDN trailing-dot exception in
-    // [`is_valid_server_record`]).
-    let redirect_host = records.iter().find_map(|r| match &r.kind {
-        RecordKind::Server(s) => Some(s.clone()),
-        _ => None,
-    });
-    if let Some(host) = redirect_host.as_deref() {
+    if let Some(host) = redirect_host {
         if host.is_empty() {
             return Err(KeError::EmptyServer);
         }
@@ -1732,38 +1584,19 @@ pub(crate) fn validate_response(
             return Err(KeError::InvalidServer);
         }
     }
-    let ntpv4_server_record = redirect_host.is_some();
-    let ntpv4_host = redirect_host.unwrap_or_else(|| request_host.to_owned());
-    let redirect_port = records.iter().find_map(|r| match &r.kind {
-        RecordKind::Port(p) => Some(*p),
-        _ => None,
-    });
     if redirect_port == Some(0) {
         return Err(KeError::ZeroPort);
     }
-    let ntpv4_port = redirect_port.unwrap_or(DEFAULT_NTPV4_PORT);
     // Deliberate deviation from RFC 8915 §4.1.4 (nts-lge4.10 / NTS-264):
-    // §4.1.4 defines no warning codes and says clients MUST treat
-    // unrecognized warning codes as errors. Rather than aborting an
-    // otherwise valid handshake if a server emits a future or
-    // experimental warning code, we accept Warning records here and
-    // have `api::nts::establish_session` log them at `WARN` and expose
-    // the raw codes on `keWarnings` so callers can inspect or reject
-    // them according to their own policy.
-    let warnings = records
-        .iter()
-        .filter_map(|r| match r.kind {
-            RecordKind::Warning(c) => Some(c),
-            _ => None,
-        })
-        .collect();
+    // accept Warning records and surface them via `keWarnings` rather than
+    // aborting an otherwise valid handshake.
     Ok(KeOutcomePartial {
-        ntpv4_host,
-        ntpv4_port,
-        ntpv4_server_record,
+        ntpv4_host: redirect_host.map_or_else(|| request_host.to_owned(), str::to_owned),
+        ntpv4_port: redirect_port.unwrap_or(DEFAULT_NTPV4_PORT),
+        ntpv4_server_record: redirect_host.is_some(),
         aead_id,
-        cookies,
-        warnings,
+        cookies: extracted.cookies,
+        warnings: extracted.warnings,
     })
 }
 
@@ -1856,6 +1689,7 @@ pub(crate) struct TlsConfigBuild {
 /// `nts_rust` into a Rust host that already installed a classical-only
 /// provider cannot silently downgrade NTS-KE key exchange or signature
 /// verification.
+#[cfg(test)]
 pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     KeCryptoPolicy::Standard.crypto_provider()
 }
@@ -1920,35 +1754,16 @@ pub(crate) fn build_tls_config(
     .map_err(|f| f.error)
 }
 
-/// Build a `ClientConfig` with both [`KeTrustMode`] and
-/// [`KeCryptoPolicy`] applied, returning [`KeFailure`] on error so
-/// uninitialized-Android-JNI provenance is preserved directly from the
-/// config-build decision.
-pub(crate) fn build_tls_config_with_policy(
-    trust_mode: KeTrustMode,
-    crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<VerificationTimePolicy>,
-) -> Result<TlsConfigBuild, KeFailure> {
-    build_tls_config_inner(trust_mode, crypto_policy, verification_time_override)
-}
-
 /// Constructs a [`KeError::TrustBackendUnavailable`] for the `PlatformOnly`
 /// failure path, embedding a `"PlatformOnly mode: "` tag so callers can
 /// distinguish it from `Custom`-roots failures without inspecting variant
-/// internals. Extracted so the tag format is unit-testable without triggering
-/// a real platform-verifier failure.
+/// internals.
 fn platform_only_unavailable(e: impl std::fmt::Display) -> KeError {
     KeError::TrustBackendUnavailable(format!("PlatformOnly mode: {e}"))
 }
 
-/// Wrap `inner` in a
-/// [`TimeOverrideVerifier`](crate::nts::hybrid_verifier::TimeOverrideVerifier)
-/// when a `verification_time_override` policy is present, so the
-/// certificate validity-window check runs against the resolved
-/// timestamp (`Exact` or `AtLeast`). With `None` the inner verifier is
-/// returned unchanged, keeping the default path byte-identical to its
-/// unpinned behaviour. Used by every TLS build path so the policy
-/// applies uniformly across all trust modes.
+/// Wrap `inner` in a [`TimeOverrideVerifier`] when a
+/// `verification_time_override` policy is present.
 fn maybe_wrap_time_override(
     inner: Arc<dyn ServerCertVerifier>,
     verification_time_override: Option<VerificationTimePolicy>,
@@ -1973,7 +1788,68 @@ const ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON: &str =
      and trust anchors remain tied to the device clock); use TrustMode.bundledOnly \
      or TrustMode.custom";
 
-/// Core of Android's [`build_tls_config_inner`], parameterised over the
+/// Private 2-variant platform mode passed after `BundledOnly` and
+/// `Custom` are handled once in [`build_tls_config_dispatch`].
+#[derive(Clone, Copy)]
+enum PlatformTrustMode {
+    PlatformOnly,
+    PlatformWithFallback,
+}
+
+impl PlatformTrustMode {
+    #[cfg(any(target_os = "android", test))]
+    fn into_ke_trust_mode(self) -> KeTrustMode {
+        match self {
+            Self::PlatformOnly => KeTrustMode::PlatformOnly,
+            Self::PlatformWithFallback => KeTrustMode::PlatformWithFallback,
+        }
+    }
+}
+
+fn build_tls_config_dispatch<H>(
+    trust_mode: KeTrustMode,
+    crypto_policy: KeCryptoPolicy,
+    verification_time_override: Option<VerificationTimePolicy>,
+    build_platform: impl FnOnce(
+        PlatformTrustMode,
+        KeCryptoPolicy,
+        Option<VerificationTimePolicy>,
+    ) -> Result<
+        (Arc<ClientConfig>, KeTrustBackend, Option<H>, bool),
+        KeFailure,
+    >,
+) -> Result<(Arc<ClientConfig>, KeTrustBackend, Option<H>, bool), KeFailure> {
+    let platform_mode = match trust_mode {
+        KeTrustMode::BundledOnly => {
+            return Ok((
+                Arc::new(build_webpki_config(
+                    crypto_policy,
+                    verification_time_override,
+                )?),
+                KeTrustBackend::WebpkiRoots,
+                None,
+                false,
+            ));
+        }
+        KeTrustMode::Custom(ref bytes) => {
+            return Ok((
+                Arc::new(build_with_custom_roots(
+                    bytes.as_slice(),
+                    crypto_policy,
+                    verification_time_override,
+                )?),
+                KeTrustBackend::Custom,
+                None,
+                false,
+            ));
+        }
+        KeTrustMode::PlatformOnly => PlatformTrustMode::PlatformOnly,
+        KeTrustMode::PlatformWithFallback => PlatformTrustMode::PlatformWithFallback,
+    };
+    build_platform(platform_mode, crypto_policy, verification_time_override)
+}
+
+/// Core of Android's [`build_tls_config_with_policy`], parameterised over the
 /// JNI-bootstrap flag and native verifier builder so the exact uninitialized-
 /// JNI fallback and `PlatformOnly` refusal paths are unit-tested on non-Android
 /// hosts as well as compiled verbatim into the Android target.
@@ -1992,126 +1868,75 @@ where
         Option<VerificationTimePolicy>,
     ) -> Result<(ClientConfig, H), rustls::Error>,
 {
-    if trust_mode == KeTrustMode::BundledOnly {
-        return Ok((
-            Arc::new(build_webpki_only_config(
-                crypto_policy,
-                verification_time_override,
-            )?),
-            KeTrustBackend::WebpkiRoots,
-            None,
-            false,
-        ));
-    }
-    if let KeTrustMode::Custom(ref bytes) = trust_mode {
-        return Ok((
-            Arc::new(build_with_custom_roots(
-                bytes.as_slice(),
-                crypto_policy,
-                verification_time_override,
-            )?),
-            KeTrustBackend::Custom,
-            None,
-            false,
-        ));
-    }
-    // Android's `AndroidCertVerifier` checks only the end-entity leaf
-    // against the supplied `UnixTime` (`leaf.checkValidity`); full-chain
-    // `X509TrustManagerExtensions.checkServerTrusted` has no timestamp
-    // parameter and validates intermediates and trust anchors against the
-    // device clock. With a rolled-back RTC, that can accept a chain whose
-    // intermediate expired at the requested floor (when the leaf is valid at
-    // both times) or reject a valid chain as not-yet-valid.
-    //
-    // Therefore, whenever an explicit `VerificationTime` policy (`Exact` or
-    // `AtLeast`) is supplied on Android:
-    // - `PlatformOnly` fails closed with `TrustBackendUnavailable` rather
-    //   than silently bypassing full-chain verification or downgrading away
-    //   from the OS trust store.
-    // - `PlatformWithFallback` falls back to `WebPkiServerVerifier`
-    //   (`webpki-roots`), which enforces `effective_now` on the leaf and
-    //   all intermediate certificates (trust-anchor validity windows are
-    //   not checked by `rustls-webpki`), reporting
-    //   `KeTrustBackend::WebpkiRoots` accurately (with
-    //   `fallback_due_to_uninit_android_jni = false` so post-init
-    //   retirement never switches the session back to the platform verifier).
-    if verification_time_override.is_some() {
-        return match trust_mode {
-            KeTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
-                platform_only_unavailable(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
-                None,
-                false,
-            )),
-            KeTrustMode::PlatformWithFallback => Ok((
-                Arc::new(build_webpki_only_config(
-                    crypto_policy,
-                    verification_time_override,
-                )?),
-                KeTrustBackend::WebpkiRoots,
-                None,
-                false,
-            )),
-            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => {
-                unreachable!("BundledOnly and Custom are handled by early returns above")
+    build_tls_config_dispatch(
+        trust_mode,
+        crypto_policy,
+        verification_time_override,
+        |platform_mode, crypto_policy, verification_time_override| {
+            // Android's `checkServerTrusted` validates intermediates and
+            // trust anchors against the device clock; route explicit
+            // `VerificationTime` overrides to `webpki-roots` under
+            // `PlatformWithFallback` and fail closed under `PlatformOnly`.
+            if verification_time_override.is_some() {
+                return match platform_mode {
+                    PlatformTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
+                        platform_only_unavailable(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
+                        None,
+                        false,
+                    )),
+                    PlatformTrustMode::PlatformWithFallback => Ok((
+                        Arc::new(build_webpki_config(
+                            crypto_policy,
+                            verification_time_override,
+                        )?),
+                        KeTrustBackend::WebpkiRoots,
+                        None,
+                        false,
+                    )),
+                };
             }
-        };
-    }
-    // `build_native` consumes `trust_mode` (the hybrid verifier stores it for
-    // per-handshake fallback gating), so capture a cheap `Arc`-refcount clone
-    // here for the post-call exhaustive match below. The clone is O(1)
-    // regardless of payload size (see `KeTrustMode::Custom` rustdoc).
-    let mode_for_fallback = trust_mode.clone();
-    // On Android, check `TRUST_STATE.android_platform_init_succeeded()`
-    // before constructing `HybridVerifier` so an uninitialized JNI bridge
-    // behaves identically to a platform-verifier construction error:
-    // `PlatformWithFallback` falls back to `webpki-roots` and `PlatformOnly`
-    // returns `KeError::TrustBackendUnavailable`. Pass the diagnostic as a
-    // plain `String` rather than wrapping it in `rustls::Error::General` so
-    // `PlatformOnly` callers do not see a spurious `"unexpected error: "`
-    // prefix for an expected initialization refusal.
-    let native_result: Result<(ClientConfig, H), String> = if android_init_succeeded {
-        build_native(trust_mode, crypto_policy, verification_time_override)
-            .map_err(|e| e.to_string())
-    } else {
-        Err(ANDROID_JNI_UNINITIALIZED_REASON.to_owned())
-    };
-    match native_result {
-        Ok((mut cfg, hybrid)) => {
-            cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-            Ok((Arc::new(cfg), KeTrustBackend::Platform, Some(hybrid), false))
-        }
-        // Exhaustive over `KeTrustMode` so any new variant forces a
-        // compile-time decision here rather than silently inheriting
-        // the `PlatformWithFallback` arm. `BundledOnly` / `Custom`
-        // are already short-circuited above before any call to
-        // `build_native`, so the corresponding arms are `unreachable!`
-        // rather than fabricating a behaviour.
-        Err(e) => match mode_for_fallback {
-            KeTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
-                platform_only_unavailable(e),
-                None,
-                !android_init_succeeded,
-            )),
-            KeTrustMode::PlatformWithFallback => Ok((
-                Arc::new(build_webpki_only_config(
+            let native_result: Result<(ClientConfig, H), String> = if android_init_succeeded {
+                build_native(
+                    platform_mode.into_ke_trust_mode(),
                     crypto_policy,
                     verification_time_override,
-                )?),
-                KeTrustBackend::WebpkiRoots,
-                None,
-                !android_init_succeeded,
-            )),
-            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
-                "BundledOnly and Custom are handled by early returns above; \
-                 build_native is only reached for PlatformOnly and \
-                 PlatformWithFallback"
-            ),
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                Err(ANDROID_JNI_UNINITIALIZED_REASON.to_owned())
+            };
+            match native_result {
+                Ok((mut cfg, hybrid)) => {
+                    cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+                    Ok((Arc::new(cfg), KeTrustBackend::Platform, Some(hybrid), false))
+                }
+                Err(e) => match platform_mode {
+                    PlatformTrustMode::PlatformOnly => Err(KeFailure::with_backend_and_uninit_jni(
+                        platform_only_unavailable(e),
+                        None,
+                        !android_init_succeeded,
+                    )),
+                    PlatformTrustMode::PlatformWithFallback => Ok((
+                        Arc::new(build_webpki_config(
+                            crypto_policy,
+                            verification_time_override,
+                        )?),
+                        KeTrustBackend::WebpkiRoots,
+                        None,
+                        !android_init_succeeded,
+                    )),
+                },
+            }
         },
-    }
+    )
 }
 
+/// Build a `ClientConfig` with both [`KeTrustMode`] and
+/// [`KeCryptoPolicy`] applied, returning [`KeFailure`] on error so
+/// uninitialized-Android-JNI provenance is preserved directly from the
+/// config-build decision.
 #[cfg(target_os = "android")]
-fn build_tls_config_inner(
+pub(crate) fn build_tls_config_with_policy(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
@@ -2132,73 +1957,61 @@ fn build_tls_config_inner(
     })
 }
 
+/// Build a `ClientConfig` with both [`KeTrustMode`] and
+/// [`KeCryptoPolicy`] applied, returning [`KeFailure`] on error so
+/// uninitialized-Android-JNI provenance is preserved directly from the
+/// config-build decision.
 #[cfg(not(target_os = "android"))]
-fn build_tls_config_inner(
+pub(crate) fn build_tls_config_with_policy(
     trust_mode: KeTrustMode,
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<TlsConfigBuild, KeFailure> {
-    if trust_mode == KeTrustMode::BundledOnly {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_webpki_only_config(
-                crypto_policy,
-                verification_time_override,
-            )?),
-            initial_backend: KeTrustBackend::WebpkiRoots,
-            fallback_due_to_uninit_android_jni: false,
-        });
-    }
-    if let KeTrustMode::Custom(ref bytes) = trust_mode {
-        return Ok(TlsConfigBuild {
-            config: Arc::new(build_with_custom_roots(
-                bytes.as_slice(),
-                crypto_policy,
-                verification_time_override,
-            )?),
-            initial_backend: KeTrustBackend::Custom,
-            fallback_due_to_uninit_android_jni: false,
-        });
-    }
-    match build_with_native_verifier(crypto_policy, verification_time_override) {
-        Ok(mut cfg) => {
-            cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-            Ok(TlsConfigBuild {
-                config: Arc::new(cfg),
-                initial_backend: KeTrustBackend::Platform,
-                fallback_due_to_uninit_android_jni: false,
-            })
-        }
-        // Exhaustive over `KeTrustMode` so any new variant forces a
-        // compile-time decision here rather than silently inheriting
-        // the `PlatformWithFallback` arm. `BundledOnly` / `Custom`
-        // are already short-circuited above before any call to
-        // `build_with_native_verifier`, so the corresponding arms
-        // are `unreachable!` rather than fabricating a behaviour.
-        Err(e) => match trust_mode {
-            KeTrustMode::PlatformOnly => Err(platform_only_unavailable(e).into()),
-            KeTrustMode::PlatformWithFallback => Ok(TlsConfigBuild {
-                config: Arc::new(build_webpki_only_config(
-                    crypto_policy,
-                    verification_time_override,
-                )?),
-                initial_backend: KeTrustBackend::WebpkiRoots,
-                fallback_due_to_uninit_android_jni: false,
-            }),
-            KeTrustMode::BundledOnly | KeTrustMode::Custom(_) => unreachable!(
-                "BundledOnly and Custom are handled by early returns above; \
-                 build_with_native_verifier is only reached for \
-                 PlatformOnly and PlatformWithFallback"
-            ),
-        },
-    }
+    let (config, initial_backend, _, fallback_due_to_uninit_android_jni) =
+        build_tls_config_dispatch::<()>(
+            trust_mode,
+            crypto_policy,
+            verification_time_override,
+            |platform_mode, crypto_policy, verification_time_override| {
+                match build_with_native_verifier(crypto_policy, verification_time_override) {
+                    Ok(cfg) => Ok((Arc::new(cfg), KeTrustBackend::Platform, None, false)),
+                    Err(e) => match platform_mode {
+                        PlatformTrustMode::PlatformOnly => Err(platform_only_unavailable(e).into()),
+                        PlatformTrustMode::PlatformWithFallback => Ok((
+                            Arc::new(build_webpki_config(
+                                crypto_policy,
+                                verification_time_override,
+                            )?),
+                            KeTrustBackend::WebpkiRoots,
+                            None,
+                            false,
+                        )),
+                    },
+                }
+            },
+        )?;
+    Ok(TlsConfigBuild {
+        config,
+        initial_backend,
+        fallback_due_to_uninit_android_jni,
+    })
 }
 
-fn client_config_builder(
+fn finish_tls_config(
+    verifier: Arc<dyn ServerCertVerifier>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+    verification_time_override: Option<VerificationTimePolicy>,
     time_provider: Arc<dyn rustls::time_provider::TimeProvider>,
-) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, rustls::Error> {
-    ClientConfig::builder_with_details(provider, time_provider)
-        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+) -> Result<ClientConfig, rustls::Error> {
+    let builder = ClientConfig::builder_with_details(provider, time_provider)
+        .with_protocol_versions(TLS_PROTOCOL_VERSIONS)?;
+    let verifier = maybe_wrap_time_override(verifier, verification_time_override);
+    let mut cfg = builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+    Ok(cfg)
 }
 
 #[cfg(target_os = "android")]
@@ -2218,17 +2031,13 @@ fn build_with_native_verifier_android(
     let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
         verification_time_override.is_some(),
     ));
-    let builder = client_config_builder(provider.clone(), time_provider)?;
-    let hybrid = Arc::new(HybridVerifier::new(trust_mode, provider)?);
-    // Install a (possibly time-override-wrapped) dyn-coerced clone, but
-    // still return the bare `hybrid` Arc so `perform_handshake` can
-    // sample its per-instance fallback counter. With no override the
-    // clone is installed unchanged — identical to the pre-rescue path.
-    let verifier = maybe_wrap_time_override(hybrid.clone(), verification_time_override);
-    let cfg = builder
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let hybrid = Arc::new(HybridVerifier::new(trust_mode, provider.clone()));
+    let cfg = finish_tls_config(
+        hybrid.clone(),
+        provider,
+        verification_time_override,
+        time_provider,
+    )?;
     Ok((cfg, hybrid))
 }
 
@@ -2237,38 +2046,23 @@ fn build_with_native_verifier(
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, rustls::Error> {
-    // We deliberately bypass `rustls_platform_verifier::ConfigVerifierExt`
-    // here. That extension trait calls `ClientConfig::builder()` (which
-    // expands to `with_safe_default_protocol_versions()`) and would re-
-    // admit TLS 1.2 in any build that has the `rustls/tls12` feature on
-    // — see RFC 8915 §3 for why that is forbidden. Constructing the
-    // `Verifier` directly and threading it through the provider- and
-    // protocol-version-pinned builder keeps both the TLS 1.3-only and
-    // explicit `aws-lc-rs` provider invariants intact.
+    // Bypass `ConfigVerifierExt` so TLS 1.3 and the explicit `aws-lc-rs`
+    // provider remain pinned even if `rustls/tls12` is ever enabled.
     use rustls_platform_verifier::Verifier as PlatformVerifier;
     let provider = crypto_policy.crypto_provider();
     let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
         verification_time_override.is_some(),
     ));
-    let builder = client_config_builder(provider.clone(), time_provider)?;
-    let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider)?);
+    let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PlatformVerifier::new(provider.clone())?);
     #[cfg(target_os = "windows")]
     let verifier: Arc<dyn ServerCertVerifier> =
         Arc::new(crate::nts::hybrid_verifier::WindowsFiletimeBoundsVerifier::new(verifier));
-    let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    Ok(builder
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
-}
-
-fn build_webpki_only_config(
-    crypto_policy: KeCryptoPolicy,
-    verification_time_override: Option<VerificationTimePolicy>,
-) -> Result<ClientConfig, KeError> {
-    let mut cfg = build_with_webpki_roots(crypto_policy, verification_time_override)?;
-    cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-    Ok(cfg)
+    finish_tls_config(
+        verifier,
+        provider,
+        verification_time_override,
+        time_provider,
+    )
 }
 
 // Public peer certificates only. Never truncate the chain or retain a TLS
@@ -2300,13 +2094,9 @@ fn retain_chain(req: &KeRequest, chain: &[CertificateDer<'static>]) -> Option<Pe
 fn bundled_verifier(
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<Arc<WebPkiServerVerifier>, KeError> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-        .build()
-        .map_err(|e| {
-            KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
-        })
+    build_webpki_verifier(provider).map_err(|e| {
+        KeError::TrustBackendUnavailable(format!("webpki-roots verifier unavailable: {e}"))
+    })
 }
 
 pub(crate) struct BundledFloorVerifier {
@@ -2339,25 +2129,22 @@ impl BundledFloorVerifier {
     }
 }
 
-fn build_with_webpki_roots(
+fn build_webpki_config(
     crypto_policy: KeCryptoPolicy,
     verification_time_override: Option<VerificationTimePolicy>,
 ) -> Result<ClientConfig, KeError> {
     let provider = crypto_policy.crypto_provider();
-    let verifier = maybe_wrap_time_override(
-        bundled_verifier(provider.clone())?,
-        verification_time_override,
-    );
+    let verifier = bundled_verifier(provider.clone())?;
     let time_provider = Arc::new(PreEpochSafeTimeProvider::new(
         verification_time_override.is_some(),
     ));
-    let builder = client_config_builder(provider, time_provider).map_err(|e| {
-        KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}"))
-    })?;
-    Ok(builder
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
+    finish_tls_config(
+        verifier,
+        provider,
+        verification_time_override,
+        time_provider,
+    )
+    .map_err(|e| KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}")))
 }
 
 /// File-controlled bytes in a form that is safe to put in a message.
@@ -2549,14 +2336,13 @@ fn build_with_custom_roots_and_time_provider(
                     "Failed to build custom-roots verifier: {e}"
                 ))
             })?;
-    let verifier = maybe_wrap_time_override(verifier, verification_time_override);
-    let mut cfg = client_config_builder(provider, time_provider)
-        .map_err(|e| KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-    Ok(cfg)
+    finish_tls_config(
+        verifier,
+        provider,
+        verification_time_override,
+        time_provider,
+    )
+    .map_err(|e| KeError::TrustBackendUnavailable(format!("TLS 1.3 config unavailable: {e}")))
 }
 
 /// Drive a complete NTS-KE handshake against `req.host:req.port` and return
@@ -2721,15 +2507,6 @@ where
     #[cfg(not(target_os = "android"))]
     let verifier_budget: Option<Arc<DeadlineBudget>> = None;
 
-    if let Some(d) = deadline.as_ref() {
-        let _remaining = d
-            .apply_to_with_phase(&tcp, KeTimeoutPhase::Tls)
-            .map_err(attribute)?;
-        if let Some(budget) = &verifier_budget {
-            budget.set_deadline_micros(d.at_micros());
-        }
-    }
-
     let mut tcp =
         DeadlineTransport::new(tcp, deadline.as_ref()).with_verifier_budget(verifier_budget);
     let request = build_request(&offered_aeads);
@@ -2770,7 +2547,8 @@ where
             r.enter(KeTimeoutPhase::KeRecordIo);
         }
         let record_started = Instant::now();
-        let response = read_to_end_capped(&mut stream).map_err(attribute)?;
+        let response =
+            read_ke_message_capped(&mut stream, NTS_KE_READ_BUDGET).map_err(attribute)?;
         let ke_record_io_micros = record_started.elapsed().as_micros() as i64;
         (response, tls_handshake_micros, ke_record_io_micros)
     };
@@ -2786,7 +2564,7 @@ where
     let partial = validate_response(&req.host, &offered_aeads, &records)
         .map_err(|e| attribute(strict_pq_aead_refusal(e, req.crypto_policy)))?;
 
-    let key_len = aead_key_len(partial.aead_id).expect("validated above");
+    let key_len = AeadKey::key_len(partial.aead_id).expect("validated above");
     let c2s_ctx = exporter_context(partial.aead_id, false);
     let s2c_ctx = exporter_context(partial.aead_id, true);
     // Wrap exporter outputs in `Zeroizing` immediately on receipt
@@ -2872,63 +2650,6 @@ where
 /// bounded resolver in [`crate::nts::dns`], which offloads the blocking
 /// system call to a worker thread; this prevents a slow or blackholed
 /// `getaddrinfo` from stretching the wall-clock cost beyond the
-/// caller's budget. Once the deadline has elapsed, the next operation
-/// yields a `TimedOut` `io::Error` which the `From<KeError> for
-/// NtsError` mapping translates to `NtsError::Timeout` on the Dart
-/// side. This replaces the prior plain `TcpStream::connect` call, whose
-/// OS-default connect timeout could leave the FFI future hanging for
-/// tens of seconds when TCP/4460 is blackholed.
-///
-/// When `timeout` is `None` (no caller deadline), falls through to
-/// [`TcpStream::connect`] for parity with the previous behaviour.
-#[cfg(test)]
-fn connect_with_timeout(
-    host: &str,
-    port: u16,
-    timeout: Option<Duration>,
-) -> Result<ConnectedTcp, KeError> {
-    connect_with_timeout_using(
-        host,
-        port,
-        timeout,
-        crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
-        system_lookup,
-    )
-}
-
-/// Test-friendly variant of [`connect_with_timeout`] that takes a
-/// caller-supplied lookup closure. Production callers go through
-/// [`connect_with_timeout`] which forwards [`system_lookup`]; the
-/// `nts-6ka` slow-DNS regression test injects a closure that
-/// `thread::sleep`s past the budget so the deadline path can be
-/// exercised deterministically without standing up an adversarial
-/// nameserver. Behaviour is otherwise identical to
-/// [`connect_with_timeout`].
-#[cfg(test)]
-fn connect_with_timeout_using<F>(
-    host: &str,
-    port: u16,
-    timeout: Option<Duration>,
-    dns_concurrency_cap: usize,
-    lookup: F,
-) -> Result<ConnectedTcp, KeError>
-where
-    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-{
-    let clock = SequentialReader::bind();
-    let deadline = timeout
-        .map(|total| Deadline::new(&clock, total))
-        .transpose()?;
-    connect_with_deadline_using(
-        host,
-        port,
-        deadline.as_ref(),
-        dns_concurrency_cap,
-        None,
-        lookup,
-    )
-}
-
 /// Core connect helper bounded by an optional [`Deadline`]. When
 /// `deadline` is `Some`, the same instant bounds the DNS lookup *and*
 /// every per-`SocketAddr` `TcpStream::connect_timeout` attempt, so the
@@ -3226,7 +2947,7 @@ fn send_close_notify_best_effort(
     }
 }
 
-/// Read an NTS-KE response until End of Message, clean TLS EOF, or the cap.
+/// Read an NTS-KE response until End of Message, clean TLS EOF, or `cap`.
 ///
 /// RFC 8915 §4 specifies that NTS-KE messages are self-delimiting via the
 /// End of Message record (§4.1.1). Stopping as soon as a complete End of
@@ -3235,28 +2956,6 @@ fn send_close_notify_best_effort(
 /// TCP without sending TLS `close_notify`. Any trailing bytes already
 /// received in the same read remain in the returned buffer so
 /// [`parse_message`] still rejects them with `BodyLengthMismatch`.
-///
-/// A `WouldBlock` from the underlying TCP socket is mapped to
-/// `KeError::PhaseTimeout(KeRecordIo)` so callers can attribute the
-/// failure to the record-read phase rather than to a generic
-/// `Network` error. [`DeadlineTransport`] checks the deadline before each
-/// socket operation, even when a single `stream.read` spans several TLS
-/// fragments.
-///
-/// The accumulator is allocated once at [`NTS_KE_READ_BUDGET`] (64 KiB)
-/// inside [`Zeroizing`] so it never reallocates while growing and wipes
-/// every decrypted cookie byte on drop across both success and error paths;
-/// the 4 KiB stack read chunk is likewise wrapped in [`Zeroizing`]. The
-/// streaming loop is factored into [`read_ke_message_capped`] and the cap
-/// guard into [`next_chunk_within_budget`] for unit-test access without a
-/// TLS stream.
-fn read_to_end_capped(
-    stream: &mut Stream<'_, ClientConnection, DeadlineTransport<'_>>,
-) -> Result<Zeroizing<Vec<u8>>, KeError> {
-    read_ke_message_capped(stream, NTS_KE_READ_BUDGET)
-}
-
-/// Framing-aware streaming reader extracted from [`read_to_end_capped`].
 ///
 /// Allocates `Zeroizing::new(Vec::with_capacity(cap))` once up front and
 /// refuses any chunk whose post-append length would exceed `cap` via
@@ -3356,6 +3055,7 @@ fn check_negotiated_alpn(actual: Option<&[u8]>) -> Result<(), KeError> {
 // Compile-time pin that the trust/timeout enums implement `Hash`.
 // See the matching pin in `super::records` for rationale, including
 // the `_`-prefix-vs-`#[expect]` choice for the const name.
+#[cfg(test)]
 const _ASSERT_HASH_DERIVES: fn() = || {
     fn requires_hash<T: std::hash::Hash>() {}
     requires_hash::<KeTrustMode>();

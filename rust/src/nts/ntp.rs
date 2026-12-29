@@ -431,6 +431,7 @@ fn authenticator_body_len(nonce_len: usize) -> usize {
 }
 
 /// A single decoded extension field. `body` includes any zero padding bytes.
+#[cfg(any(test, feature = "__internal-fuzz"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawExt {
     pub field_type: u16,
@@ -476,6 +477,7 @@ fn parse_extension_slices(bytes: &[u8], min_total: usize) -> Result<Vec<(u16, &[
 /// 4, ≥ 16, and within remaining bytes). The decoded `body` includes whatever
 /// padding was on the wire — the caller decides how to interpret it per
 /// extension type.
+#[cfg(any(test, feature = "__internal-fuzz"))]
 pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
     Ok(parse_extension_slices(bytes, EXT_MIN_TOTAL)?
         .into_iter()

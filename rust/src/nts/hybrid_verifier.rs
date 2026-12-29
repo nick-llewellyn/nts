@@ -60,8 +60,12 @@
 //!
 //! [`AndroidPlatformVerifier`]: crate::android_init::AndroidPlatformVerifier
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(any(target_os = "android", test))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+#[cfg(any(target_os = "android", test))]
+use std::sync::OnceLock;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -69,20 +73,30 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 #[cfg(any(target_os = "android", test))]
 use rustls::OtherError;
-use rustls::{
-    CertificateError, DigitallySignedStruct, Error, PeerIncompatible, RootCertStore,
-    SignatureScheme,
-};
+#[cfg(any(target_os = "android", test))]
+use rustls::{CertificateError, PeerIncompatible};
+use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 
-#[cfg(not(target_os = "android"))]
-use rustls_platform_verifier::Verifier as PlatformVerifier;
-
+#[cfg(any(target_os = "android", test))]
 use crate::nts::ke::KeTrustMode;
+#[cfg(any(target_os = "android", test))]
 use crate::nts::trust_state::TRUST_STATE;
+
+/// Build a [`WebPkiServerVerifier`] trusting the bundled `webpki-roots`
+/// anchors under the caller-supplied [`CryptoProvider`]. Shared by
+/// [`HybridVerifier::fallback`] and `nts::ke::bundled_verifier`.
+pub(crate) fn build_webpki_verifier(
+    crypto_provider: Arc<CryptoProvider>,
+) -> Result<Arc<WebPkiServerVerifier>, rustls::client::VerifierBuilderError> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto_provider).build()
+}
 
 /// Substring uniquely identifying the `Error::General` variant raised when
 /// invoking the Android JNI verifier glue fails. Narrowly scoped so unrelated
 /// `Error::General` failures still propagate without falling back.
+#[cfg(any(target_os = "android", test))]
 pub(crate) const NATIVE_VERIFIER_JNI_MARKER: &str = "failed to call native verifier";
 
 /// Sentinel error returned inside `rustls::Error::Other(OtherError)` when
@@ -113,32 +127,39 @@ impl std::error::Error for VerifierTimedOut {}
 /// Distinct from [`CertificateError::Revoked`] (confirmed revocation or bad
 /// stapled OCSP, which is always final) and [`VerifierTimedOut`] (deadline
 /// expiry, which maps to `TimeoutPhase::Tls`).
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug)]
 pub(crate) struct RevocationUnavailableError(pub(crate) String);
 
+#[cfg(any(target_os = "android", test))]
 impl std::fmt::Display for RevocationUnavailableError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "revocation status could not be checked: {}", self.0)
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 impl std::error::Error for RevocationUnavailableError {}
 
 /// An EKU extension was invalid for TLS server authentication.
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug)]
 pub(crate) struct EkuError;
 
+#[cfg(any(target_os = "android", test))]
 impl std::fmt::Display for EkuError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("certificate had invalid extensions")
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 impl std::error::Error for EkuError {}
 
 /// Sentinel stored in [`DeadlineBudget`] (and passed across JNI) when the
 /// caller opted out of a deadline (`req.deadline = None`). The Kotlin side
 /// still applies its internal 15 s safety cap from entry.
+#[cfg(any(target_os = "android", test))]
 pub(crate) const DEADLINE_UNBOUNDED_MS: i64 = -1;
 
 /// Sentinel stored in [`DeadlineBudget`] (and passed across JNI) when the
@@ -168,6 +189,7 @@ pub(crate) const DEADLINE_EXPIRED_MS: i64 = -2;
 pub(crate) struct DeadlineBudget(AtomicI64);
 
 impl DeadlineBudget {
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn unbounded() -> Self {
         Self(AtomicI64::new(DEADLINE_UNBOUNDED_MS))
     }
@@ -305,6 +327,7 @@ pub(crate) fn parse_android_verifier_response(raw: &str) -> Result<ServerCertVer
 /// [`KeTrustMode::PlatformOnly`] suppresses both fallback arms and propagates
 /// every platform error verbatim. Confirmed [`CertificateError::Revoked`] and
 /// [`VerifierTimedOut`] are final in both modes.
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug)]
 pub struct HybridVerifier {
     platform: Arc<dyn ServerCertVerifier>,
@@ -334,38 +357,29 @@ pub struct HybridVerifier {
     crypto_provider: Arc<CryptoProvider>,
     /// Live remaining handshake budget shared with `ke.rs::DeadlineTransport`
     /// so Android revocation checks stay within the call deadline.
+    #[cfg(target_os = "android")]
     budget: Arc<DeadlineBudget>,
 }
 
+#[cfg(any(target_os = "android", test))]
 impl HybridVerifier {
-    /// Returns a new `HybridVerifier` gated by the provided `trust_mode`.
-    ///
-    /// Callers should typically obtain the `crypto_provider` from the
-    /// same [`rustls::ConfigBuilder`] used to construct the
-    /// `ClientConfig` (see `crate::nts::ke` for the Android and
-    /// non-Android assembly patterns).
-    pub fn new(
-        trust_mode: KeTrustMode,
-        crypto_provider: Arc<CryptoProvider>,
-    ) -> Result<Self, Error> {
+    /// Returns a new Android `HybridVerifier` gated by `trust_mode`.
+    #[cfg(target_os = "android")]
+    pub fn new(trust_mode: KeTrustMode, crypto_provider: Arc<CryptoProvider>) -> Self {
         let budget = Arc::new(DeadlineBudget::unbounded());
-        #[cfg(target_os = "android")]
         let platform: Arc<dyn ServerCertVerifier> =
             Arc::new(crate::android_init::AndroidPlatformVerifier::new(
                 crypto_provider.clone(),
                 budget.clone(),
             ));
-        #[cfg(not(target_os = "android"))]
-        let platform: Arc<dyn ServerCertVerifier> =
-            Arc::new(PlatformVerifier::new(crypto_provider.clone())?);
-        Ok(Self {
+        Self {
             platform,
             fallback: OnceLock::new(),
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider,
             budget,
-        })
+        }
     }
 
     /// Test-only constructor that injects a fake [`ServerCertVerifier`]
@@ -381,6 +395,7 @@ impl HybridVerifier {
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider: crate::nts::ke::nts_crypto_provider(),
+            #[cfg(target_os = "android")]
             budget: Arc::new(DeadlineBudget::unbounded()),
         }
     }
@@ -403,13 +418,14 @@ impl HybridVerifier {
             fallback_count: AtomicU64::new(0),
             trust_mode,
             crypto_provider: crate::nts::ke::nts_crypto_provider(),
+            #[cfg(target_os = "android")]
             budget: Arc::new(DeadlineBudget::unbounded()),
         }
     }
 
     /// Shared remaining-budget handle updated by `ke.rs::DeadlineTransport`
     /// so Android revocation fetches honour the handshake's global deadline.
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     pub(crate) fn budget(&self) -> &Arc<DeadlineBudget> {
         &self.budget
     }
@@ -438,18 +454,10 @@ impl HybridVerifier {
         if let Some(v) = self.fallback.get() {
             return Ok(v);
         }
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // The builder returns `Arc<WebPkiServerVerifier>`; the explicit
-        // annotation coerces it to `Arc<dyn ServerCertVerifier>` at the
-        // assignment site so the `OnceLock::set` call below has nothing
-        // to infer.
-        let verifier: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            self.crypto_provider.clone(),
-        )
-        .build()
-        .map_err(|e| Error::General(format!("nts: webpki-roots fallback unavailable: {e}")))?;
+        let verifier: Arc<dyn ServerCertVerifier> =
+            build_webpki_verifier(self.crypto_provider.clone()).map_err(|e| {
+                Error::General(format!("nts: webpki-roots fallback unavailable: {e}"))
+            })?;
         // First-writer-wins under a TLS-config build race; the loser drops
         // its own `verifier` and the next `get` returns the winner.
         let _ = self.fallback.set(verifier);
@@ -457,6 +465,7 @@ impl HybridVerifier {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 impl ServerCertVerifier for HybridVerifier {
     fn verify_server_cert(
         &self,
@@ -473,63 +482,41 @@ impl ServerCertVerifier for HybridVerifier {
             ocsp_response,
             now,
         );
-        match platform_result {
-            Ok(v) => Ok(v),
+        let fallback_reason = match platform_result {
+            Ok(v) => return Ok(v),
             Err(Error::InvalidCertificate(CertificateError::Other(ref other)))
                 if self.trust_mode == KeTrustMode::PlatformWithFallback
                     && other.0.is::<RevocationUnavailableError>() =>
             {
-                let fallback = self.fallback()?;
-                let result = fallback.verify_server_cert(
-                    end_entity,
-                    intermediates,
-                    server_name,
-                    ocsp_response,
-                    now,
-                );
-                // Both the warn line and the counter bump are gated on
-                // `result.is_ok()` so they measure "fallback overrode a
-                // platform verdict", not "fallback was attempted". A
-                // failed fallback surfaces as the underlying webpki
-                // error verbatim — no `WARN nts::hybrid_verifier` line
-                // and no counter bump — so the invariant
-                // `(grep -c WARN nts::hybrid_verifier) ==
-                // nts_trust_status().android_hybrid_fallback_count`
-                // holds across a process lifetime.
-                if result.is_ok() {
-                    let host = host_for_log(server_name);
-                    log::warn!(
-                        target: "nts::hybrid_verifier",
-                        "platform revocation check unavailable for {host} ({other}); webpki-roots fallback accepted the chain (blocked CRL downloads are one cause — see the README's Android notes on android:networkSecurityConfig)",
-                    );
-                    self.record_fallback();
-                }
-                result
+                let host = host_for_log(server_name);
+                format!(
+                    "platform revocation check unavailable for {host} ({other}); webpki-roots fallback accepted the chain (blocked CRL downloads are one cause — see the README's Android notes on android:networkSecurityConfig)"
+                )
             }
             Err(Error::General(ref msg))
                 if msg.contains(NATIVE_VERIFIER_JNI_MARKER)
                     && self.trust_mode == KeTrustMode::PlatformWithFallback =>
             {
-                let fallback = self.fallback()?;
-                let result = fallback.verify_server_cert(
-                    end_entity,
-                    intermediates,
-                    server_name,
-                    ocsp_response,
-                    now,
-                );
-                if result.is_ok() {
-                    let host = host_for_log(server_name);
-                    log::warn!(
-                        target: "nts::hybrid_verifier",
-                        "platform verifier failed via JNI after bootstrap for {host} ({msg}); webpki-roots fallback accepted the chain (check that com.nllewellyn.nts.AndroidCertVerifier.verifyCertificateChain is kept by android/consumer-rules.pro)",
-                    );
-                    self.record_fallback();
-                }
-                result
+                let host = host_for_log(server_name);
+                format!(
+                    "platform verifier failed via JNI after bootstrap for {host} ({msg}); webpki-roots fallback accepted the chain (check that com.nllewellyn.nts.AndroidCertVerifier.verifyCertificateChain is kept by android/consumer-rules.pro)"
+                )
             }
-            Err(other) => Err(other),
+            Err(other) => return Err(other),
+        };
+        let fallback = self.fallback()?;
+        let result =
+            fallback.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        // Both the warn line and the counter bump are gated on
+        // `result.is_ok()` so they measure "fallback overrode a
+        // platform verdict", not "fallback was attempted". A failed
+        // fallback surfaces as the underlying webpki error verbatim,
+        // keeping the log count equal to `android_hybrid_fallback_count`.
+        if result.is_ok() {
+            log::warn!(target: "nts::hybrid_verifier", "{fallback_reason}");
+            self.record_fallback();
         }
+        result
     }
 
     /// RFC 8915 §3 forbids negotiating any TLS version below 1.3, so an
@@ -571,6 +558,7 @@ impl ServerCertVerifier for HybridVerifier {
 /// logs above. `DnsName` is the overwhelmingly common case for NTS-KE
 /// (servers in `nts-sources.yml` are listed by hostname); IP literals
 /// and any future variants fall through to `Debug`.
+#[cfg(any(target_os = "android", test))]
 fn host_for_log(server_name: &ServerName<'_>) -> String {
     match server_name {
         ServerName::DnsName(d) => d.as_ref().to_owned(),
@@ -649,14 +637,6 @@ pub struct TimeOverrideVerifier {
 }
 
 impl TimeOverrideVerifier {
-    /// Wrap `inner`, substituting `now_override` for the system-clock
-    /// `now` on every [`Self::verify_server_cert`] call
-    /// ([`VerificationTimePolicy::Exact`]). `inner` keeps ownership of
-    /// every other verification responsibility.
-    pub fn new(inner: Arc<dyn ServerCertVerifier>, now_override: UnixTime) -> Self {
-        Self::with_policy(inner, VerificationTimePolicy::Exact(now_override))
-    }
-
     /// Wrap `inner`, applying `policy` to rustls's live `now` on every
     /// [`Self::verify_server_cert`] call. `inner` keeps ownership of
     /// every other verification responsibility.
@@ -1381,10 +1361,7 @@ mod tests {
     /// or negative deadlines encode as `-2`.
     #[test]
     fn deadline_budget_encodes_unbounded_absolute_and_expired() {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier =
-            HybridVerifier::new(KeTrustMode::PlatformOnly, provider).expect("HybridVerifier::new");
-        let budget = verifier.budget();
+        let budget = DeadlineBudget::unbounded();
         assert_eq!(budget.deadline_boottime_ms(), DEADLINE_UNBOUNDED_MS);
         budget.set_deadline_micros(0);
         assert_eq!(budget.deadline_boottime_ms(), 0);
@@ -1396,27 +1373,6 @@ mod tests {
         assert_eq!(budget.deadline_boottime_ms(), 2_500);
         budget.mark_expired();
         assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
-    }
-
-    /// Exercises the production [`HybridVerifier::new`] constructor on
-    /// the host-platform CI runner. The Android-only
-    /// `build_with_native_verifier_android` call site in `ke.rs` is the
-    /// sole production caller, so without this test the constructor
-    /// body never executes outside Android and the patch-coverage
-    /// signal flags every line on every refactor that touches it (e.g.
-    /// the 0.5 → 0.7 `rustls-platform-verifier` bump that added the
-    /// `Arc<CryptoProvider>` parameter and `Result` return). The
-    /// `with_platform` test seam above intentionally bypasses
-    /// `PlatformVerifier::new` so the behavioural tests do not depend
-    /// on a real platform-verifier dependency; this test fills the
-    /// remaining gap by asserting the real constructor succeeds with
-    /// the aws-lc-rs provider used in production.
-    #[test]
-    fn new_constructs_with_aws_lc_rs_provider() {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier = HybridVerifier::new(KeTrustMode::PlatformOnly, provider)
-            .expect("HybridVerifier::new must succeed with the aws-lc-rs CryptoProvider");
-        assert_eq!(verifier.fallback_count(), 0);
     }
 
     /// Test fake that records the `now: UnixTime` it was last invoked
@@ -1497,7 +1453,10 @@ mod tests {
         let override_secs = 1_500_000_000u64;
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(override_secs));
-        let verifier = TimeOverrideVerifier::new(inner.clone(), override_time);
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::Exact(override_time),
+        );
         let (leaf, intermediates, server_name, now) = dummy_args();
         assert_ne!(
             now.as_secs(),
@@ -1525,7 +1484,10 @@ mod tests {
             FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::UnknownIssuer)));
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
-        let verifier = TimeOverrideVerifier::new(inner.clone(), override_time);
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::Exact(override_time),
+        );
         let (leaf, intermediates, server_name, now) = dummy_args();
         let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
         // Match on the verdict without interpolating `result` into the
@@ -1557,7 +1519,10 @@ mod tests {
         let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
-        let verifier = TimeOverrideVerifier::new(inner.clone(), override_time);
+        let verifier = TimeOverrideVerifier::with_policy(
+            inner.clone(),
+            VerificationTimePolicy::Exact(override_time),
+        );
         let (leaf, _intermediates, _server_name, _now) = dummy_args();
         // `internal`-dependent construction is centralized in `sample_dss()`.
         let dss = sample_dss();

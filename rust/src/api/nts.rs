@@ -67,7 +67,7 @@ use crate::nts::boottime::{
 };
 use crate::nts::cookies::CookieJar;
 use crate::nts::dns::{
-    resolve_with_global, system_lookup, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS, SPAWN_FAILED_PREFIX,
+    resolve_with_global, system_lookup, DnsError, DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
 };
 use crate::nts::hybrid_verifier::VerificationTimePolicy;
 #[cfg(test)]
@@ -1373,26 +1373,13 @@ impl From<crate::nts::ke::KeTrustBackend> for TrustBackend {
     }
 }
 
-impl From<TrustBackend> for crate::nts::trust_state::InternalTrustBackend {
+impl From<TrustBackend> for crate::nts::trust_state::KeTrustBackend {
     fn from(b: TrustBackend) -> Self {
         match b {
             TrustBackend::Platform => Self::Platform,
             TrustBackend::PlatformWithHybridFallback => Self::PlatformWithHybridFallback,
             TrustBackend::WebpkiRoots => Self::WebpkiRoots,
             TrustBackend::Custom => Self::Custom,
-        }
-    }
-}
-
-impl From<crate::nts::trust_state::InternalTrustBackend> for TrustBackend {
-    fn from(b: crate::nts::trust_state::InternalTrustBackend) -> Self {
-        match b {
-            crate::nts::trust_state::InternalTrustBackend::Platform => Self::Platform,
-            crate::nts::trust_state::InternalTrustBackend::PlatformWithHybridFallback => {
-                Self::PlatformWithHybridFallback
-            }
-            crate::nts::trust_state::InternalTrustBackend::WebpkiRoots => Self::WebpkiRoots,
-            crate::nts::trust_state::InternalTrustBackend::Custom => Self::Custom,
         }
     }
 }
@@ -5285,7 +5272,14 @@ impl SessionTable {
         let key = SessionKey::new(session_key(spec), session.verification_time);
         let mut g = lock_recover(&self.map);
         let headroom = usize::from(!g.contains_key(&key));
-        prune_sessions(&mut g, BootInstant::now(), headroom).expect("test install clock");
+        prune_sessions(
+            &mut g,
+            SequentialReader::bind()
+                .instant()
+                .expect("test install clock"),
+            headroom,
+        )
+        .expect("test install clock");
         g.insert(key, session);
     }
 
@@ -5663,42 +5657,23 @@ where
     // `remaining_or_timeout` rustdoc.
     deadline.remaining_or_timeout(TimeoutPhase::DnsTimeout)?;
     let dns_started = Instant::now();
-    let dns_error = |e: std::io::Error| {
-        // Distinguish saturation (pool already full, no worker
-        // dispatched) from spawn refusal (slot granted, but the
-        // OS would not create the worker) from a slow resolver
-        // (worker dispatched but `recv_timeout` fired) so
-        // callers can pick the right remediation. Other I/O
-        // kinds are real lookup failures and surface as
-        // `Network` with the diagnostic preserved.
-        //
-        // The spawn-refusal arm keys off the message prefix
-        // rather than the kind: a refused spawn is `EAGAIN`
-        // (→ `WouldBlock`, indistinguishable from saturation)
-        // or `ENOMEM` (→ `OutOfMemory`, which would otherwise
-        // fall through to `Network` and reach callers labelled
-        // as a lookup failure). The resolver normalises the
-        // kind so both arrive here as `WouldBlock`.
-        match e.kind() {
-            std::io::ErrorKind::WouldBlock if e.to_string().starts_with(SPAWN_FAILED_PREFIX) => {
-                NtsError::Timeout {
-                    phase: TimeoutPhase::DnsSpawnFailed,
-                    trust_backend: None,
-                }
-            }
-            std::io::ErrorKind::WouldBlock => NtsError::Timeout {
-                phase: TimeoutPhase::DnsSaturation,
-                trust_backend: None,
-            },
-            std::io::ErrorKind::TimedOut => NtsError::Timeout {
-                phase: TimeoutPhase::DnsTimeout,
-                trust_backend: None,
-            },
-            _ => NtsError::Network {
-                message: format!("DNS lookup failed for {host}:{port}: {e}"),
-                trust_backend: None,
-            },
-        }
+    let dns_error = |e: DnsError| match e {
+        DnsError::SpawnFailed(_) => NtsError::Timeout {
+            phase: TimeoutPhase::DnsSpawnFailed,
+            trust_backend: None,
+        },
+        DnsError::Saturation(_) => NtsError::Timeout {
+            phase: TimeoutPhase::DnsSaturation,
+            trust_backend: None,
+        },
+        DnsError::Timeout(_) => NtsError::Timeout {
+            phase: TimeoutPhase::DnsTimeout,
+            trust_backend: None,
+        },
+        DnsError::Io(io_err) => NtsError::Network {
+            message: format!("DNS lookup failed for {host}:{port}: {io_err}"),
+            trust_backend: None,
+        },
     };
     let lookup_host = ntp_lookup_host(host, from_server_record);
     let pending =

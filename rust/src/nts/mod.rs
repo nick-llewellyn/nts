@@ -18,8 +18,6 @@
 // that aren't currently negotiated, helper accessors on `CookieJar` reserved
 // for diagnostics). Removing it would force noisy `#[allow]` per-symbol.
 
-#![allow(dead_code)]
-
 pub mod aead;
 pub mod boottime;
 pub mod cookies;

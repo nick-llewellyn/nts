@@ -37,6 +37,7 @@ pub const NEXT_PROTO_NTPV4: u16 = 0;
 /// and sees field deployment.
 pub mod aead {
     pub const AES_SIV_CMAC_256: u16 = 15;
+    #[cfg(test)]
     pub const AES_SIV_CMAC_384: u16 = 16;
     pub const AES_SIV_CMAC_512: u16 = 17;
     pub const AES_128_GCM_SIV: u16 = 30;
@@ -538,6 +539,7 @@ fn decode_u16_scalar(body: &[u8]) -> Result<u16, CodecError> {
 // on a multi-hundred-byte cookie body would be a misuse anyway; the
 // payload-bearing variants (`NewCookie`, `Unknown`) are unsuitable
 // hash keys regardless of the wrapper.
+#[cfg(test)]
 const _ASSERT_HASH_DERIVES: fn() = || {
     fn requires_hash<T: std::hash::Hash>() {}
     requires_hash::<ErrorCode>();

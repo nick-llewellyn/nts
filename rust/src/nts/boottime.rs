@@ -39,7 +39,6 @@
 //!   from a sequential reader is a [`ClockFault::Regression`].
 
 use std::cell::Cell;
-use std::ops::Add;
 #[cfg(not(test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -56,6 +55,9 @@ pub(crate) const SEMANTICS_VERSION: u32 = 1;
 pub(crate) const CONVERSION_VERSION: u32 = 1;
 
 /// Native source family a strict reading came from.
+// Each target OS constructs only its own variant outside tests; `NtsClockBackend`
+// and host tests construct all three.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ClockBackend {
     /// `clock_gettime(CLOCK_BOOTTIME)` (Android, Linux).
@@ -376,8 +378,11 @@ fn observe_fault(fault: ClockFault) -> ClockFault {
 /// the conversion rule is a pure, testable function on every host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RawSample {
+    #[cfg(any(target_os = "android", target_os = "linux", test))]
     Linux { sec: i64, nsec: i64 },
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     Apple { ticks: u64, numer: u32, denom: u32 },
+    #[cfg(any(target_os = "windows", test))]
     Windows { hundred_ns: u64 },
 }
 
@@ -385,8 +390,11 @@ impl RawSample {
     /// Backend this sample belongs to.
     pub(crate) const fn backend(self) -> ClockBackend {
         match self {
+            #[cfg(any(target_os = "android", target_os = "linux", test))]
             Self::Linux { .. } => ClockBackend::LinuxBoottime,
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             Self::Apple { .. } => ClockBackend::AppleContinuous,
+            #[cfg(any(target_os = "windows", test))]
             Self::Windows { .. } => ClockBackend::WindowsInterruptTime,
         }
     }
@@ -402,6 +410,7 @@ impl RawSample {
     /// The result must fit `0..=i64::MAX`.
     pub(crate) fn to_micros(self) -> Result<i64, ClockFault> {
         let wide: i128 = match self {
+            #[cfg(any(target_os = "android", target_os = "linux", test))]
             Self::Linux { sec, nsec } => {
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                     return Err(ClockFault::InvalidRaw);
@@ -411,6 +420,7 @@ impl RawSample {
                     .and_then(|s| s.checked_add(i128::from(nsec) / 1_000))
                     .ok_or(ClockFault::ConversionOverflow)?
             }
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             Self::Apple {
                 ticks,
                 numer,
@@ -425,6 +435,7 @@ impl RawSample {
                     / u128::from(denom);
                 i128::try_from(nanos / 1_000).map_err(|_| ClockFault::ConversionOverflow)?
             }
+            #[cfg(any(target_os = "windows", test))]
             Self::Windows { hundred_ns } => i128::from(hundred_ns / 10),
         };
         i64::try_from(wide).map_err(|_| ClockFault::ConversionOverflow)
@@ -966,19 +977,12 @@ mod legacy_fallback {
 /// read under, and the strict comparison refuses a pair from different
 /// generations: a stamp stored before a fault or a bridge reset is
 /// *foreign* to a reading taken after it, and a foreign stamp cannot be
-/// aged, only retired. Two families of operations exist:
-///
-/// - **Strict**: [`try_now`](Self::try_now), [`checked_add`](Self::checked_add)
-///   and [`checked_duration_since`](Self::checked_duration_since) report
-///   a [`ClockFault`] instead of substituting a value. A reversed pair
-///   is a [`ClockFault::Regression`], not zero elapsed time; a pair from
-///   different generations is a [`ClockFault::GenerationChanged`].
-/// - **Legacy**: [`now`](Self::now), [`elapsed`](Self::elapsed),
-///   [`saturating_duration_since`](Self::saturating_duration_since) and
-///   `Add<Duration>` keep the pre-strict shape for call sites not yet
-///   migrated. They read through [`boottime_micros`] and so can
-///   silently land on the process-local fallback epoch; no strict
-///   operation may use them.
+/// aged, only retired. Operations ([`checked_add`](Self::checked_add),
+/// [`checked_duration_since`](Self::checked_duration_since), and
+/// [`checked_remaining_until`](Self::checked_remaining_until)) are
+/// strict: a reversed pair is a [`ClockFault::Regression`], not zero
+/// elapsed time; a pair from different generations is a
+/// [`ClockFault::GenerationChanged`].
 ///
 /// The derived ordering is by `micros` first, so an LRU scan over
 /// stamps still picks the numerically oldest; it says nothing about
@@ -997,25 +1001,11 @@ impl BootInstant {
     /// carrying it is retired, never aged or served. Reads nothing.
     /// For a field that must hold *some* instant before the real stamp
     /// is taken under the lock that orders it — `Session::atime`
-    /// between the handshake and the install — where a legacy
-    /// [`now`](Self::now) would be a best-effort read on a strict path.
+    /// between the handshake and the install.
     pub(crate) const UNSTAMPED: Self = Self {
         micros: 0,
         generation: 0,
     };
-
-    /// Strict read of the sleep-aware clock now.
-    pub(crate) fn try_now() -> Result<Self, ClockFault> {
-        strict_read().map(Self::from)
-    }
-
-    /// Legacy read of the sleep-aware clock now. See the type doc.
-    pub(crate) fn now() -> Self {
-        Self {
-            micros: boottime_micros(),
-            generation: generation(),
-        }
-    }
 
     /// Construct from a raw microsecond reading on the same epoch as
     /// [`strict_read`], under the current live generation. Exists so
@@ -1108,22 +1098,6 @@ impl BootInstant {
         let delta = deadline.micros.saturating_sub(self.micros);
         Ok(u64::try_from(delta).map_or(Duration::ZERO, Duration::from_micros))
     }
-
-    /// Time elapsed from `earlier` to `self`, saturating at
-    /// [`Duration::ZERO`] when `earlier` is the later of the two.
-    /// Mirrors `Instant::saturating_duration_since`. Legacy: hides a
-    /// backwards pair and ignores generations; strict paths use
-    /// [`checked_duration_since`](Self::checked_duration_since).
-    pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
-        let delta = self.micros.saturating_sub(earlier.micros);
-        u64::try_from(delta).map_or(Duration::ZERO, Duration::from_micros)
-    }
-
-    /// Time elapsed since `self`, saturating at [`Duration::ZERO`].
-    /// Mirrors `Instant::elapsed`. Legacy; see the type doc.
-    pub(crate) fn elapsed(self) -> Duration {
-        Self::now().saturating_duration_since(self)
-    }
 }
 
 impl From<StrictReading> for BootInstant {
@@ -1131,24 +1105,6 @@ impl From<StrictReading> for BootInstant {
         Self {
             micros: reading.micros,
             generation: reading.generation,
-        }
-    }
-}
-
-impl Add<Duration> for BootInstant {
-    type Output = Self;
-
-    /// Offset forward by `rhs`, saturating at [`i64::MAX`] rather than
-    /// wrapping. A `Duration` large enough to saturate is ~292k years,
-    /// so the clamp is unreachable for any real budget or TTL; it
-    /// exists so a caller-supplied `timeout_ms` cannot produce a
-    /// deadline in the past. Legacy; strict paths use
-    /// [`BootInstant::checked_add`].
-    fn add(self, rhs: Duration) -> Self {
-        let micros = i64::try_from(rhs.as_micros()).unwrap_or(i64::MAX);
-        Self {
-            micros: self.micros.saturating_add(micros),
-            generation: self.generation,
         }
     }
 }
@@ -1207,35 +1163,6 @@ mod tests {
     }
 
     #[test]
-    fn boot_instant_difference_matches_offset() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(1_000_000);
-        let later = base + Duration::from_millis(250);
-        assert_eq!(
-            later.saturating_duration_since(base),
-            Duration::from_millis(250)
-        );
-    }
-
-    #[test]
-    fn boot_instant_difference_saturates_when_reversed() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(1_000_000);
-        let later = base + Duration::from_secs(5);
-        assert_eq!(base.saturating_duration_since(later), Duration::ZERO);
-    }
-
-    #[test]
-    fn boot_instant_add_saturates_instead_of_wrapping() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(i64::MAX - 10);
-        let bumped = base + Duration::from_secs(3600);
-        assert_eq!(bumped, BootInstant::from_micros(i64::MAX));
-        // The clamp must not produce a deadline in the past.
-        assert_eq!(base.saturating_duration_since(bumped), Duration::ZERO);
-    }
-
-    #[test]
     fn boot_instant_checked_add_reports_overflow_and_keeps_generation() {
         let _shared = test_sync::shared();
         let base = BootInstant::from_micros(1_000);
@@ -1250,16 +1177,6 @@ mod tests {
             base.checked_add(Duration::MAX),
             Err(ClockFault::ConversionOverflow)
         );
-    }
-
-    #[test]
-    fn boot_instant_now_advances_across_a_wait() {
-        let a = BootInstant::now();
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_millis(50) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(a.elapsed() >= Duration::from_millis(45));
     }
 
     // ---- strict path -------------------------------------------------
