@@ -744,6 +744,151 @@ fn max_length_absolute_fqdn_server_record_reaches_ntp_lookup_verbatim() {
     server.join().expect("server thread");
 }
 
+/// End-to-end loopback regression for RFC 8915 §4.1.7 (`nts-lge4.10` /
+/// `NTS-264`): NTPv4 Server Negotiation domain names must be treated as
+/// FQDNs at DNS lookup time (appending a trailing `.` when absent so OS
+/// resolver search lists cannot redirect them), while already-dotted FQDNs
+/// and IPv4/IPv6 literals are looked up verbatim and the cached
+/// `Session.ntpv4_host` always keeps the server's value unchanged.
+#[test]
+fn server_record_resolution_follows_rfc8915_fqdn_rules() {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{
+        spawn_raw_ke_reply_server, test_ca_der, TEST_VERIFY_TIME_MS,
+    };
+    use crate::nts::records::aead::AES_SIV_CMAC_256;
+    use crate::nts::records::{serialize_message, Record, RecordKind, NEXT_PROTO_NTPV4};
+
+    let cases = [
+        ("ntp.redirect.example", "ntp.redirect.example."),
+        ("ntp", "ntp."),
+        ("ntp.redirect.example.", "ntp.redirect.example."),
+        ("192.0.2.42", "192.0.2.42"),
+        ("2001:db8::42", "2001:db8::42"),
+    ];
+    for (server_record, expected_lookup_host) in cases {
+        let reply = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(true, RecordKind::AeadAlgorithm(vec![AES_SIV_CMAC_256])),
+            Record::new(
+                false,
+                RecordKind::NewCookie(zeroize::Zeroizing::new(vec![0xCC; 16])),
+            ),
+            Record::new(false, RecordKind::Server(server_record.to_owned())),
+            Record::new(false, RecordKind::Port(4123)),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        let (port, server) = spawn_raw_ke_reply_server(reply);
+
+        let observed: Arc<Mutex<Option<(String, u16)>>> = Arc::new(Mutex::new(None));
+        let observed_for_lookup = Arc::clone(&observed);
+        let table = SessionTable::new();
+        let spec = NtsServerSpec {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
+        let res = nts_query_inner_using(
+            &table,
+            spec,
+            5_000,
+            64,
+            policy,
+            false,
+            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
+            move |host, ntp_port| {
+                *lock_recover(&observed_for_lookup) = Some((host.to_owned(), ntp_port));
+                Err(std::io::Error::other(
+                    "stop after capturing redirected NTP host",
+                ))
+            },
+        );
+        match res {
+            Err(NtsError::Network {
+                message,
+                trust_backend,
+            }) => {
+                assert_eq!(trust_backend, Some(TrustBackend::Custom));
+                assert!(
+                    message.contains(&format!("{server_record}:4123")),
+                    "error message should preserve canonical server record {server_record}: {message}",
+                );
+            }
+            other => {
+                panic!(
+                    "expected Network error from injected NTP lookup for {server_record}, got {other:?}"
+                )
+            }
+        }
+        assert_eq!(
+            *lock_recover(&observed),
+            Some((expected_lookup_host.to_owned(), 4123)),
+            "Server record {server_record:?} must resolve as {expected_lookup_host:?}",
+        );
+        let cached_hosts: Vec<String> = lock_recover(&table.map)
+            .values()
+            .map(|s| s.ntpv4_host.clone())
+            .collect();
+        assert_eq!(
+            cached_hosts,
+            vec![server_record.to_owned()],
+            "cached ntpv4_host must remain unchanged for {server_record:?}",
+        );
+        server.join().expect("server thread");
+    }
+}
+
+/// Unit pins for [`ntp_lookup_host`] (RFC 8915 §4.1.7): Server-record
+/// domain names get a trailing `.` unless already dotted or an IP literal;
+/// non-Server-record fallback lookups always pass through unchanged.
+#[test]
+fn ntp_lookup_host_appends_trailing_dot_only_for_server_record_domain_names() {
+    use std::borrow::Cow;
+
+    assert_eq!(
+        ntp_lookup_host("ntp.example.com", true),
+        Cow::Owned::<str>("ntp.example.com.".to_owned()),
+    );
+    assert_eq!(
+        ntp_lookup_host("ntp", true),
+        Cow::Owned::<str>("ntp.".to_owned()),
+    );
+    let max_253 = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61),
+    );
+    assert_eq!(max_253.len(), 253);
+    let fqdn_254 = format!("{max_253}.");
+    assert_eq!(
+        ntp_lookup_host(&max_253, true),
+        Cow::Owned::<str>(fqdn_254.clone()),
+    );
+    assert!(matches!(
+        ntp_lookup_host(&fqdn_254, true),
+        Cow::Borrowed(s) if s == fqdn_254
+    ));
+    for verbatim_from_server in ["ntp.example.com.", "192.0.2.1", "2001:db8::1", "::1", ""] {
+        assert!(
+            matches!(
+                ntp_lookup_host(verbatim_from_server, true),
+                Cow::Borrowed(s) if s == verbatim_from_server
+            ),
+            "expected borrowed verbatim host for {verbatim_from_server:?}",
+        );
+    }
+    for verbatim_non_server in ["localhost", "ntp.example.com", "127.0.0.1", "::1"] {
+        assert!(
+            matches!(
+                ntp_lookup_host(verbatim_non_server, false),
+                Cow::Borrowed(s) if s == verbatim_non_server
+            ),
+            "non-Server-record lookup must stay verbatim for {verbatim_non_server:?}",
+        );
+    }
+}
+
 /// `None` and any in-range non-negative epoch-ms value for both `Exact`
 /// and `AtLeast` must pass `validate_verification_time`. The year-9999
 /// ceiling is inclusive.
@@ -1379,7 +1524,10 @@ fn bind_connected_udp_handles_ipv4_loopback() {
         &clock,
         "127.0.0.1",
         echo_port,
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         deadline_after(&clock, Duration::from_secs(2)),
         64,
         system_lookup,
@@ -1417,7 +1565,10 @@ fn bind_connected_udp_handles_ipv6_loopback() {
         &clock,
         "::1",
         echo_port,
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         deadline_after(&clock, Duration::from_secs(2)),
         64,
         system_lookup,
@@ -1546,7 +1697,10 @@ fn udp_dns_startup_case(
                 &clock,
                 "udp-dns-startup.test",
                 123,
-                NtpAddress::Lookup { ke_peer: None },
+                NtpAddress::Lookup {
+                    ke_peer: None,
+                    from_server_record: false,
+                },
                 deadline,
                 4,
                 move |_, _| {
@@ -1625,6 +1779,7 @@ fn bind_connected_udp_tries_the_ke_peer_family_first_after_a_server_record() {
         addr4.port(),
         NtpAddress::Lookup {
             ke_peer: Some(IpAddr::from([127, 0, 0, 1])),
+            from_server_record: true,
         },
         deadline_after(&clock, Duration::from_secs(2)),
         64,
@@ -1659,12 +1814,23 @@ fn ntp_address_from_handshake_follows_the_server_record() {
     assert_eq!(
         NtpAddress::from_handshake(Some(peer), true),
         NtpAddress::Lookup {
-            ke_peer: Some(peer.ip())
+            ke_peer: Some(peer.ip()),
+            from_server_record: true,
+        },
+    );
+    assert_eq!(
+        NtpAddress::from_handshake(None, true),
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: true,
         },
     );
     assert_eq!(
         NtpAddress::from_handshake(None, false),
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
     );
 }
 
@@ -1699,7 +1865,10 @@ fn make_test_session(host: &str, ntpv4_port: u16, generation: u64) -> Session {
         s2c_key,
         ntpv4_host: host.to_owned(),
         ntpv4_port,
-        ntp_address: NtpAddress::Lookup { ke_peer: None },
+        ntp_address: NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         jar: CookieJar::new(),
         trust_backend: TrustBackend::Platform,
         ke_warnings: Vec::new(),
@@ -2851,7 +3020,10 @@ fn bind_connected_udp_reports_dns_failure() {
         &clock,
         "no-such-host.invalid",
         123,
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         deadline_after(&clock, Duration::from_millis(500)),
         64,
         system_lookup,
@@ -2887,7 +3059,10 @@ fn bind_connected_udp_surfaces_slow_dns_as_timeout() {
         &clock,
         "ignored.invalid",
         0,
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         deadline_after(&clock, budget),
         64,
         |_host, _port| {
@@ -2958,7 +3133,10 @@ fn bind_connected_udp_socket_timeouts_reflect_remaining_budget() {
         &clock,
         "ignored.invalid",
         echo_port,
-        NtpAddress::Lookup { ke_peer: None },
+        NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         deadline_after(&clock, budget),
         64,
         move |_host, _port| {
@@ -7358,7 +7536,10 @@ fn query_context_cookie_is_zeroizing_wrapped() {
         s2c_key: AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0u8; 32]).unwrap(),
         ntpv4_host: String::new(),
         ntpv4_port: 0,
-        ntp_address: super::NtpAddress::Lookup { ke_peer: None },
+        ntp_address: super::NtpAddress::Lookup {
+            ke_peer: None,
+            from_server_record: false,
+        },
         aead_id: AES_SIV_CMAC_256,
         trust_backend: super::TrustBackend::Platform,
         ke_warnings: Vec::new(),

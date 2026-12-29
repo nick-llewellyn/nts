@@ -357,9 +357,14 @@ class NtsTimeSample {
   /// Empty for every server observed in practice: the IANA NTS-KE
   /// warning registry has no assignments as of RFC 8915, so a
   /// non-empty list means the peer sent a code this client version
-  /// cannot interpret. Nothing here fails a query — by definition a
-  /// warning did not stop the handshake — so treat it as a
-  /// diagnostic to surface, not a condition to branch on.
+  /// cannot interpret.
+  ///
+  /// Deliberate deviation from RFC 8915 §4.1.4: the RFC requires
+  /// clients to treat unrecognized warning codes as errors. This
+  /// client instead logs them at `WARN` and surfaces the codes here
+  /// without failing the handshake so callers can inspect or reject
+  /// them per their own policy without breaking when servers adopt
+  /// future IANA warning codes.
   ///
   /// A warning describes the *handshake*, not this call, so — like
   /// [trustBackend] and unlike [phaseTimings] — the value follows the
@@ -540,8 +545,13 @@ class NtsWarmCookiesOutcome {
   /// Empty for every server observed in practice — the IANA registry
   /// has no assignments as of RFC 8915 — so a non-empty list means
   /// the peer sent a code this client version cannot interpret.
-  /// Nothing here fails the call; a warning by definition did not
-  /// stop the handshake.
+  ///
+  /// Deliberate deviation from RFC 8915 §4.1.4: the RFC requires
+  /// clients to treat unrecognized warning codes as errors. This
+  /// client instead logs them at `WARN` and surfaces the codes here
+  /// without failing the handshake so callers can inspect or reject
+  /// them per their own policy without breaking when servers adopt
+  /// future IANA warning codes.
   ///
   /// Unlike [NtsTimeSample.keWarnings] there is no cached-path nuance:
   /// this call always performs a fresh handshake, so the codes are

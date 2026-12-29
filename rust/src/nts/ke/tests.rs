@@ -3524,23 +3524,22 @@ mod streaming_read {
     use super::*;
 
     /// Pins the streaming-budget invariant: the per-handshake read
-    /// accumulator cap [`NTS_KE_READ_BUDGET`] must be strictly less
-    /// than the codec ceiling
-    /// [`crate::nts::records::MAX_MESSAGE_BYTES`], so the streaming
-    /// layer in [`read_to_end_capped`] rejects oversized responses
-    /// before [`super::records::parse_message`] ever sees them. A
-    /// future edit that lifts the streaming budget at or above the
-    /// codec ceiling would silently re-expose the memory-pressure
-    /// vector this cap exists to close (a malicious server forcing
-    /// 64 KiB per failed handshake), so pin the relationship in a
-    /// regression guard.
+    /// accumulator cap [`NTS_KE_READ_BUDGET`] must satisfy RFC 8915 §4's
+    /// 65,536-octet (`64 KiB`) floor and match the codec ceiling
+    /// [`crate::nts::records::MAX_MESSAGE_BYTES`], so every valid message up
+    /// to 64 KiB passes both layers while oversized streams are rejected
+    /// mid-read in [`read_to_end_capped`] before
+    /// [`super::records::parse_message`] runs.
     #[test]
-    fn nts_ke_read_budget_is_strictly_below_codec_ceiling() {
+    fn nts_ke_read_budget_meets_rfc8915_and_matches_codec_ceiling() {
         let codec_ceiling = crate::nts::records::MAX_MESSAGE_BYTES;
-        assert!(
-            NTS_KE_READ_BUDGET < codec_ceiling,
-            "streaming budget {NTS_KE_READ_BUDGET} must be strictly less than \
-             codec ceiling {codec_ceiling}",
+        assert_eq!(
+            NTS_KE_READ_BUDGET, 65_536,
+            "streaming budget must meet the RFC 8915 §4 65,536-octet floor",
+        );
+        assert_eq!(
+            NTS_KE_READ_BUDGET, codec_ceiling,
+            "streaming budget {NTS_KE_READ_BUDGET} must match codec ceiling {codec_ceiling}",
         );
     }
 
@@ -3603,7 +3602,7 @@ mod streaming_read {
             }
         }
         let (overshoot, cap) = tripped_at
-            .expect("100 KB body must trip the 16 KiB streaming budget before the loop exits");
+            .expect("100 KB body must trip the 64 KiB streaming budget before the loop exits");
         assert_eq!(cap, NTS_KE_READ_BUDGET);
         assert!(
             overshoot > NTS_KE_READ_BUDGET,
@@ -3817,6 +3816,71 @@ mod streaming_read {
             read_ke_message_capped(&mut abrupt_reader, NTS_KE_READ_BUDGET),
             Err(KeError::Io(_))
         ));
+    }
+
+    /// RFC 8915 §4 (`nts-lge4.10` / `NTS-264`): a valid NTS-KE response of
+    /// exactly 65,536 octets (above the previous 16 KiB cap) must be accepted
+    /// by `read_ke_message_capped` without reallocating, parse via
+    /// `parse_message`, and pass `validate_response`; a 65,537-octet stream
+    /// must trip `KeError::ResponseTooLarge` mid-stream.
+    #[test]
+    fn read_ke_message_capped_accepts_64k_response_and_rejects_64k_plus_one() {
+        // NextProtocol (6 B) + AeadAlgorithm (6 B) + NewCookie (20 B) +
+        // Unknown non-critical padding (4 + 65_496 B) + EndOfMessage (4 B)
+        // = 65_536 bytes.
+        let wire = serialize_message(&[
+            Record::new(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+            Record::new(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            ),
+            Record::new(false, RecordKind::NewCookie(Zeroizing::new(vec![0xAA; 16]))),
+            Record::new(
+                false,
+                RecordKind::Unknown {
+                    record_type: 0x1234,
+                    body: vec![0x55; 65_496],
+                },
+            ),
+            Record::new(true, RecordKind::EndOfMessage),
+        ]);
+        assert_eq!(wire.len(), NTS_KE_READ_BUDGET);
+
+        let steps: Vec<std::io::Result<Vec<u8>>> =
+            wire.chunks(4096).map(|c| Ok(c.to_vec())).collect();
+        let mut reader = ScriptedReader::new(steps, true);
+        let buf = read_ke_message_capped(&mut reader, NTS_KE_READ_BUDGET)
+            .expect("65,536-byte RFC 8915 §4 response must be accepted");
+        assert_eq!(buf.len(), NTS_KE_READ_BUDGET);
+        assert!(
+            buf.capacity() >= NTS_KE_READ_BUDGET,
+            "buffer must be pre-allocated to at least cap {} (got {})",
+            NTS_KE_READ_BUDGET,
+            buf.capacity(),
+        );
+        let records = parse_message(&buf).expect("65,536-byte response must parse");
+        let outcome = validate_response("ke.example", &[aead::AES_SIV_CMAC_256], &records)
+            .expect("65,536-byte response must validate");
+        assert_eq!(outcome.cookies.len(), 1);
+
+        // One byte over the 64 KiB cap fails mid-stream before parsing.
+        // Start with a non-EOM record header (type 0x1234, body_len 0xFFFF)
+        // so `advance_ke_framing` stays open past 64 KiB instead of
+        // terminating on zero-filled EOM bytes.
+        let mut first_chunk = vec![0x55; 4096];
+        first_chunk[..4].copy_from_slice(&[0x12, 0x34, 0xFF, 0xFF]);
+        let over_steps: Vec<std::io::Result<Vec<u8>>> = std::iter::once(Ok(first_chunk))
+            .chain((1..(NTS_KE_READ_BUDGET / 4096)).map(|_| Ok(vec![0x55; 4096])))
+            .chain(std::iter::once(Ok(vec![0x55])))
+            .collect();
+        let mut over_reader = ScriptedReader::new(over_steps, false);
+        match read_ke_message_capped(&mut over_reader, NTS_KE_READ_BUDGET) {
+            Err(KeError::ResponseTooLarge { received, cap }) => {
+                assert_eq!(cap, NTS_KE_READ_BUDGET);
+                assert_eq!(received, NTS_KE_READ_BUDGET + 1);
+            }
+            other => panic!("expected ResponseTooLarge at 65,537 bytes, got {other:?}"),
+        }
     }
 }
 

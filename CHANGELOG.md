@@ -189,6 +189,25 @@ tarball.
   - Adjacent `EmptyServer`, `DuplicateServer`, `ZeroPort`, and
     `DuplicatePort` diagnostic messages now cite RFC 8915 §4.1.7
     (Server) and §4.1.8 (Port) consistently.
+- **NTS-KE `Server`-record domain names are now resolved as FQDNs with
+  a trailing dot (RFC 8915 §4.1.7).** Previously, domain names returned
+  in NTPv4 `Server` negotiation records were passed to DNS lookup as
+  received, allowing OS resolver search lists to expand or redirect
+  them. When a `Server` record carries a domain name (not an IPv4/IPv6
+  literal) without a trailing `.`, a trailing `.` is now appended at
+  DNS lookup time while leaving stored/logged `ntpv4_host` values
+  unchanged; IP literals and non-`Server`-record fallback lookups pass
+  through verbatim
+  ([#545](https://github.com/nick-llewellyn/nts/pull/545)).
+
+  **Caller impact / migration:**
+  - Private or test deployments whose NTS-KE `Server` record relied on
+    the client's DNS search list or an unqualified hosts-file alias
+    (for example `ntp` or `localhost` instead of an IP literal) can now
+    fail with `NtsError.network` or
+    `NtsError.timeout(phase: TimeoutPhase.dnsTimeout)`. Configure the
+    NTS-KE server to advertise a domain name that resolves without
+    search-list expansion or a literal IPv4/IPv6 address.
 
 ### Added
 
@@ -287,6 +306,18 @@ tarball.
   `host=<KE host:port>` layout, so log filters matching the old
   `host=<KE host:port>` format should be updated
   ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
+- **NTS-KE now accepts responses up to 64 KiB (RFC 8915 §4) and
+  documents Warning-record acceptance as a deliberate deviation from
+  RFC 8915 §4.1.4.** Previously, the KE streaming reader
+  (`NTS_KE_READ_BUDGET`) rejected valid responses between 16 KiB and
+  64 KiB. `NTS_KE_READ_BUDGET` now matches `MAX_MESSAGE_BYTES` (the
+  64 KiB / `65_536`-octet codec ceiling that meets RFC 8915 §4's
+  minimum acceptance floor), and `README.md` plus the public and
+  internal `keWarnings` API docs (`NtsTimeSample.keWarnings`,
+  `NtsWarmCookiesOutcome.keWarnings`) record that accepting, logging,
+  and surfacing unrecognized Warning codes rather than failing the
+  handshake is an intentional deviation from RFC 8915 §4.1.4
+  ([#545](https://github.com/nick-llewellyn/nts/pull/545)).
 
 ### Changed
 
