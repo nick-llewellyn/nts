@@ -13611,3 +13611,133 @@ fn log_cookie_drops_warns_on_undersized_and_oversized_without_leaking_cookie_byt
         .any(|(_, t, m)| t == "nts::ntp" && m.contains("2 cookie(s) below the")));
     assert_no_cookie_leak(&both_logs);
 }
+
+/// Build an authenticated NTP reply for `req` (sealed under the all-zero S2C
+/// key of [`make_test_session`]) containing 1 conforming cookie, 1 undersized
+/// (4-byte) cookie, and 1 oversized cookie (`MAX_COOKIE_LEN + 1` bytes).
+fn seal_mixed_cookie_drop_reply(req: &[u8]) -> Vec<u8> {
+    use crate::nts::ntp::{
+        encode_authenticator_body, encode_extension, ext_type, mode, parse_extensions, NtpHeader,
+        HEADER_LEN, VERSION_4,
+    };
+
+    let req_hdr_bytes: [u8; HEADER_LEN] = req[..HEADER_LEN].try_into().expect("NTP header");
+    let req_t1 = NtpHeader::from_bytes(&req_hdr_bytes).transmit_timestamp;
+    let req_uid = parse_extensions(&req[HEADER_LEN..])
+        .expect("parse request extensions")
+        .into_iter()
+        .find(|e| e.field_type == ext_type::UNIQUE_IDENTIFIER)
+        .expect("request UID")
+        .body;
+
+    let s2c = AeadKey::from_keying_material(aead_ids::AES_SIV_CMAC_256, &[0u8; 32])
+        .expect("S2C key matching make_test_session");
+    let mut reply_hdr = NtpHeader::client_request(0xCAFE_BABE_1234_5678);
+    reply_hdr.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+    reply_hdr.stratum = 1;
+    reply_hdr.origin_timestamp = req_t1;
+    reply_hdr.receive_timestamp = 0xCAFE_BABE_1234_0000;
+    reply_hdr.transmit_timestamp = 0xCAFE_BABE_1234_5678;
+
+    let mut packet = reply_hdr.to_bytes().to_vec();
+    packet.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &req_uid));
+
+    let mut plaintext = encode_extension(ext_type::NTS_COOKIE, &[0x42u8; 16]);
+    plaintext.extend_from_slice(&[0x02, 0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x44]);
+    let oversized = vec![0xDDu8; crate::nts::cookies::MAX_COOKIE_LEN + 1];
+    plaintext.extend_from_slice(&encode_extension(ext_type::NTS_COOKIE, &oversized));
+
+    let mut nonce = vec![0u8; s2c.nonce_len()];
+    getrandom::fill(&mut nonce).expect("generate reply nonce");
+    let ct = s2c.seal_packet(&packet, &nonce, &plaintext).expect("seal");
+    let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+    packet.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+    packet
+}
+
+/// Loopback regression for `nts_query_inner`: when a cached session's KE
+/// endpoint (`spec.host`/`spec.port`) differs from its redirected NTPv4
+/// endpoint (`ctx.ntpv4_host`/`ctx.ntpv4_port`), cookie-drop `WARN` logs
+/// must attribute the drops to the NTP endpoint rather than the KE endpoint.
+#[test]
+fn query_cookie_drop_warning_logs_ntp_endpoint_not_ke_endpoint() {
+    use crate::nts::ntp::MIN_REQUEST_COOKIE_LEN;
+    use crate::nts::test_helpers::capture_thread_logs;
+    use std::net::UdpSocket;
+    use std::thread;
+
+    let _shared = crate::nts::boottime::test_sync::shared();
+    let server = UdpSocket::bind("127.0.0.1:0").expect("bind loopback NTP server");
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set server read timeout");
+    let ntp_port = server.local_addr().expect("server local addr").port();
+
+    let ke_host = "ke.redirect.example";
+    let ke_port: u16 = if ntp_port == 4460 { 4461 } else { 4460 };
+
+    let client = NtsClient::new();
+    let key = SessionKey::unpinned(&format!("{ke_host}:{ke_port}"));
+    let mut session = make_test_session("127.0.0.1", ntp_port, next_session_generation());
+    session.jar.put_many([vec![0xEF; 64]]);
+    lock_recover(&client.table.map).insert(key, session);
+
+    let handler = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (n, src) = server.recv_from(&mut buf).expect("server recv_from");
+        let reply = seal_mixed_cookie_drop_reply(&buf[..n]);
+        server.send_to(&reply, src).expect("send reply");
+    });
+
+    let (result, logs) = capture_thread_logs(|| {
+        client.query(
+            NtsServerSpec {
+                host: ke_host.to_owned(),
+                port: ke_port,
+            },
+            2_000,
+            64,
+            None,
+        )
+    });
+    handler.join().expect("server thread panicked");
+
+    let sample = result.expect("query with mixed cookie drops must still succeed");
+    assert_eq!(sample.fresh_cookies, 1);
+
+    let ntp_warns: Vec<&str> = logs
+        .iter()
+        .filter(|(lvl, target, _)| *lvl == log::Level::Warn && target == "nts::ntp")
+        .map(|(_, _, msg)| msg.as_str())
+        .collect();
+    assert_eq!(
+        ntp_warns.len(),
+        2,
+        "expected both undersized and oversized nts::ntp warnings, got {ntp_warns:?}",
+    );
+    let expected_endpoint = format!("host=127.0.0.1 port={ntp_port}");
+    assert!(
+        ntp_warns.iter().any(|m| m.contains(&format!(
+            "1 cookie(s) below the {MIN_REQUEST_COOKIE_LEN}-byte minimum"
+        ))),
+        "missing undersized warning in {ntp_warns:?}",
+    );
+    assert!(
+        ntp_warns.iter().any(|m| m.contains(&format!(
+            "1 cookie(s) over the {}-byte cap",
+            crate::nts::cookies::MAX_COOKIE_LEN
+        ))),
+        "missing oversized warning in {ntp_warns:?}",
+    );
+    for msg in &ntp_warns {
+        assert!(
+            msg.contains(&expected_endpoint),
+            "warning must attribute drops to NTP endpoint ({expected_endpoint}): {msg:?}",
+        );
+        assert!(msg.contains("kept=1"), "missing kept count: {msg:?}");
+        assert!(
+            !msg.contains(ke_host) && !msg.contains(&format!("port={ke_port}")),
+            "warning must not attribute NTP reply to KE endpoint ({ke_host}:{ke_port}): {msg:?}",
+        );
+    }
+}

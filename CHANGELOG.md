@@ -281,7 +281,12 @@ tarball.
   next request would alter them), and well-formed unauthenticated
   extension fields following the Authenticator are ignored without
   affecting Unique Identifier matching, AAD coverage, or harvested
-  cookies ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
+  cookies. The `nts::ntp` cookie-drop warning (both oversized and
+  undersized) now attributes drops to the NTP endpoint using separate
+  `host=<ntpv4_host> port=<ntpv4_port>` fields rather than the previous
+  `host=<KE host:port>` layout, so log filters matching the old
+  `host=<KE host:port>` format should be updated
+  ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
 
 ### Changed
 

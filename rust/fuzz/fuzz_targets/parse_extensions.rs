@@ -1,18 +1,21 @@
-//! libFuzzer harness for `parse_extensions` from `rust/src/nts/ntp.rs`,
-//! reached through the `nts_rust::__internal_fuzz::parse_extensions`
-//! re-export. The `nts` module is `pub(crate)` in ordinary builds;
+//! libFuzzer harness for NTPv4 extension-field parsing in
+//! `rust/src/nts/ntp.rs`, reached through the
+//! `nts_rust::__internal_fuzz::{parse_extensions, parse_encrypted_extensions}`
+//! re-exports. The `nts` module is `pub(crate)` in ordinary builds;
 //! the `__internal-fuzz` Cargo feature (declared in `rust/Cargo.toml`
 //! and enabled by `rust/fuzz/Cargo.toml`'s `nts_rust` dependency line)
-//! re-exports the parser so this harness can target it without
-//! widening the parent crate's public API.
+//! re-exports both parsers so this harness can target both the RFC 7822
+//! 16-octet cleartext minimum (`parse_extensions`) and the RFC 8915 §5.6
+//! 4-octet decrypted plaintext minimum (`parse_encrypted_extensions`)
+//! without widening the parent crate's public API.
 //!
-//! Property under test: `parse_extensions` must never panic, abort,
-//! over-read, or unboundedly allocate when fed arbitrary bytes. The
-//! happy path returns `Ok(Vec<RawExt>)`; every malformed input must
-//! fall into a typed `NtpError` arm (`TruncatedExtension`,
-//! `InvalidExtensionLength`, etc.). Both outcomes are acceptable and
-//! discarded — the harness asserts only the absence of panics /
-//! sanitizer trips, which libfuzzer detects directly.
+//! Property under test: neither `parse_extensions` nor
+//! `parse_encrypted_extensions` may ever panic, abort, over-read, or
+//! unboundedly allocate when fed arbitrary bytes. The happy path returns
+//! `Ok(...)`; every malformed input must fall into a typed `NtpError` arm
+//! (`TruncatedExtension`, `InvalidExtensionLength`, etc.). Both outcomes
+//! are acceptable and discarded — the harness asserts only the absence of
+//! panics / sanitizer trips, which libfuzzer detects directly.
 //!
 //! Seed corpus (`corpus/parse_extensions/`, committed):
 //!
@@ -36,12 +39,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nts_rust::__internal_fuzz::parse_extensions;
+use nts_rust::__internal_fuzz::{parse_encrypted_extensions, parse_extensions};
 
 fuzz_target!(|data: &[u8]| {
     // Discard the `Result`. The only failure mode the harness cares
-    // about is a panic / abort / sanitizer trip inside the parser;
+    // about is a panic / abort / sanitizer trip inside either parser;
     // both `Ok` (well-formed input) and `Err(NtpError::*)` (typed
     // rejection) are valid outcomes.
     let _ = parse_extensions(data);
+    let _ = parse_encrypted_extensions(data);
 });

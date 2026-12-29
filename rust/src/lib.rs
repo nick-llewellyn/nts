@@ -83,6 +83,14 @@ pub mod __internal_fuzz {
     ) -> Result<(), KeError> {
         crate::nts::ke::validate_response(request_host, offered_aead, records).map(|_| ())
     }
+
+    /// Thin shim over `crate::nts::ntp::parse_encrypted_extensions` for the
+    /// `parse_extensions` cargo-fuzz harness in `rust/fuzz/`. Exercises the
+    /// RFC 8915 §5.6 4-octet encrypted extension minimum (`ENCRYPTED_EXT_MIN_TOTAL`)
+    /// directly without widening the normal crate API.
+    pub fn parse_encrypted_extensions(bytes: &[u8]) -> Result<(), NtpError> {
+        crate::nts::ntp::parse_encrypted_extensions(bytes)
+    }
 }
 
 // Android-only: exports a JNI symbol that bootstraps `AndroidCertVerifier`

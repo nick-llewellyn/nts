@@ -486,6 +486,14 @@ pub fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExt>, NtpError> {
         .collect())
 }
 
+/// Fuzz-only entry point exercising [`parse_extension_slices`] with the
+/// RFC 8915 §5.6 4-octet minimum ([`ENCRYPTED_EXT_MIN_TOTAL`]) used for
+/// decrypted Authenticator plaintext in [`parse_server_response`].
+#[cfg(feature = "__internal-fuzz")]
+pub(crate) fn parse_encrypted_extensions(bytes: &[u8]) -> Result<(), NtpError> {
+    parse_extension_slices(bytes, ENCRYPTED_EXT_MIN_TOTAL).map(|_| ())
+}
+
 /// Encode an NTS Authenticator extension body (RFC 8915 §5.6).
 ///
 /// Layout: `nonce_len (2) || ct_len (2) || nonce || nonce_pad || ciphertext ||
