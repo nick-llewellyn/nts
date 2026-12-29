@@ -613,8 +613,10 @@ pub struct KeRequest {
     /// Per-call ceiling on the process-wide bounded DNS resolver pool
     /// (see [`crate::nts::dns`]). Compared against the global in-flight
     /// counter before the resolver thread is dispatched; saturation
-    /// surfaces as `io::ErrorKind::WouldBlock` which the
-    /// `From<io::Error> for NtsError` mapping reuses for `Timeout`.
+    /// surfaces as [`crate::nts::dns::DnsError::Saturation`] (also used
+    /// when a lookup returns `io::ErrorKind::WouldBlock`), which maps to
+    /// `KeError::PhaseTimeout(KeTimeoutPhase::DnsSaturation)` and
+    /// `NtsError::Timeout`.
     pub dns_concurrency_cap: usize,
     /// Trust-anchor policy for this handshake. Threads through
     /// [`build_tls_config`] to control the
@@ -663,8 +665,8 @@ pub struct KeRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeTimeoutPhase {
     /// Bounded DNS resolver pool was already at capacity when the call
-    /// arrived. Surfaces as `io::ErrorKind::WouldBlock` from
-    /// [`crate::nts::dns::resolve_with_global`].
+    /// arrived. Produced by [`crate::nts::dns::DnsError::Saturation`]
+    /// (including lookup errors with `io::ErrorKind::WouldBlock`).
     DnsSaturation,
     /// Pool slot was granted but the OS refused to create the resolver
     /// worker thread (`EAGAIN` / `ENOMEM`). Distinct from

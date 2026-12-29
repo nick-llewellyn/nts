@@ -1858,6 +1858,85 @@ mod validate_response {
             other => panic!("expected ServerError(BadRequest), got {other:?}"),
         }
     }
+
+    #[test]
+    fn validate_response_preserves_error_precedence_on_combined_inputs() {
+        let offered = &[aead::AES_SIV_CMAC_256];
+        let np = || rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
+        let aead_rec = || rec(true, RecordKind::AeadAlgorithm(offered.to_vec()));
+        let eom = || rec(true, RecordKind::EndOfMessage);
+
+        // Trailing Error outranks earlier duplicates and missing records.
+        let dup_and_error = vec![
+            aead_rec(),
+            aead_rec(),
+            rec(true, RecordKind::Error(ErrorCode::BadRequest)),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_and_error),
+            Err(KeError::ServerError(ErrorCode::BadRequest))
+        ));
+
+        // Trailing unknown-critical outranks earlier duplicates and missing records.
+        let dup_and_unknown = vec![
+            aead_rec(),
+            aead_rec(),
+            rec(
+                true,
+                RecordKind::Unknown {
+                    record_type: 0x4242,
+                    body: vec![],
+                },
+            ),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_and_unknown),
+            Err(KeError::UnknownCritical(0x4242))
+        ));
+
+        // Competing duplicates preserve NextProtocol -> AeadAlgorithm -> Server -> Port order.
+        let dup_np_and_aead = vec![np(), np(), aead_rec(), aead_rec(), eom()];
+        assert!(matches!(
+            validate_response("h", offered, &dup_np_and_aead),
+            Err(KeError::DuplicateNextProtocol)
+        ));
+
+        let dup_aead_and_server = vec![
+            np(),
+            aead_rec(),
+            aead_rec(),
+            rec(false, RecordKind::Server("a.example".to_owned())),
+            rec(false, RecordKind::Server("b.example".to_owned())),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_aead_and_server),
+            Err(KeError::DuplicateAeadAlgorithm)
+        ));
+
+        let dup_server_and_port = vec![
+            np(),
+            aead_rec(),
+            rec(false, RecordKind::Server("a.example".to_owned())),
+            rec(false, RecordKind::Server("b.example".to_owned())),
+            rec(false, RecordKind::Port(123)),
+            rec(false, RecordKind::Port(456)),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_server_and_port),
+            Err(KeError::DuplicateServer)
+        ));
+
+        // Duplicate AeadAlgorithm outranks MissingNextProtocol.
+        let dup_aead_without_np = vec![aead_rec(), aead_rec(), eom()];
+        assert!(matches!(
+            validate_response("h", offered, &dup_aead_without_np),
+            Err(KeError::DuplicateAeadAlgorithm)
+        ));
+    }
 }
 
 mod connect {

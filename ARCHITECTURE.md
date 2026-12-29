@@ -376,8 +376,9 @@ rejects the sample; the awake clock never meters the deadline.
 
 `nts::dns` provides the resolver shared by both paths. It offloads
 `getaddrinfo` to a detached worker and bounds the wait via
-`mpsc::Receiver::recv_timeout`, returning `io::ErrorKind::TimedOut`
-once the remaining budget is exhausted. The lookup is split into a
+`mpsc::Receiver::recv_timeout`, returning `DnsError::Timeout` once the
+remaining budget is exhausted (and preserving lookup-returned
+`io::ErrorKind::TimedOut` in the same variant). The lookup is split into a
 start and a wait: `resolve_with_global` only admits the lookup and
 starts the worker, returning a `PendingLookup`, and the KE and UDP
 callers re-read the absolute deadline *after* it returns before calling
@@ -386,7 +387,8 @@ is therefore charged to the same budget instead of being credited back
 as a fresh wait, and a budget already spent during startup fails as
 `DnsTimeout` without waiting. A global atomic counter caps
 in-flight resolver workers; cap exhaustion surfaces as
-`io::ErrorKind::WouldBlock` from the resolver entry point and is
+`DnsError::Saturation` from the resolver entry point (which also
+preserves lookup-returned `io::ErrorKind::WouldBlock`) and is
 mapped to `NtsError::Timeout` at both KE and UDP call sites. The
 detached-worker pattern intentionally leaks the OS thread on timeout
 because `getaddrinfo` is not cancellable on any major libc — the cap
@@ -674,16 +676,18 @@ step of the pipeline: the budget ran out in the Dart admission gate or
 while waiting in the shared native worker queue, so no network work
 started (see "Bridge admission gate"). The three `Dns*` variants intentionally split
 the bounded resolver pool's three refusal modes, each with a different
-remediation — `DnsSaturation` is the `io::ErrorKind::WouldBlock` path
-published by `try_acquire_slot` (cap reached, no worker dispatched) and
+remediation — `DnsSaturation` is the `DnsError::Saturation` path
+published by `try_acquire_slot` (cap reached, no worker dispatched; also
+preserved for lookup-returned `io::ErrorKind::WouldBlock`) and
 points operators at raising `dns_concurrency_cap`; `DnsSpawnFailed` is
-the slot-granted-but-`thread::Builder::spawn`-refused path (`EAGAIN` /
-`ENOMEM`) and points the opposite way, since the cap was not the
-binding constraint and raising it would admit more work the process
+the `DnsError::SpawnFailed` slot-granted-but-`thread::Builder::spawn`-refused
+path (`EAGAIN` / `ENOMEM`) and points the opposite way, since the cap was
+not the binding constraint and raising it would admit more work the process
 cannot service — the process is at a thread or memory ceiling; whereas
-`DnsTimeout` is the `recv_timeout` shape (worker dispatched, resolver
-slow) and points operators at lengthening `timeout_ms` or replacing the
-recursive resolver.
+`DnsTimeout` is the `DnsError::Timeout` / `recv_timeout` shape (worker
+dispatched, resolver slow; also preserved for lookup-returned
+`io::ErrorKind::TimedOut`) and points operators at lengthening `timeout_ms`
+or replacing the recursive resolver.
 
 Because a refused spawn is reported by the OS as either `EAGAIN`
 (→ `WouldBlock`, indistinguishable from cap saturation) or `ENOMEM`

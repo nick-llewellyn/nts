@@ -67,13 +67,15 @@ use std::time::Duration;
 /// thread-spawn refusal, and timeout.
 #[derive(Debug)]
 pub(crate) enum DnsError {
-    /// Pool cap reached; no worker thread was spawned.
+    /// Pool cap reached (no worker thread was spawned), or the lookup
+    /// closure returned `io::ErrorKind::WouldBlock`.
     Saturation(String),
     /// Pool slot was admitted, but OS refused to spawn the worker thread.
     SpawnFailed(String),
-    /// Worker was started, but budget elapsed before it replied.
+    /// Budget elapsed before the worker replied, or the lookup closure
+    /// returned `io::ErrorKind::TimedOut`.
     Timeout(String),
-    /// Real lookup failure (or disconnected worker channel).
+    /// Any other lookup failure (or disconnected worker channel).
     Io(io::Error),
 }
 
@@ -462,10 +464,10 @@ mod tests {
     /// [`zero_budget_surfaces_as_timed_out`] (which leaks a detached
     /// worker resolving `example.invalid` until NXDOMAIN lands) —
     /// cannot saturate the cap and turn this test's slot acquisition
-    /// into a `WouldBlock` panic against the `.expect("loopback
-    /// resolves")` arm. `system_lookup` is still the lookup closure,
-    /// so the production resolver path stays exercised; only the
-    /// stats bundle is isolated.
+    /// into a [`DnsError::Saturation`] panic against the
+    /// `.expect("loopback resolves")` arm. `system_lookup` is still the
+    /// lookup closure, so the production resolver path stays exercised;
+    /// only the stats bundle is isolated.
     #[test]
     fn resolves_loopback_within_budget() {
         static STATS: PoolStats = PoolStats::new();
@@ -487,7 +489,7 @@ mod tests {
 
     /// Deterministic adversarial-resolver case: inject a lookup that
     /// blocks past the budget and prove the deadline fires with
-    /// `ErrorKind::TimedOut`. Pinning the kind here is what guarantees
+    /// [`DnsError::Timeout`]. Pinning the variant here is what guarantees
     /// `bind_connected_udp_using` can safely map the error onto
     /// `NtsError::Timeout` (rather than `NtsError::Network`) for slow
     /// recursive resolvers, without standing up a fake nameserver in
@@ -523,9 +525,12 @@ mod tests {
 
     #[test]
     fn lookup_timeout_and_would_block_preserve_dns_error_variants() {
-        static STATS: PoolStats = PoolStats::new();
+        static TIMEOUT_STATS: PoolStats = PoolStats::new();
+        static WOULD_BLOCK_STATS: PoolStats = PoolStats::new();
+        static OTHER_STATS: PoolStats = PoolStats::new();
+
         let timeout_err = resolve_with(
-            &STATS,
+            &TIMEOUT_STATS,
             1,
             "ignored.invalid",
             0,
@@ -534,9 +539,13 @@ mod tests {
         )
         .expect_err("TimedOut lookup error must fail");
         assert!(matches!(timeout_err, DnsError::Timeout(_)));
+        assert!(
+            timeout_err.to_string().contains("timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
 
         let would_block_err = resolve_with(
-            &STATS,
+            &WOULD_BLOCK_STATS,
             1,
             "ignored.invalid",
             0,
@@ -545,9 +554,13 @@ mod tests {
         )
         .expect_err("WouldBlock lookup error must fail");
         assert!(matches!(would_block_err, DnsError::Saturation(_)));
+        assert!(
+            would_block_err.to_string().contains("busy"),
+            "unexpected saturation error: {would_block_err}"
+        );
 
         let other_err = resolve_with(
-            &STATS,
+            &OTHER_STATS,
             1,
             "ignored.invalid",
             0,
@@ -556,6 +569,10 @@ mod tests {
         )
         .expect_err("other lookup error must fail");
         assert!(matches!(other_err, DnsError::Io(_)));
+        assert!(
+            other_err.to_string().contains("nxdomain"),
+            "unexpected io error: {other_err}"
+        );
     }
 
     #[test]

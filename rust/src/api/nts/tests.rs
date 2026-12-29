@@ -3007,10 +3007,7 @@ fn bind_connected_udp_reports_dns_failure() {
 fn bind_connected_udp_preserves_lookup_timeout_and_saturation_phases() {
     for (kind, expected_phase) in [
         (std::io::ErrorKind::TimedOut, TimeoutPhase::DnsTimeout),
-        (
-            std::io::ErrorKind::WouldBlock,
-            TimeoutPhase::DnsSaturation,
-        ),
+        (std::io::ErrorKind::WouldBlock, TimeoutPhase::DnsSaturation),
     ] {
         let clock = SequentialReader::bind();
         let err = bind_connected_udp_using(
