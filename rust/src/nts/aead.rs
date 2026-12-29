@@ -450,152 +450,97 @@ mod tests {
     }
 
     #[test]
-    fn empty_plaintext_yields_pure_tag() {
-        let key = AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0u8; KEY_LEN]).unwrap();
-        let sealed = key.seal_packet(b"ad", b"nonce", b"").unwrap();
-        assert_eq!(sealed.len(), TAG_LEN);
-        let opened = key.open_packet(b"ad", b"nonce", &sealed).unwrap();
-        assert!(opened.is_empty());
-    }
+    fn all_algorithms_round_trip_empty_tamper_and_ad_sub() {
+        for (id, key_len, nonce_len) in [
+            (AES_SIV_CMAC_256, KEY_LEN, RECOMMENDED_NONCE_LEN),
+            (AES_SIV_CMAC_512, KEY_LEN_SIV_512, RECOMMENDED_NONCE_LEN),
+            (AES_128_GCM_SIV, KEY_LEN_GCM_SIV, NONCE_LEN_GCM_SIV),
+            (AES_256_GCM_SIV, KEY_LEN_GCM_SIV_256, NONCE_LEN_GCM_SIV),
+        ] {
+            let key_bytes = vec![0xA5; key_len];
+            let key = AeadKey::from_keying_material(id, &key_bytes).unwrap();
+            assert_eq!(key.algorithm_id(), id);
+            assert_eq!(key.nonce_len(), nonce_len);
 
-    #[test]
-    fn tampered_tag_rejects() {
-        let key = AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0xAB; KEY_LEN]).unwrap();
-        let mut sealed = key.seal_packet(b"ad", b"nonce", b"data").unwrap();
-        sealed[0] ^= 0x01;
-        match key.open_packet(b"ad", b"nonce", &sealed) {
-            Err(AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed, got {other:?}"),
+            let nonce = vec![0x22; nonce_len];
+            let aad = b"ntp header || extensions";
+            let plaintext = b"new-cookie payload bytes";
+
+            let empty_sealed = key.seal_packet(aad, &nonce, b"").unwrap();
+            assert_eq!(empty_sealed.len(), TAG_LEN);
+            assert!(key
+                .open_packet(aad, &nonce, &empty_sealed)
+                .unwrap()
+                .is_empty());
+
+            let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
+            assert_eq!(sealed.len(), plaintext.len() + TAG_LEN);
+            assert_eq!(key.open_packet(aad, &nonce, &sealed).unwrap(), plaintext);
+
+            let mut tampered = sealed.clone();
+            tampered[0] ^= 0x01;
+            assert!(matches!(
+                key.open_packet(aad, &nonce, &tampered),
+                Err(AeadError::OpenFailed)
+            ));
+            assert!(matches!(
+                key.open_packet(b"ad-substituted", &nonce, &sealed),
+                Err(AeadError::OpenFailed)
+            ));
         }
     }
 
     #[test]
-    fn ad_substitution_rejects() {
-        let key = AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0xCD; KEY_LEN]).unwrap();
-        let sealed = key
-            .seal_packet(b"ad-original", b"nonce", b"payload")
-            .unwrap();
-        match key.open_packet(b"ad-substituted", b"nonce", &sealed) {
-            Err(AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed, got {other:?}"),
+    fn secret_key_rejects_invalid_lengths() {
+        fn assert_invalid<const N: usize>(actual: usize) {
+            let buf = vec![0u8; actual];
+            assert!(matches!(
+                SecretKey::<N>::from_slice(&buf),
+                Err(AeadError::InvalidKeyLength {
+                    actual: got,
+                    expected,
+                }) if got == actual && expected == N
+            ));
         }
+        assert_invalid::<KEY_LEN>(16);
+        assert_invalid::<KEY_LEN>(64);
+        assert_invalid::<KEY_LEN_SIV_512>(128);
+        assert_invalid::<KEY_LEN_GCM_SIV>(32);
+        assert_invalid::<KEY_LEN_GCM_SIV_256>(64);
     }
 
     #[test]
-    fn rejects_short_key() {
-        match SecretKey::<KEY_LEN>::from_slice(&[0u8; 16]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 16,
-                expected: KEY_LEN,
-            }) => {}
-            other => panic!("expected InvalidKeyLength(16, {KEY_LEN}), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_over_length_key_material() {
-        match SecretKey::<KEY_LEN>::from_slice(&[0u8; 64]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 64,
-                expected: KEY_LEN,
-            }) => {}
-            other => panic!("Siv256: expected InvalidKeyLength(64, {KEY_LEN}), got {other:?}"),
-        }
-        match SecretKey::<KEY_LEN_SIV_512>::from_slice(&[0u8; 128]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 128,
-                expected: KEY_LEN_SIV_512,
-            }) => {}
-            other => {
-                panic!("Siv512: expected InvalidKeyLength(128, {KEY_LEN_SIV_512}), got {other:?}")
-            }
-        }
-        match SecretKey::<KEY_LEN_GCM_SIV>::from_slice(&[0u8; 32]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 32,
-                expected: KEY_LEN_GCM_SIV,
-            }) => {}
-            other => panic!(
-                "Aes128GcmSiv: expected InvalidKeyLength(32, {KEY_LEN_GCM_SIV}), got {other:?}"
-            ),
-        }
-        match SecretKey::<KEY_LEN_GCM_SIV_256>::from_slice(&[0u8; 64]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 64,
-                expected: KEY_LEN_GCM_SIV_256,
-            }) => {}
-            other => panic!(
-                "Aes256GcmSiv: expected InvalidKeyLength(64, {KEY_LEN_GCM_SIV_256}), got {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn debug_does_not_leak_key_material() {
-        let key = SecretKey::<KEY_LEN>::from_slice(&[0x55; KEY_LEN]).unwrap();
-        let rendered = format!("{key:?}");
-        assert!(!rendered.contains("55"));
-        assert!(rendered.contains("redacted"));
-    }
-
-    #[test]
-    fn aes_128_gcm_siv_round_trips_via_aead_key() {
-        let key = AeadKey::from_keying_material(30, &[0xA5; KEY_LEN_GCM_SIV]).unwrap();
-        assert_eq!(key.algorithm_id(), 30);
-        assert_eq!(key.nonce_len(), NONCE_LEN_GCM_SIV);
-        let nonce = [0x11u8; NONCE_LEN_GCM_SIV];
-        let aad = b"ntp header || extensions";
-        let plaintext = b"new-cookie payload bytes";
-        let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
-        // GCM-SIV emits ciphertext || tag; tag is 16 bytes.
-        assert_eq!(sealed.len(), plaintext.len() + 16);
-        let opened = key.open_packet(aad, &nonce, &sealed).unwrap();
-        assert_eq!(opened, plaintext);
-    }
-
-    #[test]
-    fn aead_key_rejects_wrong_gcm_siv_nonce_len() {
-        let key = AeadKey::from_keying_material(30, &[0u8; KEY_LEN_GCM_SIV]).unwrap();
-        // SIV-CMAC tolerates any non-empty nonce length, but GCM-SIV must be 12.
-        match key.seal_packet(b"ad", &[0u8; 16], b"x") {
-            Err(AeadError::InvalidNonceLength {
-                actual: 16,
-                expected: 12,
-            }) => {}
-            other => panic!("expected InvalidNonceLength, got {other:?}"),
-        }
-    }
-
-    /// Pairs with [`aead_key_rejects_wrong_gcm_siv_nonce_len`]: the
-    /// open path performs the same checked nonce conversion and must
-    /// report the same error rather than reaching the AEAD and failing
-    /// as `OpenFailed`. Without this, a regression that dropped the
-    /// check on one side only would still pass the seal-side test.
-    ///
-    /// Both nonces come from [`hex`] rather than an array literal so
-    /// the static-analysis rule for hard-coded cryptographic values
-    /// does not read a test fixture as a real nonce.
-    #[test]
-    fn aead_key_rejects_wrong_gcm_siv_nonce_len_on_open() {
-        let key = AeadKey::from_keying_material(30, &[0u8; KEY_LEN_GCM_SIV]).unwrap();
+    fn gcm_siv_rejects_wrong_nonce_len_on_seal_and_open() {
+        // Hex-decoded nonces keep static-analysis checks from mistaking fixtures
+        // for hard-coded cryptographic nonces.
         let nonce = hex("3c3c3c3c3c3c3c3c3c3c3c3c");
         let oversized = hex("3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c");
         assert_eq!(nonce.len(), NONCE_LEN_GCM_SIV);
-        let sealed = key.seal_packet(b"ad", &nonce, b"x").unwrap();
-        match key.open_packet(b"ad", &oversized, &sealed) {
-            Err(AeadError::InvalidNonceLength {
-                actual: 16,
-                expected: 12,
-            }) => {}
-            other => panic!("expected InvalidNonceLength, got {other:?}"),
+        for (id, key_len) in [
+            (AES_128_GCM_SIV, KEY_LEN_GCM_SIV),
+            (AES_256_GCM_SIV, KEY_LEN_GCM_SIV_256),
+        ] {
+            let key = AeadKey::from_keying_material(id, &vec![0u8; key_len]).unwrap();
+            assert!(matches!(
+                key.seal_packet(b"ad", &oversized, b"x"),
+                Err(AeadError::InvalidNonceLength {
+                    actual: 16,
+                    expected: 12,
+                })
+            ));
+            let sealed = key.seal_packet(b"ad", &nonce, b"x").unwrap();
+            assert!(matches!(
+                key.open_packet(b"ad", &oversized, &sealed),
+                Err(AeadError::InvalidNonceLength {
+                    actual: 16,
+                    expected: 12,
+                })
+            ));
         }
     }
 
     /// RFC 8452 §8 worked example for AEAD_AES_128_GCM_SIV (AEAD ID 30),
-    /// driven through `seal_packet` / `open_packet`. The round-trip
-    /// tests above only prove this build is self-consistent; a
-    /// known-answer vector is what pins wire compatibility across an
-    /// `aes-gcm-siv` upgrade.
+    /// driven through `seal_packet` / `open_packet`.
     #[test]
     fn rfc_8452_worked_example_vector() {
         let key_bytes = hex("ee8e1ed9ff2540ae8f2ba9f50bc2f27c");
@@ -612,9 +557,7 @@ mod tests {
         assert_eq!(opened, plaintext);
     }
 
-    /// RFC 8452 §C.1 vector with a multi-block AAD, chosen because the
-    /// §8 example has both AAD and plaintext under one AES block and so
-    /// never exercises POLYVAL's block iteration.
+    /// RFC 8452 §C.1 vector with a multi-block AAD.
     #[test]
     fn rfc_8452_c1_multi_block_aad_vector() {
         let key_bytes = hex("b3fed1473c528b8426a582995929a149");
@@ -631,136 +574,36 @@ mod tests {
         assert_eq!(opened, plaintext);
     }
 
-    #[test]
-    fn aes_siv_cmac_512_round_trips_via_aead_key() {
-        let key = AeadKey::from_keying_material(17, &[0xC3; KEY_LEN_SIV_512]).unwrap();
-        assert_eq!(key.algorithm_id(), 17);
-        assert_eq!(key.nonce_len(), RECOMMENDED_NONCE_LEN);
-        let nonce = [0x22u8; RECOMMENDED_NONCE_LEN];
-        let aad = b"ntp header || extensions";
-        let plaintext = b"new-cookie payload bytes";
-        let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
-        // SIV emits synthetic_iv || ciphertext; the IV is 16 bytes.
-        assert_eq!(sealed.len(), plaintext.len() + TAG_LEN);
-        let opened = key.open_packet(aad, &nonce, &sealed).unwrap();
-        assert_eq!(opened, plaintext);
-    }
-
-    /// SIV-CMAC-512 must reject a tampered synthetic-IV / ciphertext
-    /// just like the 256-bit variant. Pairs with [`tampered_tag_rejects`]
-    /// for the lower-level `siv_open`/`siv_open_512` path; this one
-    /// exercises the `AeadKey` dispatch arm.
-    #[test]
-    fn aead_key_siv_512_rejects_tampered_ciphertext() {
-        let key = AeadKey::from_keying_material(17, &[0xD7; KEY_LEN_SIV_512]).unwrap();
-        let nonce = [0x05u8; RECOMMENDED_NONCE_LEN];
-        let mut sealed = key.seal_packet(b"ad", &nonce, b"payload").unwrap();
-        sealed[0] ^= 0x01;
-        match key.open_packet(b"ad", &nonce, &sealed) {
-            Err(AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed, got {other:?}"),
-        }
-    }
-
-    /// Unknown IANA AEAD IDs must surface via the dedicated
-    /// `UnsupportedAlgorithm` variant carrying the offending id, not via
-    /// the legacy `InvalidKeyLength { expected: 0 }` sentinel that
-    /// callers had to special-case to recover the semantic.
+    /// Unknown IANA AEAD IDs must surface via `UnsupportedAlgorithm`.
     #[test]
     fn aead_key_rejects_unknown_algorithm() {
-        match AeadKey::from_keying_material(0xFFFF, &[0u8; 32]) {
-            Err(AeadError::UnsupportedAlgorithm(0xFFFF)) => {}
-            other => panic!("expected UnsupportedAlgorithm(0xFFFF), got {other:?}"),
-        }
+        assert!(matches!(
+            AeadKey::from_keying_material(0xFFFF, &[0u8; 32]),
+            Err(AeadError::UnsupportedAlgorithm(0xFFFF))
+        ));
     }
 
-    /// `InvalidKeyLength` must remain reserved for genuine length
-    /// mismatches against a known algorithm — i.e. SIV-CMAC-256 expects
-    /// 32 octets but we hand it 16. This is the regression guard that
-    /// keeps the new `UnsupportedAlgorithm` arm from quietly swallowing
-    /// the length-validation path when a future refactor reorders the
-    /// match in `from_keying_material`. Both SIV-CMAC variants are
-    /// covered so a future reordering that put the `UnsupportedAlgorithm`
-    /// arm ahead of the `17` arm would still be caught.
+    /// `InvalidKeyLength` must remain distinct from `UnsupportedAlgorithm`.
     #[test]
     fn aead_key_known_id_short_material_is_invalid_key_length() {
-        match AeadKey::from_keying_material(15, &[0u8; 16]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 16,
-                expected: KEY_LEN,
-            }) => {}
-            other => panic!("expected InvalidKeyLength for short SIV-CMAC-256 key, got {other:?}"),
-        }
-        match AeadKey::from_keying_material(17, &[0u8; 32]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 32,
-                expected: KEY_LEN_SIV_512,
-            }) => {}
-            other => panic!("expected InvalidKeyLength for short SIV-CMAC-512 key, got {other:?}"),
-        }
-        match AeadKey::from_keying_material(31, &[0u8; 16]) {
-            Err(AeadError::InvalidKeyLength {
-                actual: 16,
-                expected: KEY_LEN_GCM_SIV_256,
-            }) => {}
-            other => {
-                panic!("expected InvalidKeyLength for short AES-256-GCM-SIV key, got {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn aes_256_gcm_siv_round_trips_via_aead_key() {
-        let key = AeadKey::from_keying_material(31, &[0xA5; KEY_LEN_GCM_SIV_256]).unwrap();
-        assert_eq!(key.algorithm_id(), 31);
-        assert_eq!(key.nonce_len(), NONCE_LEN_GCM_SIV);
-        let nonce = hex("111111111111111111111111");
-        let aad = b"ntp header || extensions";
-        let plaintext = b"new-cookie payload bytes";
-        let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
-        // GCM-SIV emits ciphertext || tag; tag is 16 bytes.
-        assert_eq!(sealed.len(), plaintext.len() + 16);
-        let opened = key.open_packet(aad, &nonce, &sealed).unwrap();
-        assert_eq!(opened, plaintext);
-    }
-
-    #[test]
-    fn aead_key_rejects_wrong_gcm_siv_256_nonce_len() {
-        let key = AeadKey::from_keying_material(31, &[0u8; KEY_LEN_GCM_SIV_256]).unwrap();
-        let nonce = hex("3c3c3c3c3c3c3c3c3c3c3c3c");
-        let oversized = hex("3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c");
-        match key.seal_packet(b"ad", &oversized, b"x") {
-            Err(AeadError::InvalidNonceLength {
-                actual: 16,
-                expected: 12,
-            }) => {}
-            other => panic!("seal: expected InvalidNonceLength, got {other:?}"),
-        }
-        let sealed = key.seal_packet(b"ad", &nonce, b"x").unwrap();
-        match key.open_packet(b"ad", &oversized, &sealed) {
-            Err(AeadError::InvalidNonceLength {
-                actual: 16,
-                expected: 12,
-            }) => {}
-            other => panic!("open: expected InvalidNonceLength, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn aead_key_gcm_siv_256_rejects_tampered_ciphertext() {
-        let key = AeadKey::from_keying_material(31, &[0xD7; KEY_LEN_GCM_SIV_256]).unwrap();
-        let nonce = hex("050505050505050505050505");
-        let mut sealed = key.seal_packet(b"ad", &nonce, b"payload").unwrap();
-        sealed[0] ^= 0x01;
-        match key.open_packet(b"ad", &nonce, &sealed) {
-            Err(AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed, got {other:?}"),
+        for (id, actual, expected) in [
+            (AES_SIV_CMAC_256, 16, KEY_LEN),
+            (AES_SIV_CMAC_512, 32, KEY_LEN_SIV_512),
+            (AES_256_GCM_SIV, 16, KEY_LEN_GCM_SIV_256),
+        ] {
+            let buf = vec![0u8; actual];
+            assert!(matches!(
+                AeadKey::from_keying_material(id, &buf),
+                Err(AeadError::InvalidKeyLength {
+                    actual: got,
+                    expected: exp,
+                }) if got == actual && exp == expected
+            ));
         }
     }
 
     /// RFC 8452 §C.2 vector 1 (empty AAD and empty plaintext) for
-    /// AEAD_AES_256_GCM_SIV (AEAD ID 31). Mirrors the empty-plaintext
-    /// pure-authenticator shape used by NTS client requests.
+    /// AEAD_AES_256_GCM_SIV (AEAD ID 31).
     #[test]
     fn rfc_8452_c2_empty_vector() {
         let key_bytes = hex("0100000000000000000000000000000000000000000000000000000000000000");
@@ -776,9 +619,7 @@ mod tests {
     }
 
     /// RFC 8452 §C.2 multi-block AAD (35 bytes) and multi-block plaintext
-    /// (21 bytes) vector for AEAD_AES_256_GCM_SIV (AEAD ID 31), pinning
-    /// wire compatibility across `aes-gcm-siv` upgrades including POLYVAL
-    /// and AES-256-CTR multi-block iteration.
+    /// (21 bytes) vector for AEAD_AES_256_GCM_SIV (AEAD ID 31).
     #[test]
     fn rfc_8452_c2_multi_block_aad_and_plaintext_vector() {
         let key_bytes = hex("3c535de192eaed3822a2fbbe2ca9dfc88255e14a661b8aa82cc54236093bbc23");
@@ -797,28 +638,17 @@ mod tests {
     }
 
     #[test]
-    fn gcm_siv_256_debug_does_not_leak_key_material() {
-        let key =
-            SecretKey::<KEY_LEN_GCM_SIV_256>::from_slice(&[0x66; KEY_LEN_GCM_SIV_256]).unwrap();
-        let rendered = format!("{key:?}");
-        assert!(!rendered.contains("66"));
-        assert!(rendered.contains("redacted"));
-    }
-
-    #[test]
-    fn gcm_siv_debug_does_not_leak_key_material() {
-        let key = SecretKey::<KEY_LEN_GCM_SIV>::from_slice(&[0x66; KEY_LEN_GCM_SIV]).unwrap();
-        let rendered = format!("{key:?}");
-        assert!(!rendered.contains("66"));
-        assert!(rendered.contains("redacted"));
-    }
-
-    #[test]
-    fn siv_512_debug_does_not_leak_key_material() {
-        let key = SecretKey::<KEY_LEN_SIV_512>::from_slice(&[0x77; KEY_LEN_SIV_512]).unwrap();
-        let rendered = format!("{key:?}");
-        assert!(!rendered.contains("77"));
-        assert!(rendered.contains("redacted"));
+    fn secret_key_debug_does_not_leak_key_material() {
+        fn assert_redacted<const N: usize>(byte: u8, needle: &str) {
+            let key = SecretKey::<N>::from_slice(&vec![byte; N]).unwrap();
+            let rendered = format!("{key:?}");
+            assert!(!rendered.contains(needle));
+            assert!(rendered.contains("redacted"));
+        }
+        assert_redacted::<KEY_LEN>(0x55, "55");
+        assert_redacted::<KEY_LEN_SIV_512>(0x77, "77");
+        assert_redacted::<KEY_LEN_GCM_SIV>(0x66, "66");
+        assert_redacted::<KEY_LEN_GCM_SIV_256>(0x66, "66");
     }
 
     #[test]
@@ -832,23 +662,8 @@ mod tests {
         assert_zeroize_on_drop::<SecretKey<KEY_LEN_GCM_SIV_256>>();
     }
 
-    /// Compile-time pin on the *upstream* SIV cipher types
-    /// [`SivKey::cipher`] and [`SivKey512::cipher`] return. Each
-    /// copies the encryption half of the key into the `Siv` value,
-    /// and `aes-siv` 0.8 gates the wipe of that copy behind an
-    /// optional `zeroize` feature absent from `default` — so a
-    /// `default-features = false` declaration that omits the feature
-    /// drops the wipe silently, with no compile error and no test
-    /// failure anywhere else. The wrapped-key derives asserted above
-    /// do not cover this: they wipe our copy, not the cipher's.
-    /// Dropping `"zeroize"` from the `aes-siv` entry in `Cargo.toml`
-    /// fails to compile this test.
-    ///
-    /// `Aes128GcmSiv` and `Aes256GcmSiv` are deliberately absent:
-    /// `aes-gcm-siv` 0.12 wipes its derived subkeys at the end of each
-    /// operation rather than in `Drop`, so they do not implement the
-    /// trait and the `"zeroize"` feature on that entry is pinned by
-    /// inspection, not by a bound.
+    /// Compile-time pin on the upstream SIV cipher types (`aes-siv`'s
+    /// optional `zeroize` feature must stay enabled).
     #[test]
     fn upstream_siv_ciphers_implement_zeroize_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
@@ -856,16 +671,6 @@ mod tests {
         assert_zeroize_on_drop::<Aes256Siv>();
     }
 
-    /// Behavioural pin for [`SivKey`]'s derived [`zeroize::Zeroize`]
-    /// implementation: invoking `zeroize` on a key constructed from
-    /// non-zero material must leave the key behaviourally
-    /// equivalent to one constructed from all-zero material. Proves
-    /// the derive actually wipes the bytes without needing private-
-    /// field access — by comparing AEAD ciphertexts under both keys
-    /// for the same `(ad, plaintext)` input. The same pre-zeroize
-    /// pair is asserted to differ first so a regression that
-    /// produced equal ciphertexts under any two distinct keys would
-    /// not falsely pass this test.
     fn zeroize_key(key: &mut AeadKey) {
         match &mut key.0 {
             AeadKeyInner::SivCmac512(k) => k.zeroize(),
@@ -875,57 +680,22 @@ mod tests {
     }
 
     #[test]
-    fn siv_key_zeroize_method_yields_all_zero_key_behaviour() {
-        let mut key_aa = AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0xAA; KEY_LEN]).unwrap();
-        let key_zero = AeadKey::from_keying_material(AES_SIV_CMAC_256, &[0u8; KEY_LEN]).unwrap();
-        let nonce = [0x55u8; RECOMMENDED_NONCE_LEN];
-        let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        assert_ne!(ct_aa_before, ct_zero);
-        zeroize_key(&mut key_aa);
-        assert_eq!(key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap(), ct_zero);
-    }
-
-    #[test]
-    fn siv_key_512_zeroize_method_yields_all_zero_key_behaviour() {
-        let mut key_aa =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &[0xAA; KEY_LEN_SIV_512]).unwrap();
-        let key_zero =
-            AeadKey::from_keying_material(AES_SIV_CMAC_512, &[0u8; KEY_LEN_SIV_512]).unwrap();
-        let nonce = [0x55u8; RECOMMENDED_NONCE_LEN];
-        let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        assert_ne!(ct_aa_before, ct_zero);
-        zeroize_key(&mut key_aa);
-        assert_eq!(key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap(), ct_zero);
-    }
-
-    #[test]
-    fn aes_128_gcm_siv_key_zeroize_method_yields_all_zero_key_behaviour() {
-        let mut key_aa =
-            AeadKey::from_keying_material(AES_128_GCM_SIV, &[0xAA; KEY_LEN_GCM_SIV]).unwrap();
-        let key_zero =
-            AeadKey::from_keying_material(AES_128_GCM_SIV, &[0u8; KEY_LEN_GCM_SIV]).unwrap();
-        let nonce = [0x55u8; NONCE_LEN_GCM_SIV];
-        let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        assert_ne!(ct_aa_before, ct_zero);
-        zeroize_key(&mut key_aa);
-        assert_eq!(key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap(), ct_zero);
-    }
-
-    #[test]
-    fn aes_256_gcm_siv_key_zeroize_method_yields_all_zero_key_behaviour() {
-        let mut key_aa =
-            AeadKey::from_keying_material(AES_256_GCM_SIV, &[0xAA; KEY_LEN_GCM_SIV_256]).unwrap();
-        let key_zero =
-            AeadKey::from_keying_material(AES_256_GCM_SIV, &[0u8; KEY_LEN_GCM_SIV_256]).unwrap();
-        let nonce = [0x55u8; NONCE_LEN_GCM_SIV];
-        let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
-        assert_ne!(ct_aa_before, ct_zero);
-        zeroize_key(&mut key_aa);
-        assert_eq!(key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap(), ct_zero);
+    fn all_algorithms_zeroize_method_yields_all_zero_key_behaviour() {
+        for (id, key_len, nonce_len) in [
+            (AES_SIV_CMAC_256, KEY_LEN, RECOMMENDED_NONCE_LEN),
+            (AES_SIV_CMAC_512, KEY_LEN_SIV_512, RECOMMENDED_NONCE_LEN),
+            (AES_128_GCM_SIV, KEY_LEN_GCM_SIV, NONCE_LEN_GCM_SIV),
+            (AES_256_GCM_SIV, KEY_LEN_GCM_SIV_256, NONCE_LEN_GCM_SIV),
+        ] {
+            let mut key_aa = AeadKey::from_keying_material(id, &vec![0xAA; key_len]).unwrap();
+            let key_zero = AeadKey::from_keying_material(id, &vec![0u8; key_len]).unwrap();
+            let nonce = vec![0x55u8; nonce_len];
+            let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
+            let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
+            assert_ne!(ct_aa_before, ct_zero);
+            zeroize_key(&mut key_aa);
+            assert_eq!(key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap(), ct_zero);
+        }
     }
 
     /// [`IdentityAead`] seal/open is a pure copy: the sealed bytes equal

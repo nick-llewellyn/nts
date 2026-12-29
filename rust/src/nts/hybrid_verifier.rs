@@ -854,20 +854,22 @@ mod tests {
     /// `Revoked`, `General(JNI_MARKER)`, `Ok`, etc. on demand. The
     /// other trait methods are not exercised by `HybridVerifier`'s
     /// `verify_server_cert` path, so they are stubbed minimally.
-    struct FakePlatform {
+    struct FakeVerifier {
         result: Mutex<Box<dyn Fn() -> Result<ServerCertVerified, Error> + Send>>,
         call_count: AtomicU64,
+        last_now_secs: AtomicU64,
     }
 
-    impl std::fmt::Debug for FakePlatform {
+    impl std::fmt::Debug for FakeVerifier {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FakePlatform")
+            f.debug_struct("FakeVerifier")
                 .field("call_count", &self.call_count.load(Ordering::Relaxed))
+                .field("last_now_secs", &self.last_now_secs.load(Ordering::Relaxed))
                 .finish_non_exhaustive()
         }
     }
 
-    impl FakePlatform {
+    impl FakeVerifier {
         fn new<F>(result: F) -> Arc<Self>
         where
             F: Fn() -> Result<ServerCertVerified, Error> + Send + 'static,
@@ -875,21 +877,27 @@ mod tests {
             Arc::new(Self {
                 result: Mutex::new(Box::new(result)),
                 call_count: AtomicU64::new(0),
+                last_now_secs: AtomicU64::new(0),
             })
+        }
+
+        fn accepting() -> Arc<Self> {
+            Self::new(|| Ok(ServerCertVerified::assertion()))
         }
     }
 
-    impl ServerCertVerifier for FakePlatform {
+    impl ServerCertVerifier for FakeVerifier {
         fn verify_server_cert(
             &self,
             _end_entity: &CertificateDer<'_>,
             _intermediates: &[CertificateDer<'_>],
             _server_name: &ServerName<'_>,
             _ocsp_response: &[u8],
-            _now: UnixTime,
+            now: UnixTime,
         ) -> Result<ServerCertVerified, Error> {
             self.call_count.fetch_add(1, Ordering::Relaxed);
-            (self.result.lock().expect("FakePlatform poisoned"))()
+            self.last_now_secs.store(now.as_secs(), Ordering::Relaxed);
+            (self.result.lock().expect("FakeVerifier poisoned"))()
         }
 
         fn verify_tls12_signature(
@@ -915,6 +923,25 @@ mod tests {
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             Vec::new()
         }
+    }
+
+    fn assert_delegates_non_now_methods(
+        verifier: &dyn ServerCertVerifier,
+        inner: &dyn ServerCertVerifier,
+    ) {
+        let (leaf, _, _, _) = dummy_args();
+        let dss = sample_dss();
+        assert!(matches!(
+            verifier.verify_tls12_signature(b"msg", &leaf, &dss),
+            Err(Error::PeerIncompatible(
+                PeerIncompatible::Tls12NotOfferedOrEnabled
+            ))
+        ));
+        assert!(verifier.verify_tls13_signature(b"msg", &leaf, &dss).is_ok());
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            inner.supported_verify_schemes()
+        );
     }
 
     /// Synthesise the input arguments for `verify_server_cert`.
@@ -980,253 +1007,192 @@ mod tests {
         ))))
     }
 
-    /// Confirmed `Revoked` is final in BOTH `PlatformWithFallback` and
-    /// `PlatformOnly`: the `webpki-roots` fallback never runs.
-    #[test]
-    fn confirmed_revoked_propagates_without_fallback_in_both_modes() {
-        for trust_mode in [KeTrustMode::PlatformWithFallback, KeTrustMode::PlatformOnly] {
-            let platform =
-                FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::Revoked)));
-            let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
-            let verifier = HybridVerifier::with_platform_and_fallback(
-                trust_mode.clone(),
-                platform.clone(),
-                fallback.clone(),
-            );
-            let (leaf, intermediates, server_name, now) = dummy_args();
-            let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-            let propagated = matches!(
-                result,
-                Err(Error::InvalidCertificate(CertificateError::Revoked))
-            );
-            assert!(propagated, "Revoked must propagate verbatim");
-            assert_eq!(platform.call_count.load(Ordering::Relaxed), 1);
-            assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0);
-            assert_eq!(verifier.fallback_count(), 0);
-        }
+    type ErrorFactory = fn() -> Error;
+    type ErrorCheck = fn(&Result<ServerCertVerified, Error>) -> bool;
+    type PropagationCase = (&'static str, bool, ErrorFactory, ErrorCheck);
+    type FallbackDualFailCase = (&'static str, ErrorFactory, ErrorCheck);
+
+    fn jni_marker_err() -> Error {
+        Error::General(format!(
+            "{NATIVE_VERIFIER_JNI_MARKER}: synthetic-jni-failure"
+        ))
     }
 
-    /// Deadline timeout (`VerifierTimedOut`) is final in BOTH modes: the
-    /// `webpki-roots` fallback never runs so stalled CRL hosts surface as
-    /// `TimeoutPhase::Tls`.
     #[test]
-    fn verifier_timed_out_propagates_without_fallback_in_both_modes() {
-        for trust_mode in [KeTrustMode::PlatformWithFallback, KeTrustMode::PlatformOnly] {
-            let platform =
-                FakePlatform::new(|| Err(Error::Other(OtherError(Arc::new(VerifierTimedOut)))));
-            let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
-            let verifier = HybridVerifier::with_platform_and_fallback(
-                trust_mode.clone(),
-                platform.clone(),
-                fallback.clone(),
-            );
-            let (leaf, intermediates, server_name, now) = dummy_args();
-            let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-            let propagated = matches!(
-                result,
-                Err(Error::Other(ref other)) if other.0.is::<VerifierTimedOut>()
-            );
-            assert!(propagated, "VerifierTimedOut must propagate verbatim");
-            assert_eq!(platform.call_count.load(Ordering::Relaxed), 1);
-            assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0);
-            assert_eq!(verifier.fallback_count(), 0);
-        }
-    }
-
-    /// Under `PlatformOnly`, `RevocationUnavailableError` propagates verbatim
-    /// without consulting `webpki-roots`.
-    #[test]
-    fn platform_only_propagates_revocation_unavailable_without_fallback() {
-        let platform = FakePlatform::new(|| Err(revocation_unavailable_err("cleartext blocked")));
-        let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
-        let verifier = HybridVerifier::with_platform_and_fallback(
-            KeTrustMode::PlatformOnly,
-            platform.clone(),
-            fallback.clone(),
-        );
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        let propagated = matches!(
-            result,
-            Err(Error::InvalidCertificate(CertificateError::Other(ref other)))
-                if other.0.is::<RevocationUnavailableError>()
-        );
-        assert!(
-            propagated,
-            "PlatformOnly must propagate RevocationUnavailableError"
-        );
-        assert_eq!(platform.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0);
-        assert_eq!(verifier.fallback_count(), 0);
-    }
-
-    /// `nts-2lh` acceptance criterion: when constructed with
-    /// `KeTrustMode::PlatformOnly`, an `Error::General` carrying the
-    /// JNI marker propagates verbatim without consulting `webpki-roots`.
-    #[test]
-    fn platform_only_propagates_jni_marker_without_fallback() {
-        let fake = FakePlatform::new(|| {
-            Err(Error::General(format!(
-                "{NATIVE_VERIFIER_JNI_MARKER}: synthetic-jni-failure",
-            )))
-        });
-        let verifier = HybridVerifier::with_platform(KeTrustMode::PlatformOnly, fake.clone());
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        match result {
-            Err(Error::General(msg)) => {
-                assert!(
-                    msg.contains(NATIVE_VERIFIER_JNI_MARKER),
-                    "expected JNI-marker General propagated verbatim; got {msg:?}",
-                );
-            }
-            _ => panic!("expected Err(General(JNI marker))"),
-        }
-        assert_eq!(fake.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(verifier.fallback_count(), 0);
-    }
-
-    /// Non-fallback-eligible platform errors (`UnknownIssuer`, `EkuError`,
-    /// `Expired`, `NotValidYet`, and non-marker `General` errors such as a
-    /// Java exception from `AndroidCertVerifier`) propagate verbatim in both
-    /// modes.
-    #[test]
-    fn non_fallback_errors_propagate_in_both_modes() {
-        type ErrorFactory = fn() -> Error;
-        let cases: [(&str, ErrorFactory); 5] = [
-            ("UnknownIssuer", || {
-                Error::InvalidCertificate(CertificateError::UnknownIssuer)
-            }),
-            ("Expired", || {
-                Error::InvalidCertificate(CertificateError::Expired)
-            }),
-            ("NotValidYet", || {
-                Error::InvalidCertificate(CertificateError::NotValidYet)
-            }),
-            ("EkuError", || {
-                Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(EkuError))))
-            }),
-            ("PlainGeneral", || {
-                Error::General("Android certificate verifier failed: Java exception".to_owned())
-            }),
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven HybridVerifier error propagation matrix"
+    )]
+    fn hybrid_verifier_error_propagation_matrix() {
+        let cases: &[PropagationCase] = &[
+            (
+                "Revoked",
+                true,
+                || Error::InvalidCertificate(CertificateError::Revoked),
+                |r| matches!(r, Err(Error::InvalidCertificate(CertificateError::Revoked))),
+            ),
+            (
+                "VerifierTimedOut",
+                true,
+                || Error::Other(OtherError(Arc::new(VerifierTimedOut))),
+                |r| matches!(r, Err(Error::Other(other)) if other.0.is::<VerifierTimedOut>()),
+            ),
+            (
+                "RevocationUnavailable",
+                false,
+                || revocation_unavailable_err("cleartext blocked"),
+                |r| {
+                    matches!(
+                        r,
+                        Err(Error::InvalidCertificate(CertificateError::Other(other)))
+                            if other.0.is::<RevocationUnavailableError>()
+                    )
+                },
+            ),
+            (
+                "JniMarker",
+                false,
+                jni_marker_err,
+                |r| matches!(r, Err(Error::General(msg)) if msg.contains(NATIVE_VERIFIER_JNI_MARKER)),
+            ),
+            (
+                "UnknownIssuer",
+                true,
+                || Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                |r| {
+                    matches!(
+                        r,
+                        Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+                    )
+                },
+            ),
+            (
+                "Expired",
+                true,
+                || Error::InvalidCertificate(CertificateError::Expired),
+                |r| matches!(r, Err(Error::InvalidCertificate(CertificateError::Expired))),
+            ),
+            (
+                "NotValidYet",
+                true,
+                || Error::InvalidCertificate(CertificateError::NotValidYet),
+                |r| {
+                    matches!(
+                        r,
+                        Err(Error::InvalidCertificate(CertificateError::NotValidYet))
+                    )
+                },
+            ),
+            (
+                "EkuError",
+                true,
+                || {
+                    Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+                        EkuError,
+                    ))))
+                },
+                |r| {
+                    matches!(
+                        r,
+                        Err(Error::InvalidCertificate(CertificateError::Other(other)))
+                            if other.0.is::<EkuError>()
+                    )
+                },
+            ),
+            (
+                "PlainGeneral",
+                true,
+                || Error::General("Android certificate verifier failed: Java exception".to_owned()),
+                |r| matches!(r, Err(Error::General(_))),
+            ),
         ];
-        for (label, make_err) in cases {
-            for trust_mode in [KeTrustMode::PlatformWithFallback, KeTrustMode::PlatformOnly] {
-                let platform = FakePlatform::new(move || Err(make_err()));
-                let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+        for &(label, both_modes, make_err, check) in cases {
+            let modes: &[KeTrustMode] = if both_modes {
+                &[KeTrustMode::PlatformWithFallback, KeTrustMode::PlatformOnly]
+            } else {
+                &[KeTrustMode::PlatformOnly]
+            };
+            for trust_mode in modes {
+                let platform = FakeVerifier::new(move || Err(make_err()));
+                let fallback = FakeVerifier::accepting();
                 let verifier = HybridVerifier::with_platform_and_fallback(
                     trust_mode.clone(),
-                    platform,
+                    platform.clone(),
                     fallback.clone(),
                 );
                 let (leaf, intermediates, server_name, now) = dummy_args();
                 let result =
                     verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-                assert!(result.is_err(), "{label} must stay Err");
-                assert_eq!(
-                    fallback.call_count.load(Ordering::Relaxed),
-                    0,
-                    "{label} must never invoke fallback"
-                );
-                assert_eq!(verifier.fallback_count(), 0);
-            }
-        }
-    }
-
-    /// When `RevocationUnavailableError` triggers fallback under
-    /// `PlatformWithFallback` and the fallback itself also rejects the chain,
-    /// `fallback_count` stays at 0 (warn/counter alignment).
-    #[test]
-    fn platform_with_fallback_revocation_unavailable_dual_failure_does_not_attribute() {
-        let fake = FakePlatform::new(|| Err(revocation_unavailable_err("HTTP 503")));
-        let verifier =
-            HybridVerifier::with_platform(KeTrustMode::PlatformWithFallback, fake.clone());
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        let still_unavailable = matches!(
-            result,
-            Err(Error::InvalidCertificate(CertificateError::Other(ref other)))
-                if other.0.is::<RevocationUnavailableError>()
-        );
-        assert!(
-            !still_unavailable,
-            "fallback path was not taken: result still carries RevocationUnavailableError"
-        );
-        assert_eq!(fake.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(verifier.fallback_count(), 0);
-    }
-
-    /// JNI-marker dual failure: fallback runs and fails, `fallback_count` stays 0.
-    #[test]
-    fn platform_with_fallback_jni_dual_failure_does_not_attribute() {
-        let fake = FakePlatform::new(|| {
-            Err(Error::General(format!(
-                "{NATIVE_VERIFIER_JNI_MARKER}: synthetic-jni-failure",
-            )))
-        });
-        let verifier =
-            HybridVerifier::with_platform(KeTrustMode::PlatformWithFallback, fake.clone());
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        match &result {
-            Err(Error::General(msg)) => {
                 assert!(
-                    !msg.contains(NATIVE_VERIFIER_JNI_MARKER),
-                    "fallback path was not taken: result still carries JNI marker",
+                    check(&result),
+                    "{label} ({trust_mode:?}) must propagate verbatim"
                 );
+                assert_eq!(platform.call_count.load(Ordering::Relaxed), 1, "{label}");
+                assert_eq!(fallback.call_count.load(Ordering::Relaxed), 0, "{label}");
+                assert_eq!(verifier.fallback_count(), 0, "{label}");
             }
-            Ok(_) => panic!("stub leaf unexpectedly validated against webpki-roots"),
-            Err(_) => {}
         }
-        assert_eq!(fake.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(verifier.fallback_count(), 0);
     }
 
-    /// When `RevocationUnavailableError` triggers fallback and the fallback
-    /// accepts, both per-instance and process-global fallback counters bump.
     #[test]
-    fn platform_with_fallback_revocation_unavailable_success_attributes_fallback() {
-        let platform = FakePlatform::new(|| Err(revocation_unavailable_err("cleartext blocked")));
-        let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
-        let trust_state_before = TRUST_STATE.snapshot().android_hybrid_fallback_count;
-        let verifier = HybridVerifier::with_platform_and_fallback(
-            KeTrustMode::PlatformWithFallback,
-            platform.clone(),
-            fallback.clone(),
-        );
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        result.expect("expected fallback to accept");
-        assert_eq!(platform.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(fallback.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(verifier.fallback_count(), 1);
-        let trust_state_after = TRUST_STATE.snapshot().android_hybrid_fallback_count;
-        assert!(trust_state_after > trust_state_before);
+    fn hybrid_verifier_fallback_dual_failure_does_not_attribute() {
+        let cases: &[FallbackDualFailCase] = &[
+            (
+                "RevocationUnavailable",
+                || revocation_unavailable_err("HTTP 503"),
+                |r| {
+                    !matches!(
+                        r,
+                        Err(Error::InvalidCertificate(CertificateError::Other(other)))
+                            if other.0.is::<RevocationUnavailableError>()
+                    )
+                },
+            ),
+            (
+                "JniMarker",
+                jni_marker_err,
+                |r| !matches!(r, Err(Error::General(msg)) if msg.contains(NATIVE_VERIFIER_JNI_MARKER)),
+            ),
+        ];
+        for &(label, make_err, check) in cases {
+            let fake = FakeVerifier::new(move || Err(make_err()));
+            let verifier =
+                HybridVerifier::with_platform(KeTrustMode::PlatformWithFallback, fake.clone());
+            let (leaf, intermediates, server_name, now) = dummy_args();
+            let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
+            assert!(result.is_err(), "{label}: stub leaf must not validate");
+            assert!(check(&result), "{label}: fallback path was not taken");
+            assert_eq!(fake.call_count.load(Ordering::Relaxed), 1, "{label}");
+            assert_eq!(verifier.fallback_count(), 0, "{label}");
+        }
     }
 
-    /// JNI-marker fallback success path attributes fallback.
     #[test]
-    fn platform_with_fallback_jni_success_path_attributes_fallback() {
-        let platform = FakePlatform::new(|| {
-            Err(Error::General(format!(
-                "{NATIVE_VERIFIER_JNI_MARKER}: synthetic-jni-failure",
-            )))
-        });
-        let fallback = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
-        let trust_state_before = TRUST_STATE.snapshot().android_hybrid_fallback_count;
-        let verifier = HybridVerifier::with_platform_and_fallback(
-            KeTrustMode::PlatformWithFallback,
-            platform.clone(),
-            fallback.clone(),
-        );
-        let (leaf, intermediates, server_name, now) = dummy_args();
-        let result = verifier.verify_server_cert(&leaf, &intermediates, &server_name, &[], now);
-        result.expect("expected fallback to accept");
-        assert_eq!(platform.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(fallback.call_count.load(Ordering::Relaxed), 1);
-        assert_eq!(verifier.fallback_count(), 1);
-        let trust_state_after = TRUST_STATE.snapshot().android_hybrid_fallback_count;
-        assert!(trust_state_after > trust_state_before);
+    fn hybrid_verifier_fallback_success_attributes_fallback() {
+        let cases: &[(&str, ErrorFactory)] = &[
+            ("RevocationUnavailable", || {
+                revocation_unavailable_err("cleartext blocked")
+            }),
+            ("JniMarker", jni_marker_err),
+        ];
+        for &(label, make_err) in cases {
+            let platform = FakeVerifier::new(move || Err(make_err()));
+            let fallback = FakeVerifier::accepting();
+            let trust_state_before = TRUST_STATE.snapshot().android_hybrid_fallback_count;
+            let verifier = HybridVerifier::with_platform_and_fallback(
+                KeTrustMode::PlatformWithFallback,
+                platform.clone(),
+                fallback.clone(),
+            );
+            let (leaf, intermediates, server_name, now) = dummy_args();
+            verifier
+                .verify_server_cert(&leaf, &intermediates, &server_name, &[], now)
+                .unwrap_or_else(|_| panic!("{label}: expected fallback to accept"));
+            assert_eq!(platform.call_count.load(Ordering::Relaxed), 1, "{label}");
+            assert_eq!(fallback.call_count.load(Ordering::Relaxed), 1, "{label}");
+            assert_eq!(verifier.fallback_count(), 1, "{label}");
+            assert!(TRUST_STATE.snapshot().android_hybrid_fallback_count > trust_state_before);
+        }
     }
 
     #[test]
@@ -1375,79 +1341,9 @@ mod tests {
         assert_eq!(budget.deadline_boottime_ms(), DEADLINE_EXPIRED_MS);
     }
 
-    /// Test fake that records the `now: UnixTime` it was last invoked
-    /// with (as whole seconds since the epoch), so a wrapping decorator's
-    /// timestamp substitution can be asserted at the trait boundary
-    /// without standing up a real chain or a skewed-clock handshake.
-    /// `verify_server_cert` always accepts so the `TimeOverrideVerifier`
-    /// success path is exercised end-to-end.
-    struct NowCapturingVerifier {
-        last_now_secs: AtomicU64,
-    }
-
-    impl std::fmt::Debug for NowCapturingVerifier {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("NowCapturingVerifier")
-                .field("last_now_secs", &self.last_now_secs.load(Ordering::Relaxed))
-                .finish()
-        }
-    }
-
-    impl NowCapturingVerifier {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                last_now_secs: AtomicU64::new(0),
-            })
-        }
-    }
-
-    impl ServerCertVerifier for NowCapturingVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            now: UnixTime,
-        ) -> Result<ServerCertVerified, Error> {
-            self.last_now_secs.store(now.as_secs(), Ordering::Relaxed);
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            Err(Error::PeerIncompatible(
-                PeerIncompatible::Tls12NotOfferedOrEnabled,
-            ))
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            Vec::new()
-        }
-    }
-
-    /// `nts-lc03` (NTS-33) core acceptance criterion: the
-    /// [`TimeOverrideVerifier`] decorator substitutes its pinned
-    /// `now_override` for the system-derived `now` that rustls passes
-    /// into `verify_server_cert`. We assert the substitution at the
-    /// trait boundary: the inner verifier observes the override
-    /// timestamp, not the (distinct) `now` from `dummy_args`.
     #[test]
     fn time_override_substitutes_now_at_trait_boundary() {
-        let inner = NowCapturingVerifier::new();
+        let inner = FakeVerifier::accepting();
         // Distinct from dummy_args' now (1_700_000_000) so a pass-through
         // bug (delegating the original `now`) would fail the assertion.
         let override_secs = 1_500_000_000u64;
@@ -1481,7 +1377,7 @@ mod tests {
     #[test]
     fn time_override_propagates_inner_rejection() {
         let inner =
-            FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::UnknownIssuer)));
+            FakeVerifier::new(|| Err(Error::InvalidCertificate(CertificateError::UnknownIssuer)));
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
         let verifier = TimeOverrideVerifier::with_policy(
@@ -1516,44 +1412,20 @@ mod tests {
     /// otherwise-uncovered delegated trait methods.
     #[test]
     fn time_override_delegates_non_now_methods_to_inner() {
-        let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+        let inner = FakeVerifier::accepting();
         let override_time =
             UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_500_000_000));
         let verifier = TimeOverrideVerifier::with_policy(
             inner.clone(),
             VerificationTimePolicy::Exact(override_time),
         );
-        let (leaf, _intermediates, _server_name, _now) = dummy_args();
-        // `internal`-dependent construction is centralized in `sample_dss()`.
-        let dss = sample_dss();
-
-        // verify_tls12_signature forwards: the inner fails closed on TLS 1.2.
-        assert!(
-            matches!(
-                verifier.verify_tls12_signature(b"msg", &leaf, &dss),
-                Err(Error::PeerIncompatible(
-                    PeerIncompatible::Tls12NotOfferedOrEnabled
-                ))
-            ),
-            "tls12 signature verdict must come from the inner verifier",
-        );
-        // verify_tls13_signature forwards: the inner accepts.
-        assert!(
-            verifier.verify_tls13_signature(b"msg", &leaf, &dss).is_ok(),
-            "tls13 signature verdict must come from the inner verifier",
-        );
-        // supported_verify_schemes forwards the inner's set verbatim.
-        assert_eq!(
-            verifier.supported_verify_schemes(),
-            inner.supported_verify_schemes(),
-            "supported schemes must be the inner verifier's set verbatim",
-        );
+        assert_delegates_non_now_methods(&verifier, inner.as_ref());
     }
 
     /// `AtLeast(floor)` clamps a rolled-back live `now` up to `floor`.
     #[test]
     fn time_policy_at_least_clamps_now_below_floor() {
-        let inner = NowCapturingVerifier::new();
+        let inner = FakeVerifier::accepting();
         let (leaf, intermediates, server_name, now) = dummy_args();
         let floor_secs = now.as_secs() + 3_600;
         let floor = UnixTime::since_unix_epoch(std::time::Duration::from_secs(floor_secs));
@@ -1576,7 +1448,7 @@ mod tests {
     /// stays enforced against the live clock.
     #[test]
     fn time_policy_at_least_preserves_live_now_at_or_above_floor() {
-        let inner = NowCapturingVerifier::new();
+        let inner = FakeVerifier::accepting();
         let (leaf, intermediates, server_name, now) = dummy_args();
 
         // Strictly above floor: live `now` wins.
@@ -1611,7 +1483,7 @@ mod tests {
     /// `AtLeast(floor)` propagates inner verifier rejections verbatim.
     #[test]
     fn time_policy_at_least_propagates_inner_rejection() {
-        let inner = FakePlatform::new(|| Err(Error::InvalidCertificate(CertificateError::Expired)));
+        let inner = FakeVerifier::new(|| Err(Error::InvalidCertificate(CertificateError::Expired)));
         let (leaf, intermediates, server_name, now) = dummy_args();
         let floor = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now.as_secs() + 60));
         let verifier = TimeOverrideVerifier::with_policy(
@@ -1665,7 +1537,7 @@ mod tests {
             VerificationTimePolicy::Exact(at_limit),
             VerificationTimePolicy::AtLeast(at_limit),
         ] {
-            let inner = NowCapturingVerifier::new();
+            let inner = FakeVerifier::accepting();
             let bounded: Arc<dyn ServerCertVerifier> =
                 Arc::new(WindowsFiletimeBoundsVerifier::new(inner.clone()));
             let verifier = TimeOverrideVerifier::with_policy(bounded, policy);
@@ -1709,7 +1581,7 @@ mod tests {
             ),
             ("unpinned with live_now=limit+1", None, over_limit),
         ] {
-            let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+            let inner = FakeVerifier::accepting();
             let bounded: Arc<dyn ServerCertVerifier> =
                 Arc::new(WindowsFiletimeBoundsVerifier::new(inner.clone()));
             let verifier: Arc<dyn ServerCertVerifier> = match policy {
@@ -1735,29 +1607,9 @@ mod tests {
     /// verbatim to the inner verifier.
     #[test]
     fn windows_filetime_bounds_verifier_delegates_non_now_methods_to_inner() {
-        let inner = FakePlatform::new(|| Ok(ServerCertVerified::assertion()));
+        let inner = FakeVerifier::accepting();
         let verifier = WindowsFiletimeBoundsVerifier::new(inner.clone());
-        let (leaf, _intermediates, _server_name, _now) = dummy_args();
-        let dss = sample_dss();
-
-        assert!(
-            matches!(
-                verifier.verify_tls12_signature(b"msg", &leaf, &dss),
-                Err(Error::PeerIncompatible(
-                    PeerIncompatible::Tls12NotOfferedOrEnabled
-                ))
-            ),
-            "tls12 signature verdict must come from the inner verifier",
-        );
-        assert!(
-            verifier.verify_tls13_signature(b"msg", &leaf, &dss).is_ok(),
-            "tls13 signature verdict must come from the inner verifier",
-        );
-        assert_eq!(
-            verifier.supported_verify_schemes(),
-            inner.supported_verify_schemes(),
-            "supported schemes must be the inner verifier's set verbatim",
-        );
+        assert_delegates_non_now_methods(&verifier, inner.as_ref());
     }
 
     /// `PreEpochSafeTimeProvider` never panics on a pre-1970 system clock:

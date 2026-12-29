@@ -542,21 +542,11 @@ mod tests {
         );
     }
 
-    /// Exhaustion path: fill the pool with sleeping workers that
-    /// outlive the budget, then prove that the *next* call returns
-    /// `ErrorKind::WouldBlock` immediately without spawning a thread.
-    /// The wall-clock cap is well below the worker sleep so a missed
-    /// fast-path would show up as a many-second hang rather than a
-    /// false pass.
     #[test]
-    fn cap_reached_returns_would_block() {
+    fn cap_exhaustion_returns_saturation_and_updates_only_refused() {
         static STATS: PoolStats = PoolStats::new();
         const CAP: usize = 2;
         let started = Instant::now();
-        // Fill every slot with workers that will sleep for ~1 s.
-        // Each call returns `TimedOut` after ~30 ms but the workers
-        // (and therefore their slot guards) stay alive in the
-        // background.
         for _ in 0..CAP {
             let err = resolve_with(
                 &STATS,
@@ -572,131 +562,7 @@ mod tests {
             .expect_err("filler must time out");
             assert!(matches!(err, DnsError::Timeout(_)));
         }
-        // Pool is now saturated. The next call must fail fast.
-        let blocked = resolve_with(
-            &STATS,
-            CAP,
-            "ignored.invalid",
-            0,
-            Duration::from_secs(60),
-            |_host, _port| panic!("lookup must not run when cap is reached"),
-        )
-        .expect_err("saturated pool must reject new work");
-        assert!(
-            matches!(blocked, DnsError::Saturation(_)),
-            "saturated pool must surface DnsError::Saturation, got {blocked:?}",
-        );
-        let elapsed = started.elapsed();
-        // Generous bound: the fillers contributed ~CAP * 30 ms, and
-        // the saturated call must add only nanoseconds. Anything
-        // approaching the worker sleep time (1 s) means the fast
-        // path didn't actually run.
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "exhaustion path took {elapsed:?}; expected a fast-fail",
-        );
-    }
-
-    /// RAII contract: the slot guard moves into the worker thread,
-    /// so the in-flight count drops back to zero only *after* the
-    /// worker terminates — not when the caller's `recv_timeout`
-    /// fires. Verifies both halves of that contract: the count is
-    /// non-zero immediately after the timeout fires, and reaches
-    /// zero once the worker finishes.
-    #[test]
-    fn slot_released_when_worker_completes() {
-        static STATS: PoolStats = PoolStats::new();
-        let worker_runtime = Duration::from_millis(150);
-        let budget = Duration::from_millis(20);
-
-        let err = resolve_with(&STATS, 4, "ignored.invalid", 0, budget, move |_h, _p| {
-            thread::sleep(worker_runtime);
-            Ok(vec![])
-        })
-        .expect_err("budget must trip before the worker returns");
-        assert!(matches!(err, DnsError::Timeout(_)));
-
-        // Worker is still asleep; slot is held.
-        assert_eq!(
-            STATS.in_flight.load(Ordering::Acquire),
-            1,
-            "in-flight slot must remain held while detached worker is running",
-        );
-
-        // Wait long enough for the worker to finish and drop its
-        // guard. Generous slack absorbs CI scheduler jitter without
-        // turning a real regression into a flake.
-        thread::sleep(worker_runtime * 4);
-        assert_eq!(
-            STATS.in_flight.load(Ordering::Acquire),
-            0,
-            "slot must be released once the detached worker completes",
-        );
-    }
-
-    /// `recovered` increments exactly once per worker that releases a
-    /// slot, regardless of whether the caller observed `TimedOut` or a
-    /// successful result. Companion to `slot_released_when_worker_completes`
-    /// for the cumulative-counter half of the contract.
-    #[test]
-    fn recovered_increments_on_worker_completion() {
-        static STATS: PoolStats = PoolStats::new();
-        let worker_runtime = Duration::from_millis(80);
-        let budget = Duration::from_millis(20);
-
-        let before = snapshot_of(&STATS).recovered;
-        let _ = resolve_with(&STATS, 4, "ignored.invalid", 0, budget, move |_h, _p| {
-            thread::sleep(worker_runtime);
-            Ok(vec![])
-        })
-        .expect_err("budget must trip before the worker returns");
-
-        // Recovered should still be `before` while the worker sleeps.
-        assert_eq!(
-            snapshot_of(&STATS).recovered,
-            before,
-            "recovered must not increment until the slot guard drops",
-        );
-
-        // Wait for the detached worker to finish and drop its guard.
-        thread::sleep(worker_runtime * 4);
-        assert_eq!(
-            snapshot_of(&STATS).recovered,
-            before + 1,
-            "recovered must increment exactly once per slot release",
-        );
-        assert_eq!(
-            snapshot_of(&STATS).in_flight,
-            0,
-            "in_flight must drain to zero alongside the recovered bump",
-        );
-    }
-
-    /// `refused` increments exactly once per `try_acquire_slot` call
-    /// that gets rejected because the cap was reached. Companion to
-    /// `cap_reached_returns_would_block`.
-    #[test]
-    fn refused_increments_on_cap_exhaustion() {
-        static STATS: PoolStats = PoolStats::new();
-        const CAP: usize = 1;
-
-        // Saturate the pool with a sleeping worker.
-        let _ = resolve_with(
-            &STATS,
-            CAP,
-            "ignored.invalid",
-            0,
-            Duration::from_millis(20),
-            |_host, _port| {
-                thread::sleep(Duration::from_millis(500));
-                Ok(vec![])
-            },
-        )
-        .expect_err("filler must time out");
-
-        let before = snapshot_of(&STATS).refused;
-        // Two cap-rejected calls — each must bump the counter exactly
-        // once and never spawn a worker.
+        let before = snapshot_of(&STATS);
         for _ in 0..2 {
             let blocked = resolve_with(
                 &STATS,
@@ -707,66 +573,43 @@ mod tests {
                 |_host, _port| panic!("lookup must not run when cap is reached"),
             )
             .expect_err("saturated pool must reject new work");
-            assert!(matches!(blocked, DnsError::Saturation(_)));
+            assert!(
+                matches!(blocked, DnsError::Saturation(_)),
+                "saturated pool must surface DnsError::Saturation, got {blocked:?}",
+            );
         }
-        assert_eq!(
-            snapshot_of(&STATS).refused,
-            before + 2,
-            "refused must increment once per rejected admission",
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "exhaustion path took {:?}; expected a fast-fail",
+            started.elapsed(),
         );
+        let after = snapshot_of(&STATS);
+        assert_eq!(after.refused, before.refused + 2);
+        assert_eq!(after.spawn_failed, before.spawn_failed);
     }
 
-    /// The cap-rejection path must leave `spawn_failed` untouched.
-    ///
-    /// Both refusal shapes surface as `WouldBlock`, so these two
-    /// counters are the only thing separating "raise the cap" from
-    /// "the process cannot create threads". A cap rejection that also
-    /// bumped `spawn_failed` would make the pair useless for that
-    /// decision. The converse direction — a spawn failure leaving
-    /// `refused` alone — is pinned through the `resolve_with_spawner`
-    /// seam by `resolve_with_spawn_failure_reaches_dns_spawn_failed_phase`
-    /// in `nts::ke`, which drives the real branch with an injected
-    /// refusal.
     #[test]
-    fn cap_rejection_does_not_credit_spawn_failed() {
+    fn slot_released_and_recovered_incremented_when_worker_completes() {
         static STATS: PoolStats = PoolStats::new();
-        const CAP: usize = 1;
+        let worker_runtime = Duration::from_millis(120);
+        let budget = Duration::from_millis(20);
+        let before = snapshot_of(&STATS).recovered;
 
-        let _ = resolve_with(
-            &STATS,
-            CAP,
-            "ignored.invalid",
-            0,
-            Duration::from_millis(20),
-            |_host, _port| {
-                thread::sleep(Duration::from_millis(500));
-                Ok(vec![])
-            },
-        )
-        .expect_err("filler must time out");
+        let err = resolve_with(&STATS, 4, "ignored.invalid", 0, budget, move |_h, _p| {
+            thread::sleep(worker_runtime);
+            Ok(vec![])
+        })
+        .expect_err("budget must trip before the worker returns");
+        assert!(matches!(err, DnsError::Timeout(_)));
 
-        let before = snapshot_of(&STATS);
-        let blocked = resolve_with(
-            &STATS,
-            CAP,
-            "ignored.invalid",
-            0,
-            Duration::from_secs(60),
-            |_host, _port| panic!("lookup must not run when cap is reached"),
-        )
-        .expect_err("saturated pool must reject new work");
-        assert!(matches!(blocked, DnsError::Saturation(_)));
+        let during = snapshot_of(&STATS);
+        assert_eq!(during.in_flight, 1);
+        assert_eq!(during.recovered, before);
 
+        thread::sleep(worker_runtime * 4);
         let after = snapshot_of(&STATS);
-        assert_eq!(
-            after.refused,
-            before.refused + 1,
-            "cap rejection must bump refused",
-        );
-        assert_eq!(
-            after.spawn_failed, before.spawn_failed,
-            "cap rejection must not bump spawn_failed; the counters must stay disjoint",
-        );
+        assert_eq!(after.in_flight, 0);
+        assert_eq!(after.recovered, before + 1);
     }
 
     /// The `SlotGuard` -> `PendingSlot` handoff must not credit

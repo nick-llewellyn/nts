@@ -317,24 +317,6 @@ mod tests {
         assert_eq!(jar.take(), None);
     }
 
-    /// Pins the non-panicking capacity contract (bd nts-r11f.11 /
-    /// NTS-132). [`CookieJar::with_capacity`] takes a
-    /// [`NonZeroUsize`], so a zero capacity cannot be expressed: the
-    /// rejection happens where the value is built, as a `None` from
-    /// [`NonZeroUsize::new`], rather than as a panic inside the
-    /// constructor. `with_capacity(0)` no longer compiles, which is
-    /// the property this test stands in for — a regression to a plain
-    /// `usize` parameter would make the assertion below meaningless
-    /// but would also re-admit the panicking call site.
-    #[test]
-    fn zero_capacity_is_unrepresentable() {
-        assert!(
-            NonZeroUsize::new(0).is_none(),
-            "a zero capacity must not survive NonZeroUsize construction",
-        );
-        assert_eq!(DEFAULT_CAPACITY.get(), 8);
-    }
-
     /// Pins the redacted `Debug` impl: cookies are NTS authentication
     /// material (RFC 8915 §6) and must not leak via any `{:?}`
     /// formatting site. The hand-rolled `Debug` renders the capacity

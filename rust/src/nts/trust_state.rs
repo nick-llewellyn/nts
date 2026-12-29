@@ -255,20 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn record_default_backend_round_trips_each_variant() {
-        for variant in [
-            KeTrustBackend::Platform,
-            KeTrustBackend::PlatformWithHybridFallback,
-            KeTrustBackend::WebpkiRoots,
-            KeTrustBackend::Custom,
-        ] {
-            let state = ProcessTrustState::new();
-            state.record_default_backend(variant);
-            assert_eq!(state.snapshot().default_backend, Some(variant));
-        }
-    }
-
-    #[test]
     fn record_default_backend_overwrites_previous_value() {
         let state = ProcessTrustState::new();
         state.record_default_backend(KeTrustBackend::Platform);
@@ -280,14 +266,8 @@ mod tests {
         );
     }
 
-    /// Each call to `record_default_backend` bumps exactly the counter
-    /// matching the variant being stored, and never any of the other
-    /// three. This is the trend-visibility guarantee documented on
-    /// `NtsTrustStatus::default_backend_*_count`: a dashboard reading
-    /// the four numbers can attribute every recorded default-singleton
-    /// backend event (completed session checkout before NTP, or
-    /// warm-cookies result) to its resolved session backend, even after
-    /// subsequent events overwrite the `default_backend` pointer.
+    /// Each call to `record_default_backend` stores the variant and bumps
+    /// exactly the matching counter.
     #[test]
     fn record_default_backend_bumps_only_the_matching_counter() {
         for (variant, expected_platform, expected_hybrid, expected_webpki, expected_custom) in [
@@ -299,6 +279,7 @@ mod tests {
             let state = ProcessTrustState::new();
             state.record_default_backend(variant);
             let snap = state.snapshot();
+            assert_eq!(snap.default_backend, Some(variant));
             assert_eq!(
                 snap.default_backend_platform_count, expected_platform,
                 "platform counter after recording {variant:?}"
