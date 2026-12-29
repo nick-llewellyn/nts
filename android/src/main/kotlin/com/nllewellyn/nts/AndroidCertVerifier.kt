@@ -288,6 +288,13 @@ internal object AndroidCertVerifier {
             return format(CODE_UNKNOWN_CERT, "trust manager returned unexpected chain")
         }
 
+        // Re-check after permit release and DER comparison so a preemption or
+        // suspend crossing the deadline never turns into CODE_OK (user root)
+        // or CODE_REVOCATION_UNAVAILABLE (direct system leaf fallback).
+        if (RevocationCheck.isExpired(deadlineMs)) {
+            return format(CODE_TIMED_OUT, "deadline expired during chain validation")
+        }
+
         val hasStaple = ocspResponse != null && ocspResponse.isNotEmpty()
         val root = verifiedChain.last()
         if (!hasStaple && isKnownUserRoot(trustManager, keyStore, root)) {

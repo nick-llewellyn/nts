@@ -906,14 +906,16 @@ internal fun checkRev(
     nowMs: Long = System.currentTimeMillis(),
     timeoutMs: Long = 5_000L,
 ): RevocationCheck.Result {
+    val leaf = cert(leafName)
+    val issuer = cert(issuerName)
     val start = RevocationCheck.monotonicClockMs()
     val deadlineMs = RevocationCheck.resolveAbsoluteDeadlineMs(
         if (timeoutMs > 0L) start + timeoutMs else RevocationCheck.DEADLINE_UNBOUNDED_MS,
         startClockMs = start,
     )
     return RevocationCheck.checkRevocationWithDeadline(
-        cert(leafName),
-        cert(issuerName),
+        leaf,
+        issuer,
         ocsp,
         nowMs,
         deadlineMs,
@@ -1997,19 +1999,23 @@ fun main() {
     val okTask = FutureTask(Callable { "OK" }).also { it.run() }
     expect("awaitTaskWithDeadline ok before deadline", "OK", awaitProbe(okTask, awaitNow + 5_000L))
     expect("awaitTaskWithDeadline ok does not abort", 0, aborts.get())
-    val lateDeadline = RevocationCheck.monotonicClockMs() + 1_000L
-    val lateTask = FutureTask(Callable { Thread.sleep(50); SystemClock.offsetMs += 5_000L; "OK" })
-    val lateThread = thread { lateTask.run() }
-    expect("awaitTaskWithDeadline ok after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateTask, lateDeadline))
-    lateThread.join()
-    val failTask = FutureTask(Callable<String> { throw RuntimeException("boom") }).also { it.run() }
-    expect("awaitTaskWithDeadline ExecutionException before deadline", "FAILED:boom", awaitProbe(failTask, RevocationCheck.monotonicClockMs() + 5_000L))
-    val lateFailDeadline = RevocationCheck.monotonicClockMs() + 1_000L
-    val lateFailTask = FutureTask(Callable<String> { Thread.sleep(50); SystemClock.offsetMs += 5_000L; throw RuntimeException("late boom") })
-    val lateFailThread = thread { lateFailTask.run() }
-    expect("awaitTaskWithDeadline ExecutionException after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateFailTask, lateFailDeadline))
-    lateFailThread.join()
-    expect("awaitTaskWithDeadline late completion/failure do not abort", 0, aborts.get())
+    val savedClock = RevocationCheck.monotonicClockMs
+    try {
+        val lateOkReads = AtomicInteger(0)
+        RevocationCheck.monotonicClockMs = { if (lateOkReads.getAndIncrement() == 0) 1_000L else 3_000L }
+        val lateTask = FutureTask(Callable { "OK" }).also { it.run() }
+        expect("awaitTaskWithDeadline ok after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateTask, 2_000L))
+        RevocationCheck.monotonicClockMs = savedClock
+        val failTask = FutureTask(Callable<String> { throw RuntimeException("boom") }).also { it.run() }
+        expect("awaitTaskWithDeadline ExecutionException before deadline", "FAILED:boom", awaitProbe(failTask, RevocationCheck.monotonicClockMs() + 5_000L))
+        val lateFailReads = AtomicInteger(0)
+        RevocationCheck.monotonicClockMs = { if (lateFailReads.getAndIncrement() == 0) 1_000L else 3_000L }
+        val lateFailTask = FutureTask(Callable<String> { throw RuntimeException("late boom") }).also { it.run() }
+        expect("awaitTaskWithDeadline ExecutionException after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateFailTask, 2_000L))
+        expect("awaitTaskWithDeadline late completion/failure do not abort", 0, aborts.get())
+    } finally {
+        RevocationCheck.monotonicClockMs = savedClock
+    }
     val blockedTask = FutureTask(Callable { Thread.sleep(5_000L); "OK" })
     expect("awaitTaskWithDeadline timeout aborts once", "TIMED_OUT:probe timed out", awaitProbe(blockedTask, RevocationCheck.monotonicClockMs() + 50L))
     expect("awaitTaskWithDeadline timeout abort count", 1, aborts.get())
@@ -2048,6 +2054,13 @@ fun main() {
         RevocationCheck.ocspVerifyHookForTesting = { throw RuntimeException("simulated ocsp verify crash") }
         expect("stapled OCSP verify ExecutionException before deadline -> revoked", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 5_000L).code)
         expect("live OCSP verify ExecutionException before deadline -> unavailable", RevocationCheck.RESULT_UNAVAILABLE, checkRev("ocsp-good", timeoutMs = 5_000L).code)
+        RevocationCheck.ocspVerifyHookForTesting = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated ocsp verify crash after expiry")
+        }
+        expect("stapled OCSP verify ExecutionException after deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 1_000L).code)
+        expect("live OCSP verify ExecutionException after deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, checkRev("ocsp-good", timeoutMs = 1_000L).code)
+        expect("AndroidCertVerifier stapled OCSP verify ExecutionException after deadline -> 9", true, verifyAndroid("staple-leaf", "intermediate", ocsp = stapleGood, timeoutMs = 1_000L).startsWith("9:"))
     } finally {
         RevocationCheck.ocspVerifyHookForTesting = null
     }
@@ -2055,6 +2068,14 @@ fun main() {
         RevocationCheck.clearCacheForTesting()
         RevocationCheck.crlPostDownloadHookForTesting = { throw RuntimeException("simulated crl worker crash") }
         expect("CRL worker ExecutionException before deadline -> unavailable", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", timeoutMs = 5_000L).code)
+        RevocationCheck.clearCacheForTesting()
+        RevocationCheck.crlPostDownloadHookForTesting = {
+            SystemClock.offsetMs += 5_000L
+            throw RuntimeException("simulated crl worker crash after expiry")
+        }
+        expect("CRL worker ExecutionException after deadline -> timed out", RevocationCheck.RESULT_TIMED_OUT, checkRev("clean", timeoutMs = 1_000L).code)
+        RevocationCheck.clearCacheForTesting()
+        expect("AndroidCertVerifier CRL worker ExecutionException after deadline -> 9", true, verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"))
     } finally {
         RevocationCheck.crlPostDownloadHookForTesting = null
     }

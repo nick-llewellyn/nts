@@ -508,6 +508,20 @@ internal object RevocationCheck {
         return Result.unavailable("certificate has no HTTP(S) CRL distribution point or OCSP responder")
     }
 
+    /**
+     * Waits for [task] against the suspend-inclusive [deadlineMs] using 5 s
+     * polling slices so wake-ups after deep sleep promptly re-check expiry.
+     *
+     * - If the deadline expires before `task.get` completes or after it
+     *   returns/throws, classifies the outcome via [onTimedOut] (never
+     *   [onFailure]) so late worker failures cannot surface as
+     *   fallback-eligible errors.
+     * - Invokes [onAbort] only on timeout expiry or caller interruption; on
+     *   interruption, restores the caller thread's interrupt flag before
+     *   returning [onTimedOut].
+     * - Maps pre-expiry `ExecutionException` causes through [onFailure] and
+     *   `CancellationException` through [onTimedOut].
+     */
     internal fun <T> awaitTaskWithDeadline(
         task: FutureTask<T>,
         deadlineMs: Long,
@@ -1067,7 +1081,8 @@ internal object RevocationCheck {
         )
         val bytes = when (bytesOutcome) {
             is FetchResult.Ok -> bytesOutcome.value
-            is FetchResult.Unavailable, is FetchResult.TimedOut -> return bytesOutcome
+            is FetchResult.Unavailable -> return bytesOutcome
+            is FetchResult.TimedOut -> return bytesOutcome
         }
 
         crlPostDownloadHookForTesting?.invoke(initialUrl)
