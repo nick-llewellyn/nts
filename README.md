@@ -836,7 +836,9 @@ controls include:
   valid `Server` record carries a domain name (rather than an IP
   literal), DNS resolution treats it as an FQDN per RFC 8915 §4.1.7
   by appending a trailing root dot if absent so OS resolver search
-  lists cannot redirect the NTP leg. That is
+  lists cannot redirect the NTP leg (servers targeting a static or
+  loopback endpoint should advertise an IP literal or an FQDN
+  resolvable without search expansion). That is
   syntax only: valid redirects are accepted, and syntax checks say
   nothing about *which* valid names or addresses are acceptable.
 - **Port checks gate only the KE handshake** — the wrapper rejects

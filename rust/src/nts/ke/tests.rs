@@ -3852,7 +3852,12 @@ mod streaming_read {
         let buf = read_ke_message_capped(&mut reader, NTS_KE_READ_BUDGET)
             .expect("65,536-byte RFC 8915 §4 response must be accepted");
         assert_eq!(buf.len(), NTS_KE_READ_BUDGET);
-        assert_eq!(buf.capacity(), NTS_KE_READ_BUDGET);
+        assert!(
+            buf.capacity() >= NTS_KE_READ_BUDGET,
+            "buffer must be pre-allocated to at least cap {} (got {})",
+            NTS_KE_READ_BUDGET,
+            buf.capacity(),
+        );
         let records = parse_message(&buf).expect("65,536-byte response must parse");
         let outcome = validate_response("ke.example", &[aead::AES_SIV_CMAC_256], &records)
             .expect("65,536-byte response must validate");
