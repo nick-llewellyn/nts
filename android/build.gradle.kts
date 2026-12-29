@@ -85,7 +85,6 @@ if (!builtInKotlinEnabled) {
 }
 
 group = "com.nllewellyn.nts"
-version = "1.4.0"
 
 // `android { ... }` is the classic extension-function accessor
 // (`Project.android(Action<LibraryExtension>)`); it is deprecated once

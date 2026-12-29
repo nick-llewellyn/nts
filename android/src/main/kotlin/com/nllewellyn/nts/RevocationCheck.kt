@@ -26,6 +26,7 @@ import java.util.Date
 import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
@@ -91,7 +92,7 @@ internal object RevocationCheck {
     }
 
     /** Fallback network budget when the caller supplied no deadline (`timeoutMs <= 0`). */
-    internal const val DEFAULT_TIMEOUT_MS = 15_000L
+    private const val DEFAULT_TIMEOUT_MS = 15_000L
 
     /** Sentinel passed over JNI when the caller opted out of a deadline (`req.deadline = None`). */
     internal const val DEADLINE_UNBOUNDED_MS = -1L
@@ -104,13 +105,13 @@ internal object RevocationCheck {
      * validation ceiling (~49.7 days), safely below `Long.MAX_VALUE` addition
      * limits on millisecond clocks.
      */
-    internal const val MAX_TIMEOUT_MS = 0xFFFF_FFFFL
+    private const val MAX_TIMEOUT_MS = 0xFFFF_FFFFL
 
     /** Maximum accepted CRL body size (16 MiB; covers multi-MB public CA CRLs safely). */
     internal const val MAX_CRL_BYTES = 16 * 1024 * 1024
 
     /** Maximum accepted live OCSP response body size (1 MiB). */
-    internal const val MAX_OCSP_BYTES = 1 * 1024 * 1024
+    private const val MAX_OCSP_BYTES = 1 * 1024 * 1024
 
     /**
      * Cap on pre-allocated `ByteArrayOutputStream` initial capacity so an
@@ -235,10 +236,6 @@ internal object RevocationCheck {
     @Volatile
     internal var ocspVerifyHookForTesting: (() -> Unit)? = null
 
-    /** Package-internal hook for JVM tests to simulate live OCSP fetch faults. */
-    @Volatile
-    internal var ocspFetchHookForTesting: ((String) -> Unit)? = null
-
     /** Package-internal hook for JVM tests to simulate post-download CRL delay. */
     @Volatile
     internal var crlPostDownloadHookForTesting: ((String) -> Unit)? = null
@@ -249,37 +246,31 @@ internal object RevocationCheck {
 
     // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
     // the plugin stays compatible with `minSdk = 24` (Android 7.x).
-    private val certFactory: ThreadLocal<CertificateFactory> =
+    internal val certFactory: ThreadLocal<CertificateFactory> =
         object : ThreadLocal<CertificateFactory>() {
             override fun initialValue(): CertificateFactory = CertificateFactory.getInstance("X.509")
         }
 
-    private val crlThreads = ThreadPoolExecutor(
-        MAX_CRL_THREADS,
-        MAX_CRL_THREADS,
+    internal fun newDaemonPool(
+        maxThreads: Int,
+        maxQueue: Int,
+        threadName: String,
+    ): ThreadPoolExecutor = ThreadPoolExecutor(
+        maxThreads,
+        maxThreads,
         10L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(MAX_CRL_QUEUE),
-    ) { task -> Thread(task, "nts-revocation-check").apply { isDaemon = true } }
+        LinkedBlockingQueue(maxQueue),
+    ) { task -> Thread(task, threadName).apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
-    private val ocspThreads = ThreadPoolExecutor(
-        MAX_OCSP_THREADS,
-        MAX_OCSP_THREADS,
-        10L,
-        TimeUnit.SECONDS,
-        LinkedBlockingQueue(MAX_OCSP_QUEUE),
-    ) { task -> Thread(task, "nts-ocsp-check").apply { isDaemon = true } }
-        .apply { allowCoreThreadTimeOut(true) }
-
-    private val ocspVerifyThreads = ThreadPoolExecutor(
+    private val crlThreads = newDaemonPool(MAX_CRL_THREADS, MAX_CRL_QUEUE, "nts-revocation-check")
+    private val ocspThreads = newDaemonPool(MAX_OCSP_THREADS, MAX_OCSP_QUEUE, "nts-ocsp-check")
+    private val ocspVerifyThreads = newDaemonPool(
         MAX_OCSP_VERIFY_THREADS,
-        MAX_OCSP_VERIFY_THREADS,
-        10L,
-        TimeUnit.SECONDS,
-        LinkedBlockingQueue(MAX_OCSP_VERIFY_QUEUE),
-    ) { task -> Thread(task, "nts-ocsp-verify").apply { isDaemon = true } }
-        .apply { allowCoreThreadTimeOut(true) }
+        MAX_OCSP_VERIFY_QUEUE,
+        "nts-ocsp-verify",
+    )
 
     private class IssuerKey(
         private val subjectDer: ByteArray,
@@ -356,20 +347,15 @@ internal object RevocationCheck {
             delegate.getExtensionValue(oid)
     }
 
-    internal data class CrlDistributionPoint(
+    private data class CrlDistributionPoint(
         val urls: List<String>,
         val normalizedNames: Set<String>,
     )
 
-    internal data class ParsedIdp(
-        val hasDistributionPoint: Boolean,
-        val hasRelativeDp: Boolean,
-        val fullNameUris: Set<String>,
+    private data class ParsedIdp(
+        val fullNameUris: Set<String>?,
         val onlyContainsUserCerts: Boolean,
         val onlyContainsCACerts: Boolean,
-        val onlyContainsAttributeCerts: Boolean,
-        val indirectCrl: Boolean,
-        val hasOnlySomeReasons: Boolean,
     )
 
     private class CachedCrl(
@@ -382,10 +368,10 @@ internal object RevocationCheck {
         val verifiedIssuers: MutableSet<IssuerKey> = ConcurrentHashMap.newKeySet(),
     )
 
-    private sealed class FetchOutcome {
-        class Loaded(val entry: CachedCrl) : FetchOutcome()
-        class Unavailable(val reason: String) : FetchOutcome()
-        class TimedOut(val reason: String) : FetchOutcome()
+    private sealed class FetchResult<out T> {
+        class Ok<T>(val value: T) : FetchResult<T>()
+        class Unavailable(val reason: String) : FetchResult<Nothing>()
+        class TimedOut(val reason: String) : FetchResult<Nothing>()
     }
 
     private class InFlightFetch(
@@ -396,7 +382,7 @@ internal object RevocationCheck {
         val socketDeadlineMs: Long,
         val shared: Boolean,
     ) {
-        lateinit var task: FutureTask<FetchOutcome>
+        lateinit var task: FutureTask<FetchResult<CachedCrl>>
     }
 
     private val cacheLock = Any()
@@ -416,15 +402,6 @@ internal object RevocationCheck {
 
     /** Current OCSP HTTP queue depth. Package-internal for JVM tests. */
     internal fun ocspQueueSizeForTesting(): Int = ocspThreads.queue.size
-
-    internal fun computeDeadlineMs(
-        timeoutMs: Long,
-        startClockMs: Long = monotonicClockMs(),
-    ): Long {
-        val budgetMs = (if (timeoutMs > 0L) timeoutMs else DEFAULT_TIMEOUT_MS)
-            .coerceAtMost(MAX_TIMEOUT_MS)
-        return startClockMs + budgetMs
-    }
 
     /**
      * Resolves an absolute suspend-inclusive (`CLOCK_BOOTTIME`) deadline in
@@ -467,29 +444,9 @@ internal object RevocationCheck {
     }
 
     /**
-     * Checks revocation for [leaf], whose verified direct issuer is [issuer].
-     *
-     * [timeoutMs] is the remaining handshake budget in milliseconds, or `<= 0`
-     * when the caller opted out of a deadline (a 15 s safety cap still applies).
-     */
-    fun checkRevocation(
-        leaf: X509Certificate,
-        issuer: X509Certificate,
-        ocspResponse: ByteArray?,
-        nowMs: Long,
-        timeoutMs: Long,
-    ): Result = checkRevocationWithDeadline(
-        leaf = leaf,
-        issuer = issuer,
-        ocspResponse = ocspResponse,
-        nowMs = nowMs,
-        deadlineMs = computeDeadlineMs(timeoutMs),
-    )
-
-    /**
-     * Checks revocation against a caller-anchored suspend-inclusive
-     * [deadlineMs] so time spent in chain validation counts against the same
-     * call budget.
+     * Checks revocation for [leaf], whose verified direct issuer is [issuer],
+     * against a caller-anchored suspend-inclusive [deadlineMs] so time spent
+     * in chain validation counts against the same call budget.
      */
     internal fun checkRevocationWithDeadline(
         leaf: X509Certificate,
@@ -551,6 +508,50 @@ internal object RevocationCheck {
         return Result.unavailable("certificate has no HTTP(S) CRL distribution point or OCSP responder")
     }
 
+    internal fun <T> awaitTaskWithDeadline(
+        task: FutureTask<T>,
+        deadlineMs: Long,
+        label: String,
+        onAbort: () -> Unit,
+        onTimedOut: (String) -> T,
+        onFailure: (String) -> T,
+    ): T {
+        try {
+            // Bound each `FutureTask.get` slice so that if the device wakes
+            // from deep sleep (where JVM `LockSupport.parkNanos` pauses), the
+            // loop promptly re-checks the suspend-inclusive clock.
+            while (true) {
+                val left = remainingMs(deadlineMs)
+                if (left <= 0L) {
+                    onAbort()
+                    return onTimedOut("$label timed out")
+                }
+                val slice = left.coerceAtMost(5_000L)
+                try {
+                    val outcome = task.get(slice, TimeUnit.MILLISECONDS)
+                    if (isExpired(deadlineMs)) {
+                        return onTimedOut("$label timed out")
+                    }
+                    return outcome
+                } catch (_: TimeoutException) {
+                    // Loop and re-check remainingMs(deadlineMs) against the
+                    // suspend-inclusive clock.
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            onAbort()
+            return onTimedOut("$label interrupted")
+        } catch (e: ExecutionException) {
+            if (isExpired(deadlineMs)) {
+                return onTimedOut("$label timed out")
+            }
+            return onFailure(e.cause?.message ?: e.toString())
+        } catch (_: CancellationException) {
+            return onTimedOut("$label cancelled")
+        }
+    }
+
     private fun verifyOcspResponseWithDeadline(
         leaf: X509Certificate,
         issuer: X509Certificate,
@@ -591,42 +592,21 @@ internal object RevocationCheck {
         } catch (_: RejectedExecutionException) {
             return Result.timedOut("$label validation worker queue saturated")
         }
-        try {
-            while (true) {
-                val left = remainingMs(deadlineMs)
-                if (left <= 0L) {
-                    cancelled.set(true)
-                    task.cancel(true)
-                    ocspVerifyThreads.remove(task)
-                    return Result.timedOut("$label validation timed out")
-                }
-                val slice = left.coerceAtMost(5_000L)
-                try {
-                    val verdict = task.get(slice, TimeUnit.MILLISECONDS)
-                    if (isExpired(deadlineMs)) {
-                        return Result.timedOut("$label validation timed out")
-                    }
-                    return verdict
-                } catch (_: TimeoutException) {
-                    // Loop and re-check remainingMs(deadlineMs) against the
-                    // suspend-inclusive clock.
-                }
-            }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            cancelled.set(true)
-            task.cancel(true)
-            ocspVerifyThreads.remove(task)
-            return Result.timedOut("$label validation interrupted")
-        } catch (e: ExecutionException) {
-            if (isExpired(deadlineMs)) {
-                return Result.timedOut("$label validation timed out")
-            }
-            val detail = "$label validation failed: ${e.cause?.message ?: e}"
-            return if (isStapled) Result.revoked(detail) else Result.unavailable(detail)
-        } catch (_: java.util.concurrent.CancellationException) {
-            return Result.timedOut("$label validation cancelled")
-        }
+        return awaitTaskWithDeadline(
+            task = task,
+            deadlineMs = deadlineMs,
+            label = "$label validation",
+            onAbort = {
+                cancelled.set(true)
+                task.cancel(true)
+                ocspVerifyThreads.remove(task)
+            },
+            onTimedOut = Result::timedOut,
+            onFailure = { detail ->
+                val msg = "$label validation failed: $detail"
+                if (isStapled) Result.revoked(msg) else Result.unavailable(msg)
+            },
+        )
     }
 
     private fun verifyOcspResponseBytes(
@@ -698,11 +678,11 @@ internal object RevocationCheck {
                 return Result.timedOut("deadline expired before OCSP request")
             }
             when (val fetched = fetchLiveOcspBytes(url, requestDer, deadlineMs)) {
-                is BytesOutcome.Ok -> {
+                is FetchResult.Ok -> {
                     val verdict = verifyOcspResponseWithDeadline(
                         leaf = leaf,
                         issuer = issuer,
-                        ocspResponse = fetched.bytes,
+                        ocspResponse = fetched.value,
                         nowMsProvider = nowMsProvider,
                         deadlineMs = deadlineMs,
                         isStapled = false,
@@ -712,8 +692,8 @@ internal object RevocationCheck {
                     }
                     lastUnavailable = verdict.message ?: lastUnavailable
                 }
-                is BytesOutcome.TimedOut -> return Result.timedOut(fetched.reason)
-                is BytesOutcome.Unavailable -> lastUnavailable = fetched.reason
+                is FetchResult.TimedOut -> return Result.timedOut(fetched.reason)
+                is FetchResult.Unavailable -> lastUnavailable = fetched.reason
             }
         }
         if (isExpired(deadlineMs)) {
@@ -726,21 +706,17 @@ internal object RevocationCheck {
         url: String,
         requestDer: ByteArray,
         deadlineMs: Long,
-    ): BytesOutcome {
+    ): FetchResult<ByteArray> {
         val remMs = remainingMs(deadlineMs)
         if (remMs <= 0L) {
-            return BytesOutcome.TimedOut("OCSP request timed out before start")
+            return FetchResult.TimedOut("OCSP request timed out before start")
         }
         val activeConn = AtomicReference<HttpURLConnection?>(null)
         val cancelled = AtomicBoolean(false)
         val task = FutureTask(Callable {
             try {
                 if (cancelled.get() || isExpired(deadlineMs)) {
-                    return@Callable BytesOutcome.TimedOut("OCSP request timed out before start")
-                }
-                ocspFetchHookForTesting?.invoke(url)
-                if (cancelled.get() || isExpired(deadlineMs)) {
-                    return@Callable BytesOutcome.TimedOut("OCSP request timed out before start")
+                    return@Callable FetchResult.TimedOut("OCSP request timed out before start")
                 }
                 executeHttpRequest(
                     initialUrl = url,
@@ -761,41 +737,16 @@ internal object RevocationCheck {
         try {
             ocspThreads.execute(task)
         } catch (_: RejectedExecutionException) {
-            return BytesOutcome.TimedOut("OCSP worker queue saturated")
+            return FetchResult.TimedOut("OCSP worker queue saturated")
         }
-        try {
-            // Wake periodically on long waits or immediately on completion;
-            // re-check the suspend-inclusive clock in case the device slept.
-            while (true) {
-                val left = remainingMs(deadlineMs)
-                if (left <= 0L) {
-                    abortConnectionTask(task, ocspThreads, cancelled, activeConn)
-                    return BytesOutcome.TimedOut("OCSP request timed out")
-                }
-                val slice = left.coerceAtMost(5_000L)
-                try {
-                    val outcome = task.get(slice, TimeUnit.MILLISECONDS)
-                    if (isExpired(deadlineMs)) {
-                        return BytesOutcome.TimedOut("OCSP request timed out")
-                    }
-                    return outcome
-                } catch (_: TimeoutException) {
-                    // Loop and re-check remainingMs(deadlineMs) against the
-                    // suspend-inclusive clock.
-                }
-            }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            abortConnectionTask(task, ocspThreads, cancelled, activeConn)
-            return BytesOutcome.TimedOut("OCSP request interrupted")
-        } catch (e: ExecutionException) {
-            if (isExpired(deadlineMs)) {
-                return BytesOutcome.TimedOut("OCSP request timed out")
-            }
-            return BytesOutcome.Unavailable("OCSP request failed: ${e.cause?.message ?: e}")
-        } catch (_: java.util.concurrent.CancellationException) {
-            return BytesOutcome.TimedOut("OCSP request cancelled")
-        }
+        return awaitTaskWithDeadline(
+            task = task,
+            deadlineMs = deadlineMs,
+            label = "OCSP request",
+            onAbort = { abortConnectionTask(task, ocspThreads, cancelled, activeConn) },
+            onTimedOut = { FetchResult.TimedOut(it) },
+            onFailure = { detail -> FetchResult.Unavailable("OCSP request failed: $detail") },
+        )
     }
 
     private fun abortConnectionTask(
@@ -861,7 +812,7 @@ internal object RevocationCheck {
         // Track URLs already fetched during this call so two distribution
         // points sharing a mirror URL reuse the fetched CRL without a duplicate
         // HTTP round trip while validating against each DP's own name set.
-        val fetchedThisCall = HashMap<String, FetchOutcome>()
+        val fetchedThisCall = HashMap<String, FetchResult<CachedCrl>>()
         var lastUnavailable = "no CRL could be retrieved"
         for (dp in crlDps) {
             for (dpUrl in dp.urls) {
@@ -870,19 +821,19 @@ internal object RevocationCheck {
                 }
                 val fetched = fetchedThisCall[dpUrl] ?: run {
                     val res = fetchCrlSingleflight(dpUrl, nowMsProvider, deadlineMs)
-                    if (res !is FetchOutcome.TimedOut) {
+                    if (res !is FetchResult.TimedOut) {
                         fetchedThisCall[dpUrl] = res
                     }
                     res
                 }
                 when (fetched) {
-                    is FetchOutcome.Loaded -> {
+                    is FetchResult.Ok -> {
                         // Re-evaluate freshness against the live clock before
                         // and after validation so a CRL whose nextUpdate passed
                         // mid-download or mid-validation is neither accepted
                         // clean nor cached.
                         val verdict = validateAndCheckCrl(
-                            fetched.entry,
+                            fetched.value,
                             leaf,
                             issuer,
                             dp.normalizedNames,
@@ -892,19 +843,19 @@ internal object RevocationCheck {
                             return Result.timedOut("deadline expired during CRL validation")
                         }
                         if (verdict.code == RESULT_REVOKED || verdict.code == RESULT_OK) {
-                            if (nowMsProvider() < fetched.entry.nextUpdateMs &&
-                                fetched.entry.cacheExpiresAtMs > monotonicClockMs()
+                            if (nowMsProvider() < fetched.value.nextUpdateMs &&
+                                fetched.value.cacheExpiresAtMs > monotonicClockMs()
                             ) {
-                                putCachedCrl(dpUrl, fetched.entry)
+                                putCachedCrl(dpUrl, fetched.value)
                             }
                             return verdict
                         }
                         lastUnavailable = verdict.message ?: lastUnavailable
                     }
-                    is FetchOutcome.TimedOut -> {
+                    is FetchResult.TimedOut -> {
                         return Result.timedOut(fetched.reason)
                     }
-                    is FetchOutcome.Unavailable -> {
+                    is FetchResult.Unavailable -> {
                         lastUnavailable = fetched.reason
                     }
                 }
@@ -949,9 +900,8 @@ internal object RevocationCheck {
                     "CRL IssuingDistributionPoint only covers CA certificates",
                 )
             }
-            if (idp.hasDistributionPoint &&
-                dpNormalizedNames.none { it in idp.fullNameUris }
-            ) {
+            val idpUris = idp.fullNameUris
+            if (idpUris != null && dpNormalizedNames.none { it in idpUris }) {
                 return Result.unavailable("CRL IssuingDistributionPoint does not match leaf DP")
             }
         }
@@ -979,7 +929,7 @@ internal object RevocationCheck {
         url: String,
         nowMsProvider: () -> Long,
         deadlineMs: Long,
-    ): FetchOutcome {
+    ): FetchResult<CachedCrl> {
         // Attempt 0 coalesces onto any in-flight fetch to avoid thundering
         // herds. If a shorter-budget shared flight times out while this caller
         // still has budget remaining, attempt 1 refuses any flight whose socket
@@ -988,21 +938,28 @@ internal object RevocationCheck {
         // short-budget caller starts a new shared flight in the meantime.
         for (attempt in 0 until 2) {
             if (isExpired(deadlineMs)) {
-                return FetchOutcome.TimedOut("CRL download timed out before start")
+                return FetchResult.TimedOut("CRL download timed out before start")
             }
             val flight = acquireInFlight(
                 url = url,
                 nowMsProvider = nowMsProvider,
                 deadlineMs = deadlineMs,
                 allowShorterFlight = (attempt == 0),
-            ) ?: return FetchOutcome.TimedOut("CRL worker queue saturated")
-            val outcome = waitOnInFlight(url, flight, deadlineMs)
-            if (outcome is FetchOutcome.TimedOut && !isExpired(deadlineMs) && attempt == 0) {
+            ) ?: return FetchResult.TimedOut("CRL worker queue saturated")
+            val outcome = awaitTaskWithDeadline(
+                task = flight.task,
+                deadlineMs = deadlineMs,
+                label = "CRL download",
+                onAbort = { releaseWaiter(url, flight) },
+                onTimedOut = { FetchResult.TimedOut(it) },
+                onFailure = { detail -> FetchResult.Unavailable("CRL download failed: $detail") },
+            )
+            if (outcome is FetchResult.TimedOut && !isExpired(deadlineMs) && attempt == 0) {
                 continue
             }
             return outcome
         }
-        return FetchOutcome.TimedOut("CRL download timed out")
+        return FetchResult.TimedOut("CRL download timed out")
     }
 
     private fun acquireInFlight(
@@ -1072,50 +1029,6 @@ internal object RevocationCheck {
         return flight
     }
 
-    private fun waitOnInFlight(
-        url: String,
-        flight: InFlightFetch,
-        deadlineMs: Long,
-    ): FetchOutcome {
-        if (isExpired(deadlineMs)) {
-            releaseWaiter(url, flight)
-            return FetchOutcome.TimedOut("CRL download timed out")
-        }
-        try {
-            // Bound each `FutureTask.get` slice so that if the device wakes
-            // from deep sleep (where JVM `LockSupport.parkNanos` pauses), the
-            // loop promptly re-checks the suspend-inclusive clock.
-            while (true) {
-                val left = remainingMs(deadlineMs)
-                if (left <= 0L) {
-                    releaseWaiter(url, flight)
-                    return FetchOutcome.TimedOut("CRL download timed out")
-                }
-                val slice = left.coerceAtMost(5_000L)
-                try {
-                    val outcome = flight.task.get(slice, TimeUnit.MILLISECONDS)
-                    if (isExpired(deadlineMs)) {
-                        return FetchOutcome.TimedOut("CRL download timed out")
-                    }
-                    return outcome
-                } catch (_: TimeoutException) {
-                    // Re-check remainingMs(deadlineMs) on the next iteration.
-                }
-            }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            releaseWaiter(url, flight)
-            return FetchOutcome.TimedOut("CRL download interrupted")
-        } catch (e: ExecutionException) {
-            if (isExpired(deadlineMs)) {
-                return FetchOutcome.TimedOut("CRL download timed out")
-            }
-            return FetchOutcome.Unavailable("CRL download failed: ${e.cause?.message ?: e}")
-        } catch (_: java.util.concurrent.CancellationException) {
-            return FetchOutcome.TimedOut("CRL download cancelled")
-        }
-    }
-
     private fun releaseWaiter(url: String, flight: InFlightFetch) {
         var shouldAbort = false
         synchronized(inFlightLock) {
@@ -1136,9 +1049,9 @@ internal object RevocationCheck {
         initialUrl: String,
         nowMsProvider: () -> Long,
         flight: InFlightFetch,
-    ): FetchOutcome {
+    ): FetchResult<CachedCrl> {
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL download timed out before start")
+            return FetchResult.TimedOut("CRL download timed out before start")
         }
         val bytesOutcome = executeHttpRequest(
             initialUrl = initialUrl,
@@ -1153,54 +1066,53 @@ internal object RevocationCheck {
             label = "CRL",
         )
         val bytes = when (bytesOutcome) {
-            is BytesOutcome.Ok -> bytesOutcome.bytes
-            is BytesOutcome.Unavailable -> return FetchOutcome.Unavailable(bytesOutcome.reason)
-            is BytesOutcome.TimedOut -> return FetchOutcome.TimedOut(bytesOutcome.reason)
+            is FetchResult.Ok -> bytesOutcome.value
+            is FetchResult.Unavailable, is FetchResult.TimedOut -> return bytesOutcome
         }
 
         crlPostDownloadHookForTesting?.invoke(initialUrl)
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out before decode")
+            return FetchResult.TimedOut("CRL parse timed out before decode")
         }
 
         val crl = try {
             certFactory.get().generateCRL(ByteArrayInputStream(bytes)) as X509CRL
         } catch (e: Exception) {
-            return FetchOutcome.Unavailable("CRL parse failed: ${e.message ?: e}")
+            return FetchResult.Unavailable("CRL parse failed: ${e.message ?: e}")
         }
 
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out after decode")
+            return FetchResult.TimedOut("CRL parse timed out after decode")
         }
 
         if (!isStrongSignatureAlgorithm(crl)) {
-            return FetchOutcome.Unavailable(
+            return FetchResult.Unavailable(
                 "CRL uses unsupported or weak signature algorithm: ${crl.sigAlgOID}",
             )
         }
 
         val thisUpdate = crl.thisUpdate
-            ?: return FetchOutcome.Unavailable("CRL missing thisUpdate")
+            ?: return FetchResult.Unavailable("CRL missing thisUpdate")
         val nextUpdate = crl.nextUpdate
-            ?: return FetchOutcome.Unavailable("CRL missing nextUpdate")
+            ?: return FetchResult.Unavailable("CRL missing nextUpdate")
         if (nextUpdate.time <= thisUpdate.time) {
-            return FetchOutcome.Unavailable("CRL nextUpdate must be after thisUpdate")
+            return FetchResult.Unavailable("CRL nextUpdate must be after thisUpdate")
         }
         if (crl.getExtensionValue(OID_DELTA_CRL_INDICATOR) != null) {
-            return FetchOutcome.Unavailable("delta CRLs are not supported")
+            return FetchResult.Unavailable("delta CRLs are not supported")
         }
 
         val criticalOids = crl.criticalExtensionOIDs
         if (criticalOids != null) {
             for (oid in criticalOids) {
                 if (oid !in SUPPORTED_CRITICAL_CRL_EXTENSIONS) {
-                    return FetchOutcome.Unavailable("CRL carries unsupported critical extension $oid")
+                    return FetchResult.Unavailable("CRL carries unsupported critical extension $oid")
                 }
             }
         }
 
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out before entry scan")
+            return FetchResult.TimedOut("CRL parse timed out before entry scan")
         }
 
         // RFC 5280 §5.3: if any revoked-certificate entry carries an
@@ -1216,41 +1128,32 @@ internal object RevocationCheck {
             try {
                 crl.encoded
             } catch (e: Exception) {
-                return FetchOutcome.Unavailable("CRL DER encoding unavailable: ${e.message ?: e}")
+                return FetchResult.Unavailable("CRL DER encoding unavailable: ${e.message ?: e}")
             }
         }
         when (scanCriticalEntryExtensions(derBytes) { isFlightAborted(flight) }) {
             ENTRY_SCAN_UNSUPPORTED -> {
-                return FetchOutcome.Unavailable("CRL carries unsupported critical entry extension")
+                return FetchResult.Unavailable("CRL carries unsupported critical entry extension")
             }
             ENTRY_SCAN_ABORTED -> {
-                return FetchOutcome.TimedOut("CRL parse timed out during entry scan")
+                return FetchResult.TimedOut("CRL parse timed out during entry scan")
             }
         }
 
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out before IDP check")
+            return FetchResult.TimedOut("CRL parse timed out before IDP check")
         }
 
         val idpBytes = crl.getExtensionValue(OID_ISSUING_DISTRIBUTION_POINT)
         val idp = if (idpBytes != null) {
-            val parsed = parseIssuingDistributionPoint(idpBytes)
-                ?: return FetchOutcome.Unavailable("CRL IssuingDistributionPoint is malformed")
-            if ((parsed.onlyContainsUserCerts && parsed.onlyContainsCACerts) ||
-                parsed.onlyContainsAttributeCerts ||
-                parsed.indirectCrl ||
-                parsed.hasOnlySomeReasons ||
-                parsed.hasRelativeDp
-            ) {
-                return FetchOutcome.Unavailable("CRL IssuingDistributionPoint scope is incompatible")
-            }
-            parsed
+            parseIssuingDistributionPoint(idpBytes)
+                ?: return FetchResult.Unavailable("CRL IssuingDistributionPoint is malformed or incompatible")
         } else {
             null
         }
 
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out before pre-warm")
+            return FetchResult.TimedOut("CRL parse timed out before pre-warm")
         }
 
         // Pre-warm the CRL's internal lookup structure (e.g. BoringSSL's sorted
@@ -1259,7 +1162,7 @@ internal object RevocationCheck {
         crl.getRevokedCertificate(BigInteger.ZERO)
 
         if (isFlightAborted(flight)) {
-            return FetchOutcome.TimedOut("CRL parse timed out after pre-warm")
+            return FetchResult.TimedOut("CRL parse timed out after pre-warm")
         }
 
         val nowBootMs = monotonicClockMs()
@@ -1278,10 +1181,10 @@ internal object RevocationCheck {
             nextUpdateMs = nextUpdate.time,
             idp = idp,
         )
-        return FetchOutcome.Loaded(entry)
+        return FetchResult.Ok(entry)
     }
 
-    internal fun isStrongSignatureAlgorithm(crl: X509CRL): Boolean {
+    private fun isStrongSignatureAlgorithm(crl: X509CRL): Boolean {
         val oid = crl.sigAlgOID ?: return false
         if (oid in WEAK_SIGNATURE_OIDS) return false
         if (oid == OID_RSASSA_PSS) {
@@ -1372,12 +1275,6 @@ internal object RevocationCheck {
         return false
     }
 
-    private sealed class BytesOutcome {
-        class Ok(val bytes: ByteArray) : BytesOutcome()
-        class Unavailable(val reason: String) : BytesOutcome()
-        class TimedOut(val reason: String) : BytesOutcome()
-    }
-
     private fun executeHttpRequest(
         initialUrl: String,
         method: String,
@@ -1389,30 +1286,30 @@ internal object RevocationCheck {
         cancelled: AtomicBoolean,
         deadlineMsProvider: () -> Long,
         label: String,
-    ): BytesOutcome {
+    ): FetchResult<ByteArray> {
         var currentUrl = initialUrl
         var redirects = 0
         while (true) {
             if (cancelled.get()) {
-                return BytesOutcome.TimedOut("$label request cancelled")
+                return FetchResult.TimedOut("$label request cancelled")
             }
             val remMs = remainingMs(deadlineMsProvider())
             if (remMs <= 0L) {
-                return BytesOutcome.TimedOut("$label request timed out")
+                return FetchResult.TimedOut("$label request timed out")
             }
             val conn = try {
                 URI(currentUrl).toURL().openConnection() as? HttpURLConnection
-                    ?: return BytesOutcome.Unavailable("$label URL is not HTTP(S)")
+                    ?: return FetchResult.Unavailable("$label URL is not HTTP(S)")
             } catch (e: Exception) {
                 if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                    return BytesOutcome.TimedOut("$label request timed out")
+                    return FetchResult.TimedOut("$label request timed out")
                 }
-                return BytesOutcome.Unavailable("$label URL open failed: ${e.message ?: e}")
+                return FetchResult.Unavailable("$label URL open failed: ${e.message ?: e}")
             }
             activeConn.set(conn)
             try {
                 if (cancelled.get()) {
-                    return BytesOutcome.TimedOut("$label request cancelled")
+                    return FetchResult.TimedOut("$label request cancelled")
                 }
                 val timeoutInt = remMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
                 conn.instanceFollowRedirects = false
@@ -1432,29 +1329,29 @@ internal object RevocationCheck {
 
                 val status = conn.responseCode
                 if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                    return BytesOutcome.TimedOut("$label request timed out")
+                    return FetchResult.TimedOut("$label request timed out")
                 }
                 val isRedirect = status in listOf(301, 302, 307, 308) ||
                     (status == 303 && requestBody == null)
                 if (isRedirect) {
                     if (redirects >= MAX_REDIRECTS) {
-                        return BytesOutcome.Unavailable("$label exceeded redirect limit")
+                        return FetchResult.Unavailable("$label exceeded redirect limit")
                     }
                     val location = conn.getHeaderField("Location")
-                        ?: return BytesOutcome.Unavailable("$label redirect missing Location header")
+                        ?: return FetchResult.Unavailable("$label redirect missing Location header")
                     val resolved = resolveRedirect(currentUrl, location)
-                        ?: return BytesOutcome.Unavailable("$label redirect target rejected")
+                        ?: return FetchResult.Unavailable("$label redirect target rejected")
                     currentUrl = resolved
                     redirects++
                     continue
                 }
                 if (status != HttpURLConnection.HTTP_OK) {
-                    return BytesOutcome.Unavailable("$label server returned HTTP $status")
+                    return FetchResult.Unavailable("$label server returned HTTP $status")
                 }
 
                 val declaredLength = conn.contentLengthLong
                 if (declaredLength > maxBytes) {
-                    return BytesOutcome.Unavailable("$label Content-Length ($declaredLength) exceeds cap")
+                    return FetchResult.Unavailable("$label Content-Length ($declaredLength) exceeds cap")
                 }
                 val initialCapacity = if (declaredLength > 0L) {
                     declaredLength.coerceIn(16 * 1024L, MAX_INITIAL_CAPACITY.toLong()).toInt()
@@ -1466,36 +1363,36 @@ internal object RevocationCheck {
                 conn.inputStream.use { stream ->
                     while (true) {
                         if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                            return BytesOutcome.TimedOut("$label download timed out")
+                            return FetchResult.TimedOut("$label download timed out")
                         }
                         val n = stream.read(buf)
                         if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                            return BytesOutcome.TimedOut("$label download timed out")
+                            return FetchResult.TimedOut("$label download timed out")
                         }
                         if (n < 0) break
                         if (out.size() + n > maxBytes) {
-                            return BytesOutcome.Unavailable("$label body exceeded $maxBytes-byte cap")
+                            return FetchResult.Unavailable("$label body exceeded $maxBytes-byte cap")
                         }
                         out.write(buf, 0, n)
                     }
                 }
                 val body = out.toByteArray()
                 if (body.isEmpty()) {
-                    return BytesOutcome.Unavailable("$label body was empty")
+                    return FetchResult.Unavailable("$label body was empty")
                 }
-                return BytesOutcome.Ok(body)
+                return FetchResult.Ok(body)
             } catch (_: SocketTimeoutException) {
-                return BytesOutcome.TimedOut("$label download timed out")
+                return FetchResult.TimedOut("$label download timed out")
             } catch (e: IOException) {
                 if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                    return BytesOutcome.TimedOut("$label download timed out")
+                    return FetchResult.TimedOut("$label download timed out")
                 }
-                return BytesOutcome.Unavailable("$label download failed: ${e.message ?: e}")
+                return FetchResult.Unavailable("$label download failed: ${e.message ?: e}")
             } catch (e: SecurityException) {
                 if (cancelled.get() || remainingMs(deadlineMsProvider()) <= 0L) {
-                    return BytesOutcome.TimedOut("$label download timed out")
+                    return FetchResult.TimedOut("$label download timed out")
                 }
-                return BytesOutcome.Unavailable("$label download blocked: ${e.message ?: e}")
+                return FetchResult.Unavailable("$label download blocked: ${e.message ?: e}")
             } finally {
                 activeConn.compareAndSet(conn, null)
                 try {
@@ -1604,18 +1501,6 @@ internal object RevocationCheck {
         return out
     }
 
-    private fun derConcat(vararg parts: ByteArray): ByteArray {
-        var total = 0
-        for (p in parts) total += p.size
-        val out = ByteArray(total)
-        var offset = 0
-        for (p in parts) {
-            System.arraycopy(p, 0, out, offset, p.size)
-            offset += p.size
-        }
-        return out
-    }
-
     /**
      * Builds an RFC 6960 §4.1.1 DER `OCSPRequest` for ([leaf], [issuer]) using
      * SHA-1 `CertID` hashes (the mandatory RFC 6960 baseline).
@@ -1645,12 +1530,10 @@ internal object RevocationCheck {
             )
             val certId = derEncodeTlv(
                 0x30,
-                derConcat(
-                    sha1AlgId,
-                    derEncodeTlv(0x04, issuerNameHash),
-                    derEncodeTlv(0x04, issuerKeyHash),
+                sha1AlgId +
+                    derEncodeTlv(0x04, issuerNameHash) +
+                    derEncodeTlv(0x04, issuerKeyHash) +
                     derEncodeTlv(0x02, leaf.serialNumber.toByteArray()),
-                ),
             )
             val singleRequest = derEncodeTlv(0x30, certId)
             val requestList = derEncodeTlv(0x30, singleRequest)
@@ -1699,16 +1582,14 @@ internal object RevocationCheck {
 
     /**
      * Scans a DER-encoded `CertificateList` (`TBSCertList.revokedCertificates`)
-     * in place with zero per-entry object allocation, returning `true` if any
-     * revoked-certificate entry carries a critical CRL entry extension (or if
-     * the DER structure is malformed). Per RFC 5280 §5.3, no standard entry
-     * extension on a direct CRL may be marked critical (`certificateIssuer` is
-     * only for indirect CRLs, which are already rejected), so any critical
-     * entry extension invalidates the entire CRL for every certificate.
+     * in place with zero per-entry object allocation, returning
+     * [ENTRY_SCAN_UNSUPPORTED] if any revoked-certificate entry carries a
+     * critical CRL entry extension (or if the DER structure is malformed). Per
+     * RFC 5280 §5.3, no standard entry extension on a direct CRL may be marked
+     * critical (`certificateIssuer` is only for indirect CRLs, which are
+     * already rejected), so any critical entry extension invalidates the
+     * entire CRL for every certificate.
      */
-    internal fun hasUnsupportedCriticalEntryExtension(der: ByteArray): Boolean =
-        scanCriticalEntryExtensions(der) { false } != ENTRY_SCAN_OK
-
     private fun scanCriticalEntryExtensions(der: ByteArray, isAborted: () -> Boolean): Int {
         val outer = readDerTlv(der, 0, der.size) ?: return ENTRY_SCAN_UNSUPPORTED
         if (outer.tag != 0x30 || outer.nextOffset != der.size) return ENTRY_SCAN_UNSUPPORTED
@@ -1793,17 +1674,8 @@ internal object RevocationCheck {
      * merging distinct distribution points. Skips partial-reason (`reasons`)
      * and indirect (`cRLIssuer`) distribution points.
      */
-    internal fun extractCrlDistributionPoints(cert: X509Certificate): List<CrlDistributionPoint> {
+    private fun extractCrlDistributionPoints(cert: X509Certificate): List<CrlDistributionPoint> {
         val extBytes = cert.getExtensionValue(OID_CRL_DISTRIBUTION_POINTS) ?: return emptyList()
-        return extractCrlDistributionPointsFromExtension(extBytes)
-    }
-
-    internal fun extractCrlUrls(cert: X509Certificate): List<String> =
-        extractCrlDistributionPoints(cert).flatMap { it.urls }
-
-    internal fun extractCrlDistributionPointsFromExtension(
-        extBytes: ByteArray,
-    ): List<CrlDistributionPoint> {
         val octets = unwrapOctetString(extBytes) ?: return emptyList()
         val seq = readDerTlv(extBytes, octets.valueStart, octets.valueEnd) ?: return emptyList()
         if (seq.tag != 0x30 || seq.nextOffset != octets.valueEnd) return emptyList()
@@ -1874,19 +1746,14 @@ internal object RevocationCheck {
         return result
     }
 
-    internal fun parseIssuingDistributionPoint(extBytes: ByteArray): ParsedIdp? {
+    private fun parseIssuingDistributionPoint(extBytes: ByteArray): ParsedIdp? {
         val octets = unwrapOctetString(extBytes) ?: return null
         val seq = readDerTlv(extBytes, octets.valueStart, octets.valueEnd) ?: return null
         if (seq.tag != 0x30 || seq.nextOffset != octets.valueEnd) return null
 
-        var hasDistributionPoint = false
-        var hasRelativeDp = false
-        val fullNameUris = HashSet<String>()
+        var fullNameUris: HashSet<String>? = null
         var onlyContainsUserCerts = false
         var onlyContainsCACerts = false
-        var onlyContainsAttributeCerts = false
-        var indirectCrl = false
-        var hasOnlySomeReasons = false
 
         var pos = seq.valueStart
         while (pos < seq.valueEnd) {
@@ -1894,24 +1761,18 @@ internal object RevocationCheck {
             pos = field.nextOffset
             when (field.tag) {
                 0xA0 -> {
-                    hasDistributionPoint = true
+                    val uris = fullNameUris ?: HashSet<String>().also { fullNameUris = it }
                     val choice = readDerTlv(extBytes, field.valueStart, field.valueEnd) ?: return null
-                    if (choice.nextOffset != field.valueEnd) return null
-                    when (choice.tag) {
-                        0xA0 -> {
-                            if (!collectGeneralNames(
-                                    extBytes,
-                                    choice.valueStart,
-                                    choice.valueEnd,
-                                    httpUrlsOut = null,
-                                    scopeNamesOut = fullNameUris,
-                                )
-                            ) {
-                                return null
-                            }
-                        }
-                        0xA1 -> hasRelativeDp = true
-                        else -> return null
+                    if (choice.nextOffset != field.valueEnd || choice.tag != 0xA0) return null
+                    if (!collectGeneralNames(
+                            extBytes,
+                            choice.valueStart,
+                            choice.valueEnd,
+                            httpUrlsOut = null,
+                            scopeNamesOut = uris,
+                        )
+                    ) {
+                        return null
                     }
                 }
                 0x81 -> {
@@ -1922,27 +1783,21 @@ internal object RevocationCheck {
                     onlyContainsCACerts = readDerBoolean(extBytes, field.valueStart, field.valueEnd)
                         ?: return null
                 }
-                0x83 -> hasOnlySomeReasons = true
-                0x84 -> {
-                    indirectCrl = readDerBoolean(extBytes, field.valueStart, field.valueEnd)
-                        ?: return null
+                // indirectCRL (0x84) / onlyContainsAttributeCerts (0x85): only false (default) is supported.
+                0x84, 0x85 -> {
+                    if (readDerBoolean(extBytes, field.valueStart, field.valueEnd) != false) {
+                        return null
+                    }
                 }
-                0x85 -> {
-                    onlyContainsAttributeCerts = readDerBoolean(extBytes, field.valueStart, field.valueEnd)
-                        ?: return null
-                }
+                // Rejects onlySomeReasons (0x83) and any unknown tag.
                 else -> return null
             }
         }
+        if (onlyContainsUserCerts && onlyContainsCACerts) return null
         return ParsedIdp(
-            hasDistributionPoint = hasDistributionPoint,
-            hasRelativeDp = hasRelativeDp,
             fullNameUris = fullNameUris,
             onlyContainsUserCerts = onlyContainsUserCerts,
             onlyContainsCACerts = onlyContainsCACerts,
-            onlyContainsAttributeCerts = onlyContainsAttributeCerts,
-            indirectCrl = indirectCrl,
-            hasOnlySomeReasons = hasOnlySomeReasons,
         )
     }
 
@@ -2055,6 +1910,18 @@ internal object RevocationCheck {
         return hex.toString()
     }
 
+    private fun formatAuthorityUri(scheme: String, uri: URI, defaultPort: Int): String? {
+        val host = uri.host?.lowercase(Locale.ROOT)
+        if (host.isNullOrEmpty()) return null
+        val userInfoPart = uri.rawUserInfo?.let { "$it@" }.orEmpty()
+        val port = uri.port
+        val portPart = if (port != -1 && port != defaultPort) ":$port" else ""
+        val rawPath = uri.rawPath.orEmpty()
+        val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
+        return "$scheme://$userInfoPart$host$portPart$rawPath$queryPart$fragPart"
+    }
+
     /**
      * Normalizes non-HTTP(S) URIs (such as `ldap://...` or Active Directory
      * hostless `ldap:///CN=...`) solely for RFC 5280 §6.3.3 IDP scope matching.
@@ -2068,34 +1935,23 @@ internal object RevocationCheck {
         if (!scheme[0].isLetter() || scheme.any { !it.isLetterOrDigit() && it !in "+-." }) {
             return null
         }
+        val defaultPort = when (scheme) {
+            "ldap" -> 389
+            "ldaps" -> 636
+            "ftp" -> 21
+            "http" -> 80
+            "https" -> 443
+            else -> -1
+        }
         return try {
-            val uri = URI(raw)
-            val host = uri.host?.lowercase(Locale.ROOT)
-            if (host != null && host.isNotEmpty()) {
-                val userInfoPart = uri.rawUserInfo?.let { "$it@" }.orEmpty()
-                val port = uri.port
-                val defaultPort = when (scheme) {
-                    "ldap" -> 389
-                    "ldaps" -> 636
-                    "ftp" -> 21
-                    "http" -> 80
-                    "https" -> 443
-                    else -> -1
-                }
-                val portPart = if (port != -1 && port != defaultPort) ":$port" else ""
-                val rawPath = uri.rawPath.orEmpty()
-                val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
-                val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
-                "$scheme://$userInfoPart$host$portPart$rawPath$queryPart$fragPart"
-            } else {
-                "$scheme:${raw.substring(colon + 1)}"
-            }
+            formatAuthorityUri(scheme, URI(raw), defaultPort)
+                ?: "$scheme:${raw.substring(colon + 1)}"
         } catch (_: Exception) {
             "$scheme:${raw.substring(colon + 1)}"
         }
     }
 
-    internal fun extractOcspUrls(cert: X509Certificate): List<String> {
+    private fun extractOcspUrls(cert: X509Certificate): List<String> {
         val extBytes = cert.getExtensionValue(OID_AUTHORITY_INFO_ACCESS) ?: return emptyList()
         val octets = unwrapOctetString(extBytes) ?: return emptyList()
         val seq = readDerTlv(extBytes, octets.valueStart, octets.valueEnd) ?: return emptyList()
@@ -2138,16 +1994,7 @@ internal object RevocationCheck {
             val uri = URI(raw)
             val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
             if (scheme != "http" && scheme != "https") return null
-            val host = uri.host?.lowercase(Locale.ROOT) ?: return null
-            if (host.isEmpty()) return null
-            val userInfoPart = uri.rawUserInfo?.let { "$it@" }.orEmpty()
-            val port = uri.port
-            val defaultPort = if (scheme == "http") 80 else 443
-            val portPart = if (port != -1 && port != defaultPort) ":$port" else ""
-            val rawPath = uri.rawPath.orEmpty()
-            val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
-            val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
-            "$scheme://$userInfoPart$host$portPart$rawPath$queryPart$fragPart"
+            formatAuthorityUri(scheme, uri, if (scheme == "http") 80 else 443)
         } catch (_: Exception) {
             null
         }
