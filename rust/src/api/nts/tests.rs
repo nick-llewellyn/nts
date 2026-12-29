@@ -13715,7 +13715,9 @@ fn query_cookie_drop_warning_logs_ntp_endpoint_not_ke_endpoint() {
         2,
         "expected both undersized and oversized nts::ntp warnings, got {ntp_warns:?}",
     );
-    let expected_endpoint = format!("host=127.0.0.1 port={ntp_port}");
+    let expected_endpoint = format!("host=127.0.0.1 port={ntp_port} ");
+    let expected_port_field = format!("port={ntp_port}");
+    let ke_port_field = format!("port={ke_port}");
     assert!(
         ntp_warns.iter().any(|m| m.contains(&format!(
             "1 cookie(s) below the {MIN_REQUEST_COOKIE_LEN}-byte minimum"
@@ -13730,13 +13732,17 @@ fn query_cookie_drop_warning_logs_ntp_endpoint_not_ke_endpoint() {
         "missing oversized warning in {ntp_warns:?}",
     );
     for msg in &ntp_warns {
+        let tokens: Vec<&str> = msg.split_whitespace().collect();
         assert!(
-            msg.contains(&expected_endpoint),
+            msg.contains(&expected_endpoint) && tokens.contains(&expected_port_field.as_str()),
             "warning must attribute drops to NTP endpoint ({expected_endpoint}): {msg:?}",
         );
-        assert!(msg.contains("kept=1"), "missing kept count: {msg:?}");
         assert!(
-            !msg.contains(ke_host) && !msg.contains(&format!("port={ke_port}")),
+            tokens.contains(&"kept=1"),
+            "missing kept count token: {msg:?}",
+        );
+        assert!(
+            !msg.contains(ke_host) && !tokens.contains(&ke_port_field.as_str()),
             "warning must not attribute NTP reply to KE endpoint ({ke_host}:{ke_port}): {msg:?}",
         );
     }
