@@ -926,6 +926,12 @@ ClockBackend clockBackendFromFfi(ffi.NtsClockBackend backend) =>
 /// codec emits when the native library wire layout disagrees with these
 /// Dart bindings.
 ///
+/// Bare [ArgumentError] (outside [RangeError]), [StateError], and
+/// [FormatException] are deliberately excluded so caller/mock errors,
+/// missed `NtsRustLib.init()` bootstrap faults, and invalid UTF-8
+/// payloads pass through unconverted; see `lib/src/api/nts_validation.dart`
+/// for the full rationale.
+///
 /// Not part of the public API.
 bool isAbiDecodeFailure(Object error) =>
     error is RangeError || error is UnimplementedError;

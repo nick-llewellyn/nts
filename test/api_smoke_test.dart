@@ -2317,7 +2317,7 @@ void main() {
         // UTF-8 throws `FormatException`, which is neither an `Error`
         // nor one of the two shapes — the wrapper rethrows it
         // unchanged. Documented here so a future widening of
-        // `_isAbiDecodeFailure` has to confront the case deliberately
+        // `isAbiDecodeFailure` has to confront the case deliberately
         // rather than absorb it by accident.
         final failure = probe.stringFailure([..._sseI32(3), 0xff, 0xfe, 0xfd]);
         expect(failure, isA<FormatException>());
@@ -3639,6 +3639,27 @@ void main() {
           expect(api.queryDispatches, 3);
         });
       }
+    }
+
+    for (final strict in [false, true]) {
+      test('mutable NtsServerSpec turning invalid after warm-up fails with '
+          'NtsErrorInvalidSpec (strict clock: $strict)', () async {
+        final mutable = _MutablePortSpec(host: 'time.example', port: 4460);
+        api.nextWarm = _ffiWarm(3);
+        api.asyncGate = () async {
+          mutable.mutablePort = 0;
+          api.asyncGate = null;
+        };
+        final call = strict
+            ? ntsGetTimeStrict(
+                spec: mutable,
+                context: StrictClockContext.resolveForTesting(),
+              )
+            : ntsGetTime(spec: mutable);
+        await expectLater(call, throwsA(isA<NtsErrorInvalidSpec>()));
+        expect(api.lastWarmTimeoutMs, isNotNull);
+        expect(api.queryDispatches, 0);
+      });
     }
 
     test('warm + burst happy path picks the lowest-RTT sample and '
@@ -7868,6 +7889,8 @@ void main() {
       // In-flight native generation changes must surface at awaitResult with
       // the backend resolved by that query (or the last one resolved before a
       // backend-less failure), never masked by a query error or foreign stamp.
+      // One cookie exercises the final attempt's catch-side clock read; two
+      // cookies prove no second query runs after invalidation.
       for (final (
             name,
             warmCookies,
@@ -8946,4 +8969,14 @@ void main() {
       expect(utcMicros + age2, 1_700_000_004_766_456);
     });
   });
+}
+
+class _MutablePortSpec extends NtsServerSpec {
+  _MutablePortSpec({required super.host, required super.port})
+    : mutablePort = port;
+
+  int mutablePort;
+
+  @override
+  int get port => mutablePort;
 }

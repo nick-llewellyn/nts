@@ -129,10 +129,11 @@ _ResolvedVerificationTime? _resolveVerificationTime(
 //   own documented remediation, and the four entry points' dartdoc
 //   already promises it passes through unconverted.
 //
-// The wrapper validates its own integer arguments up front
-// (`_validateRanges`), so an encode-side `RangeError` cannot reach
-// here; anything of these shapes crossing this boundary originates
-// in the decode path.
+// The wrapper validates its own arguments up front (via
+// `_validateRanges` on the public entry points, or caller-side
+// validation plus per-dispatch `_validateSpec` on `*Validated`), so an
+// encode-side `RangeError` cannot reach here; anything of these shapes
+// crossing this boundary originates in the decode path.
 NtsError _abiMismatchError(Object cause) =>
     NtsError.abiMismatch(message: abiMismatchMessage(cause));
 
@@ -204,14 +205,9 @@ class _WorkerQueueWait {
   }
 }
 
-// Shared validate -> gate -> convert -> catch scaffolding for the four
-// query/warmCookies entry points. The per-client wrappers also pass the
+// Validating entry points for query and warmCookies, paired with their
+// `*Validated` counterparts below. The per-client wrappers also pass the
 // handle used by `call` so it can be checked after bridge admission.
-//
-// `attemptLimit` shortens the budget handed to the native side without
-// shortening the wait for a bridge slot, which stays bounded by `timeout`.
-// `getTime` uses it so that queueing behind other calls does not eat into
-// the time one datagram has to be answered.
 Future<NtsTimeSample> _dispatchQuery({
   required NtsServerSpec spec,
   required Duration timeout,
@@ -360,6 +356,18 @@ Future<NtsWarmCookiesOutcome> _dispatchWarmCookiesValidated({
       ),
 );
 
+// Shared gate -> convert -> catch scaffolding for already-validated
+// query and warmCookies dispatches.
+//
+// Preconditions: callers have validated `caps`, `timeout`, and
+// `resolvedVerificationTime`. `spec` is still revalidated on every
+// dispatch here because `NtsServerSpec` is not `final` and a subclass
+// getter may mutate between `getTime`'s warm-up await and a burst leg.
+//
+// `attemptLimit` shortens the budget handed to the native side without
+// shortening the wait for a bridge slot, which stays bounded by `timeout`.
+// `getTime` uses it so that queueing behind other calls does not eat into
+// the time one datagram has to be answered.
 Future<T> _dispatchValidated<T>({
   required NtsServerSpec spec,
   required Duration timeout,
@@ -376,6 +384,7 @@ Future<T> _dispatchValidated<T>({
   call,
   ffi.NtsClient? client,
 }) async {
+  _validateSpec(spec);
   // The caller may finish before FRB dequeues expired work. Only the
   // actual dispatch future releases the gate slot, even on late error.
   final expiry = Completer<T>();

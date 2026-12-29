@@ -8,10 +8,12 @@ part of 'nts.dart';
 // --- getTime orchestration --------------------------------------------
 //
 // Shared engine behind the top-level `ntsGetTime` and
-// `NtsClient.getTime`. Both entry points bind their own `warm` /
-// `query` closures (top-level functions vs. per-client methods) and
-// delegate the budget accounting, burst loop, lowest-delay selection,
-// and compensation here so the two surfaces cannot drift.
+// `NtsClient.getTime`. Both entry points validate their inputs up front
+// (preventing an invalid call from replacing a cached session), bind
+// their `warm` / `query` closures directly to the shared `*Validated`
+// dispatchers, and delegate the budget accounting, burst loop,
+// lowest-delay selection, and compensation here so the two surfaces
+// cannot drift.
 //
 // `_kGetTimeTimeout` is one total budget: a single sleep-aware
 // monotonic clock read before the handshake meters every underlying
@@ -19,11 +21,10 @@ part of 'nts.dart';
 // balance. Each burst query is limited further by `_BurstPacer`, so one
 // lost datagram cannot spend it all. The budget keeps depleting across
 // device suspend, so a mid-call sleep surfaces as `timeout(ntp)` rather
-// than a stalled-then-overrun budget. The lower-level wrappers validate
-// `timeout >= 1ms`, so a balance below that floor is refused here —
-// surfaced as `timeout(ntp)`, never rounded up and dispatched —
-// rather than tripping their `invalidSpec` range check with a
-// confusing message.
+// than a stalled-then-overrun budget. Both engines enforce the `1 ms`
+// native-dispatch floor directly via `_kMinDispatchBudget` — a balance
+// below that floor is refused as `timeout(ntp)`, never rounded up and
+// dispatched — because `*Validated` skips `_validateRanges`.
 
 // Upper bound on the number of burst `query` samples taken after the
 // warming handshake. The effective burst size is
@@ -42,13 +43,12 @@ const int _kGetTimeMaxBurst = 8;
 // only moves the worst-case failure latency, never the happy path.
 const Duration _kGetTimeTimeout = Duration(milliseconds: 8000);
 
-// Smallest remaining balance worth dispatching on. Mirrors the
-// `timeout >= 1ms` range check the lower-level wrappers enforce: a
-// balance below this cannot be forwarded without either tripping that
-// check (`invalidSpec`, a misleading surface for an exhausted budget)
-// or being rounded up, which would extend the total budget. Both the
-// warm phase and every burst iteration gate on it, so the two never
-// disagree about when the budget is spent.
+// Smallest remaining balance worth dispatching on. Matches the `1 ms`
+// minimum the FFI layer accepts: because the engines call `*Validated`
+// directly (bypassing `_validateRanges`), both the warm phase and every
+// burst iteration enforce this floor here so an exhausted budget fails
+// as `timeout(ntp)` instead of being rounded up (which would extend the
+// total budget) or reaching FFI sub-millisecond.
 const Duration _kMinDispatchBudget = Duration(milliseconds: 1);
 
 // How long the first burst query waits for its reply when the handshake
@@ -185,6 +185,10 @@ typedef _BurstQuery = Future<NtsTimeSample> Function(
   Duration attemptLimit,
 );
 
+// `async` deliberately on both `_getTimeFor` and `_getTimeStrictFor`:
+// validation failures must arrive as rejected futures rather than
+// synchronous throws, since `NtsClient.getTime` and
+// `NtsClient.getTimeStrict` delegate here with expression bodies.
 Future<NtsSyncedTime> _getTimeFor({
   required NtsServerSpec spec,
   required VerificationTime? verificationTime,
