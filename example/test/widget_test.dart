@@ -12,8 +12,6 @@
 
 import 'dart:async';
 
-import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -39,6 +37,10 @@ import 'package:nts_example/src/state/favorites_store.dart';
 import 'package:nts_example/src/state/log_buffer.dart';
 import 'package:nts_example/src/state/log_entry.dart';
 import 'package:nts_example/src/state/nts_controller.dart';
+
+import 'helpers/home_harness.dart';
+import 'helpers/test_helpers.dart';
+
 import 'package:nts_example/src/widgets/server_list_view.dart';
 
 const _testCatalog = <NtsServerEntry>[
@@ -65,25 +67,10 @@ const _testCatalog = <NtsServerEntry>[
 /// `StrictClockContext.resolveForTesting` to bind MockNtsApi's clock.
 Future<({AppState state, NtsController controller})> _bootHarness({
   StrictClockContext Function() resolveStrictClock = StrictClockContext.resolve,
-}) async {
-  final favorites = await FavoritesStore.load();
-  final state = AppState(
-    bridgeMode: 'mock',
-    bridgeLoadError: null,
-    catalog: _testCatalog,
-    favorites: favorites,
-    log: NtsLogBuffer(),
-  );
-  final controller = NtsController(
-    state,
-    resolveStrictClock: resolveStrictClock,
-  );
-  // Mirrors what `_NtsExampleAppState.dispose` does in the app: drop
-  // the signal subscriptions and release the client so a controller
-  // from one test cannot react to a later one's signal writes.
-  addTearDown(controller.dispose);
-  return (state: state, controller: controller);
-}
+}) => bootAppHarness(
+  catalog: _testCatalog,
+  resolveStrictClock: resolveStrictClock,
+);
 
 /// [AppState] carrying the bootstrap diagnostics the shell renders off.
 /// Unlike [_bootHarness] this mints no [NtsController] — `NtsExampleApp`
@@ -111,23 +98,6 @@ void _expectFieldKept(WidgetTester tester, Finder field, String text) {
   expect(editable.focusNode.hasFocus, isTrue);
   expect(editable.controller.text, text);
   expect(tester.testTextInput.isVisible, isTrue);
-}
-
-class _FaultingMockApi extends MockNtsApi {
-  bool faultNextStrictRead = false;
-
-  @override
-  ffi.NtsStrictClockReading crateApiNtsNtsStrictClockRead({
-    PlatformInt64? boundGeneration,
-  }) {
-    if (faultNextStrictRead) {
-      faultNextStrictRead = false;
-      throw const ffi.NtsClockFault.syscallFailed(errno: 5);
-    }
-    return super.crateApiNtsNtsStrictClockRead(
-      boundGeneration: boundGeneration,
-    );
-  }
 }
 
 class _RefusingMockApi extends MockNtsApi {
@@ -231,7 +201,23 @@ void main() {
     });
   });
 
-  final mockApi = _FaultingMockApi();
+  final mockApi = HookedMockNtsApi();
+
+  Future<({AppState state, NtsController controller})> pumpDefaultHome(
+    WidgetTester tester, {
+    void Function(AppState state)? configure,
+    StrictClockContext Function() resolveStrictClock =
+        StrictClockContext.resolve,
+  }) async {
+    final h = await pumpHomePage(
+      tester,
+      catalog: _testCatalog,
+      resolveStrictClock: resolveStrictClock,
+      configure: configure,
+    );
+    await tester.pump();
+    return h;
+  }
 
   setUpAll(() {
     NtsRustLib.initMock(api: mockApi);
@@ -257,13 +243,7 @@ void main() {
   testWidgets('home page renders the catalog, action buttons and log', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    await pumpDefaultHome(tester);
 
     // Client tab is the default landing surface: catalog rows, the
     // two action buttons, the trust-status row, and the new
@@ -284,13 +264,7 @@ void main() {
   });
 
   testWidgets('search filters the visible server list', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    await pumpDefaultHome(tester);
 
     await tester.enterText(find.byType(TextField), 'netnod');
     await tester.pump();
@@ -303,13 +277,7 @@ void main() {
   testWidgets('tapping NTS Query funnels start + OK lines into the log', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // `AppState.selected` defaults to `catalog.first`, so the buttons
     // are enabled out of the gate.
@@ -347,13 +315,7 @@ void main() {
   testWidgets('tapping Get Time funnels start + OK lines into the log', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     await tester.tap(find.text('Get Time'));
     // getTime = one mock warm (80 ms) + up to 8 serial mock queries
@@ -401,13 +363,7 @@ void main() {
   testWidgets('toggling favourites re-orders the list with pinned first', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     h.state.favorites.toggle('ptbtime1.ptb.de');
     await tester.pump();
@@ -419,13 +375,7 @@ void main() {
   testWidgets('TrustMode toggle flips the signal and emits a system log line', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Default policy is platform-with-fallback.
     expect(h.state.trustMode.value, TrustMode.platformWithFallback);
@@ -469,13 +419,7 @@ void main() {
 
   testWidgets('TrustStatusPanel renders the last-handshake sentinel before '
       'any per-client handshake has fired', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     expect(find.text('Trust status'), findsOneWidget);
     expect(
@@ -488,15 +432,10 @@ void main() {
   testWidgets(
     'a successful per-client query populates the last-handshake row',
     (tester) async {
-      final h = await _bootHarness();
-      // Unlike the default mock policy, this has a deterministic backend.
-      h.state.trustMode.value = TrustMode.bundledOnly;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: HomePage(state: h.state, controller: h.controller),
-        ),
+      final h = await pumpDefaultHome(
+        tester,
+        configure: (state) => state.trustMode.value = TrustMode.bundledOnly,
       );
-      await tester.pump();
 
       await tester.tap(find.text('NTS Query'));
       await tester.pump(const Duration(milliseconds: 200));
@@ -511,13 +450,7 @@ void main() {
     'flipping TrustMode resets lastHandshakeBackend so the panel does '
     'not show stale attribution from the dropped client',
     (tester) async {
-      final h = await _bootHarness();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: HomePage(state: h.state, controller: h.controller),
-        ),
-      );
-      await tester.pump();
+      final h = await pumpDefaultHome(tester);
 
       // Drive a successful query so the last-handshake row populates.
       await tester.tap(find.text('NTS Query'));
@@ -546,13 +479,7 @@ void main() {
 
   testWidgets('an in-flight query that completes after a TrustMode flip does '
       'not overwrite the new client\'s attribution', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Kick off a query against the default (PlatformWithFallback)
     // client and immediately flip the toggle while the future is
@@ -606,13 +533,7 @@ void main() {
       'runs, then surfaces the most recent log entry afterwards', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    await pumpDefaultHome(tester);
 
     // Empty state: card header + the empty-state hint that names
     // the verb on the action button.
@@ -642,13 +563,7 @@ void main() {
   // ── TrustMode expansion tests ────────────────────────────────────────
 
   testWidgets('dropdown contains all four TrustMode options', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    await pumpDefaultHome(tester);
 
     // Open the dropdown.
     await tester.tap(find.text('Platform + fallback'));
@@ -663,13 +578,7 @@ void main() {
   testWidgets('CustomRootsPanel is hidden when TrustMode is not custom', (
     tester,
   ) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Default mode: panel must not be present.
     expect(find.byKey(const Key('custom_roots_text_field')), findsNothing);
@@ -687,13 +596,7 @@ void main() {
 
   testWidgets('tapping Apply without PEM text shows a validation error and '
       'leaves customRoots null', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     h.state.trustMode.value = TrustMode.custom;
     await tester.pump();
@@ -707,13 +610,7 @@ void main() {
 
   testWidgets('pasting PEM and tapping Apply populates customRoots and '
       'customRootsLabel, and shows the status chip', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Switch to custom — client becomes null until roots are applied.
     h.state.trustMode.value = TrustMode.custom;
@@ -736,13 +633,7 @@ void main() {
 
   testWidgets('switching custom → platformOnly after roots are loaded '
       'does not throw', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Load roots under custom mode.
     h.state.trustMode.value = TrustMode.custom;
@@ -770,13 +661,7 @@ void main() {
 
   testWidgets('pasting non-ASCII text and tapping Apply shows a validation '
       'error and leaves customRoots null', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     h.state.trustMode.value = TrustMode.custom;
     await tester.pump();
@@ -795,13 +680,7 @@ void main() {
 
   testWidgets('tapping Clear resets customRoots and customRootsLabel and '
       'removes the status chip', (tester) async {
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    final h = await pumpDefaultHome(tester);
 
     // Arrange: apply pasted PEM so the chip is visible.
     h.state.trustMode.value = TrustMode.custom;
@@ -862,13 +741,7 @@ void main() {
       view.devicePixelRatio = previousDpr;
     });
 
-    final h = await _bootHarness();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: h.state, controller: h.controller),
-      ),
-    );
-    await tester.pump();
+    await pumpDefaultHome(tester);
 
     // No exceptions surfaced — the assertion-free pump itself is
     // the load-bearing assertion of this test. Sanity-check that
@@ -895,13 +768,7 @@ void main() {
 
     testWidgets('search field keeps focus, text and the keyboard across '
         'both layout flips', (tester) async {
-      final h = await _bootHarness();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: HomePage(state: h.state, controller: h.controller),
-        ),
-      );
-      await tester.pump();
+      await pumpDefaultHome(tester);
 
       final search = find.byType(TextField);
       await tester.enterText(search, 'netnod');
@@ -925,13 +792,7 @@ void main() {
 
     testWidgets('pasted PEM text keeps focus and the keyboard when the '
         'inset flips to the compact branch', (tester) async {
-      final h = await _bootHarness();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: HomePage(state: h.state, controller: h.controller),
-        ),
-      );
-      await tester.pump();
+      final h = await pumpDefaultHome(tester);
 
       h.state.trustMode.value = TrustMode.custom;
       await tester.pump();
@@ -972,23 +833,15 @@ void main() {
       required ClockMode mode,
       bool testClock = true,
       StrictClockContext Function()? resolver,
-    }) async {
-      final h = await _bootHarness(
-        resolveStrictClock:
-            resolver ??
-            (testClock
-                ? StrictClockContext.resolveForTesting
-                : StrictClockContext.resolve),
-      );
-      h.state.clockMode.value = mode;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: HomePage(state: h.state, controller: h.controller),
-        ),
-      );
-      await tester.pump();
-      return h;
-    }
+    }) => pumpDefaultHome(
+      tester,
+      resolveStrictClock:
+          resolver ??
+          (testClock
+              ? StrictClockContext.resolveForTesting
+              : StrictClockContext.resolve),
+      configure: (state) => state.clockMode.value = mode,
+    );
 
     testWidgets('strict and compare modes raise the compact-layout floor so '
         'the strict clock panel fits', (tester) async {

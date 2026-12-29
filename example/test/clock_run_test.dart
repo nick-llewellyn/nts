@@ -28,6 +28,7 @@ import 'package:nts/nts.dart'
         NtsErrorKeProtocol,
         NtsRustLib,
         NtsServerSpec,
+        NtsSyncedTime,
         StrictClockContext,
         StrictClockError,
         StrictClockInvalidationReason,
@@ -754,19 +755,24 @@ void main() {
   });
 
   group('runLegacyHost', () {
+    Future<NtsSyncedTime?> legacy(
+      _Recorder out, {
+      NtsServerSpec spec = pqHost,
+      NtsClient? client,
+      TrustBackend? requiredBackend,
+    }) => runLegacyHost(
+      spec,
+      out,
+      client: client,
+      requiredBackend: requiredBackend,
+      verificationTime: null,
+    );
+
     test(
       'reports start then one success, on the default client path',
       () async {
         final out = _Recorder();
-
-        final time = await runLegacyHost(
-          pqHost,
-          out,
-          client: null,
-          requiredBackend: null,
-          verificationTime: null,
-        );
-
+        final time = await legacy(out);
         expect(time, isNotNull);
         expect(out.events, [
           'start nts_get_time time.xargs.org',
@@ -784,16 +790,7 @@ void main() {
       final out = _Recorder();
       final client = NtsClient();
       addTearDown(client.dispose);
-
-      final time = await runLegacyHost(
-        pqHost,
-        out,
-        client: client,
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
-      expect(time, isNotNull);
+      expect(await legacy(out, client: client), isNotNull);
       expect(out.successes, hasLength(1));
     });
 
@@ -801,16 +798,7 @@ void main() {
       final out = _Recorder();
       final client = NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum);
       addTearDown(client.dispose);
-
-      final time = await runLegacyHost(
-        classicalHost,
-        out,
-        client: client,
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
-      expect(time, isNull);
+      expect(await legacy(out, spec: classicalHost, client: client), isNull);
       expect(out.successes, isEmpty);
       expect(out.failures, hasLength(1));
       expect(out.failures.single.error, isA<NtsErrorKeProtocol>());
@@ -820,16 +808,10 @@ void main() {
     test('a backend other than the required one is a mismatch, not a '
         'success', () async {
       final out = _Recorder();
-
-      final time = await runLegacyHost(
-        pqHost,
-        out,
-        client: null,
-        requiredBackend: TrustBackend.webpkiRoots,
-        verificationTime: null,
+      expect(
+        await legacy(out, requiredBackend: TrustBackend.webpkiRoots),
+        isNull,
       );
-
-      expect(time, isNull);
       expect(out.successes, isEmpty);
       expect(out.mismatches, hasLength(1));
       expect(out.mismatches.single.required, TrustBackend.webpkiRoots);
@@ -838,36 +820,36 @@ void main() {
 
     test('the required backend passes', () async {
       final out = _Recorder();
-
-      final time = await runLegacyHost(
-        pqHost,
-        out,
-        client: null,
-        requiredBackend: TrustBackend.platform,
-        verificationTime: null,
+      expect(
+        await legacy(out, requiredBackend: TrustBackend.platform),
+        isNotNull,
       );
-
-      expect(time, isNotNull);
       expect(out.mismatches, isEmpty);
     });
   });
 
   group('runStrictHost', () {
+    Future<StrictRun?> strict(
+      _Recorder out, {
+      NtsServerSpec spec = pqHost,
+      NtsClient? client,
+      StrictClockContext? context,
+      TrustBackend? requiredBackend,
+    }) => runStrictHost(
+      spec,
+      out,
+      client: client,
+      context: context ?? StrictClockContext.resolveForTesting(),
+      requiredBackend: requiredBackend,
+      verificationTime: null,
+    );
+
     test(
       'binds the result to the context and reports its provenance',
       () async {
         final out = _Recorder();
         final context = StrictClockContext.resolveForTesting();
-
-        final run = await runStrictHost(
-          pqHost,
-          out,
-          client: null,
-          context: context,
-          requiredBackend: null,
-          verificationTime: null,
-        );
-
+        final run = await strict(out, context: context);
         expect(run, isNotNull);
         expect(identical(run!.context, context), isTrue);
         expect(out.events, [
@@ -887,17 +869,15 @@ void main() {
       final context = StrictClockContext.resolveForTesting();
       final client = NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum);
       addTearDown(client.dispose);
-
-      final run = await runStrictHost(
-        classicalHost,
-        out,
-        client: client,
-        context: context,
-        requiredBackend: null,
-        verificationTime: null,
+      expect(
+        await strict(
+          out,
+          spec: classicalHost,
+          client: client,
+          context: context,
+        ),
+        isNull,
       );
-
-      expect(run, isNull);
       expect(out.failures.single.error, isA<NtsErrorKeProtocol>());
       expect(context.isValid, isTrue);
     });
@@ -906,17 +886,7 @@ void main() {
         'any result', () async {
       final out = _Recorder();
       final context = StrictClockContext.resolveForTesting()..invalidate();
-
-      final run = await runStrictHost(
-        pqHost,
-        out,
-        client: null,
-        context: context,
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
-      expect(run, isNull);
+      expect(await strict(out, context: context), isNull);
       expect(out.successes, isEmpty);
       expect(out.failures.single.error, isA<NtsErrorClockFault>());
     });
@@ -927,17 +897,7 @@ void main() {
       final context = StrictClockContext.resolveForTesting();
       addTearDown(() => mockApi.faultNextStrictRead = false);
       mockApi.faultNextStrictRead = true;
-
-      final run = await runStrictHost(
-        pqHost,
-        out,
-        client: null,
-        context: context,
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
-      expect(run, isNull);
+      expect(await strict(out, context: context), isNull);
       expect(out.successes, isEmpty);
       expect(out.failures.single.error, isA<NtsErrorClockFault>());
       expect(context.isValid, isFalse);
@@ -953,35 +913,30 @@ void main() {
 
     test('a backend mismatch replaces the success', () async {
       final out = _Recorder();
-
-      final run = await runStrictHost(
-        pqHost,
-        out,
-        client: null,
-        context: StrictClockContext.resolveForTesting(),
-        requiredBackend: TrustBackend.custom,
-        verificationTime: null,
-      );
-
-      expect(run, isNull);
+      expect(await strict(out, requiredBackend: TrustBackend.custom), isNull);
       expect(out.mismatches, hasLength(1));
       expect(out.successes, isEmpty);
     });
   });
 
   group('runCompareHost', () {
+    Future<void> compare(
+      _Recorder out, {
+      NtsServerSpec spec = pqHost,
+      NtsClient? client,
+      StrictClockContext? context,
+    }) => runCompareHost(
+      spec,
+      out,
+      client: client,
+      context: context ?? StrictClockContext.resolveForTesting(),
+      requiredBackend: null,
+      verificationTime: null,
+    );
+
     test('reports both halves then the comparison, in order', () async {
       final out = _Recorder();
-
-      await runCompareHost(
-        pqHost,
-        out,
-        client: null,
-        context: StrictClockContext.resolveForTesting(),
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
+      await compare(out);
       expect(out.events, [
         'start nts_compare_clocks time.xargs.org',
         'start nts_get_time time.xargs.org',
@@ -1006,16 +961,7 @@ void main() {
       final out = _Recorder();
       final client = NtsClient(cryptoPolicy: CryptoPolicy.strictPostQuantum);
       addTearDown(client.dispose);
-
-      await runCompareHost(
-        classicalHost,
-        out,
-        client: client,
-        context: StrictClockContext.resolveForTesting(),
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
+      await compare(out, spec: classicalHost, client: client);
       expect(out.successes, isEmpty);
       expect(out.failures.map((f) => f.source), [
         'nts_get_time',
@@ -1032,16 +978,7 @@ void main() {
     test('only the strict half missing is named as such', () async {
       final out = _Recorder();
       final context = StrictClockContext.resolveForTesting()..invalidate();
-
-      await runCompareHost(
-        pqHost,
-        out,
-        client: null,
-        context: context,
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
+      await compare(out, context: context);
       expect(out.successes.map((s) => s.source), ['nts_get_time']);
       expect(out.notes.single.json['missing'], ['strict']);
     });
@@ -1055,16 +992,7 @@ void main() {
           ..refuseAfterQueries = 1
           ..refuseCode = 'RATE';
         final out = _Recorder();
-
-        await runCompareHost(
-          pqHost,
-          out,
-          client: null,
-          context: StrictClockContext.resolveForTesting(),
-          requiredBackend: null,
-          verificationTime: null,
-        );
-
+        await compare(out);
         expect(out.events, [
           'start nts_compare_clocks time.xargs.org',
           'start nts_get_time time.xargs.org',
@@ -1091,16 +1019,7 @@ void main() {
         ..refuseAfterQueries = 0
         ..refuseCode = 'DENY';
       final out = _Recorder();
-
-      await runCompareHost(
-        pqHost,
-        out,
-        client: null,
-        context: StrictClockContext.resolveForTesting(),
-        requiredBackend: null,
-        verificationTime: null,
-      );
-
+      await compare(out);
       expect(out.events, [
         'start nts_compare_clocks time.xargs.org',
         'start nts_get_time time.xargs.org',

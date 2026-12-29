@@ -18,6 +18,8 @@ import 'package:nts/src/ffi/api/nts.dart'
         TrustMode;
 import 'package:nts_example/src/mock_api.dart' show MockNtsApi;
 
+import 'helpers/test_helpers.dart';
+
 /// Deterministic [Random] that always returns zero so `nextInt(200) == 0`
 /// deterministically triggers `MockNtsApi`'s synthetic AEAD failure branch.
 class _FixedZeroRandom implements Random {
@@ -33,25 +35,16 @@ class _FixedZeroRandom implements Random {
 
 /// The text in `rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt`, found
 /// by walking up from the working directory (the tests run from `example/`).
-String _readSharedAlertRefusal() {
-  const relative = ['rust', 'src', 'nts', 'ke', 'testdata'];
-  var dir = Directory.current.absolute;
-  for (var i = 0; i < 6; i++) {
-    final file = File(
-      [
-        dir.path,
-        ...relative,
-        'strict_pq_alert_refusal.txt',
-      ].join(Platform.pathSeparator),
-    );
-    if (file.existsSync()) return file.readAsStringSync().trim();
-    dir = dir.parent;
-  }
-  throw StateError(
-    'rust/src/nts/ke/testdata/strict_pq_alert_refusal.txt not found above '
-    '${Directory.current.path}',
-  );
-}
+String _readSharedAlertRefusal() => File(
+  findRepoTestdataPath([
+    'rust',
+    'src',
+    'nts',
+    'ke',
+    'testdata',
+    'strict_pq_alert_refusal.txt',
+  ]),
+).readAsStringSync().trim();
 
 void main() {
   group('TLS server names', () {

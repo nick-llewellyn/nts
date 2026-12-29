@@ -46,6 +46,8 @@ import 'package:nts/nts.dart'
 import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/nts_format.dart';
 
+import 'helpers/test_helpers.dart';
+
 void main() {
   setUpAll(() {
     // `formatGetTimeSuccess` fixtures construct NtsSyncedTime, whose
@@ -916,28 +918,16 @@ void main() {
     // accept what the engine rejects (structure is not X.509), never the
     // reverse, and a dependency bump that changes how the engine reads PEM
     // fails the Rust side first.
-    Directory corpusDir() {
-      var dir = Directory.current.absolute;
-      for (var i = 0; i < 6; i++) {
-        final candidate = Directory(
-          [
-            dir.path,
-            'rust',
-            'src',
-            'nts',
-            'ke',
-            'testdata',
-            'custom_roots',
-          ].join(Platform.pathSeparator),
-        );
-        if (candidate.existsSync()) return candidate;
-        dir = dir.parent;
-      }
-      throw StateError(
-        'rust/src/nts/ke/testdata/custom_roots not found above '
-        '${Directory.current.path}',
-      );
-    }
+    Directory corpusDir() => Directory(
+      findRepoTestdataPath([
+        'rust',
+        'src',
+        'nts',
+        'ke',
+        'testdata',
+        'custom_roots',
+      ]),
+    );
 
     List<({String file, String engine, String validator})> rows(Directory dir) {
       final manifest = File('${dir.path}${Platform.pathSeparator}manifest.tsv')
@@ -1164,15 +1154,96 @@ void main() {
     });
   });
 
+  NtsTimeSample sampleFixture({
+    int utcUnixMicros = 1_777_334_400 * 1000000,
+    int roundTripMicros = 226_000,
+    int serverStratum = 1,
+    int aeadId = 15,
+    int freshCookies = 2,
+    TrustBackend trustBackend = TrustBackend.platform,
+    int recvBoottimeMicros = 0,
+    List<int> keWarnings = const [],
+    int? tlsKeyExchangeGroup,
+    int? tlsCipherSuite,
+  }) => NtsTimeSample(
+    utcUnixMicros: utcUnixMicros,
+    roundTripMicros: roundTripMicros,
+    serverStratum: serverStratum,
+    aeadId: aeadId,
+    freshCookies: freshCookies,
+    phaseTimings: _zeroPhaseTimings(),
+    trustBackend: trustBackend,
+    recvBoottimeMicros: recvBoottimeMicros,
+    keWarnings: keWarnings,
+    tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+    tlsCipherSuite: tlsCipherSuite,
+  );
+
+  NtsWarmCookiesOutcome warmFixture({
+    int freshCookies = 8,
+    TrustBackend trustBackend = TrustBackend.platform,
+    List<int> keWarnings = const [],
+    int? tlsKeyExchangeGroup,
+    int? tlsCipherSuite,
+  }) => NtsWarmCookiesOutcome(
+    freshCookies: freshCookies,
+    phaseTimings: _zeroPhaseTimings(),
+    trustBackend: trustBackend,
+    keWarnings: keWarnings,
+    tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+    tlsCipherSuite: tlsCipherSuite,
+  );
+
+  NtsSyncedTime syncedFixture({
+    int utcUnixMicros = 1_777_334_400 * 1000000,
+    int roundTripMicros = 35_650,
+    int samplesUsed = 3,
+    int offsetMicros = 0,
+    int jitterMicros = 0,
+    int? errorBoundMicros,
+    TrustBackend trustBackend = TrustBackend.platform,
+    String? kissCode,
+  }) => NtsSyncedTime(
+    utcUnixMicros: utcUnixMicros,
+    roundTripMicros: roundTripMicros,
+    samplesUsed: samplesUsed,
+    offsetMicros: offsetMicros,
+    jitterMicros: jitterMicros,
+    errorBoundMicros: errorBoundMicros,
+    trustBackend: trustBackend,
+    kissCode: kissCode,
+  );
+
+  StrictSyncedTime strictFixture(
+    StrictClockContext context, {
+    int utcUnixMicros = 1_777_334_400 * 1000000,
+    int roundTripMicros = 30_000,
+    int samplesUsed = 4,
+    int offsetMicros = 0,
+    int jitterMicros = 0,
+    int? errorBoundMicros,
+    TrustBackend trustBackend = TrustBackend.platform,
+    String? kissCode,
+  }) {
+    final reading = context.now();
+    return StrictSyncedTime(
+      context: context,
+      anchor: reading,
+      reference: reading,
+      utcUnixMicros: utcUnixMicros,
+      roundTripMicros: roundTripMicros,
+      samplesUsed: samplesUsed,
+      offsetMicros: offsetMicros,
+      jitterMicros: jitterMicros,
+      errorBoundMicros: errorBoundMicros,
+      trustBackend: trustBackend,
+      kissCode: kissCode,
+    );
+  }
+
   group('formatQuerySuccess', () {
     test('renders a two-line headline / continuation pair with trust', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 226_000,
-        serverStratum: 1,
-        aeadId: 15,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
+      final sample = sampleFixture(
         trustBackend: TrustBackend.platformWithHybridFallback,
         recvBoottimeMicros: 0,
       );
@@ -1195,16 +1266,7 @@ void main() {
     });
 
     test('appends ke-warnings to the continuation when codes present', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 226_000,
-        serverStratum: 1,
-        aeadId: 15,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
-        keWarnings: const [1, 4097],
-      );
+      final sample = sampleFixture(keWarnings: const [1, 4097]);
       final lines = formatQuerySuccess(sample).split('\n');
       expect(lines, hasLength(2));
       // Trailing position keeps the established columns stable for
@@ -1214,14 +1276,8 @@ void main() {
     });
 
     test('renders negotiated TLS kx group and cipher suite when present', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 226_000,
-        serverStratum: 1,
+      final sample = sampleFixture(
         aeadId: 17,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
         tlsKeyExchangeGroup: 0x11ec,
         tlsCipherSuite: 0x1302,
       );
@@ -1254,22 +1310,14 @@ void main() {
 
   group('formatWarmSuccess', () {
     test('renders OK + count + trust backend', () {
-      final outcome = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
-      );
       expect(
-        formatWarmSuccess(outcome),
+        formatWarmSuccess(warmFixture()),
         'OK  recovered 8 fresh cookie(s)  trust=platform',
       );
     });
 
     test('appends TLS telemetry and ke-warnings when present', () {
-      final outcome = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
+      final outcome = warmFixture(
         keWarnings: const [7],
         tlsKeyExchangeGroup: 0x001d,
         tlsCipherSuite: 0x1302,
@@ -1299,14 +1347,7 @@ void main() {
 
   group('formatGetTimeSuccess', () {
     test('renders headline / continuation with samples, bound, trust', () {
-      final synced = NtsSyncedTime(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 35_650,
-        samplesUsed: 3,
-        errorBoundMicros: 21_000,
-        trustBackend: TrustBackend.platform,
-      );
-      final out = formatGetTimeSuccess(synced);
+      final out = formatGetTimeSuccess(syncedFixture(errorBoundMicros: 21_000));
       final lines = out.split('\n');
       expect(lines, hasLength(2));
       expect(lines[0], startsWith('OK '));
@@ -1325,7 +1366,6 @@ void main() {
       'legacy and strict bounds round outward without changing RTT or JSON',
       () {
         final context = StrictClockContext.resolveForTesting();
-        final reading = context.now();
         final utc = DateTime.utc(2026);
         for (final (micros, display) in [
           (999, '999µs'),
@@ -1337,22 +1377,18 @@ void main() {
           (1_000_000, '1.00s'),
           (1_000_001, '1.01s'),
         ]) {
-          final legacy = NtsSyncedTime(
+          final legacy = syncedFixture(
             utcUnixMicros: utc.microsecondsSinceEpoch,
             roundTripMicros: 1001,
             samplesUsed: 1,
             errorBoundMicros: micros,
-            trustBackend: TrustBackend.platform,
           );
-          final strict = StrictSyncedTime(
-            context: context,
-            anchor: reading,
-            reference: reading,
+          final strict = strictFixture(
+            context,
             utcUnixMicros: utc.microsecondsSinceEpoch,
             roundTripMicros: 1001,
             samplesUsed: 1,
             errorBoundMicros: micros,
-            trustBackend: TrustBackend.platform,
           );
           for (final text in [
             formatGetTimeSuccess(legacy),
@@ -1379,13 +1415,7 @@ void main() {
     );
 
     test('falls back to RTT/2 when built from a pre-7.1 fixture', () {
-      final synced = NtsSyncedTime(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 35_650,
-        samplesUsed: 1,
-        trustBackend: TrustBackend.platform,
-      );
-      final out = formatGetTimeSuccess(synced);
+      final out = formatGetTimeSuccess(syncedFixture(samplesUsed: 1));
       // Constructor default: errorBoundMicros = roundTripMicros ~/ 2.
       expect(out, contains('error≤±17.83ms (root distance)'));
       expect(out, isNot(contains('kiss=')));
@@ -1393,23 +1423,18 @@ void main() {
 
     test('renders kissCode on the headline when the burst was refused', () {
       final context = StrictClockContext.resolveForTesting();
-      final reading = context.now();
       final utc = DateTime.utc(2026);
-      final legacy = NtsSyncedTime(
+      final legacy = syncedFixture(
         utcUnixMicros: utc.microsecondsSinceEpoch,
         roundTripMicros: 20_000,
         samplesUsed: 2,
-        trustBackend: TrustBackend.platform,
         kissCode: 'RATE',
       );
-      final strict = StrictSyncedTime(
-        context: context,
-        anchor: reading,
-        reference: reading,
+      final strict = strictFixture(
+        context,
         utcUnixMicros: utc.microsecondsSinceEpoch,
         roundTripMicros: 20_000,
         samplesUsed: 2,
-        trustBackend: TrustBackend.platform,
         kissCode: 'DENY',
       );
       expect(
@@ -1459,28 +1484,11 @@ void main() {
 
     List<String> compare({required int bracketMicros}) {
       final context = StrictClockContext.resolveForTesting();
-      final reading = context.now();
-      final strict = StrictSyncedTime(
-        context: context,
-        anchor: reading,
-        reference: reading,
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 30_000,
-        samplesUsed: 4,
-        offsetMicros: -250,
-        trustBackend: TrustBackend.platform,
-      );
-      final legacy = NtsSyncedTime(
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 35_650,
-        samplesUsed: 3,
-        trustBackend: TrustBackend.platform,
-      );
       return formatClockComparison(
-        legacy: legacy,
+        legacy: syncedFixture(),
         legacyBefore: before,
         legacyAfter: before.add(Duration(microseconds: bracketMicros)),
-        strict: strict,
+        strict: strictFixture(context, offsetMicros: -250),
         strictUtc: before.add(const Duration(microseconds: 1_220)),
         provenance: context.provenance,
       ).split('\n');
@@ -1525,26 +1533,14 @@ void main() {
   group('clock-mode JSON payloads', () {
     final before = DateTime.utc(2026, 10, 11, 12);
 
-    StrictSyncedTime strictResult(StrictClockContext context) {
-      final reading = context.now();
-      return StrictSyncedTime(
-        context: context,
-        anchor: reading,
-        reference: reading,
-        utcUnixMicros: 1_777_334_400 * 1000000,
-        roundTripMicros: 30_000,
-        samplesUsed: 4,
-        offsetMicros: -250,
-        jitterMicros: 90,
-        errorBoundMicros: 21_000,
-        trustBackend: TrustBackend.platform,
-      );
-    }
+    StrictSyncedTime strictResult(StrictClockContext context) => strictFixture(
+      context,
+      offsetMicros: -250,
+      jitterMicros: 90,
+      errorBoundMicros: 21_000,
+    );
 
-    NtsSyncedTime legacyResult() => NtsSyncedTime(
-      utcUnixMicros: 1_777_334_400 * 1000000,
-      roundTripMicros: 35_650,
-      samplesUsed: 3,
+    NtsSyncedTime legacyResult() => syncedFixture(
       offsetMicros: 1_200,
       jitterMicros: 400,
       errorBoundMicros: 17_000,
@@ -1574,23 +1570,18 @@ void main() {
       'jsonGetTimeSuccess and jsonGetTimeStrictSuccess include kiss_code',
       () {
         final context = StrictClockContext.resolveForTesting();
-        final reading = context.now();
         final utc = DateTime.utc(2026);
-        final legacy = NtsSyncedTime(
+        final legacy = syncedFixture(
           utcUnixMicros: utc.microsecondsSinceEpoch,
           roundTripMicros: 20_000,
           samplesUsed: 2,
-          trustBackend: TrustBackend.platform,
           kissCode: 'RATE',
         );
-        final strict = StrictSyncedTime(
-          context: context,
-          anchor: reading,
-          reference: reading,
+        final strict = strictFixture(
+          context,
           utcUnixMicros: utc.microsecondsSinceEpoch,
           roundTripMicros: 20_000,
           samplesUsed: 2,
-          trustBackend: TrustBackend.platform,
           kissCode: 'DENY',
         );
         expect(jsonGetTimeSuccess(legacy)['kiss_code'], 'RATE');
@@ -1876,14 +1867,10 @@ void main() {
         0,
         916207,
       ).microsecondsSinceEpoch;
-      final sample = NtsTimeSample(
+      final sample = sampleFixture(
         utcUnixMicros: micros,
         roundTripMicros: 35650,
         serverStratum: 3,
-        aeadId: 15,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
         recvBoottimeMicros: 0,
       );
 
@@ -1907,14 +1894,9 @@ void main() {
     });
 
     test('populates TLS telemetry fields and labels when present', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
+      final sample = sampleFixture(
         roundTripMicros: 750,
-        serverStratum: 1,
         aeadId: 17,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
         tlsKeyExchangeGroup: 0x11ec,
         tlsCipherSuite: 0x1302,
       );
@@ -1926,28 +1908,18 @@ void main() {
     });
 
     test('carries the raw ke_warnings codes when the server sent any', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
+      final sample = sampleFixture(
         roundTripMicros: 750,
-        serverStratum: 1,
-        aeadId: 15,
-        freshCookies: 2,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
         keWarnings: const [1, 4097],
       );
       expect(jsonQuerySuccess(sample)['ke_warnings'], [1, 4097]);
     });
 
     test('survives jsonEncode round-trip without losing fields', () {
-      final sample = NtsTimeSample(
-        utcUnixMicros: 1_777_334_400 * 1000000,
+      final sample = sampleFixture(
         roundTripMicros: 750,
-        serverStratum: 1,
         aeadId: 30,
         freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
         recvBoottimeMicros: 0,
       );
 
@@ -1963,9 +1935,7 @@ void main() {
 
   group('jsonWarmSuccess', () {
     test('emits the cookie count plus trust-backend variant tag', () {
-      final outcome = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
+      final outcome = warmFixture(
         trustBackend: TrustBackend.platformWithHybridFallback,
       );
       expect(jsonWarmSuccess(outcome), {
@@ -1980,10 +1950,7 @@ void main() {
     });
 
     test('populates TLS telemetry fields and labels when present', () {
-      final outcome = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
+      final outcome = warmFixture(
         tlsKeyExchangeGroup: 0x001d,
         tlsCipherSuite: 0x1301,
       );
@@ -1995,12 +1962,7 @@ void main() {
     });
 
     test('carries the raw ke_warnings codes when the server sent any', () {
-      final outcome = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: _zeroPhaseTimings(),
-        trustBackend: TrustBackend.platform,
-        keWarnings: const [7],
-      );
+      final outcome = warmFixture(keWarnings: const [7]);
       expect(jsonWarmSuccess(outcome)['ke_warnings'], [7]);
     });
   });

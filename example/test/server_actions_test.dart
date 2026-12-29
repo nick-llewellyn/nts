@@ -4,90 +4,39 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show NtsRustLib;
-import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts_example/src/data/server_entry.dart';
-import 'package:nts_example/src/home_page.dart';
-import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/app_state.dart';
-import 'package:nts_example/src/state/favorites_store.dart';
-import 'package:nts_example/src/state/log_buffer.dart';
-import 'package:nts_example/src/state/nts_controller.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-class _RecordingApi extends MockNtsApi {
-  final calls = <(String, String)>[];
-
-  @override
-  Future<ffi.NtsTimeSample> crateApiNtsNtsClientQuery({
-    required ffi.NtsClient that,
-    required ffi.NtsServerSpec spec,
-    required int timeoutMs,
-    required int dnsConcurrencyCap,
-    ffi.VerificationTime? verificationTime,
-  }) {
-    calls.add(('query', spec.host));
-    return super.crateApiNtsNtsClientQuery(
-      that: that,
-      spec: spec,
-      timeoutMs: timeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: verificationTime,
-    );
-  }
-
-  @override
-  Future<ffi.NtsWarmCookiesOutcome> crateApiNtsNtsClientWarmCookies({
-    required ffi.NtsClient that,
-    required ffi.NtsServerSpec spec,
-    required int timeoutMs,
-    required int dnsConcurrencyCap,
-    ffi.VerificationTime? verificationTime,
-  }) {
-    calls.add(('warm', spec.host));
-    return super.crateApiNtsNtsClientWarmCookies(
-      that: that,
-      spec: spec,
-      timeoutMs: timeoutMs,
-      dnsConcurrencyCap: dnsConcurrencyCap,
-      verificationTime: verificationTime,
-    );
-  }
-}
+import 'helpers/home_harness.dart';
+import 'helpers/test_helpers.dart';
 
 void main() {
-  final api = _RecordingApi();
+  final calls = <(String, String)>[];
+  final api = HookedMockNtsApi(
+    onClientQuery: (spec, next) {
+      calls.add(('query', spec.host));
+      return next();
+    },
+    onClientWarm: (spec, next) {
+      calls.add(('warm', spec.host));
+      return next();
+    },
+  );
   setUpAll(() => NtsRustLib.initMock(api: api));
   const first = 'nts.netnod.se';
   const second = 'time.xargs.org';
-  Future<AppState> boot(WidgetTester tester) async {
-    SharedPreferences.setMockInitialValues({});
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1080, 1600);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    final state = AppState(
-      bridgeMode: 'mock',
-      bridgeLoadError: null,
-      catalog: const [
-        NtsServerEntry(hostname: first, location: 'Sweden', owner: 'Netnod'),
-        NtsServerEntry(
-          hostname: second,
-          location: 'US',
-          owner: 'Michael Driscoll',
-        ),
-      ],
-      favorites: await FavoritesStore.load(),
-      log: NtsLogBuffer(),
-    );
-    final controller = NtsController(state);
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: state, controller: controller),
+  Future<AppState> boot(WidgetTester tester) async => (await pumpHomePage(
+    tester,
+    viewSize: const Size(1080, 1600),
+    catalog: const [
+      NtsServerEntry(hostname: first, location: 'Sweden', owner: 'Netnod'),
+      NtsServerEntry(
+        hostname: second,
+        location: 'US',
+        owner: 'Michael Driscoll',
       ),
-    );
-    return state;
-  }
+    ],
+  )).state;
 
   testWidgets('all actions require a visible selection across filters', (
     tester,
@@ -96,7 +45,7 @@ void main() {
     Future<void> actions(String? host) async {
       await tester.pump();
       for (final label in ['NTS Query', 'Warm Cookies', 'Get Time']) {
-        api.calls.clear();
+        calls.clear();
         final target = find.text(label);
         final button = tester.widget<ButtonStyleButton>(
           find.ancestor(
@@ -108,16 +57,13 @@ void main() {
         await tester.tap(target);
         await tester.pump(const Duration(seconds: 1));
         if (host == null) {
-          expect(api.calls, isEmpty, reason: label);
+          expect(calls, isEmpty, reason: label);
         } else if (label == 'Get Time') {
-          expect(api.calls.first, ('warm', host));
-          expect(api.calls.skip(1), isNotEmpty);
-          expect(api.calls.skip(1), everyElement(('query', host)));
+          expect(calls.first, ('warm', host));
+          expect(calls.skip(1), isNotEmpty);
+          expect(calls.skip(1), everyElement(('query', host)));
         } else {
-          expect(api.calls.single, (
-            label == 'NTS Query' ? 'query' : 'warm',
-            host,
-          ));
+          expect(calls.single, (label == 'NTS Query' ? 'query' : 'warm', host));
         }
       }
     }
