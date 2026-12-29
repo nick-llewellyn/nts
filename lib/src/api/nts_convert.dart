@@ -237,9 +237,7 @@ void _wipeCustomRoots(ffi.TrustMode m) {
 }
 
 NtsTrustStatus _publicTrustStatus(ffi.NtsTrustStatus s) => NtsTrustStatus(
-  defaultClientBackend: s.defaultClientBackend == null
-      ? null
-      : _publicTrustBackend(s.defaultClientBackend!),
+  defaultClientBackend: _maybePublicTrustBackend(s.defaultClientBackend),
   defaultBackendPlatformCount: s.defaultBackendPlatformCount.toInt(),
   defaultBackendHybridCount: s.defaultBackendHybridCount.toInt(),
   defaultBackendWebpkiCount: s.defaultBackendWebpkiCount.toInt(),

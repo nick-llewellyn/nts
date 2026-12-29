@@ -116,7 +116,6 @@ final class StrictReading {
     required this.micros,
     required this.generation,
     required this.descriptor,
-    required this.provenance,
     required this._source,
   });
 
@@ -131,7 +130,7 @@ final class StrictReading {
   final ClockSourceDescriptor descriptor;
 
   /// How the context that took this reading was resolved.
-  final StrictClockProvenance provenance;
+  StrictClockProvenance get provenance => _source.provenance;
 
   /// The bridge incarnation the reading was taken through. A
   /// descriptor and generation identify a coordinate only within one
@@ -262,7 +261,8 @@ final class StrictClockContext {
     required this.descriptor,
     required this.generation,
     required this._source,
-  });
+    required int initialMicros,
+  }) : _last = initialMicros;
 
   /// Per-isolate count of bridge resets seen by [NtsBridge]. Compared
   /// against the value captured at resolution.
@@ -278,7 +278,7 @@ final class StrictClockContext {
   StrictClockProvenance get provenance => _source.provenance;
 
   final _ClockSource _source;
-  int? _last;
+  int _last;
   StrictClockInvalidationReason? _invalidated;
 
   /// Whether this context has been observed to be invalid. Once
@@ -369,13 +369,12 @@ final class StrictClockContext {
         observed: backend,
       );
     }
-    final ctx = StrictClockContext._(
+    return StrictClockContext._(
       descriptor: descriptor,
       generation: reading.generation.toInt(),
       source: _ClockSource(provenance: provenance, api: api, epoch: epoch),
+      initialMicros: reading.micros.toInt(),
     );
-    ctx._last = reading.micros.toInt();
-    return ctx;
   }
 
   /// Current reading on this context's coordinate.
@@ -437,14 +436,12 @@ final class StrictClockContext {
       );
     }
     final micros = raw.micros.toInt();
-    final previous = _last;
-    if (previous != null) _checkOrder(previous, micros);
+    _checkOrder(_last, micros);
     _last = micros;
     return StrictReading._(
       micros: micros,
       generation: generation,
       descriptor: descriptor,
-      provenance: provenance,
       source: _source,
     );
   }
@@ -631,7 +628,6 @@ final class StrictClockContext {
       micros: reference.referenceMicros,
       generation: generation,
       descriptor: descriptor,
-      provenance: provenance,
       source: _source,
     );
   }
@@ -784,16 +780,10 @@ final class StrictClockContext {
     StrictClockProvenance provenance,
   ) {
     if (provenance == StrictClockProvenance.native &&
-        (error is RangeError || error is UnimplementedError)) {
+        isAbiDecodeFailure(error)) {
       return StrictClockSourceFault._(
         kind: SourceFaultKind.abiMismatch,
-        detail:
-            'the loaded native library and these Dart bindings disagree '
-            'on the wire layout of a value crossing the FFI boundary '
-            '($error) — rebuild the native library from the Rust sources '
-            'matching this package version (`cargo build --release` in '
-            '`rust/`, then regenerate bindings with '
-            '`dart run tool/check_bindings.dart` if the Rust API changed)',
+        detail: abiMismatchMessage(error),
       );
     }
     return StrictClockSourceFault._(
@@ -932,6 +922,27 @@ StrictClockError strictClockErrorFromFfi(ffi.NtsClockFault fault) =>
 ClockBackend clockBackendFromFfi(ffi.NtsClockBackend backend) =>
     StrictClockContext._backendFrom(backend);
 
+/// Whether [error] matches one of the decode failures the FRB-generated
+/// codec emits when the native library wire layout disagrees with these
+/// Dart bindings.
+///
+/// Not part of the public API.
+bool isAbiDecodeFailure(Object error) =>
+    error is RangeError || error is UnimplementedError;
+
+/// Rebuild guidance message attached to ABI decode mismatches originating
+/// from [cause].
+///
+/// Not part of the public API.
+String abiMismatchMessage(Object cause) =>
+    'the loaded native library and these Dart bindings disagree on '
+    'the wire layout of a value crossing the FFI boundary '
+    '($cause) — rebuild the native library from the Rust sources '
+    'matching this package version (`cargo build --release` in '
+    '`rust/`, then regenerate bindings with '
+    '`dart run tool/check_bindings.dart` if the Rust API '
+    'changed)';
+
 /// Attribution hook for the strict acquisition path: returns
 /// [sample]'s wire receipt stamp as a [StrictReading] on [context]'s
 /// coordinate, or throws.
@@ -977,7 +988,6 @@ StrictReading attributeStrictReceipt(
     micros: micros,
     generation: context.generation,
     descriptor: context.descriptor,
-    provenance: context.provenance,
     source: context._source,
   );
 }

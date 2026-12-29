@@ -178,28 +178,6 @@ class _BurstPacer {
       Duration(microseconds: math.max(floor.inMicroseconds, micros));
 }
 
-// The shape shared by the top-level `ntsWarmCookies` / `_defaultQuery`
-// functions and their `NtsClient` method counterparts, so `_getTimeFor`
-// can select an endpoint pair by tear-off and bind the arguments once.
-typedef _WarmEndpoint = Future<NtsWarmCookiesOutcome> Function({
-  required NtsServerSpec spec,
-  Duration timeout,
-  int dnsConcurrencyCap,
-  int bridgeConcurrencyCap,
-  VerificationTime? verificationTime,
-  StrictClockContext? context,
-});
-
-typedef _QueryEndpoint = Future<NtsTimeSample> Function({
-  required NtsServerSpec spec,
-  required Duration timeout,
-  required int dnsConcurrencyCap,
-  required int bridgeConcurrencyCap,
-  required VerificationTime? verificationTime,
-  required StrictClockContext? context,
-  Duration? attemptLimit,
-});
-
 // One burst query: `timeout` is what is left of the whole call,
 // `attemptLimit` how long this query may take once it is dispatched.
 typedef _BurstQuery = Future<NtsTimeSample> Function(
@@ -207,92 +185,85 @@ typedef _BurstQuery = Future<NtsTimeSample> Function(
   Duration attemptLimit,
 );
 
-typedef _BoundEndpoints = ({
-  Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
-  _BurstQuery query,
-});
-
-// Shared preamble and closure binding for the `getTime` entry points.
-// `client` selects which pair of endpoints the burst runs against: its
-// own methods when non-null (per-client session table), the top-level
-// functions when null (the process-wide default client). `context`,
-// when non-null, is forwarded so the bridge gate meters each call's
-// queue wait on the strict clock. Binding the forwarded arguments once
-// here is what keeps the surfaces from drifting.
-_BoundEndpoints _bindGetTimeEndpoints({
-  required NtsServerSpec spec,
-  required VerificationTime? verificationTime,
-  required NtsClient? client,
-  required StrictClockContext? context,
-}) {
-  final resolved = _canonicalVerificationTime(
-    _validateGetTime(spec: spec, verificationTime: verificationTime),
-  );
-  final _WarmEndpoint warmEndpoint = client == null
-      ? ntsWarmCookies
-      : client.warmCookies;
-  final _QueryEndpoint queryEndpoint = client == null
-      ? _defaultQuery
-      : client._query;
-  return (
-    warm: (timeout) => warmEndpoint(
-      spec: spec,
-      timeout: timeout,
-      dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-      bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
-      verificationTime: resolved,
-      context: context,
-    ),
-    query: (timeout, attemptLimit) => queryEndpoint(
-      spec: spec,
-      timeout: timeout,
-      dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-      bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
-      verificationTime: resolved,
-      context: context,
-      attemptLimit: attemptLimit,
-    ),
-  );
-}
-
-// `async` deliberately: both entry points promise their validation
-// failures arrive as a rejected future, not as a synchronous throw,
-// and `NtsClient.getTime` delegates here with an expression body.
 Future<NtsSyncedTime> _getTimeFor({
   required NtsServerSpec spec,
   required VerificationTime? verificationTime,
   NtsClient? client,
 }) async {
-  final endpoints = _bindGetTimeEndpoints(
-    spec: spec,
-    verificationTime: verificationTime,
-    client: client,
-    context: null,
-  );
-  return _getTime(warm: endpoints.warm, query: endpoints.query);
+  _validateSpec(spec);
+  final resolved = _resolveVerificationTime(verificationTime);
+  return _getTimeWithResolved(spec: spec, resolved: resolved, client: client);
 }
 
-// Strict counterpart of `_getTimeFor`: same validation and endpoint
-// binding, with `context` metering the budget, the bridge gate, the
-// receipt attribution and the returned projection.
 Future<StrictSyncedTime> _getTimeStrictFor({
   required NtsServerSpec spec,
   required StrictClockContext context,
   required VerificationTime? verificationTime,
   NtsClient? client,
 }) async {
-  final endpoints = _bindGetTimeEndpoints(
+  _validateSpec(spec);
+  final resolved = _resolveVerificationTime(verificationTime);
+  return _getTimeStrictWithResolved(
     spec: spec,
-    verificationTime: verificationTime,
+    context: context,
+    resolved: resolved,
     client: client,
-    context: context,
-  );
-  return _getTimeStrict(
-    context: context,
-    warm: endpoints.warm,
-    query: endpoints.query,
   );
 }
+
+Future<NtsSyncedTime> _getTimeWithResolved({
+  required NtsServerSpec spec,
+  required _ResolvedVerificationTime? resolved,
+  required NtsClient? client,
+}) => _getTime(
+  warm: (timeout) => _dispatchWarmCookiesValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: null,
+    client: client?._inner,
+  ),
+  query: (timeout, attemptLimit) => _dispatchQueryValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: null,
+    attemptLimit: attemptLimit,
+    client: client?._inner,
+  ),
+);
+
+Future<StrictSyncedTime> _getTimeStrictWithResolved({
+  required NtsServerSpec spec,
+  required StrictClockContext context,
+  required _ResolvedVerificationTime? resolved,
+  required NtsClient? client,
+}) => _getTimeStrict(
+  context: context,
+  warm: (timeout) => _dispatchWarmCookiesValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: context,
+    client: client?._inner,
+  ),
+  query: (timeout, attemptLimit) => _dispatchQueryValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: context,
+    attemptLimit: attemptLimit,
+    client: client?._inner,
+  ),
+);
 
 Future<NtsSyncedTime> _getTime({
   required Future<NtsWarmCookiesOutcome> Function(Duration timeout) warm,
@@ -477,7 +448,7 @@ Future<StrictSyncedTime> _getTimeStrict({
 }) async {
   TrustBackend? backend;
   StrictReading read(ClockFaultStage stage) =>
-      _strictRead(context, stage, trustBackend: backend);
+      _runStrict(context, stage, context.now, trustBackend: backend);
   final start = read(ClockFaultStage.admission);
   // `now()` enforces monotonicity against `start` on this context, so
   // the difference is never negative and never clamped.
@@ -576,11 +547,15 @@ Future<StrictSyncedTime> _getTimeStrict({
     // Keep this first reading as the upper bound: a later read could
     // catch up with an out-of-order receipt and hide the regression.
     final returned = read(ClockFaultStage.awaitResult);
-    final receipt = _attributeReceipt(
+    final receipt = _runStrict(
       context,
-      sample,
-      notBefore: dispatched,
-      notAfter: returned,
+      ClockFaultStage.attribution,
+      () => attributeStrictReceipt(
+        context,
+        sample,
+        notBefore: dispatched,
+        notAfter: returned,
+      ),
       trustBackend: backend,
     );
     pacer.landed(sample);
@@ -699,55 +674,17 @@ TrustBackend? _errorTrustBackend(NtsError err) => switch (err) {
   NtsErrorAbiMismatch() => null,
 };
 
-StrictReading _strictRead(
+T _runStrict<T>(
   StrictClockContext context,
-  ClockFaultStage stage, {
+  ClockFaultStage stage,
+  T Function() body, {
   TrustBackend? trustBackend,
 }) {
   try {
-    return context.now();
+    return body();
   } on StrictClockError catch (fault, stack) {
     Error.throwWithStackTrace(
       _clockFaultError(context, stage, fault, trustBackend: trustBackend),
-      stack,
-    );
-  }
-}
-
-Duration _strictElapsed(
-  StrictClockContext context,
-  StrictReading earlier,
-  ClockFaultStage stage,
-) {
-  try {
-    return context.elapsedSince(earlier);
-  } on StrictClockError catch (fault, stack) {
-    Error.throwWithStackTrace(_clockFaultError(context, stage, fault), stack);
-  }
-}
-
-StrictReading _attributeReceipt(
-  StrictClockContext context,
-  NtsTimeSample sample, {
-  required StrictReading notBefore,
-  required StrictReading notAfter,
-  TrustBackend? trustBackend,
-}) {
-  try {
-    return attributeStrictReceipt(
-      context,
-      sample,
-      notBefore: notBefore,
-      notAfter: notAfter,
-    );
-  } on StrictClockError catch (fault, stack) {
-    Error.throwWithStackTrace(
-      _clockFaultError(
-        context,
-        ClockFaultStage.attribution,
-        fault,
-        trustBackend: trustBackend,
-      ),
       stack,
     );
   }

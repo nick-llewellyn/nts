@@ -250,48 +250,14 @@ class NtsClient {
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
     VerificationTime? verificationTime,
     StrictClockContext? context,
-  }) => _query(
+  }) => _dispatchQuery(
     spec: spec,
     timeout: timeout,
     dnsConcurrencyCap: dnsConcurrencyCap,
     bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
-  );
-
-  // [query] with the per-attempt limit `getTime` needs; see `_dispatch`.
-  Future<NtsTimeSample> _query({
-    required NtsServerSpec spec,
-    required Duration timeout,
-    required int dnsConcurrencyCap,
-    required int bridgeConcurrencyCap,
-    required VerificationTime? verificationTime,
-    required StrictClockContext? context,
-    Duration? attemptLimit,
-  }) => _dispatch(
-    spec: spec,
-    timeout: timeout,
-    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
-    verificationTime: verificationTime,
-    context: context,
-    attemptLimit: attemptLimit,
     client: _inner,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
-        _publicSample(
-          budget != null
-              ? await budget.query(
-                  client: _inner,
-                  spec: ffiSpec,
-                  dnsConcurrencyCap: dnsConcurrencyCap,
-                  verificationTime: ffiVerificationTime,
-                )
-              : await _inner.query(
-                  spec: ffiSpec,
-                  timeoutMs: ffiTimeoutMs,
-                  dnsConcurrencyCap: dnsConcurrencyCap,
-                  verificationTime: ffiVerificationTime,
-                ),
-        ),
   );
 
   /// Per-client equivalent of the top-level [ntsWarmCookies]. Forces
@@ -326,29 +292,14 @@ class NtsClient {
     int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
     VerificationTime? verificationTime,
     StrictClockContext? context,
-  }) => _dispatch(
+  }) => _dispatchWarmCookies(
     spec: spec,
     timeout: timeout,
-    caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
     verificationTime: verificationTime,
     context: context,
     client: _inner,
-    call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
-        _publicWarm(
-          budget != null
-              ? await budget.warmCookies(
-                  client: _inner,
-                  spec: ffiSpec,
-                  dnsConcurrencyCap: dnsConcurrencyCap,
-                  verificationTime: ffiVerificationTime,
-                )
-              : await _inner.warmCookies(
-                  spec: ffiSpec,
-                  timeoutMs: ffiTimeoutMs,
-                  dnsConcurrencyCap: dnsConcurrencyCap,
-                  verificationTime: ffiVerificationTime,
-                ),
-        ),
   );
 
   /// Per-client equivalent of the top-level [ntsGetTime]: one-call

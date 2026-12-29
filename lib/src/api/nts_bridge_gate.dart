@@ -137,7 +137,7 @@ Future<T> _withBridgeSlot<T>({
     // queue wait it could never have been charged for.
     enqueued = context == null
         ? null
-        : _strictRead(context, ClockFaultStage.admission);
+        : _runStrict(context, ClockFaultStage.admission, context.now);
     queueStartMicros = MonotonicClock.instance.nowMicros();
     final waiter = _BridgeWaiter(
       bridgeConcurrencyCap,
@@ -160,9 +160,7 @@ Future<T> _withBridgeSlot<T>({
     }
     // `_sweepBridgeQueue` increments `_bridgeInFlight` on this call's
     // behalf before completing the future, so both branches converge
-    // holding exactly one slot. No per-waiter cancellation is needed
-    // on either exit: an admitted or expired entry is dropped by the
-    // next compaction pass.
+    // holding exactly one slot.
     await waiter.admitted.future;
   }
   // The slot is held from here: every exit, including a strict read
@@ -178,7 +176,11 @@ Future<T> _withBridgeSlot<T>({
       remainingTimeout = enqueued == null
           ? timeout - MonotonicClock.instance.elapsedSince(queueStartMicros)
           : timeout -
-                _strictElapsed(context!, enqueued, ClockFaultStage.admission);
+                _runStrict(
+                  context!,
+                  ClockFaultStage.admission,
+                  () => context.elapsedSince(enqueued!),
+                );
     }
     if (remainingTimeout < const Duration(milliseconds: 1)) {
       // The slot was granted at (or a scheduling beat past) the exact
@@ -242,7 +244,6 @@ void _failBridgeQueue(Object error) {
   _bridgeSweep?.cancel();
   _bridgeSweep = null;
   for (final waiter in _bridgeQueue) {
-    if (waiter.admitted.isCompleted) continue;
     final context = waiter.context;
     waiter.admitted.completeError(
       context == null
@@ -321,10 +322,6 @@ void _sweepBridgeQueue() {
   var nearestMicros = 0;
   for (var i = 0; i < _bridgeQueue.length; i++) {
     final waiter = _bridgeQueue[i];
-    if (waiter.admitted.isCompleted) {
-      // Already resolved by an earlier pass in this same turn. Drop.
-      continue;
-    }
     switch (_bridgeWaiterVerdict(waiter, nowMicros)) {
       case _WaiterVerdict.expired:
         // Budget spent while queued. Expiring here rather than
