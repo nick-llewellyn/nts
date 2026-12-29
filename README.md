@@ -832,15 +832,15 @@ controls include:
   254-byte absolute FQDNs with a trailing root dot): invalid redirects
   are rejected as `NtsError.keProtocol` before the redirect value is
   logged or NTP I/O starts (without echoing raw server bytes), and a
-  `Port` redirect of `0` is rejected as `NtsError.keProtocol`. When a
+  `Port` redirect of `0` is rejected as `NtsError.keProtocol`. That is
+  syntax only: valid redirects are accepted, and syntax checks say
+  nothing about *which* valid names or addresses are acceptable. When a
   valid `Server` record carries a domain name (rather than an IP
   literal), DNS resolution treats it as an FQDN per RFC 8915 §4.1.7
   by appending a trailing root dot if absent so OS resolver search
   lists cannot redirect the NTP leg (servers targeting a static or
   loopback endpoint should advertise an IP literal or an FQDN
-  resolvable without search expansion). That is
-  syntax only: valid redirects are accepted, and syntax checks say
-  nothing about *which* valid names or addresses are acceptable.
+  resolvable without search expansion).
 - **Port checks gate only the KE handshake** — the wrapper rejects
   caller-supplied ports outside `1..65535` as `NtsError.invalidSpec`,
   and gating the port at the application layer constrains only the
