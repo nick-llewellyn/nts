@@ -9,8 +9,9 @@ use zeroize::Zeroizing;
 
 /// Hard cap on a single NTS-KE message we'll accept on the wire.
 ///
-/// RFC 8915 does not specify a numeric limit; 64 KiB is generous for the
-/// typical 8-cookie response (~1 KiB) while bounding memory use.
+/// RFC 8915 §4 states that clients SHOULD accept NTS-KE responses of at
+/// least 65,536 octets (64 KiB). Real-world 8-cookie responses are ~1 KiB;
+/// capping at 64 KiB satisfies the RFC floor while bounding memory use.
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 
 /// Record-type identifiers from the IANA registry (RFC 8915 §7.5).
@@ -188,6 +189,13 @@ impl fmt::Display for ErrorCode {
 /// the `Unknown(u16)` catch-all today; the typed wrapper exists so
 /// future registry additions can be promoted to named variants
 /// without changing every call site.
+///
+/// Deliberate deviation from RFC 8915 §4.1.4: the RFC states that a
+/// client receiving an unrecognized warning code MUST treat it as an
+/// error. This client intentionally accepts Warning records, logs them
+/// at `WARN`, and surfaces the raw codes on `KeOutcome::warnings` /
+/// `keWarnings` rather than aborting the handshake (see
+/// `ke::validate_response` and `api::nts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WarningCode {
     /// Any code observed on the wire. The IANA registry is empty

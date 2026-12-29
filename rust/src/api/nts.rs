@@ -50,6 +50,7 @@
 //! orthogonal to the per-host session table that `NtsClient` owns
 //! and is unaffected by the per-client refactor.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -459,16 +460,20 @@ pub struct NtsTimeSample {
     /// 8915, so a non-empty list today means the peer sent a code
     /// this client cannot interpret.
     ///
+    /// Deliberate deviation from RFC 8915 §4.1.4: the RFC requires
+    /// clients to treat unrecognized warning codes as errors. This
+    /// client instead logs them at `WARN` and surfaces the codes here
+    /// without failing the handshake so callers can inspect or reject
+    /// them per their own policy without breaking when servers adopt
+    /// future IANA warning codes.
+    ///
     /// A warning is a property of the *handshake*, not of this call,
     /// so — like `trust_backend` and unlike `phase_timings` — the
     /// value follows the original handshake across cached-session
     /// queries rather than resetting to empty. Every sample drawn
     /// from a session whose KE response carried warnings reports
     /// them, so a caller polling in steady state cannot miss them by
-    /// having started after the cookie pool went warm. Codes are
-    /// surfaced rather than acted on: nothing here fails a query,
-    /// since by definition a warning did not stop the handshake.
-    /// New in 9.0.
+    /// having started after the cookie pool went warm. New in 9.0.
     pub ke_warnings: Vec<u16>,
     /// IANA TLS Supported Group ID negotiated for the NTS-KE TLS 1.3
     /// key exchange (for example `0x001d` = `X25519`, `0x0017` =
@@ -514,6 +519,11 @@ pub struct NtsWarmCookiesOutcome {
     /// in practice — the IANA registry has no assignments as of RFC
     /// 8915 — so a non-empty list means the peer sent a code this
     /// client cannot interpret.
+    ///
+    /// Deliberate deviation from RFC 8915 §4.1.4: the RFC requires
+    /// clients to treat unrecognized warning codes as errors, whereas
+    /// this client logs them at `WARN` and surfaces them here without
+    /// failing the handshake.
     ///
     /// Unlike [`NtsTimeSample::ke_warnings`] there is no cached-path
     /// nuance to state: this call always performs a fresh handshake,
@@ -1870,7 +1880,14 @@ enum NtpAddress {
     /// first, since §4.1.7 asks a server that names an NTP host to
     /// name one reachable in the KE session's family. `ke_peer` is
     /// `None` when the KE connection's peer address is unknown.
-    Lookup { ke_peer: Option<IpAddr> },
+    /// `from_server_record` is `true` when `ntpv4_host` came from an
+    /// RFC 8915 §4.1.7 Server Negotiation record, in which case domain
+    /// names are resolved with a trailing `.` so OS resolver search
+    /// lists cannot redirect them.
+    Lookup {
+        ke_peer: Option<IpAddr>,
+        from_server_record: bool,
+    },
 }
 
 impl NtpAddress {
@@ -1879,6 +1896,7 @@ impl NtpAddress {
             Some(peer) if !ntpv4_server_record => Self::KePeer(peer),
             _ => Self::Lookup {
                 ke_peer: ke_peer.map(|p| p.ip()),
+                from_server_record: ntpv4_server_record,
             },
         }
     }
@@ -3729,6 +3747,10 @@ where
     // against that registry.
     let ke_warnings: Vec<u16> = outcome.warnings.iter().map(|w| w.as_u16()).collect();
     if !ke_warnings.is_empty() {
+        // Deliberate deviation from RFC 8915 §4.1.4 (nts-lge4.10 /
+        // NTS-264): §4.1.4 says unrecognized warning codes MUST be
+        // treated as errors, whereas this client keeps the handshake,
+        // logs at `warn`, and surfaces the raw codes on `keWarnings`.
         // The handshake succeeded despite these, so this is not an
         // error path. Logged at `warn` because an unrecognised code
         // means the peer is signalling something this client version
@@ -5507,9 +5529,18 @@ where
             peer.set_port(port);
             (vec![peer], 0)
         }
-        NtpAddress::Lookup { ke_peer } => {
-            let (mut candidates, dns_micros) =
-                resolve_ntp_host(&deadline, host, port, dns_concurrency_cap, lookup)?;
+        NtpAddress::Lookup {
+            ke_peer,
+            from_server_record,
+        } => {
+            let (mut candidates, dns_micros) = resolve_ntp_host(
+                &deadline,
+                host,
+                port,
+                from_server_record,
+                dns_concurrency_cap,
+                lookup,
+            )?;
             if let Some(peer) = ke_peer {
                 // Stable, so the resolver's order holds within each family.
                 candidates.sort_by_key(|a| a.is_ipv6() != peer.is_ipv6());
@@ -5573,6 +5604,27 @@ where
     })
 }
 
+/// Normalize an NTP host for DNS resolution.
+///
+/// RFC 8915 §4.1.7 states that when an NTPv4 Server Negotiation record
+/// contains a domain name, "the recipient MUST treat it as a FQDN, e.g.,
+/// by making sure it ends with a dot" so OS resolver search lists cannot
+/// redirect it. When `from_server_record` is `true` and `host` is a
+/// non-empty domain name (not an IPv4/IPv6 literal and not already
+/// ending in `.`), this appends a trailing `.` for DNS lookup only,
+/// leaving stored/logged `ntpv4_host` values unchanged.
+fn ntp_lookup_host(host: &str, from_server_record: bool) -> Cow<'_, str> {
+    if from_server_record
+        && !host.is_empty()
+        && !host.ends_with('.')
+        && host.parse::<IpAddr>().is_err()
+    {
+        Cow::Owned(format!("{host}."))
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 /// Bounded lookup of the NTP host for [`bind_connected_udp_using`]'s
 /// [`NtpAddress::Lookup`] case. Returns the resolved candidates, never
 /// empty, and the wall-clock microseconds the lookup took.
@@ -5580,6 +5632,7 @@ fn resolve_ntp_host<F>(
     deadline: &UdpDeadline<'_>,
     host: &str,
     port: u16,
+    from_server_record: bool,
     dns_concurrency_cap: usize,
     lookup: F,
 ) -> Result<(Vec<SocketAddr>, i64), NtsError>
@@ -5628,8 +5681,9 @@ where
             },
         }
     };
+    let lookup_host = ntp_lookup_host(host, from_server_record);
     let pending =
-        resolve_with_global(host, port, dns_concurrency_cap, lookup).map_err(dns_error)?;
+        resolve_with_global(&lookup_host, port, dns_concurrency_cap, lookup).map_err(dns_error)?;
     let candidates = pending
         .wait(deadline.remaining_or_timeout(TimeoutPhase::DnsTimeout)?)
         .map_err(dns_error)?;

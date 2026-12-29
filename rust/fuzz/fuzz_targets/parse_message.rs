@@ -19,9 +19,9 @@
 //! `parse_message` is the second of three attacker-facing parsers
 //! identified in bd nts-y6y. The bytes parsed here have passed TLS
 //! authentication but originate at the NTS-KE server (a malicious
-//! operator or a compromised CA could control them). The PR #40
-//! 16 KiB read cap bounds total throughput; this harness exercises
-//! the per-record decode path itself.
+//! operator or a compromised CA could control them). The 64 KiB
+//! streaming read cap (`NTS_KE_READ_BUDGET`) bounds total throughput;
+//! this harness exercises the per-record decode path itself.
 //!
 //! Seed corpus (`corpus/parse_message/`, committed):
 //!

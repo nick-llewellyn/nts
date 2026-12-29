@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::records::{
     aead, parse_message, record_type, serialize_message, CodecError, ErrorCode, Record, RecordKind,
-    WarningCode, NEXT_PROTO_NTPV4,
+    WarningCode, MAX_MESSAGE_BYTES, NEXT_PROTO_NTPV4,
 };
 
 /// RFC 8915 §5.1 fixed exporter label.
@@ -40,26 +40,18 @@ const DEFAULT_NTPV4_PORT: u16 = 123;
 /// IANA "NTS Key Establishment" ALPN protocol identifier (RFC 8915 §4).
 const ALPN_NTSKE: &[u8] = b"ntske/1";
 
-/// Per-handshake streaming-read budget for the NTS-KE response. The
-/// codec ([`super::records::parse_message`]) caps individual messages
-/// at [`super::records::MAX_MESSAGE_BYTES`] (64 KiB, the RFC 8915
-/// §4.1.4 upper bound for a *valid* message), but real NTS-KE
-/// responses from public servers (Cloudflare, Netnod, NTS.net.nz) are
-/// well under 1 KiB. A belt-and-braces deployment ceiling well below
-/// the codec ceiling keeps a malicious or buggy server from forcing
-/// the read accumulator in [`read_to_end_capped`] to grow toward the
-/// 64 KiB limit on every failed handshake — 64 KiB × N concurrent
-/// handshakes is a memory-pressure vector on a memory-constrained
-/// mobile process. Comparable Rust NTS implementations cap the
-/// streaming layer at 4 KiB
-/// (`ntpd-rs::ntp-proto::nts::messages::MAX_MESSAGE_SIZE`); 16 KiB is
-/// a more permissive ceiling that still rejects oversized responses
-/// in the streaming layer before the codec sees them. The codec
-/// ceiling stays at [`super::records::MAX_MESSAGE_BYTES`] because the
-/// codec is also reachable from non-streaming entry points (tests,
-/// file-based inputs) where the RFC's per-message bound is the right
-/// cap.
-pub const NTS_KE_READ_BUDGET: usize = 16_384;
+/// Per-handshake streaming-read budget for the NTS-KE response.
+///
+/// RFC 8915 §4 states that clients SHOULD accept NTS-KE responses of at
+/// least 65,536 octets (64 KiB). Setting the streaming ceiling equal to
+/// [`super::records::MAX_MESSAGE_BYTES`] satisfies that floor while
+/// rejecting oversized responses mid-stream in [`read_to_end_capped`]
+/// before [`super::records::parse_message`] runs. Singleflight in
+/// `crate::api::nts` already coalesces concurrent handshakes per server,
+/// and the accumulator is pre-allocated once inside [`Zeroizing`] and
+/// dropped immediately after `parse_message`, bounding per-handshake
+/// heap usage without reallocating decrypted cookie bytes.
+pub const NTS_KE_READ_BUDGET: usize = MAX_MESSAGE_BYTES;
 
 /// RFC 8915 §3 — "TLS 1.3 [RFC8446] is the minimum version of TLS that
 /// MUST be supported. Earlier versions of TLS MUST NOT be negotiated."
@@ -936,6 +928,11 @@ pub struct KeOutcome {
     /// observed code rides through `WarningCode::Unknown(u16)` and the
     /// raw value is recoverable via `WarningCode::as_u16` / the
     /// `Display` rendering (bd nts-zqn).
+    ///
+    /// Deliberate deviation from RFC 8915 §4.1.4: the RFC states that
+    /// unrecognized warning codes MUST be treated as errors, whereas
+    /// this client logs and surfaces them without failing the
+    /// handshake.
     pub warnings: Vec<WarningCode>,
     /// Microsecond-resolution per-phase wall-clock breakdown of the
     /// handshake. `0` for any phase the call did not enter (e.g.
@@ -1166,16 +1163,18 @@ pub enum KeError {
     /// [`Self::DuplicateServer`].
     DuplicatePort,
     /// Streaming-read accumulator in [`read_to_end_capped`] would
-    /// exceed [`NTS_KE_READ_BUDGET`] if the next chunk were appended.
-    /// `received` is the post-append length the offending read would
-    /// have produced; `cap` is the budget that was tripped. Distinct
-    /// from `Codec(CodecError::MessageTooLarge)` (which fires at the
-    /// 64 KiB RFC ceiling, an order of magnitude higher) so callers
-    /// can tell a streaming-layer DoS guard from a parser-level
-    /// rejection of a genuinely oversized but valid-shaped message.
-    /// Distinct from `PhaseTimeout(KeRecordIo)` so callers can tell
-    /// server misbehaviour (sending too much) from network latency
-    /// (sending too slowly).
+    /// exceed [`NTS_KE_READ_BUDGET`] (64 KiB, matching
+    /// [`super::records::MAX_MESSAGE_BYTES`] and the RFC 8915 §4 floor)
+    /// if the next chunk were appended. `received` is the post-append
+    /// length the offending read would have produced; `cap` is the
+    /// budget that was tripped. Distinct from
+    /// `Codec(CodecError::MessageTooLarge)` (which enforces the same
+    /// 64 KiB ceiling for non-streaming/direct `parse_message` callers)
+    /// so callers can tell a streaming-layer mid-read abort from a
+    /// parser-level rejection, and distinct from
+    /// `PhaseTimeout(KeRecordIo)` so callers can tell server
+    /// misbehaviour (sending too much) from network latency (sending
+    /// too slowly).
     ResponseTooLarge {
         received: usize,
         cap: usize,
@@ -1743,6 +1742,14 @@ pub(crate) fn validate_response(
         return Err(KeError::ZeroPort);
     }
     let ntpv4_port = redirect_port.unwrap_or(DEFAULT_NTPV4_PORT);
+    // Deliberate deviation from RFC 8915 §4.1.4 (nts-lge4.10 / NTS-264):
+    // §4.1.4 defines no warning codes and says clients MUST treat
+    // unrecognized warning codes as errors. Rather than aborting an
+    // otherwise valid handshake if a server emits a future or
+    // experimental warning code, we accept Warning records here and
+    // have `api::nts::establish_session` log them at `WARN` and expose
+    // the raw codes on `keWarnings` so callers can inspect or reject
+    // them according to their own policy.
     let warnings = records
         .iter()
         .filter_map(|r| match r.kind {
@@ -3236,7 +3243,7 @@ fn send_close_notify_best_effort(
 /// socket operation, even when a single `stream.read` spans several TLS
 /// fragments.
 ///
-/// The accumulator is allocated once at [`NTS_KE_READ_BUDGET`] (16 KiB)
+/// The accumulator is allocated once at [`NTS_KE_READ_BUDGET`] (64 KiB)
 /// inside [`Zeroizing`] so it never reallocates while growing and wipes
 /// every decrypted cookie byte on drop across both success and error paths;
 /// the 4 KiB stack read chunk is likewise wrapped in [`Zeroizing`]. The

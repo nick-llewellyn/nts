@@ -33,7 +33,7 @@ pub const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 /// (the `ntpd-rs` reference cookie encoding is 104 for AES-SIV-CMAC-256).
 ///
 /// Without a client-side bound, a cookie is limited only by the enclosing
-/// message: up to [`super::ke::NTS_KE_READ_BUDGET`] (16 KiB) from a KE
+/// message: up to [`super::ke::NTS_KE_READ_BUDGET`] (64 KiB) from a KE
 /// response, or the datagram size from an NTP reply. That length then
 /// propagates into the *next* request, because
 /// [`super::ntp::build_client_request`] sizes each NTS Cookie Placeholder

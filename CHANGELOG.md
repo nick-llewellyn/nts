@@ -287,6 +287,22 @@ tarball.
   `host=<KE host:port>` layout, so log filters matching the old
   `host=<KE host:port>` format should be updated
   ([#543](https://github.com/nick-llewellyn/nts/pull/543)).
+- **NTS-KE now accepts responses up to 64 KiB (RFC 8915 §4), resolves
+  `Server`-record domain names as FQDNs with a trailing dot
+  (RFC 8915 §4.1.7), and documents Warning-record acceptance as a
+  deliberate deviation from RFC 8915 §4.1.4.** Previously, the KE
+  streaming reader (`NTS_KE_READ_BUDGET`) rejected valid responses
+  between 16 KiB and 64 KiB, and domain names returned in NTPv4
+  `Server` negotiation records were passed to DNS lookup without a
+  trailing root dot (allowing OS DNS search lists to redirect them).
+  `NTS_KE_READ_BUDGET` now matches the 64 KiB (`65_536`-octet)
+  `MAX_MESSAGE_BYTES` floor recommended by RFC 8915 §4, `Server`-record
+  domain names (non-IP literals without a trailing `.`) have a trailing
+  `.` appended at DNS lookup time while leaving stored/logged host
+  values unchanged, and `README.md` plus `keWarnings` API docs record
+  that accepting, logging, and surfacing unrecognized Warning codes
+  rather than failing the handshake is an intentional deviation from
+  RFC 8915 §4.1.4.
 
 ### Changed
 
