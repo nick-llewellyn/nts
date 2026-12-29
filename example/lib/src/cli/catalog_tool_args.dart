@@ -36,10 +36,8 @@ import '../state/nts_format.dart'
         parseCryptoPolicy,
         parseTrustBackend,
         parseTrustMode,
-        registerCustomRootsForWipe,
         trustRootsArgsError,
-        wipeAndDeregisterCustomRoots,
-        wipeRegisteredCustomRoots;
+        wipeCustomRoots;
 import 'bridge_loader.dart' show initBridge;
 
 const int kDefaultPort = 4460;
@@ -50,6 +48,143 @@ const int kDefaultOffsetThresholdMs = 1000;
 
 /// Exit code for any argument/IO usage failure (mirrors both tools).
 const int kExitUsage = 64;
+
+/// Add the trust, crypto, and DNS-cap options shared across all CLI tools.
+void addSharedPolicyOptions(
+  ArgParser parser, {
+  required String dnsCapHelp,
+  required String trustModeHelp,
+  required String requireTrustBackendHelp,
+}) {
+  parser
+    ..addOption('dns-cap', help: dnsCapHelp)
+    ..addOption(
+      'trust-mode',
+      allowed: kTrustModeFlagValues,
+      help: trustModeHelp,
+    )
+    ..addOption(
+      'custom-roots',
+      help:
+          'Path to a PEM certificate bundle or a single DER-encoded '
+          'certificate. Required by --trust-mode=custom, and rejected '
+          'with every other mode.',
+    )
+    ..addOption(
+      'crypto-policy',
+      allowed: kCryptoPolicyFlagValues,
+      help:
+          'Cryptographic policy for every handshake this run initiates '
+          '(standard: hybrid PQ preferred with classical fallback; '
+          'strict-post-quantum: ML-KEM key exchange, 256-bit TLS 1.3 '
+          'cipher suites, and 256-bit NTS AEADs [17, 31] only).',
+    )
+    ..addOption(
+      'require-trust-backend',
+      allowed: kTrustBackendFlagValues,
+      help: requireTrustBackendHelp,
+    );
+}
+
+/// Resolved policy options parsed from [ArgResults].
+typedef CliPolicyArgs = ({
+  TrustMode trustMode,
+  List<int>? customRoots,
+  CryptoPolicy cryptoPolicy,
+  TrustBackend? requiredBackend,
+});
+
+/// Parse `--trust-mode`, `--crypto-policy`, `--require-trust-backend`, and
+/// `--custom-roots`, and validate the trust-mode / custom-roots pairing.
+CliPolicyArgs parseCliPolicyArgs(
+  ArgResults args, {
+  required Never Function(String message) onUsageError,
+}) {
+  // `allowed:` on the enum options means the parser has already rejected
+  // anything outside their value sets; the `??` arms keep locals non-null.
+  final trustModeRaw = args['trust-mode'] as String?;
+  final trustMode = trustModeRaw == null
+      ? TrustMode.platformWithFallback
+      : parseTrustMode(trustModeRaw) ?? TrustMode.platformWithFallback;
+  final cryptoPolicyRaw = args['crypto-policy'] as String?;
+  final cryptoPolicy = cryptoPolicyRaw == null
+      ? CryptoPolicy.standard
+      : parseCryptoPolicy(cryptoPolicyRaw) ?? CryptoPolicy.standard;
+  final requiredBackendRaw = args['require-trust-backend'] as String?;
+  final requiredBackend = requiredBackendRaw == null
+      ? null
+      : parseTrustBackend(requiredBackendRaw);
+
+  final customRootsPath = args['custom-roots'] as String?;
+  List<int>? customRoots;
+  if (customRootsPath != null) {
+    try {
+      customRoots = File(customRootsPath).readAsBytesSync();
+    } on FileSystemException catch (e) {
+      onUsageError('--custom-roots: ${e.message}');
+    }
+  }
+  final pairingError = trustRootsArgsError(
+    trustMode: trustMode,
+    customRoots: customRoots,
+  );
+  if (pairingError != null) {
+    wipeCustomRoots(customRoots);
+    onUsageError(pairingError);
+  }
+
+  return (
+    trustMode: trustMode,
+    customRoots: customRoots,
+    cryptoPolicy: cryptoPolicy,
+    requiredBackend: requiredBackend,
+  );
+}
+
+/// Size the DNS and bridge admission caps to [fanOut] so a batch cannot
+/// self-saturate the mobile-sized defaults.
+({int dnsCap, int bridgeCap}) resolveCliConcurrencyCaps({
+  required int fanOut,
+  int? dnsCapOverride,
+}) => (
+  dnsCap:
+      dnsCapOverride ??
+      (fanOut > kDefaultDnsConcurrencyCap ? fanOut : kDefaultDnsConcurrencyCap),
+  bridgeCap: fanOut > kDefaultBridgeConcurrencyCap
+      ? fanOut
+      : kDefaultBridgeConcurrencyCap,
+);
+
+/// Mint a batch-scoped [NtsClient] when the caller asked for a non-default
+/// policy, wiping [customRoots] in place once copied. Returns `null` for the
+/// default policy so callers stay on the package's singleton client.
+NtsClient? mintCliClient({
+  required TrustMode trustMode,
+  required List<int>? customRoots,
+  required CryptoPolicy cryptoPolicy,
+}) {
+  if (trustMode == TrustMode.platformWithFallback &&
+      customRoots == null &&
+      cryptoPolicy == CryptoPolicy.standard) {
+    return null;
+  }
+  NtsError? constructionError;
+  try {
+    return NtsClient(
+      trustMode: trustMode,
+      customRoots: customRoots,
+      cryptoPolicy: cryptoPolicy,
+    );
+  } on NtsError catch (err) {
+    constructionError = err;
+  } finally {
+    // The constructor has either copied or rejected the bytes; wipe the
+    // caller-side buffer before returning or exiting.
+    wipeCustomRoots(customRoots);
+  }
+  stderr.writeln('argument error: ${describeError(constructionError)}');
+  exit(kExitUsage);
+}
 
 /// Add the probe flags shared by both catalog tools to [parser].
 void addCommonProbeOptions(ArgParser parser) {
@@ -82,60 +217,36 @@ void addCommonProbeOptions(ArgParser parser) {
       'offset-threshold-ms',
       defaultsTo: '$kDefaultOffsetThresholdMs',
       help: 'Flag a host non-standard if |clock offset| exceeds this.',
-    )
-    ..addOption(
-      'dns-cap',
-      help:
-          'Ceiling on the package\'s process-wide pool of in-flight '
-          'DNS resolver workers (package default: '
-          '$kDefaultDnsConcurrencyCap, sized for mobile). If omitted, '
-          'sized up to --concurrency so a probe wave cannot '
-          'self-saturate the pool; values below --concurrency can '
-          'surface dnsSaturation fast-fails.',
-    )
-    ..addOption(
-      'trust-mode',
-      allowed: kTrustModeFlagValues,
-      help:
-          'TLS trust-anchor policy for every handshake this run '
-          'initiates. Left at platform-with-fallback, whether by '
-          'omission or passed explicitly, the run goes through the '
-          'package\'s process-wide default client; any non-default '
-          'value mints one call-scoped NtsClient for the whole '
-          'catalog.',
-    )
-    ..addOption(
-      'custom-roots',
-      help:
-          'Path to a PEM certificate bundle or a single DER-encoded '
-          'certificate. Required by --trust-mode=custom, and rejected '
-          'with every other mode.',
-    )
-    ..addOption(
-      'crypto-policy',
-      allowed: kCryptoPolicyFlagValues,
-      help:
-          'Cryptographic policy for every handshake this run initiates '
-          '(standard: hybrid PQ preferred with classical fallback; '
-          'strict-post-quantum: ML-KEM key exchange, 256-bit TLS 1.3 '
-          'cipher suites, and 256-bit NTS AEADs [17, 31] only).',
-    )
-    ..addOption(
-      'require-trust-backend',
-      allowed: kTrustBackendFlagValues,
-      help:
-          'Assert that every call resolves this trust-anchor backend. '
-          'A host whose call resolved a different one is classified as '
-          'a severe KE-stage TrustBackendMismatch failure, making it a '
-          'drop candidate. Checked on a success and on any failure '
-          'that reports a backend; a failure that fired before the '
-          'backend was resolved reports none and keeps its own error '
-          'type. The initial backend is resolved before any network '
-          'I/O, so an unreachable host can mismatch; on Android '
-          'platform-with-hybrid-fallback is the one value observed '
-          'later, once the fallback verifier accepts a chain during '
-          'TLS.',
     );
+  addSharedPolicyOptions(
+    parser,
+    dnsCapHelp:
+        'Ceiling on the package\'s process-wide pool of in-flight '
+        'DNS resolver workers (package default: '
+        '$kDefaultDnsConcurrencyCap, sized for mobile). If omitted, '
+        'sized up to --concurrency so a probe wave cannot '
+        'self-saturate the pool; values below --concurrency can '
+        'surface dnsSaturation fast-fails.',
+    trustModeHelp:
+        'TLS trust-anchor policy for every handshake this run '
+        'initiates. Left at platform-with-fallback, whether by '
+        'omission or passed explicitly, the run goes through the '
+        'package\'s process-wide default client; any non-default '
+        'value mints one call-scoped NtsClient for the whole '
+        'catalog.',
+    requireTrustBackendHelp:
+        'Assert that every call resolves this trust-anchor backend. '
+        'A host whose call resolved a different one is classified as '
+        'a severe KE-stage TrustBackendMismatch failure, making it a '
+        'drop candidate. Checked on a success and on any failure '
+        'that reports a backend; a failure that fired before the '
+        'backend was resolved reports none and keeps its own error '
+        'type. The initial backend is resolved before any network '
+        'I/O, so an unreachable host can mismatch; on Android '
+        'platform-with-hybrid-fallback is the one value observed '
+        'later, once the fallback verifier accepts a chain during '
+        'TLS.',
+  );
 }
 
 /// Add the trailing --library / --mock / --help block to [parser].
@@ -156,19 +267,20 @@ void addBridgeAndHelpFlags(ArgParser parser) {
     ..addFlag('help', abbr: 'h', negatable: false, help: 'Show this help.');
 }
 
-/// Parse a positive-int option, or null if missing/invalid/below [min].
-int? posInt(String? raw, {int min = 1}) {
+/// Parse a positive-int option, or null if missing/invalid/out of range.
+int? posInt(String? raw, {int min = 1, int? max}) {
   final v = int.tryParse(raw ?? '');
-  return (v == null || v < min) ? null : v;
+  return (v == null || v < min || (max != null && v > max)) ? null : v;
 }
 
-/// Print [message] and [usage] to stderr, then exit [kExitUsage].
-///
-/// Wipes any registered `--custom-roots` buffer first: `exit` does not
-/// unwind, so this is the only chance a usage failure raised after the
-/// roots were read gets to clear them.
-Never usageError(String message, {required String usage}) {
-  wipeRegisteredCustomRoots();
+/// Print [message] and [usage] to stderr, wiping [customRoots] if loaded,
+/// then exit [kExitUsage].
+Never usageError(
+  String message, {
+  required String usage,
+  List<int>? customRoots,
+}) {
+  wipeCustomRoots(customRoots);
   stderr.writeln('argument error: $message');
   stderr.writeln(usage);
   exit(kExitUsage);
@@ -368,22 +480,25 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   if (args.rest.length != 1) {
     usageError('expected exactly one <path> to a server list', usage: usage);
   }
-  final port = posInt(args['port'] as String);
-  final timeoutMs = posInt(args['timeout'] as String);
+  final port = posInt(args['port'] as String, max: 65535);
+  final timeoutMs = posInt(args['timeout'] as String, max: kMaxProbeValue);
   final samples = posInt(args['samples'] as String);
-  final concurrency = posInt(args['concurrency'] as String);
+  // This drives the bridge cap even when the DNS cap is explicit.
+  final concurrency = posInt(
+    args['concurrency'] as String,
+    max: kMaxProbeValue,
+  );
   final offsetMs = posInt(args['offset-threshold-ms'] as String, min: 0);
-  if (port == null || port > 65535) {
+  if (port == null) {
     usageError('--port must be 1..65535', usage: usage);
   }
-  if (timeoutMs == null || timeoutMs > kMaxProbeValue) {
+  if (timeoutMs == null) {
     usageError('--timeout must be in 1..$kMaxProbeValue', usage: usage);
   }
   if (samples == null) {
     usageError('--samples must be >= 1', usage: usage);
   }
-  // This drives the bridge cap even when the DNS cap is explicit.
-  if (concurrency == null || concurrency > kMaxProbeValue) {
+  if (concurrency == null) {
     usageError('--concurrency must be in 1..$kMaxProbeValue', usage: usage);
   }
   if (offsetMs == null) {
@@ -392,62 +507,16 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
   final dnsCapRaw = args['dns-cap'] as String?;
   int? dnsCap;
   if (dnsCapRaw != null) {
-    dnsCap = posInt(dnsCapRaw);
-    if (dnsCap == null || dnsCap > kMaxProbeValue) {
+    dnsCap = posInt(dnsCapRaw, max: kMaxProbeValue);
+    if (dnsCap == null) {
       usageError('--dns-cap must be in 1..$kMaxProbeValue', usage: usage);
     }
   }
 
-  // `allowed:` on both trust options means the parser has already
-  // rejected anything outside the two value sets, so the parse helpers
-  // cannot return null here; the `??` arm exists only to keep the local
-  // non-nullable.
-  final trustModeRaw = args['trust-mode'] as String?;
-  final trustMode = trustModeRaw == null
-      ? TrustMode.platformWithFallback
-      : parseTrustMode(trustModeRaw) ?? TrustMode.platformWithFallback;
-  final cryptoPolicyRaw = args['crypto-policy'] as String?;
-  final cryptoPolicy = cryptoPolicyRaw == null
-      ? CryptoPolicy.standard
-      : parseCryptoPolicy(cryptoPolicyRaw) ?? CryptoPolicy.standard;
-  final requiredBackendRaw = args['require-trust-backend'] as String?;
-  final requiredBackend = requiredBackendRaw == null
-      ? null
-      : parseTrustBackend(requiredBackendRaw);
-
-  // Read the roots here so an unreadable path is an argument error
-  // rather than a trust-policy one. `loadAndProbeCatalog` wipes the
-  // buffer once the client has copied it; the package zeroises only its
-  // own FFI-side copy and leaves the caller's list untouched.
-  //
-  // Registering makes every termination site between this read and that
-  // wipe — the checks below, `--per-region`, the catalog load, and
-  // `initBridge` — able to clear the bytes without holding a reference.
-  final customRootsPath = args['custom-roots'] as String?;
-  List<int>? customRoots;
-  if (customRootsPath != null) {
-    try {
-      customRoots = File(customRootsPath).readAsBytesSync();
-    } on FileSystemException catch (e) {
-      usageError('--custom-roots: ${e.message}', usage: usage);
-    }
-    registerCustomRootsForWipe(customRoots);
-  }
-
-  // Pair validation belongs here, not at client construction: the
-  // constructor runs the same check, but only after `initBridge`, so on
-  // a machine with no loadable dylib an invalid pairing would exit with
-  // the bridge-load code instead of the usage code the README documents.
-  // The roots file is checked here for the same reason, and so an
-  // unusable one is one usage error instead of the same failure from
-  // every host in the catalog.
-  final pairingError = trustRootsArgsError(
-    trustMode: trustMode,
-    customRoots: customRoots,
+  final policy = parseCliPolicyArgs(
+    args,
+    onUsageError: (msg) => usageError(msg, usage: usage),
   );
-  if (pairingError != null) {
-    usageError(pairingError, usage: usage);
-  }
 
   return CommonProbeArgs(
     port: port,
@@ -459,10 +528,10 @@ CommonProbeArgs parseCommonProbeArgs(ArgResults args, {required String usage}) {
     useMock: args['mock'] as bool,
     libraryPath: args['library'] as String?,
     path: args.rest.single,
-    trustMode: trustMode,
-    customRoots: customRoots,
-    cryptoPolicy: cryptoPolicy,
-    requiredBackend: requiredBackend,
+    trustMode: policy.trustMode,
+    customRoots: policy.customRoots,
+    cryptoPolicy: policy.cryptoPolicy,
+    requiredBackend: policy.requiredBackend,
   );
 }
 
@@ -483,107 +552,41 @@ class CatalogProbeOutcome {
 /// every host through the shared runner. Exits [kExitUsage] on a
 /// missing/empty/unparseable file (bridge failures exit via `initBridge`).
 Future<CatalogProbeOutcome> loadAndProbeCatalog(CommonProbeArgs common) async {
-  // `parseCommonProbeArgs` registers what it reads, but [common] is
-  // publicly constructible, so a caller can arrive here with roots this
-  // process has never seen. Registering again covers that path and is a
-  // no-op when the buffer is already tracked.
-  registerCustomRootsForWipe(common.customRoots);
+  Never failUsage(String message) {
+    wipeCustomRoots(common.customRoots);
+    stderr.writeln(message);
+    exit(kExitUsage);
+  }
 
-  // Each of these exits precedes the client construction that consumes
-  // the roots, so each has to clear them itself: `exit` does not unwind.
   final file = File(common.path);
   if (!file.existsSync()) {
-    wipeRegisteredCustomRoots();
-    stderr.writeln('error: server list not found at ${common.path}');
-    exit(kExitUsage);
+    failUsage('error: server list not found at ${common.path}');
   }
   final List<NtsServerEntry> entries;
   try {
     entries = parseServerYaml(file.readAsStringSync());
   } catch (e) {
-    wipeRegisteredCustomRoots();
-    stderr.writeln('error: failed to parse ${common.path}: $e');
-    exit(kExitUsage);
+    failUsage('error: failed to parse ${common.path}: $e');
   }
   if (entries.isEmpty) {
-    wipeRegisteredCustomRoots();
-    stderr.writeln('error: ${common.path} parsed to zero servers');
-    exit(kExitUsage);
+    failUsage('error: ${common.path} parsed to zero servers');
   }
 
-  await initBridge(useMock: common.useMock, libraryPath: common.libraryPath);
+  await initBridge(
+    useMock: common.useMock,
+    libraryPath: common.libraryPath,
+    customRoots: common.customRoots,
+  );
 
-  // Size the package's process-wide DNS resolver cap to the host fan-out
-  // so a concurrent probe wave can never self-saturate it: with the
-  // mobile-sized default (kDefaultDnsConcurrencyCap = 4) a `-c 8` run
-  // starves its own excess workers, which fast-fail with
-  // TimeoutPhase.dnsSaturation and get mis-bucketed as `notReplying`.
-  // Each host worker holds at most one in-flight lookup, so a cap equal
-  // to the worker count guarantees every worker a slot; the lower bound
-  // keeps the package default for small `-c`. An explicit `--dns-cap`
-  // overrides the auto-sizing; the help text flags the fast-fail
-  // exposure a below-`-c` value re-opens.
-  final dnsCap =
-      common.dnsCap ??
-      (common.concurrency > kDefaultDnsConcurrencyCap
-          ? common.concurrency
-          : kDefaultDnsConcurrencyCap);
-  // Same sizing for the Dart-side bridge admission gate
-  // (kDefaultBridgeConcurrencyCap = 4): a `-c 8` run would otherwise
-  // queue its excess workers at the gate, charging the queue wait
-  // against each host's probe budget and skewing (or timing out with
-  // TimeoutPhase.bridgeSaturation) measurements the tool would then
-  // mis-attribute to the server. A cap equal to the worker count
-  // guarantees every worker immediate admission.
-  final bridgeCap = common.concurrency > kDefaultBridgeConcurrencyCap
-      ? common.concurrency
-      : kDefaultBridgeConcurrencyCap;
-
-  // Default policy keeps routing through the top-level functions and
-  // the process-wide default client they share, so the path every
-  // pre-existing invocation takes gains no client lifecycle and no new
-  // failure surface. Anything else mints exactly one client for the
-  // whole catalog, which the package documents as safe to share across
-  // concurrent calls. The catch is a backstop: `parseCommonProbeArgs`
-  // already rejects every combination the constructor validates, so it
-  // only fires if the two ever drift.
-  NtsClient? client;
-  if (common.trustMode != TrustMode.platformWithFallback ||
-      common.customRoots != null ||
-      common.cryptoPolicy != CryptoPolicy.standard) {
-    NtsError? constructionError;
-    try {
-      client = NtsClient(
-        trustMode: common.trustMode,
-        customRoots: common.customRoots,
-        cryptoPolicy: common.cryptoPolicy,
-      );
-    } on NtsError catch (err) {
-      constructionError = err;
-    } finally {
-      // The constructor has either consumed the bytes or rejected the
-      // arguments by now — its pair validation throws before the copy —
-      // so nothing downstream still needs them either way. The wipe is
-      // in place, so it also clears the view reachable through `common`
-      // and the `CatalogProbeOutcome.args` this function returns —
-      // those alias the same buffer rather than holding copies of it.
-      // `finally` covers the success path and a non-[NtsError] escape;
-      // the usage exit below is deliberately outside it, because `exit`
-      // terminates the VM without unwinding.
-      //
-      // Scoped to this call's buffer, not the whole registry: this
-      // function suspends at `await initBridge`, so a second concurrent
-      // custom-policy call can be registered by the time we resume, and
-      // a blanket wipe would zero its bytes before its own constructor
-      // reads them. The exits above keep the blanket form — they end
-      // the process, so there is nothing left to starve.
-      wipeAndDeregisterCustomRoots(common.customRoots);
-    }
-    if (constructionError != null) {
-      stderr.writeln('argument error: ${describeError(constructionError)}');
-      exit(kExitUsage);
-    }
-  }
+  final (:dnsCap, :bridgeCap) = resolveCliConcurrencyCaps(
+    fanOut: common.concurrency,
+    dnsCapOverride: common.dnsCap,
+  );
+  final client = mintCliClient(
+    trustMode: common.trustMode,
+    customRoots: common.customRoots,
+    cryptoPolicy: common.cryptoPolicy,
+  );
 
   final List<ServerHealth> report;
   try {

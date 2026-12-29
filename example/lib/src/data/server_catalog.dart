@@ -82,7 +82,7 @@ void requireUniqueHosts(Iterable<String> hosts, {required String source}) {
 NtsServerEntry? _entryFromMap(YamlMap row) {
   final rawHost = row['hostname'];
   if (rawHost is! String || rawHost.isEmpty) return null;
-  final (label, hostUrl) = _splitMarkdownLink(rawHost);
+  final (label, _) = _splitMarkdownLink(rawHost);
   final host = label.trim();
   if (host.isEmpty) return null;
 
@@ -101,7 +101,6 @@ NtsServerEntry? _entryFromMap(YamlMap row) {
 
   return NtsServerEntry(
     hostname: host,
-    displayUrl: hostUrl,
     owner: owner,
     ownerUrl: ownerUrl,
     location: location,

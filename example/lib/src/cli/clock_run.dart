@@ -36,16 +36,24 @@ import '../state/nts_format.dart';
 /// bridge-load exit: no host was contacted.
 const int kExitStrictClockUnavailable = 69;
 
+const Map<ClockMode, String> _clockModeFlags = {
+  ClockMode.legacy: 'legacy',
+  ClockMode.strict: 'strict',
+  ClockMode.compare: 'compare',
+};
+
 /// Accepted `--clock-mode` values, in [ClockMode] declaration order.
-const List<String> kClockModeFlagValues = ['legacy', 'strict', 'compare'];
+final List<String> kClockModeFlagValues = List.unmodifiable(
+  _clockModeFlags.values,
+);
 
 /// Inverse of [kClockModeFlagValues]; `null` for an unrecognised value.
-ClockMode? parseClockMode(String value) => switch (value) {
-  'legacy' => ClockMode.legacy,
-  'strict' => ClockMode.strict,
-  'compare' => ClockMode.compare,
-  _ => null,
-};
+ClockMode? parseClockMode(String value) {
+  for (final entry in _clockModeFlags.entries) {
+    if (entry.value == value) return entry.key;
+  }
+  return null;
+}
 
 /// Whether [mode] runs the strict path, and so needs a resolved
 /// [StrictClockContext].
@@ -319,7 +327,7 @@ Future<({NtsSyncedTime? time, String? kissCode})> _runLegacyHost(
     return (time: time, kissCode: time.kissCode);
   } on NtsError catch (err) {
     final kissCode = err is NtsErrorNtpProtocol ? err.kissCode : null;
-    if (_trustViolation(err, requiredBackend, out, source, spec.host)) {
+    if (reportTrustViolation(err, requiredBackend, out, source, spec.host)) {
       return (time: null, kissCode: kissCode);
     }
     out.failure(source, spec.host, err);
@@ -376,7 +384,7 @@ Future<StrictRun?> runStrictHost(
     );
     return (time: time, context: context);
   } on NtsError catch (err) {
-    if (_trustViolation(err, requiredBackend, out, source, spec.host)) {
+    if (reportTrustViolation(err, requiredBackend, out, source, spec.host)) {
       return null;
     }
     out.failure(source, spec.host, err);
@@ -488,7 +496,7 @@ Future<void> runCompareHost(
 /// When the handshake resolved a backend, the assertion applies to the
 /// failure as much as to a success, so the violation is reported instead
 /// of the symptom it surfaced as. Returns whether it did.
-bool _trustViolation(
+bool reportTrustViolation(
   NtsError err,
   TrustBackend? requiredBackend,
   ClockRunReporter out,

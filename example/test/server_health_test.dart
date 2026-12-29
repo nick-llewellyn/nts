@@ -18,7 +18,6 @@
 // over, the same way `lib/src/mock_api.dart` does.
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
-import 'dart:io' show File;
 import 'dart:typed_data' show Uint16List;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
@@ -67,102 +66,100 @@ ServerHealth _summarize(List<ProbeResult> results) =>
 
 void main() {
   group('summarizeServer — no successful sample', () {
-    test('all dnsSaturation timeouts -> dnsExhausted, not a drop', () {
-      final h = _summarize([
-        _timeout('dnsSaturation'),
-        _timeout('dnsSaturation'),
-      ]);
-      expect(h.verdict, HealthVerdict.dnsExhausted);
-      expect(h.isDropCandidate, isFalse);
-      expect(h.dominantErrorType, 'Timeout(dnsSaturation)');
-      expect(
-        h.reasons.single,
-        contains('each failed probe encountered a local DNS lookup refusal'),
-      );
-      // A failed query can reach the KE host before its NTP-host lookup is
-      // refused, so the reason claims nothing about every lookup.
-      expect(h.reasons.single, isNot(contains('every lookup')));
-      expect(h.successes, 0);
-    });
+    void expectCase(
+      String name,
+      List<ProbeResult> results,
+      HealthVerdict verdict, {
+      String? dominant,
+      bool? isDrop,
+      bool checkZeroSuccess = false,
+      void Function(ServerHealth h)? extra,
+    }) {
+      test(name, () {
+        final h = _summarize(results);
+        expect(h.verdict, verdict);
+        if (isDrop != null) expect(h.isDropCandidate, isDrop);
+        if (dominant != null) expect(h.dominantErrorType, dominant);
+        if (checkZeroSuccess) expect(h.successes, 0);
+        extra?.call(h);
+      });
+    }
 
-    test('all dnsSpawnFailed timeouts -> dnsExhausted, not a drop', () {
-      final h = _summarize([
-        _timeout('dnsSpawnFailed'),
-        _timeout('dnsSpawnFailed'),
-      ]);
-      expect(h.verdict, HealthVerdict.dnsExhausted);
-      expect(h.isDropCandidate, isFalse);
-      expect(h.dominantErrorType, 'Timeout(dnsSpawnFailed)');
-      expect(h.successes, 0);
-    });
-
-    test('mixed resolver-refusal phases -> dnsExhausted, not a drop', () {
-      // Neither phase reached the server, so the wave carries no
-      // evidence about it even though the two refusals have different
-      // probe-side remediations.
-      final h = _summarize([
-        _timeout('dnsSaturation'),
-        _timeout('dnsSpawnFailed'),
-      ]);
-      expect(h.verdict, HealthVerdict.dnsExhausted);
-      expect(h.isDropCandidate, isFalse);
-    });
-
-    test('dnsSpawnFailed mixed with a server-side phase -> drop', () {
-      // A non-resolver outcome means we did get signal about the
-      // server, so the resolver-refusal shortcut must not apply.
-      final h = _summarize([_timeout('dnsSpawnFailed'), _timeout('ntp')]);
-      expect(h.verdict, HealthVerdict.notReplying);
-      expect(h.isDropCandidate, isTrue);
-    });
-
-    test('all generic Network failures -> notReplying drop', () {
-      final h = _summarize([_fail('Network'), _fail('Network')]);
-      expect(h.verdict, HealthVerdict.notReplying);
-      expect(h.isDropCandidate, isTrue);
-      expect(h.dominantErrorType, 'Network');
-    });
-
-    test(
+    expectCase(
+      'all dnsSaturation timeouts -> dnsExhausted, not a drop',
+      [_timeout('dnsSaturation'), _timeout('dnsSaturation')],
+      HealthVerdict.dnsExhausted,
+      isDrop: false,
+      dominant: 'Timeout(dnsSaturation)',
+      checkZeroSuccess: true,
+      extra: (h) {
+        expect(
+          h.reasons.single,
+          contains('each failed probe encountered a local DNS lookup refusal'),
+        );
+        // A failed query can reach the KE host before its NTP-host lookup is
+        // refused, so the reason claims nothing about every lookup.
+        expect(h.reasons.single, isNot(contains('every lookup')));
+      },
+    );
+    expectCase(
+      'all dnsSpawnFailed timeouts -> dnsExhausted, not a drop',
+      [_timeout('dnsSpawnFailed'), _timeout('dnsSpawnFailed')],
+      HealthVerdict.dnsExhausted,
+      isDrop: false,
+      dominant: 'Timeout(dnsSpawnFailed)',
+      checkZeroSuccess: true,
+    );
+    // Neither phase reached the server, so the wave carries no evidence.
+    expectCase(
+      'mixed resolver-refusal phases -> dnsExhausted, not a drop',
+      [_timeout('dnsSaturation'), _timeout('dnsSpawnFailed')],
+      HealthVerdict.dnsExhausted,
+      isDrop: false,
+    );
+    expectCase(
+      'dnsSpawnFailed mixed with a server-side phase -> drop',
+      [_timeout('dnsSpawnFailed'), _timeout('ntp')],
+      HealthVerdict.notReplying,
+      isDrop: true,
+    );
+    expectCase(
+      'all generic Network failures -> notReplying drop',
+      [_fail('Network'), _fail('Network')],
+      HealthVerdict.notReplying,
+      isDrop: true,
+      dominant: 'Network',
+    );
+    expectCase(
       'all dnsTimeout timeouts -> notReplying (only saturation is local)',
-      () {
-        final h = _summarize([_timeout('dnsTimeout'), _timeout('dnsTimeout')]);
-        expect(h.verdict, HealthVerdict.notReplying);
-        expect(h.isDropCandidate, isTrue);
-        expect(h.dominantErrorType, 'Timeout(dnsTimeout)');
-      },
+      [_timeout('dnsTimeout'), _timeout('dnsTimeout')],
+      HealthVerdict.notReplying,
+      isDrop: true,
+      dominant: 'Timeout(dnsTimeout)',
     );
-
-    test('error-severity failure -> nonConforming drop', () {
-      final h = _summarize([_fail('KeProtocol', severe: true)]);
-      expect(h.verdict, HealthVerdict.nonConforming);
-      expect(h.isDropCandidate, isTrue);
-      expect(h.dominantErrorType, 'KeProtocol');
-    });
-
-    test(
+    expectCase(
+      'error-severity failure -> nonConforming drop',
+      [_fail('KeProtocol', severe: true)],
+      HealthVerdict.nonConforming,
+      isDrop: true,
+      dominant: 'KeProtocol',
+    );
+    expectCase(
       'saturation mode but one real no-reply -> notReplying, not exhausted',
-      () {
-        // A single non-saturation outcome means we got *some* signal, so
-        // the host is no longer purely indeterminate even though
-        // saturation is the most common tag.
-        final h = _summarize([
-          _timeout('dnsSaturation'),
-          _timeout('dnsSaturation'),
-          _fail('Network'),
-        ]);
-        expect(h.verdict, HealthVerdict.notReplying);
-        expect(h.isDropCandidate, isTrue);
-        expect(h.dominantErrorType, 'Timeout(dnsSaturation)');
+      [_timeout('dnsSaturation'), _timeout('dnsSaturation'), _fail('Network')],
+      HealthVerdict.notReplying,
+      isDrop: true,
+      dominant: 'Timeout(dnsSaturation)',
+    );
+    expectCase(
+      'empty results -> notReplying with no dominant (defensive)',
+      const [],
+      HealthVerdict.notReplying,
+      extra: (h) {
+        expect(h.dominantErrorType, isNull);
+        expect(h.reasons, isEmpty);
       },
     );
-
-    test('empty results -> notReplying with no dominant (defensive)', () {
-      final h = _summarize(const []);
-      expect(h.verdict, HealthVerdict.notReplying);
-      expect(h.dominantErrorType, isNull);
-      expect(h.reasons, isEmpty);
-    });
   });
 
   group('summarizeServer — KE-stage failures (warm short-circuit)', () {
@@ -269,90 +266,10 @@ void main() {
     });
 
     test('default baselineAeadIds matches Rust OFFERED_AEAD_IDS', () {
-      File resolveRepoFile(String relative) {
-        final fromExample = File('../$relative');
-        if (fromExample.existsSync()) return fromExample;
-        return File(relative);
-      }
-
-      final recordsSource = resolveRepoFile('rust/src/nts/records.rs')
-          .readAsStringSync();
-      final keSource = resolveRepoFile('rust/src/nts/ke.rs').readAsStringSync();
-      final rustOfferedIds = _parseRustOfferedAeadIds(recordsSource, keSource);
-
-      const defaults = HealthThresholds();
-      expect(
-        defaults.baselineAeadIds,
-        equals(rustOfferedIds),
-        reason:
-            'HealthThresholds.baselineAeadIds must match Rust OFFERED_AEAD_IDS '
-            'so servers negotiating any supported AEAD are not misclassified '
-            'as drop candidates',
-      );
-    });
-
-    test('OFFERED_AEAD_IDS parser strips comments, parses literals, and fails '
-        'on unrecognized entries', () {
-      const records = '''
-const NOTE: &'static str = "/* not a comment";
-const RAW: &str = r#"// also not a comment"#;
-const QUOTE: char = '"';
-/*
-pub mod aead {
-    pub const AES_SIV_CMAC_256: u16 = 99;
-}
-*/
-pub mod aead {
-    // pub const COMMENTED: u16 = 99;
-    pub const AES_SIV_CMAC_256: u16 = 15;
-    /* nested /* pub const FAKE: u16 = 88; */ */
-    pub const AES_256_GCM_SIV: u16 = 0x1f;
-}
-''';
-      const keValid = '''
-const NOTE: &'static str = "/* not a comment";
-const RAW: &str = br#"/* still not a comment */"#;
-/// Example comment: const OFFERED_AEAD_IDS: &[u16] = &[99];
-/*
-pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
-    aead::AES_SIV_CMAC_256,
-    99,
-];
-*/
-pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
-    // aead::COMMENTED,
-    aead::AES_SIV_CMAC_256,
-    /* aead::FAKE, ] */
-    aead::AES_256_GCM_SIV,
-    17,
-    0x1e_u16,
-];
-''';
-      expect(
-        _parseRustOfferedAeadIds(records, keValid),
-        equals({15, 31, 17, 30}),
-      );
-
-      const keUnrecognized = '''
-pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
-    aead::AES_SIV_CMAC_256,
-    OTHER_CONST,
-];
-''';
-      expect(
-        () => _parseRustOfferedAeadIds(records, keUnrecognized),
-        throwsFormatException,
-      );
-
-      const keUnknownAead = '''
-pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
-    aead::DOES_NOT_EXIST,
-];
-''';
-      expect(
-        () => _parseRustOfferedAeadIds(records, keUnknownAead),
-        throwsFormatException,
-      );
+      // Paired with `offered_aead_ids_prefer_256_bit_before_128_bit` in
+      // `rust/src/nts/ke/tests.rs` (AES_SIV_CMAC_256=15, AES_SIV_CMAC_512=17,
+      // AES_128_GCM_SIV=30, AES_256_GCM_SIV=31).
+      expect(const HealthThresholds().baselineAeadIds, {15, 17, 30, 31});
     });
   });
 
@@ -515,89 +432,55 @@ pub(crate) const OFFERED_AEAD_IDS: &[u16] = &[
       expect(h.offsetMicros, 250000);
     });
 
-    test('an implausible peer delay suppresses θ instead of judging on '
-        'it', () async {
-      // A non-positive peer delay cannot be a real duration, so it
-      // witnesses an implausible exchange, which leaves θ untrustworthy.
-      // The scripted θ is far outside the ±1s threshold, so propagating
-      // it would eject a server whose own clock was never observed to be
-      // wrong.
-      api.peerDelayMicros = -400;
-      api.offsetMicros = 30000000;
-      final h = await probe();
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.offsetMicros, isNull);
-      expect(h.note, contains('clock offset unavailable'));
-    });
-
-    test('a peer delay modestly above the round trip is not treated as '
-        'a step', () {
-      // T1 shares an anchor with `roundTripMicros`, but the C2S seal
-      // still sits between them and the two quantities come off
-      // different clocks, so a healthy δ can read marginally above the
-      // round trip. The allowance accepts the θ bias that excess
-      // implies — half the pre-send interval — rather than claiming
-      // the sample carries none; suppressing on it would cost the
-      // clock check entirely.
-      api.peerDelayMicros = 1090;
-      api.offsetMicros = 1200;
-      return probe().then((h) {
+    // Peer-delay plausibility gate: allowance is `roundTripMicros + 5 ms`
+    // (1 ms + 5 ms = 6000 µs here), ignoring DNS cost.
+    for (final (name, dnsMicros, peerDelay, offset, expectedOffset) in const [
+      (
+        'an implausible peer delay suppresses θ instead of judging on it',
+        0,
+        -400,
+        30000000,
+        null,
+      ),
+      (
+        'a peer delay modestly above the round trip is not treated as a step',
+        0,
+        1090,
+        1200,
+        1200,
+      ),
+      (
+        'a peer delay far above the round trip suppresses θ',
+        0,
+        3000000,
+        -1500000,
+        null,
+      ),
+      ('θ survives a peer delay exactly at the allowance', 0, 6000, 1200, 1200),
+      (
+        'θ is suppressed one microsecond past the allowance',
+        0,
+        6001,
+        1200,
+        null,
+      ),
+      ("the allowance ignores the sample's DNS cost", 20000, 6001, 1200, null),
+    ]) {
+      test(name, () async {
+        api.dnsMicros = dnsMicros;
+        api.peerDelayMicros = peerDelay;
+        api.offsetMicros = offset;
+        final h = await probe();
         expect(h.verdict, HealthVerdict.healthy);
-        expect(h.offsetMicros, 1200);
-        expect(h.note, isNull);
+        expect(h.offsetMicros, expectedOffset);
+        expect(
+          h.note,
+          expectedOffset == null
+              ? contains('clock offset unavailable')
+              : isNull,
+        );
       });
-    });
-
-    test('a peer delay far above the round trip suppresses θ', () async {
-      // A forward local step adds to δ instead of subtracting, so the
-      // lower bound alone would pass it through while θ is corrupted by
-      // half the step in the opposite direction. The scripted δ is 3 s
-      // against a 1 ms round trip, well past the seal interval the gate
-      // tolerates.
-      api.peerDelayMicros = 3000000;
-      api.offsetMicros = -1500000;
-      final h = await probe();
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.offsetMicros, isNull);
-      expect(h.note, contains('clock offset unavailable'));
-    });
-
-    test('θ survives a peer delay exactly at the allowance', () async {
-      // The bound is `roundTripMicros + 5 ms`: 1 ms + 5 ms against this
-      // fixture. It is inclusive, so the boundary value is the largest
-      // excess the gate still reads as seal cost.
-      api.peerDelayMicros = 6000;
-      api.offsetMicros = 1200;
-      final h = await probe();
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.offsetMicros, 1200);
-      expect(h.note, isNull);
-    });
-
-    test('θ is suppressed one microsecond past the allowance', () async {
-      // Pins the cutoff from the other side, so widening or narrowing
-      // the allowance cannot pass silently.
-      api.peerDelayMicros = 6001;
-      api.offsetMicros = 1200;
-      final h = await probe();
-      expect(h.verdict, HealthVerdict.healthy);
-      expect(h.offsetMicros, isNull);
-      expect(h.note, contains('clock offset unavailable'));
-    });
-
-    test('the allowance ignores the sample\'s DNS cost', () async {
-      // No lookup falls between T1 and the send, so `dnsMicros` cannot
-      // excuse any part of δ and the bound is flat. A 20 ms lookup that
-      // once widened it by exactly that much now buys nothing: the δ
-      // suppressed one test above stays suppressed. Behind a slow
-      // resolver the difference is the whole gate.
-      api.dnsMicros = 20000;
-      api.peerDelayMicros = 6001;
-      api.offsetMicros = 1200;
-      final h = await probe();
-      expect(h.offsetMicros, isNull);
-      expect(h.note, contains('clock offset unavailable'));
-    });
+    }
 
     test('a slow sample can still corroborate a fast one', () async {
       // The window is half the *pair's* summed round trips, not the
@@ -1097,286 +980,3 @@ ffi.PhaseTimings _timings(int dnsMicros) => ffi.PhaseTimings(
   tlsHandshakeMicros: PlatformInt64Util.from(0),
   keRecordIoMicros: PlatformInt64Util.from(0),
 );
-
-/// Parses `pub mod aead { ... }` from `recordsSource` and
-/// `OFFERED_AEAD_IDS: &[u16] = &[ ... ]` from `keSource`.
-///
-/// Strips `//` line comments and nested `/* ... */` block comments across the
-/// full Rust source (respecting string, raw-string, and char literals) before
-/// locating either declaration, accepts both `aead::<NAME>` constants and
-/// decimal/hex `u16` literals, and throws [FormatException] on any unrecognized
-/// or malformed entry.
-Set<int> _parseRustOfferedAeadIds(String recordsSource, String keSource) {
-  final cleanRecords = _stripRustComments(recordsSource);
-  final aeadModMatch = RegExp(
-    r'^[ \t]*pub(?:\([^)]*\))?\s+mod\s+aead\s*\{',
-    multiLine: true,
-  ).firstMatch(cleanRecords);
-  if (aeadModMatch == null) {
-    throw const FormatException('missing `pub mod aead { ... }`');
-  }
-  final aeadBody = _extractBalancedRustBody(
-    cleanRecords,
-    aeadModMatch.end,
-    open: '{',
-    close: '}',
-    label: 'pub mod aead',
-  );
-  final constIds = <String, int>{};
-  for (final m in RegExp(
-    r'pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:\s*u16\s*=\s*([^;]+?)\s*;',
-  ).allMatches(aeadBody)) {
-    final name = m.group(1)!;
-    final value = _parseRustU16Literal(m.group(2)!.trim());
-    if (value == null) {
-      throw FormatException(
-        'unrecognized u16 literal `${m.group(2)}` for aead::$name',
-      );
-    }
-    constIds[name] = value;
-  }
-
-  final cleanKe = _stripRustComments(keSource);
-  final offeredMatch = RegExp(
-    r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+OFFERED_AEAD_IDS\s*:\s*&\[u16\]\s*=\s*&\[',
-    multiLine: true,
-  ).firstMatch(cleanKe);
-  if (offeredMatch == null) {
-    throw const FormatException('missing `OFFERED_AEAD_IDS`');
-  }
-  final offeredBody = _extractBalancedRustBody(
-    cleanKe,
-    offeredMatch.end,
-    open: '[',
-    close: ']',
-    label: 'OFFERED_AEAD_IDS',
-  );
-
-  final segments = offeredBody.split(',').map((s) => s.trim()).toList();
-  if (segments.isNotEmpty && segments.last.isEmpty) {
-    segments.removeLast();
-  }
-  if (segments.isEmpty) {
-    throw const FormatException('OFFERED_AEAD_IDS is empty');
-  }
-
-  final aeadRefPattern = RegExp(r'^aead::([A-Z0-9_]+)$');
-  final ids = <int>{};
-  for (final entry in segments) {
-    if (entry.isEmpty) {
-      throw const FormatException('empty element in OFFERED_AEAD_IDS');
-    }
-    final refMatch = aeadRefPattern.firstMatch(entry);
-    if (refMatch != null) {
-      final name = refMatch.group(1)!;
-      final id = constIds[name];
-      if (id == null) {
-        throw FormatException(
-          'OFFERED_AEAD_IDS references unknown aead::$name',
-        );
-      }
-      ids.add(id);
-      continue;
-    }
-    final literal = _parseRustU16Literal(entry);
-    if (literal != null) {
-      ids.add(literal);
-      continue;
-    }
-    throw FormatException('unrecognized OFFERED_AEAD_IDS entry: `$entry`');
-  }
-  return ids;
-}
-
-bool _isAsciiIdentChar(int codeUnit) =>
-    (codeUnit >= 0x30 && codeUnit <= 0x39) ||
-    (codeUnit >= 0x41 && codeUnit <= 0x5a) ||
-    (codeUnit >= 0x61 && codeUnit <= 0x7a) ||
-    codeUnit == 0x5f;
-
-/// Replaces Rust `//` line comments and nested `/* ... */` block comments with
-/// spaces (preserving newlines) while skipping string, raw-string, and char
-/// literals so comment delimiters inside literals are never misread.
-String _stripRustComments(String source) {
-  final out = StringBuffer();
-  final len = source.length;
-  var i = 0;
-  while (i < len) {
-    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-    if (source[i] == 'r') {
-      final prevIsPrefix =
-          i > 0 && (source[i - 1] == 'b' || source[i - 1] == 'c');
-      final beforeToken = prevIsPrefix ? i - 2 : i - 1;
-      final atTokenStart =
-          beforeToken < 0 || !_isAsciiIdentChar(source.codeUnitAt(beforeToken));
-      if (atTokenStart) {
-        var j = i + 1;
-        while (j < len && source[j] == '#') {
-          j++;
-        }
-        if (j < len && source[j] == '"') {
-          final hashes = j - (i + 1);
-          out.write(source.substring(i, j + 1));
-          i = j + 1;
-          var closed = false;
-          while (i < len) {
-            out.write(source[i]);
-            if (source[i] == '"') {
-              var matched = 0;
-              while (matched < hashes &&
-                  i + 1 + matched < len &&
-                  source[i + 1 + matched] == '#') {
-                matched++;
-              }
-              if (matched == hashes) {
-                for (var k = 0; k < hashes; k++) {
-                  out.write('#');
-                }
-                i += 1 + hashes;
-                closed = true;
-                break;
-              }
-            }
-            i++;
-          }
-          if (!closed) {
-            throw const FormatException('unclosed raw string literal');
-          }
-          continue;
-        }
-      }
-    }
-
-    // Standard, byte, or C string literal: "..."
-    if (source[i] == '"') {
-      out.write('"');
-      i++;
-      var closed = false;
-      while (i < len) {
-        final ch = source[i];
-        out.write(ch);
-        i++;
-        if (ch == '\\' && i < len) {
-          out.write(source[i]);
-          i++;
-          continue;
-        }
-        if (ch == '"') {
-          closed = true;
-          break;
-        }
-      }
-      if (!closed) {
-        throw const FormatException('unclosed string literal');
-      }
-      continue;
-    }
-
-    // Char or byte-char literal without consuming Rust lifetimes ('a, 'static).
-    if (source[i] == "'") {
-      if (i + 2 < len &&
-          source[i + 1] != '\\' &&
-          source[i + 1] != "'" &&
-          source[i + 1] != '\n' &&
-          source[i + 2] == "'") {
-        out.write(source.substring(i, i + 3));
-        i += 3;
-        continue;
-      }
-      if (i + 3 < len && source[i + 1] == '\\') {
-        var j = i + 3;
-        while (j < len && source[j] != "'" && source[j] != '\n') {
-          j++;
-        }
-        if (j < len && source[j] == "'") {
-          out.write(source.substring(i, j + 1));
-          i = j + 1;
-          continue;
-        }
-      }
-    }
-
-    // Line comment: // ... \n
-    if (source[i] == '/' && i + 1 < len && source[i + 1] == '/') {
-      i += 2;
-      while (i < len && source[i] != '\n') {
-        i++;
-      }
-      if (i < len) {
-        out.write('\n');
-        i++;
-      }
-      continue;
-    }
-
-    // Nested block comment: /* ... */
-    if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
-      i += 2;
-      var commentDepth = 1;
-      while (i < len && commentDepth > 0) {
-        if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
-          commentDepth++;
-          i += 2;
-        } else if (source[i] == '*' && i + 1 < len && source[i + 1] == '/') {
-          commentDepth--;
-          i += 2;
-        } else {
-          if (source[i] == '\n') {
-            out.write('\n');
-          }
-          i++;
-        }
-      }
-      if (commentDepth > 0) {
-        throw const FormatException('unclosed block comment');
-      }
-      out.write(' ');
-      continue;
-    }
-
-    out.write(source[i]);
-    i++;
-  }
-  return out.toString();
-}
-
-String _extractBalancedRustBody(
-  String source,
-  int startIndex, {
-  required String open,
-  required String close,
-  required String label,
-}) {
-  final out = StringBuffer();
-  var i = startIndex;
-  var depth = 1;
-  while (i < source.length) {
-    final ch = source[i];
-    if (ch == open) {
-      depth++;
-    } else if (ch == close) {
-      depth--;
-      if (depth == 0) {
-        return out.toString();
-      }
-    }
-    out.write(ch);
-    i++;
-  }
-  throw FormatException('unclosed `$open` inside $label');
-}
-
-int? _parseRustU16Literal(String token) {
-  final hexMatch = RegExp(r'^0x([0-9a-fA-F][0-9a-fA-F_]*)(?:_?u16)?$')
-      .firstMatch(token);
-  if (hexMatch != null) {
-    final value = int.parse(hexMatch.group(1)!.replaceAll('_', ''), radix: 16);
-    return value <= 0xffff ? value : null;
-  }
-  final decMatch = RegExp(r'^(\d[\d_]*)(?:_?u16)?$').firstMatch(token);
-  if (decMatch != null) {
-    final value = int.parse(decMatch.group(1)!.replaceAll('_', ''));
-    return value <= 0xffff ? value : null;
-  }
-  return null;
-}

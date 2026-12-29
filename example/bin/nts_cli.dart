@@ -71,7 +71,6 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:nts/nts.dart'
     show
-        CryptoPolicy,
         NtsClient,
         NtsDnsPoolStats,
         NtsError,
@@ -79,154 +78,144 @@ import 'package:nts/nts.dart'
         StrictClockError,
         StrictClockContext,
         TrustBackend,
-        TrustMode,
         VerificationTime,
         VerificationTimeAtLeast,
         VerificationTimeExact,
-        kDefaultBridgeConcurrencyCap,
         kDefaultDnsConcurrencyCap,
         ntsDnsPoolStats,
         ntsQuery,
         ntsWarmCookies;
 
 import 'package:nts_example/src/cli/bridge_loader.dart' show initBridge;
+import 'package:nts_example/src/cli/catalog_tool_args.dart'
+    show
+        addSharedPolicyOptions,
+        kDefaultPort,
+        kDefaultTimeoutMs,
+        kExitUsage,
+        mintCliClient,
+        parseCliPolicyArgs,
+        posInt,
+        resolveCliConcurrencyCaps;
 import 'package:nts_example/src/cli/clock_run.dart';
 import 'package:nts_example/src/state/clock_mode.dart' show ClockMode;
 import 'package:nts_example/src/state/nts_format.dart';
 
-const int _kDefaultPort = 4460;
-const int _kDefaultTimeoutMs = 5000;
 const int _kExitHostFailure = 1;
 
-ArgParser _buildParser() => ArgParser()
-  ..addOption(
-    'port',
-    abbr: 'p',
-    defaultsTo: '$_kDefaultPort',
-    help: 'TCP port for NTS-KE on every host (default: $_kDefaultPort).',
-  )
-  ..addOption(
-    'timeout',
-    abbr: 't',
-    defaultsTo: '$_kDefaultTimeoutMs',
-    help:
-        'Per-request timeout in milliseconds. Single global '
-        'wall-clock budget that spans DNS, NTS-KE (TCP connect, '
-        'TLS handshake, record I/O) and the AEAD-NTPv4 UDP '
-        'exchange as one shrinking deadline.',
-  )
-  ..addOption(
-    'library',
-    abbr: 'l',
-    help:
-        'Path to a prebuilt nts_rust dylib. If '
-        'omitted, falls back to rust/target/release/.',
-  )
-  ..addOption(
-    'dns-cap',
-    help:
+ArgParser _buildParser() {
+  final parser = ArgParser()
+    ..addOption(
+      'port',
+      abbr: 'p',
+      defaultsTo: '$kDefaultPort',
+      help: 'TCP port for NTS-KE on every host (default: $kDefaultPort).',
+    )
+    ..addOption(
+      'timeout',
+      abbr: 't',
+      defaultsTo: '$kDefaultTimeoutMs',
+      help:
+          'Per-request timeout in milliseconds. Single global '
+          'wall-clock budget that spans DNS, NTS-KE (TCP connect, '
+          'TLS handshake, record I/O) and the AEAD-NTPv4 UDP '
+          'exchange as one shrinking deadline.',
+    )
+    ..addOption(
+      'library',
+      abbr: 'l',
+      help:
+          'Path to a prebuilt nts_rust dylib. If '
+          'omitted, falls back to rust/target/release/.',
+    );
+  addSharedPolicyOptions(
+    parser,
+    dnsCapHelp:
         'Ceiling on the package\'s process-wide pool of in-flight '
         'DNS resolver workers (package default: '
         '$kDefaultDnsConcurrencyCap, sized for mobile). If omitted, '
         'sized up to the host fan-out so a multi-host run cannot '
         'self-saturate the pool; values below the fan-out can '
         'surface dnsSaturation fast-fails.',
-  )
-  ..addOption(
-    'trust-mode',
-    allowed: kTrustModeFlagValues,
-    help:
+    trustModeHelp:
         'TLS trust-anchor policy for every handshake this run '
         'initiates. Left at platform-with-fallback, whether by '
         'omission or passed explicitly, the run goes through the '
         'package\'s process-wide default client; any non-default '
         'value mints one call-scoped NtsClient for the batch.',
-  )
-  ..addOption(
-    'custom-roots',
-    help:
-        'Path to a PEM certificate bundle or a single DER-encoded '
-        'certificate. Required by --trust-mode=custom, and rejected '
-        'with every other mode.',
-  )
-  ..addOption(
-    'crypto-policy',
-    allowed: kCryptoPolicyFlagValues,
-    help:
-        'Cryptographic policy for every handshake this run initiates '
-        '(standard: hybrid PQ preferred with classical fallback; '
-        'strict-post-quantum: ML-KEM key exchange, 256-bit TLS 1.3 '
-        'cipher suites, and 256-bit NTS AEADs [17, 31] only).',
-  )
-  ..addOption(
-    'require-trust-backend',
-    allowed: kTrustBackendFlagValues,
-    help:
+    requireTrustBackendHelp:
         'Assert that every call resolves this trust-anchor backend. A '
         'host whose call resolved a different one reports '
         'TrustBackendMismatch instead of its success or of the failure '
         'that reported the backend, which counts as a failure for '
         '--exit-on-error. A failure that fired before resolution '
         'reports no backend and keeps its own error type.',
-  )
-  ..addOption(
-    'clock-mode',
-    allowed: kClockModeFlagValues,
-    help:
-        'Run getTime / getTimeStrict instead of a raw query. legacy: '
-        'NtsClient.getTime on the best-effort MonotonicClock. strict: '
-        'getTimeStrict bound to one resolved strict clock, failing '
-        'closed (exit $kExitStrictClockUnavailable if none can be '
-        'resolved, which is always the case under --mock). compare: both '
-        'against each host, plus a one-line comparison of the two '
-        'projections. Cannot be combined with --warm, --timeout or '
-        '--dns-cap: these calls warm their own cookies and run on a fixed '
-        'budget with fixed concurrency caps.',
-  )
-  ..addOption(
-    'verification-time',
-    help:
-        'ISO-8601 instant, with a zone (for example '
-        '2026-06-01T00:00:00Z), to pin certificate validation to instead '
-        'of the device clock (VerificationTime.exact). Applies to every '
-        'mode. Cannot be combined with --min-verification-time.',
-  )
-  ..addOption(
-    'min-verification-time',
-    help:
-        'ISO-8601 instant, with a zone (for example '
-        '2026-06-01T00:00:00Z), enforcing a lower bound max(device_clock, '
-        'floor) during certificate validation (VerificationTime.atLeast). '
-        'Applies to every mode. Cannot be combined with '
-        '--verification-time.',
-  )
-  ..addFlag(
-    'warm',
-    abbr: 'w',
-    negatable: false,
-    help: 'Run ntsWarmCookies instead of ntsQuery.',
-  )
-  ..addFlag(
-    'mock',
-    negatable: false,
-    help: 'Use the in-memory mock bridge (no native dylib required).',
-  )
-  ..addFlag(
-    'json',
-    negatable: false,
-    help:
-        'Emit NDJSON (one JSON object per line) instead of human '
-        'log lines. Success goes to stdout, failures to stderr.',
-  )
-  ..addFlag(
-    'exit-on-error',
-    negatable: false,
-    help:
-        'Exit with status $_kExitHostFailure if any host produced '
-        'a warn or error result. Default exits 0 regardless of '
-        'per-host outcomes.',
-  )
-  ..addFlag('help', abbr: 'h', negatable: false, help: 'Show this help.');
+  );
+  return parser
+    ..addOption(
+      'clock-mode',
+      allowed: kClockModeFlagValues,
+      help:
+          'Run getTime / getTimeStrict instead of a raw query. legacy: '
+          'NtsClient.getTime on the best-effort MonotonicClock. strict: '
+          'getTimeStrict bound to one resolved strict clock, failing '
+          'closed (exit $kExitStrictClockUnavailable if none can be '
+          'resolved, which is always the case under --mock). compare: both '
+          'against each host, plus a one-line comparison of the two '
+          'projections. Cannot be combined with --warm, --timeout or '
+          '--dns-cap: these calls warm their own cookies and run on a fixed '
+          'budget with fixed concurrency caps.',
+    )
+    ..addOption(
+      'verification-time',
+      help:
+          'ISO-8601 instant, with a zone (for example '
+          '2026-06-01T00:00:00Z), to pin certificate validation to instead '
+          'of the device clock (VerificationTime.exact). Applies to every '
+          'mode. Cannot be combined with --min-verification-time.',
+    )
+    ..addOption(
+      'min-verification-time',
+      help:
+          'ISO-8601 instant, with a zone (for example '
+          '2026-06-01T00:00:00Z), enforcing a lower bound max(device_clock, '
+          'floor) during certificate validation (VerificationTime.atLeast). '
+          'Applies to every mode. Cannot be combined with '
+          '--verification-time.',
+    )
+    ..addFlag(
+      'warm',
+      abbr: 'w',
+      negatable: false,
+      help: 'Run ntsWarmCookies instead of ntsQuery.',
+    )
+    ..addFlag(
+      'mock',
+      negatable: false,
+      help: 'Use the in-memory mock bridge (no native dylib required).',
+    )
+    ..addFlag(
+      'json',
+      negatable: false,
+      help:
+          'Emit NDJSON (one JSON object per line) instead of human '
+          'log lines. Success goes to stdout, failures to stderr.',
+    )
+    ..addFlag(
+      'exit-on-error',
+      negatable: false,
+      help:
+          'Exit with status $_kExitHostFailure if any host produced '
+          'a warn or error result. Default exits 0 regardless of '
+          'per-host outcomes.',
+    )
+    ..addFlag('help', abbr: 'h', negatable: false, help: 'Show this help.');
+}
+
+Never _failUsage(String message) {
+  stderr.writeln('argument error: $message');
+  exit(kExitUsage);
+}
 
 Future<void> main(List<String> argv) async {
   final parser = _buildParser();
@@ -245,44 +234,18 @@ Future<void> main(List<String> argv) async {
     exit(args['help'] as bool ? 0 : 64);
   }
 
-  final port = int.tryParse(args['port'] as String);
-  final timeoutMs = int.tryParse(args['timeout'] as String);
-  if (port == null || port <= 0 || port > 65535) {
-    stderr.writeln('argument error: --port must be in 1..65535');
-    exit(64);
-  }
-  if (timeoutMs == null || timeoutMs < 1 || timeoutMs > kMaxProbeValue) {
-    stderr.writeln('argument error: --timeout must be in 1..$kMaxProbeValue');
-    exit(64);
-  }
+  final port = posInt(args['port'] as String, max: 65535);
+  final timeoutMs = posInt(args['timeout'] as String, max: kMaxProbeValue);
+  if (port == null) _failUsage('--port must be in 1..65535');
+  if (timeoutMs == null) _failUsage('--timeout must be in 1..$kMaxProbeValue');
   final dnsCapRaw = args['dns-cap'] as String?;
   int? dnsCapOverride;
   if (dnsCapRaw != null) {
-    dnsCapOverride = int.tryParse(dnsCapRaw);
-    if (dnsCapOverride == null ||
-        dnsCapOverride < 1 ||
-        dnsCapOverride > kMaxProbeValue) {
-      stderr.writeln('argument error: --dns-cap must be in 1..$kMaxProbeValue');
-      exit(64);
+    dnsCapOverride = posInt(dnsCapRaw, max: kMaxProbeValue);
+    if (dnsCapOverride == null) {
+      _failUsage('--dns-cap must be in 1..$kMaxProbeValue');
     }
   }
-
-  // `allowed:` on both options means the parser has already rejected
-  // anything outside the two value sets, so the parse helpers cannot
-  // return null here; the `?? ` arms exist only to keep the locals
-  // non-nullable.
-  final trustModeRaw = args['trust-mode'] as String?;
-  final trustMode = trustModeRaw == null
-      ? TrustMode.platformWithFallback
-      : parseTrustMode(trustModeRaw) ?? TrustMode.platformWithFallback;
-  final cryptoPolicyRaw = args['crypto-policy'] as String?;
-  final cryptoPolicy = cryptoPolicyRaw == null
-      ? CryptoPolicy.standard
-      : parseCryptoPolicy(cryptoPolicyRaw) ?? CryptoPolicy.standard;
-  final requiredBackendRaw = args['require-trust-backend'] as String?;
-  final requiredBackend = requiredBackendRaw == null
-      ? null
-      : parseTrustBackend(requiredBackendRaw);
 
   // `allowed:` has already rejected an unknown value, so the parse
   // cannot return null for a value that was given.
@@ -291,8 +254,7 @@ Future<void> main(List<String> argv) async {
   // Raw runs derive the bridge cap from this count even with --dns-cap.
   final hostCount = args.rest.length;
   if (clockMode == null && hostCount > kMaxProbeValue) {
-    stderr.writeln('argument error: expected at most $kMaxProbeValue hosts');
-    exit(64);
+    _failUsage('expected at most $kMaxProbeValue hosts');
   }
   final clockArgsError = clockModeArgsError(
     mode: clockMode,
@@ -300,68 +262,29 @@ Future<void> main(List<String> argv) async {
     timeoutGiven: args.wasParsed('timeout'),
     dnsCapGiven: args.wasParsed('dns-cap'),
   );
-  if (clockArgsError != null) {
-    stderr.writeln('argument error: $clockArgsError');
-    exit(64);
-  }
+  if (clockArgsError != null) _failUsage(clockArgsError);
   final verificationTimeParsed = parseVerificationTimeArgs(
     exactRaw: args['verification-time'] as String?,
     minRaw: args['min-verification-time'] as String?,
   );
   if (verificationTimeParsed.error != null) {
-    stderr.writeln('argument error: ${verificationTimeParsed.error}');
-    exit(64);
+    _failUsage(verificationTimeParsed.error!);
   }
   final verificationTime = verificationTimeParsed.policy;
 
-  // Read the roots ahead of client construction so an unreadable path
-  // is an argument error rather than a trust-policy one. Wiping this
-  // buffer once the constructor has copied it is the caller's job:
-  // the package zeroises only its own FFI-side copy and documents the
-  // caller's list as never touched.
-  //
-  // Registering makes the termination sites between this read and the
-  // wipe below — the pairing check, and every `initBridge` failure —
-  // able to clear the bytes: `exit` does not unwind, so a `finally`
-  // spanning them would be skipped.
-  final customRootsPath = args['custom-roots'] as String?;
-  List<int>? customRoots;
-  if (customRootsPath != null) {
-    try {
-      customRoots = File(customRootsPath).readAsBytesSync();
-    } on FileSystemException catch (e) {
-      stderr.writeln('argument error: --custom-roots: ${e.message}');
-      exit(64);
-    }
-    registerCustomRootsForWipe(customRoots);
-  }
-
-  // Pair validation belongs here, not at client construction: the
-  // constructor runs the same check, but only after `initBridge`, so on
-  // a machine with no loadable dylib an invalid pairing would exit with
-  // the bridge-load code instead of the usage code the README documents.
-  // The same goes for the roots file itself: the engine only reads it
-  // when the first handshake builds its trust store, so an unusable file
-  // would otherwise be reported once per host, with exit 0.
-  final pairingError = trustRootsArgsError(
-    trustMode: trustMode,
-    customRoots: customRoots,
-  );
-  if (pairingError != null) {
-    wipeRegisteredCustomRoots();
-    stderr.writeln('argument error: $pairingError');
-    exit(64);
-  }
+  final policy = parseCliPolicyArgs(args, onUsageError: _failUsage);
+  final trustModeRaw = args['trust-mode'] as String?;
+  final cryptoPolicyRaw = args['crypto-policy'] as String?;
 
   final simulated = args['mock'] as bool;
   final ctx = CliOutput(
     json: args['json'] as bool,
     runFields: {
       if (simulated) 'simulated': true,
-      if (trustModeRaw != null) 'trust_mode': trustMode.name,
-      if (cryptoPolicyRaw != null) 'crypto_policy': cryptoPolicy.name,
-      if (requiredBackend != null)
-        'required_trust_backend': requiredBackend.name,
+      if (trustModeRaw != null) 'trust_mode': policy.trustMode.name,
+      if (cryptoPolicyRaw != null) 'crypto_policy': policy.cryptoPolicy.name,
+      if (policy.requiredBackend != null)
+        'required_trust_backend': policy.requiredBackend!.name,
       if (clockMode != null) 'clock_mode': clockMode.name,
       if (verificationTime case VerificationTimeExact(:final instant))
         'verification_time': instant.toIso8601String(),
@@ -373,48 +296,14 @@ Future<void> main(List<String> argv) async {
     useMock: simulated,
     libraryPath: args['library'] as String?,
     onWarning: ctx.bridgeWarning,
+    customRoots: policy.customRoots,
   );
 
-  // Default policy keeps routing through the top-level functions and
-  // the process-wide default client they share, so the path every
-  // pre-existing invocation takes gains no client lifecycle and no new
-  // failure surface. Anything else mints exactly one client for the
-  // whole fan-out, which the package documents as safe to share across
-  // concurrent calls. The catch is a backstop: the pairing check above
-  // already rejects every combination the constructor validates, so it
-  // only fires if the two ever drift.
-  NtsClient? client;
-  if (trustMode != TrustMode.platformWithFallback ||
-      customRoots != null ||
-      cryptoPolicy != CryptoPolicy.standard) {
-    NtsError? constructionError;
-    try {
-      client = NtsClient(
-        trustMode: trustMode,
-        customRoots: customRoots,
-        cryptoPolicy: cryptoPolicy,
-      );
-    } on NtsError catch (err) {
-      constructionError = err;
-    } finally {
-      // The constructor has copied the bytes by now, on every path; the
-      // local is the last live reference the run holds, so wipe it here
-      // rather than leaving it to process teardown. `finally` covers the
-      // success path and a non-[NtsError] escape; the usage exit below
-      // is deliberately outside it, because `exit` terminates the VM
-      // without unwinding.
-      //
-      // Scoped to this run's buffer rather than the whole registry, so
-      // the wipe cannot reach a buffer some other registrant is still
-      // waiting to hand to its own constructor. The exits keep the
-      // blanket form: they end the process.
-      wipeAndDeregisterCustomRoots(customRoots);
-    }
-    if (constructionError != null) {
-      stderr.writeln('argument error: ${describeError(constructionError)}');
-      exit(64);
-    }
-  }
+  final client = mintCliClient(
+    trustMode: policy.trustMode,
+    customRoots: policy.customRoots,
+    cryptoPolicy: policy.cryptoPolicy,
+  );
 
   // A strict clock is resolved once, before any host is contacted. If
   // there is none, say why and stop: substituting the legacy clock would
@@ -428,25 +317,10 @@ Future<void> main(List<String> argv) async {
     }
   }
 
-  // Every positional host is distinct and the loop below fans out one
-  // concurrent call per host, so size both shared concurrency
-  // caps to that fan-out (mirroring the catalog tools): with the
-  // mobile-sized defaults (both 4), a >4-host invocation would
-  // otherwise queue at the bridge admission gate, charging queue wait
-  // against each host's `--timeout` budget. The caps are raised
-  // *together* because a bridge cap above the DNS cap re-exposes
-  // TimeoutPhase.dnsSaturation fast-fails to synchronized
-  // distinct-host bursts. An explicit `--dns-cap` overrides the
-  // DNS-side auto-sizing only; the help text flags the fast-fail
-  // exposure a below-fan-out value re-opens.
-  final dnsCap =
-      dnsCapOverride ??
-      (hostCount > kDefaultDnsConcurrencyCap
-          ? hostCount
-          : kDefaultDnsConcurrencyCap);
-  final bridgeCap = hostCount > kDefaultBridgeConcurrencyCap
-      ? hostCount
-      : kDefaultBridgeConcurrencyCap;
+  final (:dnsCap, :bridgeCap) = resolveCliConcurrencyCaps(
+    fanOut: hostCount,
+    dnsCapOverride: dnsCapOverride,
+  );
 
   // Baseline the DNS pool counters before the fan-out. They are
   // process-global and cumulative, so a single post-batch read cannot
@@ -475,7 +349,7 @@ Future<void> main(List<String> argv) async {
             ctx,
             client: client,
             strictContext: strictContext,
-            requiredBackend: requiredBackend,
+            requiredBackend: policy.requiredBackend,
             verificationTime: verificationTime,
           ),
       ], limit: kClockModeConcurrency),
@@ -485,25 +359,55 @@ Future<void> main(List<String> argv) async {
       final spec = NtsServerSpec(host: host, port: port);
       pending.add(
         (args['warm'] as bool)
-            ? _runWarm(
+            ? _runRawHost(
                 spec,
-                timeout,
                 ctx,
-                client: client,
-                requiredBackend: requiredBackend,
-                verificationTime: verificationTime,
-                dnsConcurrencyCap: dnsCap,
-                bridgeConcurrencyCap: bridgeCap,
+                source: 'nts_warm_cookies',
+                startMessage: 'Starting warm',
+                requiredBackend: policy.requiredBackend,
+                run: () => client == null
+                    ? ntsWarmCookies(
+                        spec: spec,
+                        timeout: timeout,
+                        dnsConcurrencyCap: dnsCap,
+                        bridgeConcurrencyCap: bridgeCap,
+                        verificationTime: verificationTime,
+                      )
+                    : client.warmCookies(
+                        spec: spec,
+                        timeout: timeout,
+                        dnsConcurrencyCap: dnsCap,
+                        bridgeConcurrencyCap: bridgeCap,
+                        verificationTime: verificationTime,
+                      ),
+                backendOf: (outcome) => outcome.trustBackend,
+                formatSuccess: formatWarmSuccess,
+                jsonSuccess: jsonWarmSuccess,
               )
-            : _runQuery(
+            : _runRawHost(
                 spec,
-                timeout,
                 ctx,
-                client: client,
-                requiredBackend: requiredBackend,
-                verificationTime: verificationTime,
-                dnsConcurrencyCap: dnsCap,
-                bridgeConcurrencyCap: bridgeCap,
+                source: 'nts_query',
+                startMessage: 'Starting query',
+                requiredBackend: policy.requiredBackend,
+                run: () => client == null
+                    ? ntsQuery(
+                        spec: spec,
+                        timeout: timeout,
+                        dnsConcurrencyCap: dnsCap,
+                        bridgeConcurrencyCap: bridgeCap,
+                        verificationTime: verificationTime,
+                      )
+                    : client.query(
+                        spec: spec,
+                        timeout: timeout,
+                        dnsConcurrencyCap: dnsCap,
+                        bridgeConcurrencyCap: bridgeCap,
+                        verificationTime: verificationTime,
+                      ),
+                backendOf: (sample) => sample.trustBackend,
+                formatSuccess: formatQuerySuccess,
+                jsonSuccess: jsonQuerySuccess,
               ),
       );
     }
@@ -567,128 +471,40 @@ Future<void> _runClockHost(
   }
 }
 
-/// One `ntsQuery` probe. Routes through [client] when the run selected
-/// a non-default trust policy, and through the top-level function
-/// (hence the package's default client) otherwise.
-Future<void> _runQuery(
+/// Run one raw `ntsQuery` or `ntsWarmCookies` probe, enforcing
+/// [requiredBackend] on both successes and attributed failures.
+Future<void> _runRawHost<T>(
   NtsServerSpec spec,
-  Duration timeout,
   CliOutput ctx, {
-  required NtsClient? client,
+  required String source,
+  required String startMessage,
   required TrustBackend? requiredBackend,
-  required VerificationTime? verificationTime,
-  required int dnsConcurrencyCap,
-  required int bridgeConcurrencyCap,
+  required Future<T> Function() run,
+  required TrustBackend Function(T) backendOf,
+  required String Function(T) formatSuccess,
+  required Map<String, Object?> Function(T) jsonSuccess,
 }) async {
-  ctx.start('nts_query', spec.host, 'Starting query');
+  ctx.start(source, spec.host, startMessage);
   try {
-    final sample = client == null
-        ? await ntsQuery(
-            spec: spec,
-            timeout: timeout,
-            dnsConcurrencyCap: dnsConcurrencyCap,
-            bridgeConcurrencyCap: bridgeConcurrencyCap,
-            verificationTime: verificationTime,
-          )
-        : await client.query(
-            spec: spec,
-            timeout: timeout,
-            dnsConcurrencyCap: dnsConcurrencyCap,
-            bridgeConcurrencyCap: bridgeConcurrencyCap,
-            verificationTime: verificationTime,
-          );
-    if (requiredBackend != null && sample.trustBackend != requiredBackend) {
-      ctx.trustMismatch(
-        'nts_query',
-        spec.host,
-        requiredBackend,
-        sample.trustBackend,
-      );
+    final result = await run();
+    final backend = backendOf(result);
+    if (requiredBackend != null && backend != requiredBackend) {
+      ctx.trustMismatch(source, spec.host, requiredBackend, backend);
       return;
     }
     ctx.success(
-      'nts_query',
+      source,
       spec.host,
-      text: formatQuerySuccess(sample),
-      jsonPayload: jsonQuerySuccess(sample),
+      text: formatSuccess(result),
+      jsonPayload: jsonSuccess(result),
     );
   } on NtsError catch (err) {
-    final attributed = errorTrustBackend(err);
-    if (requiredBackend != null &&
-        attributed != null &&
-        attributed != requiredBackend) {
-      // The handshake resolved a backend, so the assertion applies to
-      // this failure as much as to a success: report the violation
-      // rather than the symptom it surfaced as.
-      ctx.trustMismatch('nts_query', spec.host, requiredBackend, attributed);
+    if (reportTrustViolation(err, requiredBackend, ctx, source, spec.host)) {
       return;
     }
-    ctx.failure('nts_query', spec.host, err);
+    ctx.failure(source, spec.host, err);
   } catch (err) {
-    ctx.unhandled('nts_query', spec.host, err);
-  }
-}
-
-/// One `ntsWarmCookies` probe, with the same [client] routing and
-/// [requiredBackend] assertion as [_runQuery].
-Future<void> _runWarm(
-  NtsServerSpec spec,
-  Duration timeout,
-  CliOutput ctx, {
-  required NtsClient? client,
-  required TrustBackend? requiredBackend,
-  required VerificationTime? verificationTime,
-  required int dnsConcurrencyCap,
-  required int bridgeConcurrencyCap,
-}) async {
-  ctx.start('nts_warm_cookies', spec.host, 'Starting warm');
-  try {
-    final outcome = client == null
-        ? await ntsWarmCookies(
-            spec: spec,
-            timeout: timeout,
-            dnsConcurrencyCap: dnsConcurrencyCap,
-            bridgeConcurrencyCap: bridgeConcurrencyCap,
-            verificationTime: verificationTime,
-          )
-        : await client.warmCookies(
-            spec: spec,
-            timeout: timeout,
-            dnsConcurrencyCap: dnsConcurrencyCap,
-            bridgeConcurrencyCap: bridgeConcurrencyCap,
-            verificationTime: verificationTime,
-          );
-    if (requiredBackend != null && outcome.trustBackend != requiredBackend) {
-      ctx.trustMismatch(
-        'nts_warm_cookies',
-        spec.host,
-        requiredBackend,
-        outcome.trustBackend,
-      );
-      return;
-    }
-    ctx.success(
-      'nts_warm_cookies',
-      spec.host,
-      text: formatWarmSuccess(outcome),
-      jsonPayload: jsonWarmSuccess(outcome),
-    );
-  } on NtsError catch (err) {
-    final attributed = errorTrustBackend(err);
-    if (requiredBackend != null &&
-        attributed != null &&
-        attributed != requiredBackend) {
-      ctx.trustMismatch(
-        'nts_warm_cookies',
-        spec.host,
-        requiredBackend,
-        attributed,
-      );
-      return;
-    }
-    ctx.failure('nts_warm_cookies', spec.host, err);
-  } catch (err) {
-    ctx.unhandled('nts_warm_cookies', spec.host, err);
+    ctx.unhandled(source, spec.host, err);
   }
 }
 

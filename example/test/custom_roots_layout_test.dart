@@ -3,14 +3,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show NtsRustLib, TrustMode;
 import 'package:nts_example/src/data/server_entry.dart';
-import 'package:nts_example/src/home_page.dart';
 import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/app_state.dart';
-import 'package:nts_example/src/state/favorites_store.dart';
-import 'package:nts_example/src/state/log_buffer.dart';
-import 'package:nts_example/src/state/nts_controller.dart';
 import 'package:nts_example/src/widgets/server_list_view.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+
+import 'helpers/home_harness.dart';
 
 // Only the compact layout puts the catalog inside the tab scroller.
 // In the roomy layout the panels below the catalog can scroll separately.
@@ -37,45 +34,21 @@ Future<AppState> _pumpHome(
   required double height,
   required double textScale,
   required ClockMode clockMode,
-}) async {
-  SharedPreferences.setMockInitialValues({});
-  tester.view.devicePixelRatio = 1;
-  tester.view.physicalSize = Size(width, height);
-  addTearDown(tester.view.resetDevicePixelRatio);
-  addTearDown(tester.view.resetPhysicalSize);
-  final state = AppState(
-    bridgeMode: 'mock',
-    bridgeLoadError: null,
-    catalog: List.generate(
-      20,
-      (i) => NtsServerEntry(
-        hostname: 'server$i.example',
-        location: 'Germany',
-        owner: 'Example',
-      ),
+}) async => (await pumpHomePage(
+  tester,
+  viewSize: Size(width, height),
+  textScale: textScale,
+  catalog: List.generate(
+    20,
+    (i) => NtsServerEntry(
+      hostname: 'server$i.example',
+      location: 'Germany',
+      owner: 'Example',
     ),
-    favorites: await FavoritesStore.load(),
-    log: NtsLogBuffer(),
-  );
-  state.clockMode.value = clockMode;
-  final controller = NtsController(state);
-  addTearDown(controller.dispose);
-  await tester.pumpWidget(
-    MaterialApp(
-      // Built from the app's own `MediaQuery`, so later changes to the
-      // view's insets still reach the page.
-      home: Builder(
-        builder: (context) => MediaQuery(
-          data: MediaQuery.of(context)
-              .copyWith(textScaler: TextScaler.linear(textScale)),
-          child: HomePage(state: state, controller: controller),
-        ),
-      ),
-    ),
-  );
-  await tester.pumpAndSettle();
-  return state;
-}
+  ),
+  configure: (state) => state.clockMode.value = clockMode,
+  settle: true,
+)).state;
 
 // Brings [target] into view the way a user does: by swiping the tab from
 // the lower part of the screen. That point sits over the panels, or over a

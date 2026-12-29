@@ -43,88 +43,6 @@ class CustomRootsPanel extends StatefulWidget {
   State<CustomRootsPanel> createState() => _CustomRootsPanelState();
 }
 
-/// Stateless body of [CustomRootsPanel]. Accepts all mutable inputs as
-/// parameters so the outer [State] object owns the lifecycle, keeping
-/// this widget itself stateless and therefore trivially testable.
-class _CustomRootsPanelBody extends StatelessWidget {
-  const _CustomRootsPanelBody({
-    required this.controller,
-    required this.validationError,
-    required this.statusLabel,
-    required this.onEdit,
-    required this.onApply,
-    required this.onPickFile,
-    required this.onClear,
-  });
-
-  final TextEditingController controller;
-  final String? validationError;
-  final String? statusLabel;
-  final VoidCallback onEdit;
-  final VoidCallback onApply;
-  final VoidCallback onPickFile;
-  final VoidCallback onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            key: const Key('custom_roots_text_field'),
-            controller: controller,
-            onChanged: (_) => onEdit(),
-            maxLines: 4,
-            decoration: InputDecoration(
-              hintText: 'Paste PEM certificate(s) here…',
-              errorText: validationError,
-              errorMaxLines: 8,
-              border: const OutlineInputBorder(),
-              isDense: true,
-            ),
-            style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              FilledButton.icon(
-                key: const Key('custom_roots_apply_button'),
-                onPressed: onApply,
-                icon: const Icon(Icons.check, size: 16),
-                label: const Text('Apply'),
-              ),
-              OutlinedButton.icon(
-                key: const Key('custom_roots_load_file_button'),
-                onPressed: onPickFile,
-                icon: const Icon(Icons.folder_open, size: 16),
-                label: const Text('Load file…'),
-              ),
-              OutlinedButton.icon(
-                key: const Key('custom_roots_clear_button'),
-                onPressed: onClear,
-                icon: const Icon(Icons.clear, size: 16),
-                label: const Text('Clear'),
-              ),
-              if (statusLabel != null)
-                Chip(
-                  key: const Key('custom_roots_status_chip'),
-                  avatar: const Icon(Icons.verified, size: 16),
-                  label: Text(statusLabel!),
-                  visualDensity: VisualDensity.compact,
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _CustomRootsPanelState extends State<CustomRootsPanel> {
   final _controller = TextEditingController();
   String? _validationError;
@@ -215,6 +133,7 @@ class _CustomRootsPanelState extends State<CustomRootsPanel> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return SignalBuilder(
       builder: (context) {
         if (widget.state.trustMode.value != TrustMode.custom) {
@@ -225,14 +144,61 @@ class _CustomRootsPanelState extends State<CustomRootsPanel> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _CustomRootsPanelBody(
-              controller: _controller,
-              validationError: _validationError,
-              statusLabel: label.isEmpty ? null : label,
-              onEdit: _invalidateRead,
-              onApply: _applyPem,
-              onPickFile: _pickFile,
-              onClear: _clear,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    key: const Key('custom_roots_text_field'),
+                    controller: _controller,
+                    onChanged: (_) => _invalidateRead(),
+                    maxLines: 4,
+                    decoration: InputDecoration(
+                      hintText: 'Paste PEM certificate(s) here…',
+                      errorText: _validationError,
+                      errorMaxLines: 8,
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      FilledButton.icon(
+                        key: const Key('custom_roots_apply_button'),
+                        onPressed: _applyPem,
+                        icon: const Icon(Icons.check, size: 16),
+                        label: const Text('Apply'),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('custom_roots_load_file_button'),
+                        onPressed: _pickFile,
+                        icon: const Icon(Icons.folder_open, size: 16),
+                        label: const Text('Load file…'),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('custom_roots_clear_button'),
+                        onPressed: _clear,
+                        icon: const Icon(Icons.clear, size: 16),
+                        label: const Text('Clear'),
+                      ),
+                      if (label.isNotEmpty)
+                        Chip(
+                          key: const Key('custom_roots_status_chip'),
+                          avatar: const Icon(Icons.verified, size: 16),
+                          label: Text(label),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
             ),
             const Divider(height: 1),
           ],

@@ -40,8 +40,8 @@ class NtsLogBuffer {
     entries.value = next;
   }
 
-  /// Convenience helper for an info-level row.
-  void info(
+  void _log(
+    NtsLogLevel level,
     String source,
     String message, {
     String? host,
@@ -52,7 +52,7 @@ class NtsLogBuffer {
     append(
       NtsLogEntry(
         timestamp: DateTime.now().toUtc(),
-        level: NtsLogLevel.info,
+        level: level,
         handshakes: handshakes,
         source: source,
         message: message,
@@ -63,6 +63,24 @@ class NtsLogBuffer {
     );
   }
 
+  /// Convenience helper for an info-level row.
+  void info(
+    String source,
+    String message, {
+    String? host,
+    TrustBackend? trustBackend,
+    TrustMode? trustMode,
+    List<HandshakeCryptoSummary> handshakes = const [],
+  }) => _log(
+    NtsLogLevel.info,
+    source,
+    message,
+    host: host,
+    trustBackend: trustBackend,
+    trustMode: trustMode,
+    handshakes: handshakes,
+  );
+
   /// Convenience helper for a warn-level row.
   void warn(
     String source,
@@ -70,19 +88,14 @@ class NtsLogBuffer {
     String? host,
     TrustBackend? trustBackend,
     TrustMode? trustMode,
-  }) {
-    append(
-      NtsLogEntry(
-        timestamp: DateTime.now().toUtc(),
-        level: NtsLogLevel.warn,
-        source: source,
-        message: message,
-        host: host,
-        trustBackend: trustBackend,
-        trustMode: trustMode,
-      ),
-    );
-  }
+  }) => _log(
+    NtsLogLevel.warn,
+    source,
+    message,
+    host: host,
+    trustBackend: trustBackend,
+    trustMode: trustMode,
+  );
 
   /// Convenience helper for an error-level row.
   void error(
@@ -91,19 +104,14 @@ class NtsLogBuffer {
     String? host,
     TrustBackend? trustBackend,
     TrustMode? trustMode,
-  }) {
-    append(
-      NtsLogEntry(
-        timestamp: DateTime.now().toUtc(),
-        level: NtsLogLevel.error,
-        source: source,
-        message: message,
-        host: host,
-        trustBackend: trustBackend,
-        trustMode: trustMode,
-      ),
-    );
-  }
+  }) => _log(
+    NtsLogLevel.error,
+    source,
+    message,
+    host: host,
+    trustBackend: trustBackend,
+    trustMode: trustMode,
+  );
 
   /// Drop every queued entry. Wired to the "Clear" button.
   void clear() => entries.value = const [];

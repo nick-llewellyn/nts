@@ -8,78 +8,42 @@ import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart';
 import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts_example/src/data/server_entry.dart';
-import 'package:nts_example/src/home_page.dart';
-import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/app_state.dart';
-import 'package:nts_example/src/state/favorites_store.dart';
-import 'package:nts_example/src/state/log_buffer.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:nts_example/src/state/nts_controller.dart';
 
-class _Api extends MockNtsApi {
-  Completer<ffi.NtsTimeSample>? pending;
-
-  @override
-  Future<ffi.NtsTimeSample> crateApiNtsNtsClientQuery({
-    required ffi.NtsClient that,
-    required ffi.NtsServerSpec spec,
-    required int timeoutMs,
-    required int dnsConcurrencyCap,
-    ffi.VerificationTime? verificationTime,
-  }) =>
-      pending?.future ??
-      super.crateApiNtsNtsClientQuery(
-        that: that,
-        spec: spec,
-        timeoutMs: timeoutMs,
-        dnsConcurrencyCap: dnsConcurrencyCap,
-        verificationTime: verificationTime,
-      );
-}
+import 'helpers/home_harness.dart';
+import 'helpers/test_helpers.dart';
 
 void main() {
-  final api = _Api();
+  Completer<ffi.NtsTimeSample>? pending;
+  final api = HookedMockNtsApi(
+    onClientQuery: (_, next) => pending?.future ?? next(),
+  );
   setUpAll(() => NtsRustLib.initMock(api: api));
-  tearDown(() => api.pending = null);
+  tearDown(() => pending = null);
   Future<AppState> boot(
     WidgetTester tester, {
     bool fallback = false,
     bool native = false,
-  }) async {
-    SharedPreferences.setMockInitialValues({});
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1080, 1600);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    final state = AppState(
-      bridgeMode: native ? 'real bridge' : 'mock',
-      bridgeState: native ? NtsBridgeState.native : null,
-      mockFallback: fallback,
-      bridgeLoadError: fallback ? 'Load failed' : null,
-      catalog: const [
-        NtsServerEntry(
-          hostname: 'time.xargs.org',
-          location: 'US',
-          owner: 'Example',
-        ),
-        NtsServerEntry(
-          hostname: 'time.cloudflare.com',
-          location: 'All',
-          owner: 'Cloudflare',
-        ),
-      ],
-      favorites: await FavoritesStore.load(),
-      log: NtsLogBuffer(),
-    );
-    final controller = NtsController(state);
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: HomePage(state: state, controller: controller),
+  }) async => (await pumpHomePage(
+    tester,
+    viewSize: const Size(1080, 1600),
+    bridgeMode: native ? 'real bridge' : 'mock',
+    bridgeState: native ? NtsBridgeState.native : null,
+    mockFallback: fallback,
+    bridgeLoadError: fallback ? 'Load failed' : null,
+    catalog: const [
+      NtsServerEntry(
+        hostname: 'time.xargs.org',
+        location: 'US',
+        owner: 'Example',
       ),
-    );
-    return state;
-  }
+      NtsServerEntry(
+        hostname: 'time.cloudflare.com',
+        location: 'All',
+        owner: 'Cloudflare',
+      ),
+    ],
+  )).state;
 
   for (final mode in ['explicit mock', 'fallback', 'native-equivalent']) {
     testWidgets(
@@ -131,11 +95,11 @@ void main() {
       'superseded typed error in GUI and export, known backend: $known',
       (tester) async {
         final state = await boot(tester);
-        final result = api.pending = Completer<ffi.NtsTimeSample>();
+        final result = pending = Completer<ffi.NtsTimeSample>();
         await tester.tap(find.text('NTS Query'));
         await tester.pump();
         state.trustMode.value = TrustMode.bundledOnly;
-        api.pending = null;
+        pending = null;
         await tester.pump();
         await tester.tap(find.text('NTS Query'));
         await tester.pump(const Duration(milliseconds: 200));
