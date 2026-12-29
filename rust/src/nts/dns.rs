@@ -457,12 +457,10 @@ mod tests {
     ///
     /// Uses a per-test [`PoolStats`] bundle (matching the pattern in
     /// [`slow_resolver_surfaces_as_timed_out`] and
-    /// [`cap_reached_returns_would_block`] below) so the production
+    /// [`cap_exhaustion_returns_saturation_and_updates_only_refused`] below) so the production
     /// global resolver pool — shared under `cargo test --lib`
     /// parallelism with the live-Cloudflare probes in
-    /// `rust/src/api/nts/tests.rs` and with the sibling
-    /// [`zero_budget_surfaces_as_timed_out`] (which leaks a detached
-    /// worker resolving `example.invalid` until NXDOMAIN lands) —
+    /// `rust/src/api/nts/tests.rs` —
     /// cannot saturate the cap and turn this test's slot acquisition
     /// into a [`DnsError::Saturation`] panic against the
     /// `.expect("loopback resolves")` arm. `system_lookup` is still the

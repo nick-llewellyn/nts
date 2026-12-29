@@ -2042,7 +2042,7 @@ mod connect {
         // test in the suite that holds slots in the global resolver
         // pool. The test is pinning the slow-DNS → DnsTimeout mapping,
         // not the cap-exhaustion path (which has dedicated coverage in
-        // `dns::tests::cap_reached_returns_would_block`).
+        // `dns::tests::cap_exhaustion_returns_saturation_and_updates_only_refused`).
         let result =
             connect_with_timeout_using("ignored.invalid", 0, Some(budget), 64, |_host, _port| {
                 std::thread::sleep(Duration::from_secs(2));
@@ -2957,7 +2957,7 @@ mod error_translation {
         }
     }
 
-    /// Companion to `dns_error_to_ke_translates_each_io_kind` for the
+    /// Companion to `dns_error_to_ke_translates_each_variant` for the
     /// per-address connect leg. `TimedOut` is the only deadline
     /// signal `TcpStream::connect_timeout` raises; non-timeout
     /// kinds (`ConnectionRefused`, `NetworkUnreachable`, …) must

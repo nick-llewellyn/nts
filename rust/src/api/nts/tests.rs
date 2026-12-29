@@ -1482,7 +1482,7 @@ fn bind_connected_udp_handles_ipv4_loopback() {
     // Generous cap so the suite's parallel slow-DNS tests
     // (which leak detached workers for ~2 s) cannot saturate the
     // global pool out from under this test. Pool-cap behaviour
-    // itself is covered by `dns::tests::cap_reached_returns_would_block`.
+    // itself is covered by `dns::tests::cap_exhaustion_returns_saturation_and_updates_only_refused`.
     let clock = SequentialReader::bind();
     let UdpBindOutcome { socket, .. } = bind_connected_udp_using(
         &clock,
@@ -3182,7 +3182,7 @@ fn bind_connected_udp_socket_timeouts_reflect_remaining_budget() {
 /// Asserts `UdpDeadline::arm_write` shrinks the write timeout to track the
 /// call-wide anchor.
 #[test]
-fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
+fn udp_deadline_arm_write_shrinks_write_timeout() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
@@ -3223,7 +3223,7 @@ fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
 /// Expired-budget arm of `UdpDeadline::arm_write`. Must fail with
 /// `Timeout(Ntp)` and leave the socket untouched.
 #[test]
-fn arm_send_against_call_deadline_short_circuits_after_expiry() {
+fn udp_deadline_arm_write_short_circuits_after_expiry() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let initial = Duration::from_secs(5);
@@ -3253,7 +3253,7 @@ fn arm_send_against_call_deadline_short_circuits_after_expiry() {
 /// Asserts `UdpDeadline::arm_read` shrinks the read timeout to track the
 /// call-wide deadline anchor.
 #[test]
-fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
+fn udp_deadline_arm_read_shrinks_read_timeout() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
@@ -3294,7 +3294,7 @@ fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
 /// Expired-budget arm of `UdpDeadline::arm_read`. Must fail with
 /// `Timeout(Ntp)` and leave the socket untouched.
 #[test]
-fn arm_recv_against_call_deadline_short_circuits_after_expiry() {
+fn udp_deadline_arm_read_short_circuits_after_expiry() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let initial = Duration::from_secs(5);
@@ -3505,28 +3505,24 @@ fn from_ke_error_io_routes_to_network_with_diagnostic() {
     }
 }
 
-/// Pins the call-wide budget contract `nts_query` enforces
-/// between the KE phases and the UDP-setup leg. Once `elapsed`
-/// reaches or exceeds `total`, the helper short-circuits with
-/// `Timeout(Ntp)` rather than handing back `Duration::ZERO`
-/// (which would let `bind_connected_udp_using` re-anchor a
-/// near-zero deadline and emit a misleading `DnsTimeout` tag for
-/// what is in fact a post-KE budget exhaustion). A non-zero
-/// remainder propagates through unchanged, including the
-/// boundary case where the slack is exactly one nanosecond.
-/// Regression for the "single global wall-clock budget" claim
-/// in the `nts_query` rustdoc; without this helper a cold query
-/// could overshoot the caller's budget by up to 2x by re-arming
-/// a fresh `timeout` for the UDP leg.
+/// Pins the call-wide budget contract enforced by
+/// [`UdpDeadline::remaining_or_timeout`] between the KE phases and the
+/// UDP-setup leg. Using an absolute deadline with microsecond precision,
+/// once the clock meets or exceeds the deadline the method short-circuits
+/// with `Timeout(Ntp)` rather than handing back `Duration::ZERO` (which
+/// would let `bind_connected_udp_using` re-anchor a near-zero deadline
+/// and emit a misleading `DnsTimeout` tag for what is in fact a post-KE
+/// budget exhaustion). A positive remainder propagates through unchanged,
+/// including a one-microsecond boundary.
 #[test]
-fn remaining_budget_or_ntp_timeout_short_circuits_when_elapsed_meets_total() {
+fn udp_deadline_remaining_or_timeout_short_circuits_at_or_past_deadline() {
     use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
     let _shared = test_sync::shared();
     let sample = |sec| Ok(RawSample::Linux { sec, nsec: 0 });
     let clock = SequentialReader::bind();
     with_raw_override(
         {
-            let mut readings = [100, 100, 101].into_iter();
+            let mut readings = [100, 101, 101].into_iter();
             move || sample(readings.next().unwrap())
         },
         || {
@@ -4955,6 +4951,45 @@ fn ke_warnings_propagate_to_cached_session_queries() {
     assert_eq!(
         second.session_generation, first.session_generation,
         "both samples must come from the same session"
+    );
+}
+
+#[test]
+fn ke_warning_log_attributes_ke_host_and_optional_redirect_ntp_host() {
+    let ((), equal_logs) = crate::nts::test_helpers::capture_thread_logs(|| {
+        log_ke_warnings("ke.example.test", "ke.example.test", &[0x1234]);
+    });
+    assert_eq!(equal_logs.len(), 1);
+    let (level, target, message) = &equal_logs[0];
+    assert_eq!(*level, log::Level::Warn);
+    assert_eq!(target, "nts::ke");
+    assert!(
+        message.contains("host=ke.example.test"),
+        "expected KE host attribution, got {message:?}"
+    );
+    assert!(
+        !message.contains("ntp_host="),
+        "equal hosts must omit ntp_host=, got {message:?}"
+    );
+    assert!(
+        message.contains("[4660]"),
+        "expected warning code list, got {message:?}"
+    );
+
+    let ((), redirect_logs) = crate::nts::test_helpers::capture_thread_logs(|| {
+        log_ke_warnings("ke.example.test", "ntp.alt.example.test", &[0x1234, 0x5678]);
+    });
+    assert_eq!(redirect_logs.len(), 1);
+    let (level, target, message) = &redirect_logs[0];
+    assert_eq!(*level, log::Level::Warn);
+    assert_eq!(target, "nts::ke");
+    assert!(
+        message.contains("host=ke.example.test ntp_host=ntp.alt.example.test"),
+        "expected KE host and redirect ntp_host attribution, got {message:?}"
+    );
+    assert!(
+        message.contains("[4660, 22136]"),
+        "expected warning code list, got {message:?}"
     );
 }
 

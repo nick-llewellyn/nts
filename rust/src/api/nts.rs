@@ -3434,6 +3434,48 @@ fn android_platform_init_ready() -> bool {
     }
 }
 
+/// Log warning codes received from the NTS-KE peer, attributing `host=` to
+/// `ke_host` and appending `ntp_host=` only when the Server record redirects
+/// NTPv4 traffic to a different endpoint.
+fn log_ke_warnings(ke_host: &str, ntp_host: &str, warnings: &[u16]) {
+    if warnings.is_empty() {
+        return;
+    }
+    // Deliberate deviation from RFC 8915 §4.1.4 (nts-lge4.10 /
+    // NTS-264): §4.1.4 says unrecognized warning codes MUST be
+    // treated as errors, whereas this client keeps the handshake,
+    // logs at `warn`, and surfaces the raw codes on `keWarnings`.
+    // The handshake succeeded despite these, so this is not an
+    // error path. Logged at `warn` because an unrecognised code
+    // means the peer is signalling something this client version
+    // cannot interpret, which is worth an operator's attention.
+    //
+    // The warnings came from the KE peer, so the attributed host is
+    // `ke_host` — the endpoint TLS was spoken to — under the same
+    // `host=` key the "KE handshake ok" line and the `nts::query` /
+    // `nts::warm` sites already use. `ntp_host` is the
+    // *redirect target* whenever the response carried a Server
+    // record (RFC 8915 §4.1.7), which is a different machine that
+    // emitted nothing. It is appended under `ntp_host=`, again
+    // matching the handshake-ok line, but only when it diverges, so
+    // an operator can correlate the warning with the endpoint the
+    // subsequent samples will name without the common non-redirect
+    // case printing the same host twice.
+    let redirect_note = if ntp_host == ke_host {
+        String::new()
+    } else {
+        format!(" ntp_host={ntp_host}")
+    };
+    log::warn!(
+        target: "nts::ke",
+        "NTS-KE server sent {} warning record(s): host={}{} codes={:?}",
+        warnings.len(),
+        ke_host,
+        redirect_note,
+        warnings,
+    );
+}
+
 /// Drive a complete NTS-KE handshake and convert its outcome into a [`Session`].
 ///
 /// The KE driver offers AES-256-keyed AEADs ahead of AES-128-keyed ones:
@@ -3551,41 +3593,7 @@ where
     // API surface publishes the code numbers a caller can match
     // against that registry.
     let ke_warnings: Vec<u16> = outcome.warnings.iter().map(|w| w.as_u16()).collect();
-    if !ke_warnings.is_empty() {
-        // Deliberate deviation from RFC 8915 §4.1.4 (nts-lge4.10 /
-        // NTS-264): §4.1.4 says unrecognized warning codes MUST be
-        // treated as errors, whereas this client keeps the handshake,
-        // logs at `warn`, and surfaces the raw codes on `keWarnings`.
-        // The handshake succeeded despite these, so this is not an
-        // error path. Logged at `warn` because an unrecognised code
-        // means the peer is signalling something this client version
-        // cannot interpret, which is worth an operator's attention.
-        //
-        // The warnings came from the KE peer, so the attributed host is
-        // `spec.host` — the endpoint TLS was spoken to — under the same
-        // `host=` key the "KE handshake ok" line and the `nts::query` /
-        // `nts::warm` sites already use. `outcome.ntpv4_host` is the
-        // *redirect target* whenever the response carried a Server
-        // record (RFC 8915 §4.1.7), which is a different machine that
-        // emitted nothing. It is appended under `ntp_host=`, again
-        // matching the handshake-ok line, but only when it diverges, so
-        // an operator can correlate the warning with the endpoint the
-        // subsequent samples will name without the common non-redirect
-        // case printing the same host twice.
-        let redirect_note = if outcome.ntpv4_host == spec.host {
-            String::new()
-        } else {
-            format!(" ntp_host={}", outcome.ntpv4_host)
-        };
-        log::warn!(
-            target: "nts::ke",
-            "NTS-KE server sent {} warning record(s): host={}{} codes={:?}",
-            ke_warnings.len(),
-            spec.host,
-            redirect_note,
-            ke_warnings,
-        );
-    }
+    log_ke_warnings(&spec.host, &outcome.ntpv4_host, &ke_warnings);
     let retire_on_android_platform_init = outcome.fallback_due_to_uninit_android_jni;
     let session = Session {
         generation: 0, // Assigned with `atime` by `Session::for_install`.

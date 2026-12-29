@@ -71,9 +71,9 @@ pub const MAX_COOKIE_LEN: usize = 512;
 /// jar therefore treats cookie bytes the way [`crate::nts::aead`]
 /// treats AEAD key material: each stored cookie is held in
 /// [`Zeroizing<Vec<u8>>`], so the natural drop chain
-/// ([`Self::put`] overflow eviction, [`Self::clear`] drain,
-/// [`CookieJar`] going out of scope) wipes the bytes from RAM before
-/// the backing allocation is returned to the allocator. The
+/// ([`Self::put`] overflow eviction or [`CookieJar`] going out of
+/// scope) wipes the bytes from RAM before the backing allocation is
+/// returned to the allocator. The
 /// [`fmt::Debug`] implementation renders only the cookie count so
 /// accidental `{:?}` formatting in logs, panic messages, or
 /// diagnostic output cannot leak bytes. [`Self::take`] returns the
@@ -95,8 +95,8 @@ pub const MAX_COOKIE_LEN: usize = 512;
 /// `Send + Sync`), so the marker traits alone do *not* warn callers
 /// off concurrent use. The real constraint is that it carries **no
 /// interior mutability**: every mutator ([`Self::put`],
-/// [`Self::put_many`], [`Self::take`], [`Self::clear`]) takes
-/// `&mut self`, so two threads cannot mutate the same jar without
+/// [`Self::put_many`], [`Self::take`]) takes `&mut self`, so two
+/// threads cannot mutate the same jar without
 /// external synchronisation. A future caller that reaches for
 /// `CookieJar` directly outside [`crate::api::nts`] must wrap it in a
 /// `Mutex` (or equivalent) before sharing it across threads;
@@ -172,8 +172,8 @@ impl CookieJar {
     /// [`crate::nts::ke::KeOutcome::cookies`] (bd nts-8ey). Either
     /// way the stored value is `Zeroizing<Vec<u8>>`, so the natural
     /// drop chain wipes the bytes on every eviction path — overflow
-    /// pop here, [`Self::clear`] drain, [`CookieJar`] going out
-    /// of scope — without any further manual `zeroize()` calls.
+    /// pop here or [`CookieJar`] going out of scope — without any
+    /// further manual `zeroize()` calls.
     pub fn put<T>(&mut self, cookie: T)
     where
         T: Into<Zeroizing<Vec<u8>>>,
@@ -217,13 +217,12 @@ impl CookieJar {
         self.inner.len()
     }
 
-    /// Drop every cookie. Useful when a query returns an
-    /// authentication failure and the entire pool must be invalidated.
+    /// Test-only helper that drains every stored cookie in place.
     ///
-    /// The drained `Zeroizing<Vec<u8>>` values wipe their bytes on
-    /// drop, so an authentication-failure-driven pool invalidation
-    /// does not leave the rejected cookies recoverable in freed
-    /// allocations.
+    /// Production invalidation drops the owning `Session` (and its
+    /// [`CookieJar`]) rather than clearing in place. Each drained
+    /// `Zeroizing<Vec<u8>>` wipes its bytes on drop, so cleared
+    /// test cookies do not linger in freed allocations.
     #[cfg(test)]
     pub fn clear(&mut self) {
         self.inner.clear();

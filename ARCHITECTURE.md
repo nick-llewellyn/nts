@@ -446,11 +446,7 @@ a counter assertion or a slot-acquisition expectation against the
 global instance would flake on parallel-execution timing alone.
 Per-test pools keep cap-exhaustion, slot-release, and recovery
 assertions deterministic without serialising the suite or depending
-on a real adversarial nameserver. `zero_budget_surfaces_as_timed_out`
-is the deliberate exception: it routes through the production
-`resolve_with_global` entry point and therefore the global pool,
-but its assertion is on the zero-budget error shape rather than on
-pool state, so global-pool saturation has no effect on its outcome.
+on a real adversarial nameserver.
 
 ### Bridge admission gate (Dart side)
 
