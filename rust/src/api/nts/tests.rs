@@ -7249,7 +7249,7 @@ fn nts_client_trust_mode_round_trips_custom_payload_byte_for_byte() {
     }
 }
 
-/// Pins the RFC 8915 §5.6 unpredictability property at the
+/// Pins the RFC 8915 §5.3 / §5.7 unpredictability property at the
 /// *production* UID-generation site by driving the same module-
 /// scope helper [`super::fresh_request_uid_and_nonce`] that
 /// `nts_query_inner` uses to mint per-request UIDs and nonces.

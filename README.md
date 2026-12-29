@@ -212,7 +212,9 @@ is unavailable during bootstrap, `platformWithFallback` downgrades at
 build time (`TrustBackend.webpkiRoots`) and `platformOnly` raises
 `NtsError.trustBackendUnavailable`. A config of your own named
 `network_security_config.xml` replaces the plugin's without a merge
-conflict.
+conflict. That active CRL/OCSP check is Android-specific; see
+[Certificate revocation by platform](#certificate-revocation-by-platform)
+for iOS, macOS, Windows, and Linux.
 
 Web and WebAssembly are unsupported: NTS-KE needs a raw TCP socket
 on `:4460` and NTPv4 needs a raw UDP socket on `:123`, neither of
@@ -371,9 +373,9 @@ built from are public:
   sampling, e.g. to front-load the TLS cost at app startup or on a
   known-good network window. The returned
   `NtsWarmCookiesOutcome.freshCookies` reports how many single-use
-  cookies the server delivered (RFC 8915 §4 leaves the pool size to
-  server policy), which bounds how many `ntsQuery` calls can follow
-  before the next implicit handshake.
+  cookies the server delivered (RFC 8915 §4.1.6 requires at least one
+  and recommends eight), which bounds how many `ntsQuery` calls can
+  follow before the next implicit handshake.
 - **`NtsClient`** — an owned client with its own session table and
   trust policy, for callers who need isolation from the default
   singleton or non-default `TrustMode`s. Carries per-client `query`
@@ -478,6 +480,21 @@ call. That part is yours.
   suggests waiting 10 seconds after the first failure and multiplying the
   wait by 1.5 each time, up to 5 days, until a key exchange and a query
   with its keys have both succeeded.
+- **Keep a second server for paths that drop NTS-sized UDP packets.**
+  NTS-protected NTPv4 requests carry extension fields (cookie, unique
+  identifier, placeholder, and authenticator) and are much larger than
+  classic 48-byte NTP packets. Some networks or middleboxes on the path
+  appear to drop oversized UDP port 123 packets. You can recognise this
+  when the TCP key exchange succeeds (for example `ntsWarmCookies` works,
+  or `ntsQuery` / `ntsGetTime` finishes the handshake) yet every NTP
+  query times out with `NtsError.timeout(phase: TimeoutPhase.ntp)`, and
+  the result changes with the network (for example, queries fail over
+  cellular/LTE while working over Wi-Fi, or other servers still answer
+  on the same network). The library cannot distinguish this from packet
+  loss or work around it on the wire, so configure at least a second
+  independent NTS server and fail over to it when one server
+  consistently times out in the NTP phase despite a working key
+  exchange.
 
 `NTSN` is normally not authenticated, because a server that cannot read
 the cookie has no keys to sign it with. Someone who can see your traffic
@@ -1027,6 +1044,26 @@ use `TrustMode.custom` with the relevant root bundle supplied via
 `customRoots`. See the `TrustMode` API documentation and
 [ARCHITECTURE.md](https://github.com/nick-llewellyn/nts/blob/main/ARCHITECTURE.md#trust-anchor-diagnostics) for the
 full decision matrix.
+
+#### Certificate revocation by platform
+
+Do not assume that `TrustMode.platformOnly` rejects revoked certificates
+on every platform. `platformOnly` prevents silent fallback to the
+bundled `webpki-roots` store (and on Android fails closed when a
+revocation check cannot complete); whether a revoked certificate is
+actually rejected depends on what the platform verifier asks of each OS:
+
+| Platform | Verifier (`platformWithFallback` / `platformOnly`) | What is requested for revocation | Revoked-certificate outcome |
+|---|---|---|---|
+| **Android** | Package `AndroidCertVerifier` + `RevocationCheck` over JNI (Conscrypt chain validation + deadline-bounded CRL/OCSP) | End-entity leaf only (not intermediates). Stapled OCSP is checked offline (`NO_FALLBACK`, no `SOFT_FAIL`). Unstapled leaves under system or unclassified roots fetch HTTP(S) CRLs and/or query HTTP(S) OCSP within the call deadline; unstapled leaves under positively identified user/MDM roots skip revocation. | Confirmed revocation (or an invalid/stale stapled OCSP response) is **always rejected** (`NtsError.keProtocol`) in both modes, and deadline expiry fails as `NtsError.timeout(phase: TimeoutPhase.tls)`. Unavailable revocation before the deadline fails closed (`NtsError.keProtocol`) under `platformOnly`, and retries against `webpki-roots` (no revocation check, reporting `TrustBackend.platformWithHybridFallback`) under `platformWithFallback`. When a non-null `VerificationTime` is supplied on Android, `platformWithFallback` routes to `webpki-roots` (no revocation check) and `platformOnly` fails with `NtsError.trustBackendUnavailable`. |
+| **iOS & macOS** | `rustls-platform-verifier` (`Security.framework`: `SecPolicyCreateSSL` + `SecTrustEvaluateWithError`) | Forwards stapled OCSP via `SecTrustSetOCSPResponse` when present and maps `errSecCertificateRevoked` to a rejection, but does **not** add `SecPolicyCreateRevocation` (such as `kSecRevocationRequirePositiveResponse`). | Relies on Apple's default SSL trust policy (stapled OCSP if sent, plus OS-managed revocation data and heuristics). **Revoked certificates are not guaranteed to be rejected**, even under `TrustMode.platformOnly` (observed on iOS, where `platformOnly` accepted a revoked public CA demo certificate). |
+| **Windows** | `rustls-platform-verifier` (CryptoAPI: `CertGetCertificateChain` + `CertVerifyCertificateChainPolicy`) | Forwards stapled OCSP (`CERT_OCSP_RESPONSE_PROP_ID`) and requests end-entity revocation (`CERT_CHAIN_REVOCATION_CHECK_END_CERT`, not intermediates) with a 10 s accumulative URL retrieval timeout (not bounded by the caller's NTS `timeout`), then verifies policy with `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`. | Confirmed end-entity revocation (`CRYPT_E_REVOKED`) is rejected in both modes, but unreachable, offline, or unknown revocation status **soft-fails (accepts the chain)** in **both** `platformWithFallback` and `platformOnly`. |
+| **Linux** | `rustls-platform-verifier` (`rustls-native-certs` + `rustls` `WebPkiServerVerifier`) | Loads OS root CAs into `WebPkiServerVerifier` with **no** CRLs and **no** OCSP validation (stapled or live). | **No revocation checking at all** in either `platformWithFallback` or `platformOnly`. Revoked certificates whose chain and validity window still validate are accepted. |
+
+Paths that bypass the platform verifier never check revocation on any
+platform: `TrustMode.bundledOnly`, `TrustMode.custom`, and any fallback
+to `TrustBackend.webpkiRoots` or `TrustBackend.platformWithHybridFallback`
+all verify with `WebPkiServerVerifier` without CRLs or OCSP validation.
 
 ### Reaching multiple trust domains
 

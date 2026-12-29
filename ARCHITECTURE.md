@@ -1085,7 +1085,7 @@ need:
 Three invariants make the loop converge:
 
 - **Bounded cookie pool.** A successful KE handshake delivers
-  `~POOL_SIZE` cookies (typically 8 per RFC 8915 §6); if `N > POOL_SIZE`
+  `~POOL_SIZE` cookies (typically 8 per RFC 8915 §4.1.6 / §5.7); if `N > POOL_SIZE`
   waiters wake against a freshly installed session, `N - POOL_SIZE`
   fall through to phase 2 and elect a new leader for the next
   handshake. Worst case is `ceil(N / POOL_SIZE)` handshake rounds,
@@ -1360,9 +1360,50 @@ not have to guess from an opaque `Revoked` error:
 An attacker who can immediately break CRL and OCSP downloads (without
 causing a timeout) can still cause `platformWithFallback` to fall back
 to `webpki-roots`, which does not check revocation; `platformOnly`
-closes that gap. Paths that never ask the platform do not check
-revocation:
-`bundledOnly`, `custom`, and the `webpkiRoots` fallbacks listed above.
+closes that gap.
+
+**Revocation behaviour on non-Android platforms.** On iOS, macOS,
+Windows, and Linux, both `platformWithFallback` and `platformOnly`
+delegate certificate verification to `rustls-platform-verifier`
+(verified against `0.7.1` in `rust/Cargo.lock`). `platformOnly` prevents
+construction-time fallback to `webpki-roots`, but it does not tighten OS
+revocation policy on these platforms:
+
+- **iOS and macOS (`apple.rs`):** builds a `SecTrust` evaluation with
+  `SecPolicyCreateSSL` (`SslProtocolSide::SERVER`) only, passes any
+  stapled OCSP response via `SecTrustSetOCSPResponse`, calls
+  `SecTrustEvaluateWithError`, and maps `errSecCertificateRevoked` to
+  `CertificateError::Revoked`. It does **not** attach a
+  `SecPolicyCreateRevocation` policy (such as
+  `kSecRevocationRequirePositiveResponse`). Revocation therefore follows
+  Apple's default SSL policy (stapled OCSP when present plus OS-managed
+  revocation data/heuristics) and does **not** guarantee rejecting
+  revoked certificates — on iOS, `platformOnly` was observed accepting a
+  revoked public CA demo certificate that Android rejected.
+- **Windows (`windows.rs`):** attaches any stapled OCSP response via
+  `CERT_OCSP_RESPONSE_PROP_ID`, calls `CertGetCertificateChain` with
+  `CERT_CHAIN_REVOCATION_CHECK_END_CERT |
+  CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT |
+  CERT_CHAIN_CACHE_END_CERT` (end-entity certificate only, not
+  intermediates, with a 10 s `dwUrlRetrievalTimeout` that is not
+  bounded by the caller's NTS `timeout`), and calls
+  `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, ...)` with
+  `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`. A confirmed
+  end-entity revocation (`CRYPT_E_REVOKED`) maps to
+  `CertificateError::Revoked` and fails the handshake in both modes, but
+  unreachable, offline, or unknown revocation status soft-fails and
+  accepts the chain in **both** `platformWithFallback` and
+  `platformOnly`.
+- **Linux (`others.rs`):** loads OS trust anchors via
+  `rustls-native-certs` into `rustls`'s `WebPkiServerVerifier` without
+  supplying CRLs (`with_crls` is never called); `WebPkiServerVerifier`
+  does not validate stapled or live OCSP responses. Neither
+  `platformWithFallback` nor `platformOnly` performs any revocation
+  checking on Linux.
+
+Paths that never ask the platform do not check revocation on any
+platform: `bundledOnly`, `custom`, and the `webpkiRoots` /
+`platformWithHybridFallback` fallbacks listed above.
 
 **Trust-anchor selection guidance:** prefer `platformWithFallback`
 for general-purpose use; switch to `bundledOnly` when the threat

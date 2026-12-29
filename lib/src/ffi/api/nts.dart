@@ -879,8 +879,8 @@ class NtsServerSpec {
   /// Hostname for TLS SNI and certificate validation.
   final String host;
 
-  /// TCP port; pass `4460` (the IANA-assigned NTS-KE default, RFC 8915 §6)
-  /// unless the deployment overrides it.
+  /// TCP port; pass `4460` (the IANA-assigned NTS-KE default,
+  /// RFC 8915 §4 / §7.1) unless the deployment overrides it.
   final int port;
 
   const NtsServerSpec({required this.host, required this.port});
@@ -1741,6 +1741,14 @@ sealed class TrustMode with _$TrustMode {
   /// does not check revocation, so an attacker who can immediately
   /// break CRL or OCSP downloads without causing a timeout can still
   /// get a revoked certificate accepted under this mode.
+  ///
+  /// Active fail-closed revocation checking is Android-specific. On
+  /// iOS/macOS (`Security.framework` default SSL policy without
+  /// `SecPolicyCreateRevocation`), Windows (end-entity checks with
+  /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, soft-failing
+  /// unknown/unreachable status), and Linux (`rustls-native-certs` +
+  /// `WebPkiServerVerifier`, no CRL or OCSP checking), revoked
+  /// certificates are not guaranteed to be rejected.
   const factory TrustMode.platformWithFallback() =
       TrustMode_PlatformWithFallback;
 
@@ -1769,12 +1777,23 @@ sealed class TrustMode with _$TrustMode {
   ///    [TrustBackend.platformWithHybridFallback]; that backend
   ///    is reachable only via [TrustMode.platformWithFallback]
   ///    (the default).
+  ///
+  /// `PlatformOnly` prevents silent fallback to `webpki-roots` (and
+  /// on Android fails closed when revocation cannot be checked), but
+  /// does not guarantee rejecting revoked certificates on other
+  /// platforms: iOS and macOS use Apple's default SSL policy without
+  /// `SecPolicyCreateRevocation`, Windows soft-fails unknown
+  /// revocation status via
+  /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, and Linux
+  /// performs no CRL or OCSP checking.
   const factory TrustMode.platformOnly() = TrustMode_PlatformOnly;
 
-  /// Webpki-roots static bundle only; no platform-store consultation at all.
+  /// Webpki-roots static bundle only; no platform-store consultation
+  /// and no revocation checking (neither CRL nor OCSP).
   const factory TrustMode.bundledOnly() = TrustMode_BundledOnly;
 
-  /// Caller-supplied custom root certificates in PEM or DER format.
+  /// Caller-supplied custom root certificates in PEM or DER format;
+  /// no revocation checking (neither CRL nor OCSP).
   const factory TrustMode.custom(Uint8List field0) = TrustMode_Custom;
 }
 

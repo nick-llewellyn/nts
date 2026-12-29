@@ -640,7 +640,7 @@ impl KeCryptoPolicy {
 pub struct KeRequest {
     /// Hostname to connect to and to use as TLS SNI / cert-validation name.
     pub host: String,
-    /// TCP port; RFC 8915 §6 reserves 4460.
+    /// TCP port; RFC 8915 §4 / §7.1 reserves 4460.
     pub port: u16,
     /// AEAD algorithm IDs the client offers, in order of preference.
     /// At least one of `aead::AES_SIV_CMAC_*` must be present.
@@ -1052,7 +1052,7 @@ pub enum KeError {
     /// through `ErrorCode::Unknown(u16)` so the diagnostic preserves
     /// the server's choice (bd nts-zqn).
     ServerError(ErrorCode),
-    /// A critical record we don't recognize was received (RFC 8915 §4.1.4).
+    /// A critical record we don't recognize was received (RFC 8915 §4).
     UnknownCritical(u16),
     MissingNextProtocol,
     /// `TrustMode::PlatformOnly` was selected and the platform trust
@@ -1540,14 +1540,14 @@ fn scan_for_fatal_or_log_deviations(records: &[Record]) -> Result<(), KeError> {
             if r.critical {
                 return Err(KeError::UnknownCritical(*t));
             }
-            // RFC 8915 §4.1.4 — unknown non-critical records MUST be
+            // RFC 8915 §4 — unknown non-critical records MUST be
             // ignored. Correct behaviour, but logging the drop helps
             // operators notice a server that has started emitting a
             // new record type over time.
             log::debug!(
                 target: "nts::ke",
                 "ignoring unknown non-critical NTS-KE record \
-                 (RFC 8915 §4.1.4): type={t} body_len={}",
+                 (RFC 8915 §4): type={t} body_len={}",
                 body.len(),
             );
         }
