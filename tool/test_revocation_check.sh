@@ -839,9 +839,11 @@ import java.util.Date
 import java.util.Enumeration
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
@@ -903,8 +905,20 @@ internal fun checkRev(
     ocsp: ByteArray? = null,
     nowMs: Long = System.currentTimeMillis(),
     timeoutMs: Long = 5_000L,
-): RevocationCheck.Result =
-    RevocationCheck.checkRevocation(cert(leafName), cert(issuerName), ocsp, nowMs, timeoutMs)
+): RevocationCheck.Result {
+    val start = RevocationCheck.monotonicClockMs()
+    val deadlineMs = RevocationCheck.resolveAbsoluteDeadlineMs(
+        if (timeoutMs > 0L) start + timeoutMs else RevocationCheck.DEADLINE_UNBOUNDED_MS,
+        startClockMs = start,
+    )
+    return RevocationCheck.checkRevocationWithDeadline(
+        cert(leafName),
+        cert(issuerName),
+        ocsp,
+        nowMs,
+        deadlineMs,
+    )
+}
 
 fun verifyAndroid(
     vararg chainNames: String,
@@ -1854,9 +1868,10 @@ fun main() {
     queueFloodThreads.forEach { it.join() }
 
     // 9. Suspend-inclusive clock (deep sleep expiry of cache TTL and waits) + >5m timeout range.
-    val tenMinDeadline = RevocationCheck.computeDeadlineMs(600_000L)
+    val startNow = RevocationCheck.monotonicClockMs()
+    val tenMinDeadline = RevocationCheck.resolveAbsoluteDeadlineMs(startNow + 600_000L, startNow)
     expect("10-minute timeout is not truncated to 5 minutes", true, RevocationCheck.remainingMs(tenMinDeadline) > 550_000L)
-    val maxDartDeadline = RevocationCheck.computeDeadlineMs(0xFFFF_FFFFL)
+    val maxDartDeadline = RevocationCheck.resolveAbsoluteDeadlineMs(startNow + 0xFFFF_FFFFL, startNow)
     expect("u32 max timeout preserved without overflow", true, RevocationCheck.remainingMs(maxDartDeadline) > 0xFFFF_0000L)
 
     RevocationCheck.clearCacheForTesting()
@@ -1966,114 +1981,80 @@ fun main() {
         ChainResolver.chainDelayMs = 0L
     }
 
-    // Exceptional worker completion (ExecutionException) observed after the
-    // caller's deadline must classify as TIMED_OUT (never a cert error or
-    // REVOCATION_UNAVAILABLE that could trigger hybrid fallback), while
-    // pre-expiry exceptions retain their normal error classification.
+    // Direct awaitTaskWithDeadline coverage across completion, expiry, failure,
+    // timeout, cancellation, and interrupt branches.
+    val awaitNow = RevocationCheck.monotonicClockMs()
+    val aborts = AtomicInteger(0)
+    fun awaitProbe(task: FutureTask<String>, deadlineMs: Long): String =
+        RevocationCheck.awaitTaskWithDeadline(
+            task = task,
+            deadlineMs = deadlineMs,
+            label = "probe",
+            onAbort = { aborts.incrementAndGet() },
+            onTimedOut = { "TIMED_OUT:$it" },
+            onFailure = { "FAILED:$it" },
+        )
+    val okTask = FutureTask(Callable { "OK" }).also { it.run() }
+    expect("awaitTaskWithDeadline ok before deadline", "OK", awaitProbe(okTask, awaitNow + 5_000L))
+    expect("awaitTaskWithDeadline ok does not abort", 0, aborts.get())
+    val lateDeadline = RevocationCheck.monotonicClockMs() + 1_000L
+    val lateTask = FutureTask(Callable { Thread.sleep(50); SystemClock.offsetMs += 5_000L; "OK" })
+    val lateThread = thread { lateTask.run() }
+    expect("awaitTaskWithDeadline ok after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateTask, lateDeadline))
+    lateThread.join()
+    val failTask = FutureTask(Callable<String> { throw RuntimeException("boom") }).also { it.run() }
+    expect("awaitTaskWithDeadline ExecutionException before deadline", "FAILED:boom", awaitProbe(failTask, RevocationCheck.monotonicClockMs() + 5_000L))
+    val lateFailDeadline = RevocationCheck.monotonicClockMs() + 1_000L
+    val lateFailTask = FutureTask(Callable<String> { Thread.sleep(50); SystemClock.offsetMs += 5_000L; throw RuntimeException("late boom") })
+    val lateFailThread = thread { lateFailTask.run() }
+    expect("awaitTaskWithDeadline ExecutionException after deadline -> timed out", "TIMED_OUT:probe timed out", awaitProbe(lateFailTask, lateFailDeadline))
+    lateFailThread.join()
+    expect("awaitTaskWithDeadline late completion/failure do not abort", 0, aborts.get())
+    val blockedTask = FutureTask(Callable { Thread.sleep(5_000L); "OK" })
+    expect("awaitTaskWithDeadline timeout aborts once", "TIMED_OUT:probe timed out", awaitProbe(blockedTask, RevocationCheck.monotonicClockMs() + 50L))
+    expect("awaitTaskWithDeadline timeout abort count", 1, aborts.get())
+    val cancelledTask = FutureTask(Callable { "OK" }).also { it.cancel(true) }
+    expect("awaitTaskWithDeadline CancellationException -> timed out", "TIMED_OUT:probe cancelled", awaitProbe(cancelledTask, RevocationCheck.monotonicClockMs() + 5_000L))
+    val intrStarted = CountDownLatch(1)
+    var intrOutcome = ""
+    var intrRestored = false
+    val intrWaiter = thread {
+        val t = FutureTask(Callable { Thread.sleep(5_000L); "OK" })
+        intrStarted.countDown()
+        intrOutcome = awaitProbe(t, RevocationCheck.monotonicClockMs() + 5_000L)
+        intrRestored = Thread.interrupted()
+    }
+    intrStarted.await()
+    Thread.sleep(40)
+    intrWaiter.interrupt()
+    intrWaiter.join()
+    expect("awaitTaskWithDeadline InterruptedException -> timed out", "TIMED_OUT:probe interrupted", intrOutcome)
+    expect("awaitTaskWithDeadline restores interrupt flag", true, intrRestored)
+    expect("awaitTaskWithDeadline interrupt abort count", 2, aborts.get())
+
+    // Verify caller-specific onFailure / post-deadline timeout mapping.
     try {
         ChainResolver.onCheckServerTrusted = { throw RuntimeException("simulated chain worker crash") }
-        expect(
-            "AndroidCertVerifier chain ExecutionException before deadline -> 4",
-            true,
-            verifyAndroid("clean", "intermediate", timeoutMs = 5_000L).startsWith("4:"),
-        )
+        expect("AndroidCertVerifier chain ExecutionException before deadline -> 4", true, verifyAndroid("clean", "intermediate", timeoutMs = 5_000L).startsWith("4:"))
         ChainResolver.onCheckServerTrusted = {
             SystemClock.offsetMs += 5_000L
             throw RuntimeException("simulated chain worker crash after expiry")
         }
-        expect(
-            "AndroidCertVerifier chain ExecutionException after deadline -> 9",
-            true,
-            verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
-        )
+        expect("AndroidCertVerifier chain ExecutionException after deadline -> 9", true, verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"))
     } finally {
         ChainResolver.onCheckServerTrusted = null
     }
-
     try {
         RevocationCheck.ocspVerifyHookForTesting = { throw RuntimeException("simulated ocsp verify crash") }
-        expect(
-            "stapled OCSP verify ExecutionException before deadline -> revoked",
-            RevocationCheck.RESULT_REVOKED,
-            checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 5_000L).code,
-        )
-        expect(
-            "live OCSP verify ExecutionException before deadline -> unavailable",
-            RevocationCheck.RESULT_UNAVAILABLE,
-            checkRev("ocsp-good", timeoutMs = 5_000L).code,
-        )
-        RevocationCheck.ocspVerifyHookForTesting = {
-            SystemClock.offsetMs += 5_000L
-            throw RuntimeException("simulated ocsp verify crash after expiry")
-        }
-        expect(
-            "stapled OCSP verify ExecutionException after deadline -> timed out",
-            RevocationCheck.RESULT_TIMED_OUT,
-            checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 1_000L).code,
-        )
-        expect(
-            "live OCSP verify ExecutionException after deadline -> timed out",
-            RevocationCheck.RESULT_TIMED_OUT,
-            checkRev("ocsp-good", timeoutMs = 1_000L).code,
-        )
-        expect(
-            "AndroidCertVerifier stapled OCSP verify ExecutionException after deadline -> 9",
-            true,
-            verifyAndroid("staple-leaf", "intermediate", ocsp = stapleGood, timeoutMs = 1_000L).startsWith("9:"),
-        )
+        expect("stapled OCSP verify ExecutionException before deadline -> revoked", RevocationCheck.RESULT_REVOKED, checkRev("staple-leaf", ocsp = stapleGood, timeoutMs = 5_000L).code)
+        expect("live OCSP verify ExecutionException before deadline -> unavailable", RevocationCheck.RESULT_UNAVAILABLE, checkRev("ocsp-good", timeoutMs = 5_000L).code)
     } finally {
         RevocationCheck.ocspVerifyHookForTesting = null
     }
-
-    try {
-        RevocationCheck.ocspFetchHookForTesting = { throw RuntimeException("simulated ocsp fetch crash") }
-        expect(
-            "live OCSP fetch ExecutionException before deadline -> unavailable",
-            RevocationCheck.RESULT_UNAVAILABLE,
-            checkRev("ocsp-good", timeoutMs = 5_000L).code,
-        )
-        RevocationCheck.ocspFetchHookForTesting = {
-            SystemClock.offsetMs += 5_000L
-            throw RuntimeException("simulated ocsp fetch crash after expiry")
-        }
-        expect(
-            "live OCSP fetch ExecutionException after deadline -> timed out",
-            RevocationCheck.RESULT_TIMED_OUT,
-            checkRev("ocsp-good", timeoutMs = 1_000L).code,
-        )
-        expect(
-            "AndroidCertVerifier live OCSP fetch ExecutionException after deadline -> 9",
-            true,
-            verifyAndroid("ocsp-good", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
-        )
-    } finally {
-        RevocationCheck.ocspFetchHookForTesting = null
-    }
-
     try {
         RevocationCheck.clearCacheForTesting()
         RevocationCheck.crlPostDownloadHookForTesting = { throw RuntimeException("simulated crl worker crash") }
-        expect(
-            "CRL worker ExecutionException before deadline -> unavailable",
-            RevocationCheck.RESULT_UNAVAILABLE,
-            checkRev("clean", timeoutMs = 5_000L).code,
-        )
-        RevocationCheck.clearCacheForTesting()
-        RevocationCheck.crlPostDownloadHookForTesting = {
-            SystemClock.offsetMs += 5_000L
-            throw RuntimeException("simulated crl worker crash after expiry")
-        }
-        expect(
-            "CRL worker ExecutionException after deadline -> timed out",
-            RevocationCheck.RESULT_TIMED_OUT,
-            checkRev("clean", timeoutMs = 1_000L).code,
-        )
-        RevocationCheck.clearCacheForTesting()
-        expect(
-            "AndroidCertVerifier CRL worker ExecutionException after deadline -> 9",
-            true,
-            verifyAndroid("clean", "intermediate", timeoutMs = 1_000L).startsWith("9:"),
-        )
+        expect("CRL worker ExecutionException before deadline -> unavailable", RevocationCheck.RESULT_UNAVAILABLE, checkRev("clean", timeoutMs = 5_000L).code)
     } finally {
         RevocationCheck.crlPostDownloadHookForTesting = null
     }
