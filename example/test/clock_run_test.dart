@@ -15,7 +15,7 @@ import 'dart:io';
 import 'dart:math' show Random;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64, PlatformInt64Util;
+    show PlatformInt64Util;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart'
@@ -37,8 +37,9 @@ import 'package:nts/nts.dart'
         VerificationTimeExact;
 import 'package:nts/src/ffi/api/nts.dart' as ffi;
 import 'package:nts_example/src/cli/clock_run.dart';
-import 'package:nts_example/src/mock_api.dart';
 import 'package:nts_example/src/state/clock_mode.dart';
+
+import 'helpers/test_helpers.dart';
 
 /// A [Random] that never lands on the mock's synthetic-failure branches
 /// (`nextInt(200) == 0` and the trust-fallback draws all test for 0), so
@@ -54,27 +55,13 @@ class _NeverZero implements Random {
   bool nextBool() => false;
 }
 
-class _PolicyBridge extends MockNtsApi {
+class _PolicyBridge extends HookedMockNtsApi {
   _PolicyBridge() : super(random: _NeverZero());
 
   final calls = <(String, ffi.VerificationTime?)>[];
   int? refuseAfterQueries;
   String? refuseCode;
   int _queriesRun = 0;
-  bool faultNextStrictRead = false;
-
-  @override
-  ffi.NtsStrictClockReading crateApiNtsNtsStrictClockRead({
-    PlatformInt64? boundGeneration,
-  }) {
-    if (faultNextStrictRead) {
-      faultNextStrictRead = false;
-      throw const ffi.NtsClockFault.syscallFailed(errno: 5);
-    }
-    return super.crateApiNtsNtsStrictClockRead(
-      boundGeneration: boundGeneration,
-    );
-  }
 
   void resetRefusal() {
     refuseAfterQueries = null;

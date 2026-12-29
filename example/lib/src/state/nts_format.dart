@@ -208,9 +208,9 @@ T? _parseFlag<T>(List<T> values, String Function(T) format, String value) {
   return null;
 }
 
-/// Human label for a [TrustMode] used in the toggle, status panel,
-/// and any log line that needs to attribute a query to a specific
-/// build-time fallback policy.
+/// Human label for a [TrustMode] used in the toggle, status panel, CLI
+/// flags (`--trust-mode`), and any log line that needs to attribute a
+/// query to a specific build-time fallback policy.
 String formatTrustMode(TrustMode mode) => switch (mode) {
   TrustMode.platformWithFallback => 'platform-with-fallback',
   TrustMode.platformOnly => 'platform-only',
@@ -1009,7 +1009,18 @@ String formatGetTimeStrictSuccess(
   required DateTime utcNow,
 }) {
   final lag = formatRtt(time.anchorMicros - time.referenceMicros);
-  return '${_formatSyncedTimeLines(roundTripMicros: time.roundTripMicros, samplesUsed: time.samplesUsed, utcNow: utcNow, kissCode: time.kissCode, errorBoundMicros: time.errorBoundMicros, trustBackend: time.trustBackend, tlsKeyExchangeGroup: time.tlsKeyExchangeGroup, tlsCipherSuite: time.tlsCipherSuite, aeadId: time.aeadId)}\n'
+  final summary = _formatSyncedTimeLines(
+    roundTripMicros: time.roundTripMicros,
+    samplesUsed: time.samplesUsed,
+    utcNow: utcNow,
+    kissCode: time.kissCode,
+    errorBoundMicros: time.errorBoundMicros,
+    trustBackend: time.trustBackend,
+    tlsKeyExchangeGroup: time.tlsKeyExchangeGroup,
+    tlsCipherSuite: time.tlsCipherSuite,
+    aeadId: time.aeadId,
+  );
+  return '$summary\n'
       '    \u2514\u2500 clock=${provenance.name} '
       '${time.descriptor.backend.name} gen=${time.generation}  '
       'reference=${time.referenceMicros}\u00b5s  '

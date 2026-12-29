@@ -208,6 +208,9 @@ void main() {
     test('bundledOnly → short label', () {
       expect(formatTrustMode(TrustMode.bundledOnly), 'bundled-only');
     });
+    test('custom → short label', () {
+      expect(formatTrustMode(TrustMode.custom), 'custom');
+    });
   });
 
   group('parseTrustMode', () {
@@ -217,7 +220,13 @@ void main() {
       }
     });
 
-    test('kTrustModeFlagValues covers exactly the four modes', () {
+    test('kTrustModeFlagValues pins exact CLI spellings', () {
+      expect(kTrustModeFlagValues, const [
+        'platform-with-fallback',
+        'platform-only',
+        'bundled-only',
+        'custom',
+      ]);
       expect(
         kTrustModeFlagValues.map(parseTrustMode).toList(),
         TrustMode.values,
@@ -231,7 +240,13 @@ void main() {
   });
 
   group('parseTrustBackend', () {
-    test('kTrustBackendFlagValues covers exactly the four backends', () {
+    test('kTrustBackendFlagValues pins exact CLI spellings', () {
+      expect(kTrustBackendFlagValues, const [
+        'platform',
+        'platform-with-hybrid-fallback',
+        'webpki-roots',
+        'custom',
+      ]);
       expect(
         kTrustBackendFlagValues.map(parseTrustBackend).toList(),
         TrustBackend.values,

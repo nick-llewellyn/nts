@@ -331,6 +331,12 @@ class NtsController {
     return client;
   }
 
+  /// Run an action against the [NtsClient] captured at action start.
+  ///
+  /// [onSuccess] receives that captured client rather than reading `_client`
+  /// so completions cannot record attribution against a superseded instance.
+  /// Only [NtsError] populates `error`; a missing client, [FrbException], or
+  /// unhandled failure is logged and returns `(value: null, error: null)`.
   Future<({T? value, NtsError? error})> _runClientAction<T>({
     required String source,
     required String startMessage,
