@@ -276,18 +276,30 @@ fn main() {}
       ),
     };
 
-    test('default mode suppresses the body and emits the hint', () {
+    String runReport({
+      required bool printSnippets,
+      required Set<String> failed,
+      String analyzeStdout = '',
+    }) {
       final buf = StringBuffer();
       reportAnalysisFailure(
         buf,
-        printSnippets: false,
-        failed: meta.keys.toSet(),
+        printSnippets: printSnippets,
+        failed: failed,
         snippetMeta: meta,
-        analyzeStdout: 'error - Undefined name - README_md_1.dart:2:9',
+        analyzeStdout: analyzeStdout,
         analyzeStderr: '',
         errorPrefix: 'error: ',
       );
-      final out = buf.toString();
+      return buf.toString();
+    }
+
+    test('default mode suppresses the body and emits the hint', () {
+      final out = runReport(
+        printSnippets: false,
+        failed: meta.keys.toSet(),
+        analyzeStdout: 'error - Undefined name - README_md_1.dart:2:9',
+      );
       expect(out, contains('suppressed'));
       // No body header, no body content (redacted or otherwise), no secret.
       // The hint text itself contains the words "Wrapped snippet", so match
@@ -301,34 +313,14 @@ fn main() {}
       // The security property must hold regardless of the fragile (NTS-22)
       // path-substring attribution: an empty `failed` set must not leak a
       // body in the default branch.
-      final buf = StringBuffer();
-      reportAnalysisFailure(
-        buf,
-        printSnippets: false,
-        failed: <String>{},
-        snippetMeta: meta,
-        analyzeStdout: '',
-        analyzeStderr: '',
-        errorPrefix: 'error: ',
-      );
-      final out = buf.toString();
+      final out = runReport(printSnippets: false, failed: <String>{});
       expect(out, contains('suppressed'));
       expect(out, isNot(contains('apiKey')));
       expect(out, isNot(contains(secret)));
     });
 
     test('verbose mode prints the redacted body, no raw secret, no hint', () {
-      final buf = StringBuffer();
-      reportAnalysisFailure(
-        buf,
-        printSnippets: true,
-        failed: meta.keys.toSet(),
-        snippetMeta: meta,
-        analyzeStdout: '',
-        analyzeStderr: '',
-        errorPrefix: 'error: ',
-      );
-      final out = buf.toString();
+      final out = runReport(printSnippets: true, failed: meta.keys.toSet());
       expect(out, contains('--- Wrapped snippet 1 of README.md ---'));
       expect(out, contains('<REDACTED>'));
       expect(out, isNot(contains(secret)));
@@ -340,17 +332,7 @@ fn main() {}
       () {
         // With `failed` empty the opt-in path still prints something to triage
         // (every snippet) rather than nothing -- but still redacted.
-        final buf = StringBuffer();
-        reportAnalysisFailure(
-          buf,
-          printSnippets: true,
-          failed: <String>{},
-          snippetMeta: meta,
-          analyzeStdout: '',
-          analyzeStderr: '',
-          errorPrefix: 'error: ',
-        );
-        final out = buf.toString();
+        final out = runReport(printSnippets: true, failed: <String>{});
         expect(out, contains('--- Wrapped snippet 1 of README.md ---'));
         expect(out, contains('<REDACTED>'));
         expect(out, isNot(contains(secret)));

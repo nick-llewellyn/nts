@@ -804,25 +804,50 @@ ffi.NtsTrustStatus _zeroFfiTrustStatus() => ffi.NtsTrustStatus(
 // dispatches: the wire table is bound to the test process, which
 // exports none of the Rust symbols, and every method below stays on
 // the Dart side of the boundary.
-class _CodecProbe extends NtsRustLibApiImpl {
-  _CodecProbe({
-    required super.handler,
-    required super.wire,
-    required super.generalizedFrbRustBinding,
-    required super.portManager,
-  });
+typedef _NativeApiArgs = ({
+  BaseHandler handler,
+  NtsRustLibWire wire,
+  GeneralizedFrbRustBinding generalizedFrbRustBinding,
+  PortManager portManager,
+});
 
-  factory _CodecProbe.forTestProcess() {
-    final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-    final binding = GeneralizedFrbRustBinding(lib);
-    final handler = BaseHandler();
-    return _CodecProbe(
-      handler: handler,
-      wire: NtsRustLibWire.fromExternalLibrary(lib),
-      generalizedFrbRustBinding: binding,
-      portManager: PortManager(binding, handler),
-    );
-  }
+_NativeApiArgs _testNativeApiArgs({GeneralizedFrbRustBinding? binding}) {
+  final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
+  final resolvedBinding = binding ?? GeneralizedFrbRustBinding(lib);
+  final handler = BaseHandler();
+  return (
+    handler: handler,
+    wire: NtsRustLibWire.fromExternalLibrary(lib),
+    generalizedFrbRustBinding: resolvedBinding,
+    portManager: PortManager(resolvedBinding, handler),
+  );
+}
+
+abstract class _TestNativeApiBase extends NtsRustLibApiImpl {
+  _TestNativeApiBase({GeneralizedFrbRustBinding? binding})
+    : this._(_testNativeApiArgs(binding: binding));
+
+  _TestNativeApiBase._(_NativeApiArgs a)
+    : super(
+        handler: a.handler,
+        wire: a.wire,
+        generalizedFrbRustBinding: a.generalizedFrbRustBinding,
+        portManager: a.portManager,
+      );
+}
+
+NtsRustLibApiImpl _makeNativeApi() {
+  final a = _testNativeApiArgs();
+  return NtsRustLibApiImpl(
+    handler: a.handler,
+    wire: a.wire,
+    generalizedFrbRustBinding: a.generalizedFrbRustBinding,
+    portManager: a.portManager,
+  );
+}
+
+class _CodecProbe extends _TestNativeApiBase {
+  _CodecProbe({super.binding});
 
   // Only the opaque handle requires native storage. Replace that field
   // with an inert word; the real generated query encoder writes the rest.
@@ -1067,14 +1092,7 @@ class _LibcSseBinding extends GeneralizedFrbRustBinding {
 // Stands in for the generated decoder failing on the way back from a
 // mismatched library; like `_CodecProbe`, nothing here crosses the
 // boundary.
-class _ThrowingNativeApi extends NtsRustLibApiImpl {
-  _ThrowingNativeApi({
-    required super.handler,
-    required super.wire,
-    required super.generalizedFrbRustBinding,
-    required super.portManager,
-  });
-
+class _ThrowingNativeApi extends _TestNativeApiBase {
   Object? nextThrow;
 
   Never _throwNext() {
@@ -1098,14 +1116,7 @@ class _ThrowingNativeApi extends NtsRustLibApiImpl {
 // whether the entrypoint was still installed when it arrived, instead
 // of dispatching. Like `_ThrowingNativeApi`, nothing here crosses the
 // boundary.
-class _InvalidateSpyNativeApi extends NtsRustLibApiImpl {
-  _InvalidateSpyNativeApi({
-    required super.handler,
-    required super.wire,
-    required super.generalizedFrbRustBinding,
-    required super.portManager,
-  });
-
+class _InvalidateSpyNativeApi extends _TestNativeApiBase {
   // One entry per invalidate call: `true` if the entrypoint still held
   // this API when the call arrived, `false` if it had been torn down.
   final List<bool> invalidateCallsWhileInstalled = [];
@@ -1129,14 +1140,7 @@ class _InvalidateSpyNativeApi extends NtsRustLibApiImpl {
 // dispatching. Nothing crosses the boundary. Used to show that the
 // hermetic boot-scope provider id is refused on a native context: the
 // only production-labelled context this suite can construct.
-class _ScriptedNativeApi extends NtsRustLibApiImpl {
-  _ScriptedNativeApi({
-    required super.handler,
-    required super.wire,
-    required super.generalizedFrbRustBinding,
-    required super.portManager,
-  });
-
+class _ScriptedNativeApi extends _TestNativeApiBase {
   int micros = 1_000_000;
   int generation = 1;
 
@@ -1165,13 +1169,7 @@ class _ScriptedNativeApi extends NtsRustLibApiImpl {
 // Each installation scripts one worker dispatch without crossing the
 // native boundary; other calls can wait behind it in the Dart gate.
 class _GatedNativeApi extends _ScriptedNativeApi {
-  _GatedNativeApi({
-    required super.handler,
-    required super.wire,
-    required super.generalizedFrbRustBinding,
-    required super.portManager,
-    required this.boottime,
-  });
+  _GatedNativeApi({required this.boottime});
 
   final int Function() boottime;
   final holderBudget = _ParkedBudget([null]);
@@ -1259,6 +1257,16 @@ List<int> _sseI32(int value) =>
 ExternalLibrary _failingLibrary() =>
     ExternalLibrary.process(iKnowHowToUseIt: true);
 
+Matcher invalidatedBecause(StrictClockInvalidationReason reason) =>
+    isA<StrictClockInvalidated>().having((e) => e.reason, 'reason', reason);
+
+Matcher invalidSpec([Object? messageMatcher]) {
+  final base = isA<NtsErrorInvalidSpec>();
+  return messageMatcher == null
+      ? base
+      : base.having((e) => e.message, 'message', messageMatcher);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1272,6 +1280,32 @@ void main() {
   });
 
   setUp(api.reset);
+
+  // Temporarily clear the bridge entrypoint (and install [replacement] when
+  // supplied), always restoring the shared mock on exit.
+  FutureOr<T> withTemporaryBridge<T>(
+    FutureOr<T> Function() body, {
+    NtsRustLibApi? replacement,
+  }) {
+    NtsRustLib.instance.resetState();
+    NtsBridge.debugReset();
+    void restore() {
+      NtsRustLib.instance.resetState();
+      NtsBridge.debugReset();
+      NtsRustLib.initMock(api: api);
+    }
+
+    if (replacement != null) NtsRustLib.initMock(api: replacement);
+    try {
+      final result = body();
+      if (result is Future<T>) return result.whenComplete(restore);
+      restore();
+      return result;
+    } catch (_) {
+      restore();
+      rethrow;
+    }
+  }
 
   group('public API stability layer', () {
     const spec = NtsServerSpec(host: 'time.example', port: 4460);
@@ -1323,13 +1357,7 @@ void main() {
       // would ceiling it to 1.
       await expectLater(
         ntsQuery(spec: spec, timeout: const Duration(microseconds: 500)),
-        throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
-            contains('1 ms floor'),
-          ),
-        ),
+        throwsA(invalidSpec(contains('1 ms floor'))),
       );
       expect(api.lastQueryTimeoutMs, isNull);
       // A non-whole-ms Duration above the floor is forwarded with a
@@ -1465,7 +1493,7 @@ void main() {
         );
 
         final libcBinding = _LibcSseBinding.forTestProcess();
-        final probe = _CodecProbe.forTestProcess();
+        final probe = _CodecProbe();
 
         // 1. Direct generated `sse_encode_opt_box_autoadd_verification_time`
         //    bytes match the canonical vectors Rust's `SseDecode` test decodes.
@@ -1501,14 +1529,7 @@ void main() {
         // 2. Drive the public `ntsQuery` wrapper through the real generated
         //    query encoder (only the native budget handle is stubbed) and
         //    capture the frame handed to `pdeFfiDispatcherPrimary`.
-        final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-        final handler = BaseHandler();
-        final realApi = _CodecProbe(
-          handler: handler,
-          wire: NtsRustLibWire.fromExternalLibrary(lib),
-          generalizedFrbRustBinding: libcBinding,
-          portManager: PortManager(libcBinding, handler),
-        );
+        final realApi = _CodecProbe(binding: libcBinding);
 
         Future<Uint8List> captureQueryFrame(VerificationTime? vt) async {
           try {
@@ -1519,10 +1540,7 @@ void main() {
           }
         }
 
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: realApi);
-        try {
+        await withTemporaryBridge(() async {
           final nullFrame = await captureQueryFrame(null);
           final exactFrame = await captureQueryFrame(
             VerificationTime.exact(exactSubMs),
@@ -1550,11 +1568,7 @@ void main() {
             atLeastSubSecFrame.sublist(prefixLen),
             expectedTagged(1, 1_780_272_000_500),
           );
-        } finally {
-          NtsRustLib.instance.resetState();
-          NtsBridge.debugReset();
-          NtsRustLib.initMock(api: api);
-        }
+        }, replacement: realApi);
       },
     );
 
@@ -1621,13 +1635,7 @@ void main() {
       ]) {
         await expectLater(
           ntsQuery(spec: spec, verificationTime: vt),
-          throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('before the Unix epoch'),
-            ),
-          ),
+          throwsA(invalidSpec(contains('before the Unix epoch'))),
         );
         // Rejected before any FFI dispatch.
         expect(api.lastQueryVerificationTime, isNull);
@@ -1682,9 +1690,7 @@ void main() {
         await expectLater(
           ntsQuery(spec: spec, verificationTime: vt),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
+            invalidSpec(
               contains('exceeds 253402300799000 (9999-12-31T23:59:59Z)'),
             ),
           ),
@@ -1698,13 +1704,7 @@ void main() {
       for (final host in const ['', '  ']) {
         await expectLater(
           ntsQuery(spec: NtsServerSpec(host: host, port: 4460)),
-          throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('host must be non-empty'),
-            ),
-          ),
+          throwsA(invalidSpec(contains('host must be non-empty'))),
         );
       }
       expect(api.lastQueryTimeoutMs, isNull);
@@ -1724,16 +1724,12 @@ void main() {
         await expectLater(
           ntsQuery(spec: const NtsServerSpec(host: 'h', port: 0)),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('port 0 is outside the valid range 1..65535'),
-            ),
+            invalidSpec(contains('port 0 is outside the valid range 1..65535')),
           ),
         );
         await expectLater(
           ntsQuery(spec: const NtsServerSpec(host: 'h', port: 70000)),
-          throwsA(isA<NtsErrorInvalidSpec>()),
+          throwsA(invalidSpec()),
         );
         expect(api.lastQueryTimeoutMs, isNull);
       },
@@ -1744,11 +1740,7 @@ void main() {
       await expectLater(
         ntsQuery(spec: spec, timeout: Duration.zero),
         throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
-            contains('is outside the valid range 1ms..4294967295ms'),
-          ),
+          invalidSpec(contains('is outside the valid range 1ms..4294967295ms')),
         ),
       );
       await expectLater(
@@ -1756,7 +1748,7 @@ void main() {
           spec: spec,
           timeout: const Duration(milliseconds: 0x1_0000_0000),
         ),
-        throwsA(isA<NtsErrorInvalidSpec>()),
+        throwsA(invalidSpec()),
       );
       expect(api.lastQueryTimeoutMs, isNull);
     });
@@ -1766,16 +1758,14 @@ void main() {
       await expectLater(
         ntsQuery(spec: spec, dnsConcurrencyCap: 0),
         throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
+          invalidSpec(
             contains('dnsConcurrencyCap 0 is outside the valid range'),
           ),
         ),
       );
       await expectLater(
         ntsQuery(spec: spec, dnsConcurrencyCap: 0x1_0000_0000),
-        throwsA(isA<NtsErrorInvalidSpec>()),
+        throwsA(invalidSpec()),
       );
       expect(api.lastQueryDnsCap, isNull);
     });
@@ -2250,7 +2240,7 @@ void main() {
       late _CodecProbe probe;
 
       setUpAll(() {
-        probe = _CodecProbe.forTestProcess();
+        probe = _CodecProbe();
       });
 
       // Each entry pairs a description of the drift with the error
@@ -2384,31 +2374,23 @@ void main() {
       expect(base.hashCode, sameValue.hashCode);
 
       // Perturb one field at a time; each perturbation must break equality.
-      const perturbations = <PhaseTimings>[
-        PhaseTimings(
-          dnsMicros: 99,
-          connectMicros: 22,
-          tlsHandshakeMicros: 33,
-          keRecordIoMicros: 44,
-        ),
-        PhaseTimings(
-          dnsMicros: 11,
-          connectMicros: 99,
-          tlsHandshakeMicros: 33,
-          keRecordIoMicros: 44,
-        ),
-        PhaseTimings(
-          dnsMicros: 11,
-          connectMicros: 22,
-          tlsHandshakeMicros: 99,
-          keRecordIoMicros: 44,
-        ),
-        PhaseTimings(
-          dnsMicros: 11,
-          connectMicros: 22,
-          tlsHandshakeMicros: 33,
-          keRecordIoMicros: 99,
-        ),
+      PhaseTimings variant({
+        int dnsMicros = 11,
+        int connectMicros = 22,
+        int tlsHandshakeMicros = 33,
+        int keRecordIoMicros = 44,
+      }) => PhaseTimings(
+        dnsMicros: dnsMicros,
+        connectMicros: connectMicros,
+        tlsHandshakeMicros: tlsHandshakeMicros,
+        keRecordIoMicros: keRecordIoMicros,
+      );
+      expect(base, equals(variant()));
+      final perturbations = <PhaseTimings>[
+        variant(dnsMicros: 99),
+        variant(connectMicros: 99),
+        variant(tlsHandshakeMicros: 99),
+        variant(keRecordIoMicros: 99),
       ];
       for (final p in perturbations) {
         expect(base, isNot(equals(p)));
@@ -2590,52 +2572,42 @@ void main() {
       expect(base.hashCode, sameValue.hashCode);
 
       // Each field participates in equality, including trustBackend.
-      const differentCookies = NtsWarmCookiesOutcome(
-        freshCookies: 9,
-        phaseTimings: phase,
-        trustBackend: TrustBackend.platform,
+      // `base` omits keWarnings, so it defaults to const []; the
+      // keWarnings perturbation also pins that default.
+      NtsWarmCookiesOutcome variant({
+        int freshCookies = 8,
+        PhaseTimings phaseTimings = phase,
+        TrustBackend trustBackend = TrustBackend.platform,
+        List<int> keWarnings = const [],
+        int? tlsKeyExchangeGroup,
+        int? tlsCipherSuite,
+      }) => NtsWarmCookiesOutcome(
+        freshCookies: freshCookies,
+        phaseTimings: phaseTimings,
+        trustBackend: trustBackend,
+        keWarnings: keWarnings,
+        tlsKeyExchangeGroup: tlsKeyExchangeGroup,
+        tlsCipherSuite: tlsCipherSuite,
       );
-      const differentPhase = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: PhaseTimings(
-          dnsMicros: 99,
-          connectMicros: 2,
-          tlsHandshakeMicros: 3,
-          keRecordIoMicros: 4,
+      expect(base, equals(variant()));
+      final perturbations = <NtsWarmCookiesOutcome>[
+        variant(freshCookies: 9),
+        variant(
+          phaseTimings: const PhaseTimings(
+            dnsMicros: 99,
+            connectMicros: 2,
+            tlsHandshakeMicros: 3,
+            keRecordIoMicros: 4,
+          ),
         ),
-        trustBackend: TrustBackend.platform,
-      );
-      const differentTrust = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: phase,
-        trustBackend: TrustBackend.webpkiRoots,
-      );
-      // `base` omits keWarnings, so it defaults to const []; this
-      // perturbation also pins that default.
-      const differentWarnings = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: phase,
-        trustBackend: TrustBackend.platform,
-        keWarnings: [7],
-      );
-      const differentKx = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: phase,
-        trustBackend: TrustBackend.platform,
-        tlsKeyExchangeGroup: 0x11ec,
-      );
-      const differentCipher = NtsWarmCookiesOutcome(
-        freshCookies: 8,
-        phaseTimings: phase,
-        trustBackend: TrustBackend.platform,
-        tlsCipherSuite: 0x1302,
-      );
-      expect(base, isNot(equals(differentCookies)));
-      expect(base, isNot(equals(differentPhase)));
-      expect(base, isNot(equals(differentTrust)));
-      expect(base, isNot(equals(differentWarnings)));
-      expect(base, isNot(equals(differentKx)));
-      expect(base, isNot(equals(differentCipher)));
+        variant(trustBackend: TrustBackend.webpkiRoots),
+        variant(keWarnings: const [7]),
+        variant(tlsKeyExchangeGroup: 0x11ec),
+        variant(tlsCipherSuite: 0x1302),
+      ];
+      for (final p in perturbations) {
+        expect(base, isNot(equals(p)));
+      }
 
       expect(
         base.toString(),
@@ -2665,42 +2637,26 @@ void main() {
       expect(base, equals(sameValue));
       expect(base.hashCode, sameValue.hashCode);
 
-      const perturbations = <NtsDnsPoolStats>[
-        NtsDnsPoolStats(
-          inFlight: 99,
-          highWaterMark: 7,
-          recovered: 42,
-          refused: 2,
-          spawnFailed: 5,
-        ),
-        NtsDnsPoolStats(
-          inFlight: 3,
-          highWaterMark: 99,
-          recovered: 42,
-          refused: 2,
-          spawnFailed: 5,
-        ),
-        NtsDnsPoolStats(
-          inFlight: 3,
-          highWaterMark: 7,
-          recovered: 99,
-          refused: 2,
-          spawnFailed: 5,
-        ),
-        NtsDnsPoolStats(
-          inFlight: 3,
-          highWaterMark: 7,
-          recovered: 42,
-          refused: 99,
-          spawnFailed: 5,
-        ),
-        NtsDnsPoolStats(
-          inFlight: 3,
-          highWaterMark: 7,
-          recovered: 42,
-          refused: 2,
-          spawnFailed: 99,
-        ),
+      NtsDnsPoolStats variant({
+        int inFlight = 3,
+        int highWaterMark = 7,
+        int recovered = 42,
+        int refused = 2,
+        int spawnFailed = 5,
+      }) => NtsDnsPoolStats(
+        inFlight: inFlight,
+        highWaterMark: highWaterMark,
+        recovered: recovered,
+        refused: refused,
+        spawnFailed: spawnFailed,
+      );
+      expect(base, equals(variant()));
+      final perturbations = <NtsDnsPoolStats>[
+        variant(inFlight: 99),
+        variant(highWaterMark: 99),
+        variant(recovered: 99),
+        variant(refused: 99),
+        variant(spawnFailed: 99),
       ];
       for (final p in perturbations) {
         expect(base, isNot(equals(p)));
@@ -3093,19 +3049,13 @@ void main() {
         expect(
           () => client.invalidate(const NtsServerSpec(host: 'h', port: 0)),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('port 0 is outside the valid range 1..65535'),
-            ),
+            invalidSpec(contains('port 0 is outside the valid range 1..65535')),
           ),
         );
         expect(
           () => client.invalidate(const NtsServerSpec(host: 'h', port: 70000)),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
+            invalidSpec(
               contains('port 70000 is outside the valid range 1..65535'),
             ),
           ),
@@ -3123,13 +3073,7 @@ void main() {
       for (final host in const ['', '   ']) {
         expect(
           () => client.invalidate(NtsServerSpec(host: host, port: 4460)),
-          throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('host must be non-empty'),
-            ),
-          ),
+          throwsA(invalidSpec(contains('host must be non-empty'))),
         );
       }
       expect(api.clientInvalidateCalls, invalidatesBefore);
@@ -3423,9 +3367,7 @@ void main() {
           customRoots: [1, 2, 3],
         ),
         throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
+          invalidSpec(
             contains('customRoots can only be set when trustMode is'),
           ),
         ),
@@ -3434,11 +3376,7 @@ void main() {
         expect(
           () => NtsClient(trustMode: TrustMode.custom, customRoots: roots),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('customRoots must be provided and non-empty'),
-            ),
+            invalidSpec(contains('customRoots must be provided and non-empty')),
           ),
         );
       }
@@ -3581,79 +3519,33 @@ void main() {
       // that drops one field from `==` / `hashCode` shows up here as
       // a value-equality assertion failure on that specific
       // perturbation rather than a uniform false positive.
-      const perturbations = <NtsTrustStatus>[
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.webpkiRoots,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 12,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 3,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 6,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 10,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: false,
-          androidHybridFallbackCount: 3,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: TrustBackend.platform,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 4,
-        ),
-        NtsTrustStatus(
-          defaultClientBackend: null,
-          defaultBackendPlatformCount: 11,
-          defaultBackendHybridCount: 2,
-          defaultBackendWebpkiCount: 5,
-          defaultBackendCustomCount: 9,
-          androidPlatformInitSucceeded: true,
-          androidHybridFallbackCount: 3,
-        ),
+      NtsTrustStatus variant({
+        TrustBackend? defaultClientBackend = TrustBackend.platform,
+        int defaultBackendPlatformCount = 11,
+        int defaultBackendHybridCount = 2,
+        int defaultBackendWebpkiCount = 5,
+        int defaultBackendCustomCount = 9,
+        bool androidPlatformInitSucceeded = true,
+        int androidHybridFallbackCount = 3,
+      }) => NtsTrustStatus(
+        defaultClientBackend: defaultClientBackend,
+        defaultBackendPlatformCount: defaultBackendPlatformCount,
+        defaultBackendHybridCount: defaultBackendHybridCount,
+        defaultBackendWebpkiCount: defaultBackendWebpkiCount,
+        defaultBackendCustomCount: defaultBackendCustomCount,
+        androidPlatformInitSucceeded: androidPlatformInitSucceeded,
+        androidHybridFallbackCount: androidHybridFallbackCount,
+      );
+      expect(base, equals(variant()));
+      final perturbations = <NtsTrustStatus>[
+        variant(defaultClientBackend: TrustBackend.webpkiRoots),
+        variant(defaultBackendPlatformCount: 12),
+        variant(defaultBackendHybridCount: 3),
+        variant(defaultBackendWebpkiCount: 6),
+        variant(defaultBackendCustomCount: 10),
+        variant(androidPlatformInitSucceeded: false),
+        variant(androidHybridFallbackCount: 4),
+        variant(defaultClientBackend: null),
       ];
       for (final p in perturbations) {
         expect(base, isNot(equals(p)));
@@ -4663,13 +4555,7 @@ void main() {
       ]) {
         await expectLater(
           mint(),
-          throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('verificationTime'),
-            ),
-          ),
+          throwsA(invalidSpec(contains('verificationTime'))),
         );
       }
       expect(api.lastWarmTimeoutMs, isNull);
@@ -4680,13 +4566,7 @@ void main() {
     test('an invalid spec is rejected before any FFI dispatch', () async {
       await expectLater(
         ntsGetTime(spec: const NtsServerSpec(host: 'time.example', port: 0)),
-        throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
-            contains('port'),
-          ),
-        ),
+        throwsA(invalidSpec(contains('port'))),
       );
       expect(api.lastWarmTimeoutMs, isNull);
       expect(api.queryDispatches, 0);
@@ -4767,9 +4647,7 @@ void main() {
           customRoots: [1, 2, 3],
         ),
         throwsA(
-          isA<NtsErrorInvalidSpec>().having(
-            (e) => e.message,
-            'message',
+          invalidSpec(
             contains('customRoots can only be set when trustMode is'),
           ),
         ),
@@ -4782,11 +4660,7 @@ void main() {
             customRoots: roots,
           ),
           throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('customRoots must be provided and non-empty'),
-            ),
+            invalidSpec(contains('customRoots must be provided and non-empty')),
           ),
         );
       }
@@ -4866,9 +4740,7 @@ void main() {
       // about what is installed. Only direct construction is
       // exercised: the shared `MonotonicClock.instance` lazy static
       // resolved earlier in this suite and is untouched by the reset.
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
+      withTemporaryBridge(() {
         expect(
           MonotonicClock.new,
           throwsA(
@@ -4879,9 +4751,7 @@ void main() {
             ),
           ),
         );
-      } finally {
-        NtsRustLib.initMock(api: api);
-      }
+      });
     });
 
     test('MonotonicClock constructed after initMock with a boottime '
@@ -4903,19 +4773,8 @@ void main() {
       // This exercises the real-bridge arm of `_resolveSource` and
       // proves the structural gate: a clock-read failure propagates
       // instead of silently switching to a suspend-frozen Stopwatch.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final realApi = NtsRustLibApiImpl(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: realApi);
+      final realApi = _makeNativeApi();
+      withTemporaryBridge(() {
         // The generated implementation reads as native, which is the
         // arm under test.
         expect(NtsBridge.state, NtsBridgeState.native);
@@ -4924,11 +4783,7 @@ void main() {
         // the FFI dispatcher, whose symbol is absent from this test
         // process, and the lookup failure surfaces loudly.
         expect(clock.nowMicros, throwsA(anything));
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: realApi);
     });
 
     test('the generated FFI implementation satisfies the BaseApiImpl '
@@ -4941,15 +4796,7 @@ void main() {
       // `BaseApiImpl`, so pin both arms here: an FRB upgrade that
       // reshaped the hierarchy would otherwise flip the clock to its
       // suspend-frozen fallback with no test failure.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final realApi = NtsRustLibApiImpl(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
+      final realApi = _makeNativeApi();
       expect(realApi, isA<BaseApiImpl>());
       // The suite's own fake implements the API interface directly and
       // extends nothing, which is the shape every hand-supplied mock
@@ -5058,16 +4905,8 @@ void main() {
         // unsupported, precisely because it is indistinguishable from a
         // self-owned install. That indistinguishability is what makes
         // it usable here as a stand-in for the real ordering.
-        final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-        final binding = GeneralizedFrbRustBinding(lib);
-        final handler = BaseHandler();
-        final realApi = NtsRustLibApiImpl(
-          handler: handler,
-          wire: NtsRustLibWire.fromExternalLibrary(lib),
-          generalizedFrbRustBinding: binding,
-          portManager: PortManager(binding, handler),
-        );
-        try {
+        final realApi = _makeNativeApi();
+        await withTemporaryBridge(() async {
           final attempt = NtsBridge.ensureInitialized(
             externalLibrary: _failingLibrary(),
           );
@@ -5086,11 +4925,7 @@ void main() {
             onError: (Object e) => e,
           );
           expect(await replayed, same(error));
-        } finally {
-          NtsRustLib.instance.resetState();
-          NtsBridge.debugReset();
-          NtsRustLib.initMock(api: api);
-        }
+        });
       });
 
       test('a failed attempt does not shadow a concurrent initMock', () async {
@@ -5181,16 +5016,8 @@ void main() {
         // callers replay the error. That is the only latch settled by
         // the completion callback rather than by the already-installed
         // short-circuit, so it is the one that covers the callback.
-        final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-        final binding = GeneralizedFrbRustBinding(lib);
-        final handler = BaseHandler();
-        final realApi = NtsRustLibApiImpl(
-          handler: handler,
-          wire: NtsRustLibWire.fromExternalLibrary(lib),
-          generalizedFrbRustBinding: binding,
-          portManager: PortManager(binding, handler),
-        );
-        try {
+        final realApi = _makeNativeApi();
+        await withTemporaryBridge(() async {
           final attempt = NtsBridge.ensureInitialized(
             externalLibrary: _failingLibrary(),
           );
@@ -5208,11 +5035,7 @@ void main() {
           // just as a fresh failing attempt does.
           expect(next, isNot(same(attempt)));
           await expectLater(next, throwsA(anything));
-        } finally {
-          NtsRustLib.instance.resetState();
-          NtsBridge.debugReset();
-          NtsRustLib.initMock(api: api);
-        }
+        });
       });
     });
 
@@ -5363,13 +5186,7 @@ void main() {
       final reads = api.strictReadCalls;
       expect(
         ctx.now,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.sourceFault,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.sourceFault)),
       );
       expect(api.strictReadCalls, reads);
       expect(StrictClockContext.resolveForTesting().isValid, isTrue);
@@ -5406,14 +5223,8 @@ void main() {
         ): isA<StrictClockRegression>()
             .having((e) => e.previous, 'previous', 10)
             .having((e) => e.observed, 'observed', 9),
-        const ffi.NtsClockFault.generationChanged(
-          expected: 1,
-          observed: 2,
-        ): isA<StrictClockInvalidated>().having(
-          (e) => e.reason,
-          'reason',
-          StrictClockInvalidationReason.nativeGeneration,
-        ),
+        const ffi.NtsClockFault.generationChanged(expected: 1, observed: 2):
+            invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         // Never produced by the strict read export; a bridge that
         // returns it anyway is out of contract and the context fails
         // closed as for any other source fault.
@@ -5552,19 +5363,8 @@ void main() {
       // stands in for its decoder throwing on a wire-layout
       // disagreement, the two shapes the query entry points classify
       // the same way. Anything else on the native arm stays `bridge`.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final throwingApi = _ThrowingNativeApi(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: throwingApi);
+      final throwingApi = _ThrowingNativeApi();
+      withTemporaryBridge(() {
         expect(NtsBridge.state, NtsBridgeState.native);
         final cases = <Object, SourceFaultKind>{
           RangeError.range(9, 0, 8, 'byteOffset'): SourceFaultKind.abiMismatch,
@@ -5595,11 +5395,7 @@ void main() {
             reason: '${entry.key}',
           );
         }
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: throwingApi);
     });
 
     test('a reading below the previous one is a regression that also '
@@ -5656,11 +5452,7 @@ void main() {
       expect(
         other.now,
         throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.nativeGeneration,
-          ),
+          invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         ),
       );
     });
@@ -5983,13 +5775,7 @@ void main() {
       expect(ctx.invalidationReason, StrictClockInvalidationReason.explicit);
       expect(
         ctx.now,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.explicit,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.explicit)),
       );
     });
 
@@ -6006,13 +5792,7 @@ void main() {
       expect(NtsBridge.state, NtsBridgeState.mock);
       expect(
         ctx.now,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.bridgeReset,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.bridgeReset)),
       );
       expect(ctx.isValid, isFalse);
       expect(StrictClockContext.resolveForTesting().isValid, isTrue);
@@ -6025,19 +5805,8 @@ void main() {
       // rests on: contexts in other isolates and engines fail closed
       // only because this isolate's disposal reaches the Rust counter,
       // and it can do that only while the dispatch still works.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final spy = _InvalidateSpyNativeApi(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: spy);
+      final spy = _InvalidateSpyNativeApi();
+      withTemporaryBridge(() {
         expect(NtsBridge.state, NtsBridgeState.native);
         NtsBridge.dispose();
         expect(NtsBridge.state, NtsBridgeState.uninitialized);
@@ -6046,11 +5815,7 @@ void main() {
         // no-op, so it must not bump the counter a second time.
         NtsBridge.dispose();
         expect(spy.invalidateCallsWhileInstalled, [true]);
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: spy);
     });
 
     test('NtsBridge.dispose() on a native bridge propagates a failed '
@@ -6060,20 +5825,9 @@ void main() {
       // way to teardown: the caller sees it, and the bridge is still
       // there to retry against rather than gone with other isolates
       // left on a generation nobody retired.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final spy = _InvalidateSpyNativeApi(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
+      final spy = _InvalidateSpyNativeApi();
       final failure = StateError('invalidate dispatch failed');
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: spy);
+      withTemporaryBridge(() {
         expect(NtsBridge.state, NtsBridgeState.native);
         spy.invalidateThrow = failure;
         expect(NtsBridge.dispose, throwsA(same(failure)));
@@ -6087,11 +5841,7 @@ void main() {
         NtsBridge.dispose();
         expect(NtsBridge.state, NtsBridgeState.uninitialized);
         expect(spy.invalidateCallsWhileInstalled, [true, true]);
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: spy);
     });
 
     test('a raw NtsRustLib.dispose() + initMock() that bypasses '
@@ -6103,11 +5853,7 @@ void main() {
         expect(
           ctx.now,
           throwsA(
-            isA<StrictClockInvalidated>().having(
-              (e) => e.reason,
-              'reason',
-              StrictClockInvalidationReason.bridgeReset,
-            ),
+            invalidatedBecause(StrictClockInvalidationReason.bridgeReset),
           ),
         );
       } finally {
@@ -6131,13 +5877,7 @@ void main() {
       final reads = api.strictReadCalls;
       await expectLater(
         pending,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.bridgeReset,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.bridgeReset)),
       );
       expect(api.strictReadCalls, reads);
     });
@@ -6147,13 +5887,7 @@ void main() {
       NtsBridge.debugReset();
       expect(
         ctx.now,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.bridgeReset,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.bridgeReset)),
       );
     });
 
@@ -6162,19 +5896,8 @@ void main() {
       // Same construction as the MonotonicClock real-bridge case: the
       // generated implementation reads as native, but this test
       // process exports no Rust symbols, so the first FFI call fails.
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final realApi = NtsRustLibApiImpl(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: realApi);
+      final realApi = _makeNativeApi();
+      withTemporaryBridge(() {
         expect(NtsBridge.state, NtsBridgeState.native);
         expect(StrictClockContext.resolveForTesting, throwsStateError);
         expect(
@@ -6187,11 +5910,7 @@ void main() {
             ),
           ),
         );
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: realApi);
     });
 
     test('ClockSourceDescriptor compatibility is backend + both '
@@ -6507,19 +6226,8 @@ void main() {
 
     test('AC1: the hermetic id is refused on a native context, so a test '
         'provider cannot label production portable', () async {
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      final nativeApi = _ScriptedNativeApi(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-      );
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: nativeApi);
+      final nativeApi = _ScriptedNativeApi();
+      await withTemporaryBridge(() async {
         expect(NtsBridge.state, NtsBridgeState.native);
         final ctx = StrictClockContext.resolve();
         expect(ctx.provenance, StrictClockProvenance.native);
@@ -6530,11 +6238,7 @@ void main() {
         );
         expect(present.calls, 0);
         expect(ctx.isValid, isTrue);
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: nativeApi);
     });
 
     test('AC2: a descriptor mismatch is rejected before the provider is '
@@ -6659,13 +6363,7 @@ void main() {
       explicit.invalidate();
       await expectLater(
         explicit.exportReference(t1, provider: present),
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.explicit,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.explicit)),
       );
 
       // Each context seeds its watermark from the clock at resolution,
@@ -6680,13 +6378,7 @@ void main() {
       expect(faulted.now, throwsA(isA<StrictClockSourceFault>()));
       await expectLater(
         faulted.exportReference(t2, provider: present),
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.sourceFault,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.sourceFault)),
       );
 
       final reset = StrictClockContext.resolveForTesting();
@@ -6698,13 +6390,7 @@ void main() {
       NtsBridge.debugReset();
       await expectLater(
         reset.exportReference(t3, provider: present),
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.bridgeReset,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.bridgeReset)),
       );
       expect(present.calls, 0);
     });
@@ -6728,11 +6414,7 @@ void main() {
       await expectLater(
         ctx.exportReference(time, provider: present),
         throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.nativeGeneration,
-          ),
+          invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         ),
       );
       expect(present.calls, 1);
@@ -6764,11 +6446,7 @@ void main() {
       await expectLater(
         ctx.exportReference(time, provider: present),
         throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.nativeGeneration,
-          ),
+          invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         ),
       );
       expect(present.calls, 2);
@@ -6792,11 +6470,7 @@ void main() {
       await expectLater(
         ctx.bindReference(reference(base), provider: present),
         throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.nativeGeneration,
-          ),
+          invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         ),
       );
       expect(present.calls, 2);
@@ -7059,11 +6733,7 @@ void main() {
       expect(
         producer.now,
         throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.nativeGeneration,
-          ),
+          invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
         ),
       );
       final receiver2 = StrictClockContext.resolveForTesting();
@@ -7233,7 +6903,7 @@ void main() {
     late _CodecProbe probe;
 
     setUp(() {
-      probe = _CodecProbe.forTestProcess();
+      probe = _CodecProbe();
       NtsRustLib.instance.resetState();
       NtsRustLib.initMock(api: probe);
     });
@@ -7374,13 +7044,7 @@ void main() {
       for (final mint in rejected) {
         await expectLater(
           mint(),
-          throwsA(
-            isA<NtsErrorInvalidSpec>().having(
-              (e) => e.message,
-              'message',
-              contains('bridgeConcurrencyCap'),
-            ),
-          ),
+          throwsA(invalidSpec(contains('bridgeConcurrencyCap'))),
         );
       }
       // All eight rejected before any FFI dispatch.
@@ -7447,11 +7111,7 @@ void main() {
                 .having(
                   (e) => e.fault,
                   'fault',
-                  isA<StrictClockInvalidated>().having(
-                    (e) => e.reason,
-                    'reason',
-                    StrictClockInvalidationReason.bridgeReset,
-                  ),
+                  invalidatedBecause(StrictClockInvalidationReason.bridgeReset),
                 ),
           ),
         );
@@ -7666,26 +7326,13 @@ void main() {
       }
     }
 
-    _GatedNativeApi gatedNativeApi() {
-      final lib = ExternalLibrary.process(iKnowHowToUseIt: true);
-      final binding = GeneralizedFrbRustBinding(lib);
-      final handler = BaseHandler();
-      return _GatedNativeApi(
-        handler: handler,
-        wire: NtsRustLibWire.fromExternalLibrary(lib),
-        generalizedFrbRustBinding: binding,
-        portManager: PortManager(binding, handler),
-        boottime: api.crateApiNtsNtsBoottimeMicros,
-      );
-    }
+    _GatedNativeApi gatedNativeApi() =>
+        _GatedNativeApi(boottime: api.crateApiNtsNtsBoottimeMicros);
 
     test('client disposal refuses queued query and warmCookies before '
         'creating a worker budget but lets the holder finish', () async {
       final native = gatedNativeApi();
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: native);
+      await withTemporaryBridge(() async {
         final client = NtsClient();
         final holder = client.query(spec: spec, bridgeConcurrencyCap: 1);
         final query = client.query(spec: spec, bridgeConcurrencyCap: 1);
@@ -7711,11 +7358,7 @@ void main() {
         await expectLater(client.warmCookies(spec: spec), disposed);
         expect(native.budgetsCreated, 1);
         expect(native.holderBudget.disposals, 1);
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: native);
     });
 
     for (final replaceEarly in [false, true]) {
@@ -7727,71 +7370,67 @@ void main() {
           final budget = native.holderBudget;
           final replacement = gatedNativeApi();
           replacement.holderBudget.release.complete();
-          NtsRustLib.instance.resetState();
-          NtsBridge.debugReset();
-          try {
-            NtsRustLib.initMock(api: native);
-            final ctx = StrictClockContext.resolve();
-            Object? outcome;
-            final holder =
-                ntsQuery(
-                  spec: spec,
-                  bridgeConcurrencyCap: 1,
-                  context: ctx,
-                ).then<void>(
-                  (sample) => outcome = sample,
-                  onError: (Object error) => outcome = error,
-                );
-            NtsBridge.dispose();
-            // The generated pendingMicros() reads the current entrypoint's
-            // API, which throws StateError until a new bridge is installed.
-            if (replaceEarly) {
-              NtsRustLib.initMock(api: replacement);
-            } else {
-              budget.reads[0] = StateError('entrypoint cleared');
-            }
-            await tester.pump(const Duration(milliseconds: 500));
-            expect(outcome, isNull);
-            expect(budget.reads, hasLength(1));
-            expect(budget.disposals, 0);
+          await withTemporaryBridge(() async {
+            try {
+              final ctx = StrictClockContext.resolve();
+              Object? outcome;
+              final holder =
+                  ntsQuery(
+                    spec: spec,
+                    bridgeConcurrencyCap: 1,
+                    context: ctx,
+                  ).then<void>(
+                    (sample) => outcome = sample,
+                    onError: (Object error) => outcome = error,
+                  );
+              NtsBridge.dispose();
+              // The generated pendingMicros() reads the current entrypoint's
+              // API, which throws StateError until a new bridge is installed.
+              if (replaceEarly) {
+                NtsRustLib.initMock(api: replacement);
+              } else {
+                budget.reads[0] = StateError('entrypoint cleared');
+              }
+              await tester.pump(const Duration(milliseconds: 500));
+              expect(outcome, isNull);
+              expect(budget.reads, hasLength(1));
+              expect(budget.disposals, 0);
 
-            if (!replaceEarly) NtsRustLib.initMock(api: replacement);
-            final next = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
-            await tester.pump();
-            expect(replacement.holderBudget.disposals, 0);
-            budget.release.completeError(
-              ffi.NtsError.clockFault(
-                stage: ffi.ClockFaultStage.admission,
-                fault: ffi.NtsClockFault.generationChanged(
-                  expected: ctx.generation,
-                  observed: native.generation,
-                ),
-                generation: ctx.generation,
-              ),
-            );
-            await tester.pump();
-            await holder;
-            expect(
-              outcome,
-              isA<NtsErrorClockFault>()
-                  .having((e) => e.stage, 'stage', ClockFaultStage.admission)
-                  .having((e) => e.generation, 'generation', ctx.generation)
-                  .having(
-                    (e) => e.fault,
-                    'fault',
-                    isA<StrictClockInvalidated>(),
+              if (!replaceEarly) NtsRustLib.initMock(api: replacement);
+              final next = ntsQuery(spec: spec, bridgeConcurrencyCap: 1);
+              await tester.pump();
+              expect(replacement.holderBudget.disposals, 0);
+              budget.release.completeError(
+                ffi.NtsError.clockFault(
+                  stage: ffi.ClockFaultStage.admission,
+                  fault: ffi.NtsClockFault.generationChanged(
+                    expected: ctx.generation,
+                    observed: native.generation,
                   ),
-            );
-            await next;
-            expect(budget.disposals, 1);
-            expect(replacement.holderBudget.disposals, 1);
-          } finally {
-            if (!budget.release.isCompleted) budget.release.complete();
-            await tester.pump();
-            NtsRustLib.instance.resetState();
-            NtsBridge.debugReset();
-            NtsRustLib.initMock(api: api);
-          }
+                  generation: ctx.generation,
+                ),
+              );
+              await tester.pump();
+              await holder;
+              expect(
+                outcome,
+                isA<NtsErrorClockFault>()
+                    .having((e) => e.stage, 'stage', ClockFaultStage.admission)
+                    .having((e) => e.generation, 'generation', ctx.generation)
+                    .having(
+                      (e) => e.fault,
+                      'fault',
+                      isA<StrictClockInvalidated>(),
+                    ),
+              );
+              await next;
+              expect(budget.disposals, 1);
+              expect(replacement.holderBudget.disposals, 1);
+            } finally {
+              if (!budget.release.isCompleted) budget.release.complete();
+              await tester.pump();
+            }
+          }, replacement: native);
         },
       );
     }
@@ -7799,10 +7438,7 @@ void main() {
     test('a decode-shaped sweep clock failure reaches a strict waiter on a '
         'native context as an abiMismatch source fault', () async {
       final nativeApi = gatedNativeApi();
-      NtsRustLib.instance.resetState();
-      NtsBridge.debugReset();
-      try {
-        NtsRustLib.initMock(api: nativeApi);
+      await withTemporaryBridge(() async {
         final ctx = StrictClockContext.resolve();
         expect(ctx.provenance, StrictClockProvenance.native);
         final gate = nativeApi.holderBudget.release;
@@ -7836,11 +7472,7 @@ void main() {
         }
         expect(nativeApi.holderBudget.disposals, 1);
         expect(ctx.isValid, isTrue);
-      } finally {
-        NtsRustLib.instance.resetState();
-        NtsBridge.debugReset();
-        NtsRustLib.initMock(api: api);
-      }
+      }, replacement: nativeApi);
     });
 
     test('budget elapsing while queued fails with bridgeSaturation and '
@@ -8118,11 +7750,7 @@ void main() {
           throwsA(
             clockFault(
               ClockFaultStage.admission,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.sourceFault,
-              ),
+              invalidatedBecause(StrictClockInvalidationReason.sourceFault),
             ),
           ),
         );
@@ -8175,11 +7803,7 @@ void main() {
           throwsA(
             clockFault(
               ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.bridgeReset,
-              ),
+              invalidatedBecause(StrictClockInvalidationReason.bridgeReset),
             ),
           ),
         );
@@ -8205,11 +7829,7 @@ void main() {
           throwsA(
             clockFault(
               ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.bridgeReset,
-              ),
+              invalidatedBecause(StrictClockInvalidationReason.bridgeReset),
               trustBackend: isNull,
             ),
           ),
@@ -8245,158 +7865,111 @@ void main() {
         );
       }
 
-      test('a native generation change while the final query is failing '
-          'surfaces as the clock fault, not the query error', () async {
-        final ctx = StrictClockContext.resolveForTesting();
-        api.nextWarm = _ffiWarm(1);
-        api.queryScript = [
-          // The only attempt: no further budget read follows it, so
-          // the catch's own read is what observes the generation.
-          () {
-            api.crateApiNtsNtsClockInvalidate();
-            throw const ffi.NtsError.network(message: 'reset by peer');
-          },
-        ];
-        await expectLater(
-          ntsGetTimeStrict(spec: spec, context: ctx),
-          throwsA(
-            clockFault(
-              ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.nativeGeneration,
+      // In-flight native generation changes must surface at awaitResult with
+      // the backend resolved by that query (or the last one resolved before a
+      // backend-less failure), never masked by a query error or foreign stamp.
+      for (final (
+            name,
+            warmCookies,
+            warmBackend,
+            firstQuery,
+            expectedBackend,
+            expectedReason,
+          )
+          in <
+            (
+              String,
+              int,
+              ffi.TrustBackend,
+              ffi.NtsTimeSample Function(),
+              TrustBackend,
+              StrictClockInvalidationReason?,
+            )
+          >[
+            (
+              'a native generation change while the final query is failing '
+                  'surfaces as the clock fault, not the query error',
+              1,
+              ffi.TrustBackend.platform,
+              () => throw const ffi.NtsError.network(message: 'reset by peer'),
+              TrustBackend.platform,
+              StrictClockInvalidationReason.nativeGeneration,
+            ),
+            (
+              // Stamped under the *new* generation: the receipt is real,
+              // numerically fresh, and not this context's. The read owed for the
+              // `await` sees the retired generation first, so the call reports the
+              // clock event rather than its symptom (a foreign receipt at
+              // attribution — see AC5 for that case on a context whose own reads
+              // succeed).
+              'a native generation change while a query is in flight fails '
+                  'the call at awaitResult before the sample is attributed, even '
+                  'for an in-window stamp',
+              2,
+              ffi.TrustBackend.platform,
+              strictSample,
+              TrustBackend.platform,
+              StrictClockInvalidationReason.nativeGeneration,
+            ),
+            (
+              'a fault after a query reports the backend that query ran '
+                  'against, not the warm-up\'s',
+              2,
+              ffi.TrustBackend.platform,
+              () => strictSample(trustBackend: ffi.TrustBackend.custom),
+              TrustBackend.custom,
+              StrictClockInvalidationReason.nativeGeneration,
+            ),
+            (
+              'a fault after a failing query reports the backend the query '
+                  'error resolved, not the warm-up\'s',
+              1,
+              ffi.TrustBackend.platform,
+              () => throw const ffi.NtsError.network(
+                message: 'reset by peer',
+                trustBackend: ffi.TrustBackend.webpkiRoots,
               ),
-              trustBackend: TrustBackend.platform,
+              TrustBackend.webpkiRoots,
+              StrictClockInvalidationReason.nativeGeneration,
             ),
-          ),
-        );
-        expect(api.queryDispatches, 1);
-        expect(ctx.isValid, isFalse);
-      });
-
-      test('a native generation change while a query is in flight fails '
-          'the call at awaitResult before the sample is attributed, even '
-          'for an in-window stamp', () async {
-        final ctx = StrictClockContext.resolveForTesting();
-        api.nextWarm = _ffiWarm(2);
-        api.queryScript = [
-          // Stamped under the *new* generation: the receipt is real,
-          // numerically fresh, and not this context's. The read owed
-          // for the `await` sees the retired generation first, so the
-          // call reports the clock event rather than its symptom (a
-          // foreign receipt at attribution — see AC5 for that case on
-          // a context whose own reads succeed).
-          () {
-            api.crateApiNtsNtsClockInvalidate();
-            return strictSample();
-          },
-          () => strictSample(),
-        ];
-        await expectLater(
-          ntsGetTimeStrict(spec: spec, context: ctx),
-          throwsA(
-            clockFault(
-              ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.nativeGeneration,
+            (
+              'a query error that resolved no backend keeps the last one '
+                  'this call resolved',
+              1,
+              ffi.TrustBackend.custom,
+              () => throw const ffi.NtsError.timeout(
+                phase: ffi.TimeoutPhase.dnsTimeout,
               ),
-              trustBackend: TrustBackend.platform,
+              TrustBackend.custom,
+              null,
             ),
-          ),
-        );
-        // Not tolerated as a burst failure: the second query never ran.
-        expect(api.queryDispatches, 1);
-        expect(ctx.isValid, isFalse);
-      });
-
-      test('a fault after a query reports the backend that query ran '
-          'against, not the warm-up\'s', () async {
-        final ctx = StrictClockContext.resolveForTesting();
-        // Another consumer replaced the session between the calls:
-        // the warm-up handshook on the platform verifier, the query
-        // ran on a re-handshaken custom-roots session.
-        api.nextWarm = _ffiWarm(2, trustBackend: ffi.TrustBackend.platform);
-        api.queryScript = [
-          () {
-            api.crateApiNtsNtsClockInvalidate();
-            return strictSample(trustBackend: ffi.TrustBackend.custom);
-          },
-          () => strictSample(),
-        ];
-        await expectLater(
-          ntsGetTimeStrict(spec: spec, context: ctx),
-          throwsA(
-            clockFault(
-              ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.nativeGeneration,
+          ]) {
+        test(name, () async {
+          final ctx = StrictClockContext.resolveForTesting();
+          api.nextWarm = _ffiWarm(warmCookies, trustBackend: warmBackend);
+          api.queryScript = [
+            () {
+              api.crateApiNtsNtsClockInvalidate();
+              return firstQuery();
+            },
+            if (warmCookies > 1) strictSample,
+          ];
+          await expectLater(
+            ntsGetTimeStrict(spec: spec, context: ctx),
+            throwsA(
+              clockFault(
+                ClockFaultStage.awaitResult,
+                expectedReason == null
+                    ? isA<StrictClockInvalidated>()
+                    : invalidatedBecause(expectedReason),
+                trustBackend: expectedBackend,
               ),
-              trustBackend: TrustBackend.custom,
             ),
-          ),
-        );
-        expect(api.queryDispatches, 1);
-      });
-
-      test('a fault after a failing query reports the backend the query '
-          'error resolved, not the warm-up\'s', () async {
-        final ctx = StrictClockContext.resolveForTesting();
-        api.nextWarm = _ffiWarm(1, trustBackend: ffi.TrustBackend.platform);
-        api.queryScript = [
-          () {
-            api.crateApiNtsNtsClockInvalidate();
-            throw const ffi.NtsError.network(
-              message: 'reset by peer',
-              trustBackend: ffi.TrustBackend.webpkiRoots,
-            );
-          },
-        ];
-        await expectLater(
-          ntsGetTimeStrict(spec: spec, context: ctx),
-          throwsA(
-            clockFault(
-              ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.nativeGeneration,
-              ),
-              trustBackend: TrustBackend.webpkiRoots,
-            ),
-          ),
-        );
-        expect(api.queryDispatches, 1);
-      });
-
-      test('a query error that resolved no backend keeps the last one '
-          'this call resolved', () async {
-        final ctx = StrictClockContext.resolveForTesting();
-        api.nextWarm = _ffiWarm(1, trustBackend: ffi.TrustBackend.custom);
-        api.queryScript = [
-          () {
-            api.crateApiNtsNtsClockInvalidate();
-            // A re-handshake that failed before resolving a backend.
-            throw const ffi.NtsError.timeout(
-              phase: ffi.TimeoutPhase.dnsTimeout,
-            );
-          },
-        ];
-        await expectLater(
-          ntsGetTimeStrict(spec: spec, context: ctx),
-          throwsA(
-            clockFault(
-              ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>(),
-              trustBackend: TrustBackend.custom,
-            ),
-          ),
-        );
-      });
+          );
+          expect(api.queryDispatches, 1);
+          expect(ctx.isValid, isFalse);
+        });
+      }
 
       test(
         'a bridge reset while a query is parked is reported at '
@@ -8426,11 +7999,7 @@ void main() {
             throwsA(
               clockFault(
                 ClockFaultStage.awaitResult,
-                isA<StrictClockInvalidated>().having(
-                  (e) => e.reason,
-                  'reason',
-                  StrictClockInvalidationReason.bridgeReset,
-                ),
+                invalidatedBecause(StrictClockInvalidationReason.bridgeReset),
                 trustBackend: TrustBackend.platform,
               ),
             ),
@@ -8587,9 +8156,7 @@ void main() {
           throwsA(
             clockFault(
               ClockFaultStage.awaitResult,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
+              invalidatedBecause(
                 StrictClockInvalidationReason.nativeGeneration,
               ),
               trustBackend: TrustBackend.platform,
@@ -8702,11 +8269,7 @@ void main() {
         expect(
           synced.utcNow,
           throwsA(
-            isA<StrictClockInvalidated>().having(
-              (e) => e.reason,
-              'reason',
-              StrictClockInvalidationReason.nativeGeneration,
-            ),
+            invalidatedBecause(StrictClockInvalidationReason.nativeGeneration),
           ),
         );
         expect(synced.isValid, isFalse);
@@ -9049,11 +8612,7 @@ void main() {
           throwsA(
             clockFault(
               ClockFaultStage.admission,
-              isA<StrictClockInvalidated>().having(
-                (e) => e.reason,
-                'reason',
-                StrictClockInvalidationReason.explicit,
-              ),
+              invalidatedBecause(StrictClockInvalidationReason.explicit),
             ),
           ),
         );
@@ -9286,13 +8845,7 @@ void main() {
       // side keeps going, so the divergence is permanent, not a blip.
       expect(
         ctx.now,
-        throwsA(
-          isA<StrictClockInvalidated>().having(
-            (e) => e.reason,
-            'reason',
-            StrictClockInvalidationReason.sourceFault,
-          ),
-        ),
+        throwsA(invalidatedBecause(StrictClockInvalidationReason.sourceFault)),
       );
       expect(
         MonotonicClock.instance.nowMicros(),
