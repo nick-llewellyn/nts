@@ -39,7 +39,6 @@
 //!   from a sequential reader is a [`ClockFault::Regression`].
 
 use std::cell::Cell;
-use std::ops::Add;
 #[cfg(not(test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -56,6 +55,14 @@ pub(crate) const SEMANTICS_VERSION: u32 = 1;
 pub(crate) const CONVERSION_VERSION: u32 = 1;
 
 /// Native source family a strict reading came from.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "each target OS constructs only its own variant outside \
+                  tests; NtsClockBackend and host tests construct all three"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ClockBackend {
     /// `clock_gettime(CLOCK_BOOTTIME)` (Android, Linux).
@@ -376,8 +383,11 @@ fn observe_fault(fault: ClockFault) -> ClockFault {
 /// the conversion rule is a pure, testable function on every host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RawSample {
+    #[cfg(any(target_os = "android", target_os = "linux", test))]
     Linux { sec: i64, nsec: i64 },
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     Apple { ticks: u64, numer: u32, denom: u32 },
+    #[cfg(any(target_os = "windows", test))]
     Windows { hundred_ns: u64 },
 }
 
@@ -385,8 +395,11 @@ impl RawSample {
     /// Backend this sample belongs to.
     pub(crate) const fn backend(self) -> ClockBackend {
         match self {
+            #[cfg(any(target_os = "android", target_os = "linux", test))]
             Self::Linux { .. } => ClockBackend::LinuxBoottime,
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             Self::Apple { .. } => ClockBackend::AppleContinuous,
+            #[cfg(any(target_os = "windows", test))]
             Self::Windows { .. } => ClockBackend::WindowsInterruptTime,
         }
     }
@@ -402,6 +415,7 @@ impl RawSample {
     /// The result must fit `0..=i64::MAX`.
     pub(crate) fn to_micros(self) -> Result<i64, ClockFault> {
         let wide: i128 = match self {
+            #[cfg(any(target_os = "android", target_os = "linux", test))]
             Self::Linux { sec, nsec } => {
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                     return Err(ClockFault::InvalidRaw);
@@ -411,6 +425,7 @@ impl RawSample {
                     .and_then(|s| s.checked_add(i128::from(nsec) / 1_000))
                     .ok_or(ClockFault::ConversionOverflow)?
             }
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             Self::Apple {
                 ticks,
                 numer,
@@ -425,6 +440,7 @@ impl RawSample {
                     / u128::from(denom);
                 i128::try_from(nanos / 1_000).map_err(|_| ClockFault::ConversionOverflow)?
             }
+            #[cfg(any(target_os = "windows", test))]
             Self::Windows { hundred_ns } => i128::from(hundred_ns / 10),
         };
         i64::try_from(wide).map_err(|_| ClockFault::ConversionOverflow)
@@ -790,6 +806,7 @@ impl SequentialReader {
     /// to a fresh reading. Composes [`instant`](Self::instant) with
     /// [`BootInstant::checked_duration_since`], so a fault on either
     /// step is reported and never collapsed to zero.
+    #[cfg(test)]
     pub(crate) fn elapsed_since(&self, earlier: BootInstant) -> Result<Duration, ClockFault> {
         self.instant()?.checked_duration_since(earlier)
     }
@@ -966,19 +983,12 @@ mod legacy_fallback {
 /// read under, and the strict comparison refuses a pair from different
 /// generations: a stamp stored before a fault or a bridge reset is
 /// *foreign* to a reading taken after it, and a foreign stamp cannot be
-/// aged, only retired. Two families of operations exist:
-///
-/// - **Strict**: [`try_now`](Self::try_now), [`checked_add`](Self::checked_add)
-///   and [`checked_duration_since`](Self::checked_duration_since) report
-///   a [`ClockFault`] instead of substituting a value. A reversed pair
-///   is a [`ClockFault::Regression`], not zero elapsed time; a pair from
-///   different generations is a [`ClockFault::GenerationChanged`].
-/// - **Legacy**: [`now`](Self::now), [`elapsed`](Self::elapsed),
-///   [`saturating_duration_since`](Self::saturating_duration_since) and
-///   `Add<Duration>` keep the pre-strict shape for call sites not yet
-///   migrated. They read through [`boottime_micros`] and so can
-///   silently land on the process-local fallback epoch; no strict
-///   operation may use them.
+/// aged, only retired. Operations ([`checked_add`](Self::checked_add),
+/// [`checked_duration_since`](Self::checked_duration_since), and
+/// [`checked_remaining_until`](Self::checked_remaining_until)) are
+/// strict: a reversed pair is a [`ClockFault::Regression`], not zero
+/// elapsed time; a pair from different generations is a
+/// [`ClockFault::GenerationChanged`].
 ///
 /// The derived ordering is by `micros` first, so an LRU scan over
 /// stamps still picks the numerically oldest; it says nothing about
@@ -997,25 +1007,11 @@ impl BootInstant {
     /// carrying it is retired, never aged or served. Reads nothing.
     /// For a field that must hold *some* instant before the real stamp
     /// is taken under the lock that orders it — `Session::atime`
-    /// between the handshake and the install — where a legacy
-    /// [`now`](Self::now) would be a best-effort read on a strict path.
+    /// between the handshake and the install.
     pub(crate) const UNSTAMPED: Self = Self {
         micros: 0,
         generation: 0,
     };
-
-    /// Strict read of the sleep-aware clock now.
-    pub(crate) fn try_now() -> Result<Self, ClockFault> {
-        strict_read().map(Self::from)
-    }
-
-    /// Legacy read of the sleep-aware clock now. See the type doc.
-    pub(crate) fn now() -> Self {
-        Self {
-            micros: boottime_micros(),
-            generation: generation(),
-        }
-    }
 
     /// Construct from a raw microsecond reading on the same epoch as
     /// [`strict_read`], under the current live generation. Exists so
@@ -1108,22 +1104,6 @@ impl BootInstant {
         let delta = deadline.micros.saturating_sub(self.micros);
         Ok(u64::try_from(delta).map_or(Duration::ZERO, Duration::from_micros))
     }
-
-    /// Time elapsed from `earlier` to `self`, saturating at
-    /// [`Duration::ZERO`] when `earlier` is the later of the two.
-    /// Mirrors `Instant::saturating_duration_since`. Legacy: hides a
-    /// backwards pair and ignores generations; strict paths use
-    /// [`checked_duration_since`](Self::checked_duration_since).
-    pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
-        let delta = self.micros.saturating_sub(earlier.micros);
-        u64::try_from(delta).map_or(Duration::ZERO, Duration::from_micros)
-    }
-
-    /// Time elapsed since `self`, saturating at [`Duration::ZERO`].
-    /// Mirrors `Instant::elapsed`. Legacy; see the type doc.
-    pub(crate) fn elapsed(self) -> Duration {
-        Self::now().saturating_duration_since(self)
-    }
 }
 
 impl From<StrictReading> for BootInstant {
@@ -1131,24 +1111,6 @@ impl From<StrictReading> for BootInstant {
         Self {
             micros: reading.micros,
             generation: reading.generation,
-        }
-    }
-}
-
-impl Add<Duration> for BootInstant {
-    type Output = Self;
-
-    /// Offset forward by `rhs`, saturating at [`i64::MAX`] rather than
-    /// wrapping. A `Duration` large enough to saturate is ~292k years,
-    /// so the clamp is unreachable for any real budget or TTL; it
-    /// exists so a caller-supplied `timeout_ms` cannot produce a
-    /// deadline in the past. Legacy; strict paths use
-    /// [`BootInstant::checked_add`].
-    fn add(self, rhs: Duration) -> Self {
-        let micros = i64::try_from(rhs.as_micros()).unwrap_or(i64::MAX);
-        Self {
-            micros: self.micros.saturating_add(micros),
-            generation: self.generation,
         }
     }
 }
@@ -1207,35 +1169,6 @@ mod tests {
     }
 
     #[test]
-    fn boot_instant_difference_matches_offset() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(1_000_000);
-        let later = base + Duration::from_millis(250);
-        assert_eq!(
-            later.saturating_duration_since(base),
-            Duration::from_millis(250)
-        );
-    }
-
-    #[test]
-    fn boot_instant_difference_saturates_when_reversed() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(1_000_000);
-        let later = base + Duration::from_secs(5);
-        assert_eq!(base.saturating_duration_since(later), Duration::ZERO);
-    }
-
-    #[test]
-    fn boot_instant_add_saturates_instead_of_wrapping() {
-        let _shared = test_sync::shared();
-        let base = BootInstant::from_micros(i64::MAX - 10);
-        let bumped = base + Duration::from_secs(3600);
-        assert_eq!(bumped, BootInstant::from_micros(i64::MAX));
-        // The clamp must not produce a deadline in the past.
-        assert_eq!(base.saturating_duration_since(bumped), Duration::ZERO);
-    }
-
-    #[test]
     fn boot_instant_checked_add_reports_overflow_and_keeps_generation() {
         let _shared = test_sync::shared();
         let base = BootInstant::from_micros(1_000);
@@ -1250,16 +1183,6 @@ mod tests {
             base.checked_add(Duration::MAX),
             Err(ClockFault::ConversionOverflow)
         );
-    }
-
-    #[test]
-    fn boot_instant_now_advances_across_a_wait() {
-        let a = BootInstant::now();
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_millis(50) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(a.elapsed() >= Duration::from_millis(45));
     }
 
     // ---- strict path -------------------------------------------------
@@ -1285,6 +1208,22 @@ mod tests {
         }
     }
 
+    fn with_counted_script(
+        samples: Vec<Result<RawSample, ClockFault>>,
+        body: impl FnOnce(&Cell<u32>),
+    ) {
+        let probes = Rc::new(Cell::new(0u32));
+        let seen = Rc::clone(&probes);
+        let mut script = scripted(samples);
+        with_raw_override(
+            move || {
+                seen.set(seen.get() + 1);
+                script()
+            },
+            || body(&probes),
+        );
+    }
+
     fn linux(sec: i64, nsec: i64) -> Result<RawSample, ClockFault> {
         Ok(RawSample::Linux { sec, nsec })
     }
@@ -1308,23 +1247,14 @@ mod tests {
     #[test]
     fn strict_read_never_falls_back_on_startup_fault() {
         let _x = test_sync::exclusive();
-        let fallback_probe = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&fallback_probe);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                Err(ClockFault::SyscallFailed { errno: 22 })
-            },
-            || {
+        with_counted_script(
+            vec![Err(ClockFault::SyscallFailed { errno: 22 })],
+            |probes| {
                 let before = generation();
                 let r = strict_read();
                 assert_eq!(r, Err(ClockFault::SyscallFailed { errno: 22 }));
                 assert!(generation() > before, "fault must advance the generation");
-                assert_eq!(fallback_probe.get(), 1, "one strict raw read, no retry");
-                // Legacy path degrades; strict path reported. Same seam,
-                // two contracts. Whether the legacy call probes the seam
-                // depends on whether an earlier test already latched it
-                // onto the fallback, so only its value is asserted.
+                assert_eq!(probes.get(), 1, "one strict raw read, no retry");
                 let legacy = super::boottime_micros();
                 assert!(legacy >= 0);
             },
@@ -1334,33 +1264,25 @@ mod tests {
     #[test]
     fn legacy_fallback_is_sticky_where_strict_keeps_probing() {
         let _x = test_sync::exclusive();
-        let probes = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&probes);
-        let mut script = scripted(vec![
-            Err(ClockFault::TimebaseUnavailable {
-                kern_return: 5,
-                numer: 0,
-                denom: 0,
-            }),
-            linux(10, 0),
-        ]);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                script()
-            },
-            || {
+        with_counted_script(
+            vec![
+                Err(ClockFault::TimebaseUnavailable {
+                    kern_return: 5,
+                    numer: 0,
+                    denom: 0,
+                }),
+                linux(10, 0),
+            ],
+            |probes| {
                 // One transient fault: the legacy path degrades ...
                 assert!(super::boottime_micros() >= 0);
                 assert_eq!(probes.get(), 1);
-                // ... and stays degraded although the source recovered:
-                // no further probe, so the epoch cannot switch back.
+                // ... and stays degraded although the source recovered.
                 let a = super::boottime_micros();
                 let b = super::boottime_micros();
                 assert_eq!(probes.get(), 1, "legacy must not re-probe once latched");
                 assert!(b >= a);
-                // The strict path shares the seam but not the latch: it
-                // probes again and reports the recovered source.
+                // The strict path shares the seam but not the latch.
                 assert_eq!(strict_read().map(|r| r.micros), Ok(10_000_000));
                 assert_eq!(probes.get(), 2);
             },
@@ -1399,19 +1321,10 @@ mod tests {
 
     #[test]
     fn strict_read_bound_refuses_a_retired_generation_without_touching_the_source() {
-        // The source is set to fault, so a read would advance the
-        // generation: the bound read must report the mismatch instead,
-        // never probe, and leave the live generation to the contexts
-        // still on it.
         let _x = test_sync::exclusive();
-        let probes = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&probes);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                Err(ClockFault::SyscallFailed { errno: 1 })
-            },
-            || {
+        with_counted_script(
+            vec![Err(ClockFault::SyscallFailed { errno: 1 })],
+            |probes| {
                 let retired = generation();
                 let live = invalidate_generation();
                 assert_eq!(
@@ -1423,8 +1336,6 @@ mod tests {
                 );
                 assert_eq!(probes.get(), 0, "retired caller must not touch the source");
                 assert_eq!(generation(), live);
-                // Bound to the live generation, the same call does read
-                // and reports the source's fault, which then retires it.
                 assert_eq!(
                     super::strict_read_bound(live),
                     Err(ClockFault::SyscallFailed { errno: 1 })
@@ -1505,22 +1416,13 @@ mod tests {
     #[test]
     fn re_resolution_after_fault_yields_a_fresh_valid_reader() {
         let _x = test_sync::exclusive();
-        let probes = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&probes);
-        let mut script = scripted(vec![
-            Err(ClockFault::SyscallFailed { errno: 1 }),
-            linux(3, 0),
-            // Never reached: a retired reader must not take a native
-            // read, so this fault must not be reported nor advance
-            // the generation a second time.
-            Err(ClockFault::SyscallFailed { errno: 2 }),
-        ]);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                script()
-            },
-            || {
+        with_counted_script(
+            vec![
+                Err(ClockFault::SyscallFailed { errno: 1 }),
+                linux(3, 0),
+                Err(ClockFault::SyscallFailed { errno: 2 }),
+            ],
+            |probes| {
                 let stale = SequentialReader::bind();
                 assert!(matches!(
                     stale.read(),
@@ -1532,10 +1434,6 @@ mod tests {
                 assert_eq!(r.generation, fresh.generation());
                 assert!(fresh.generation() > stale.generation());
                 assert_eq!(probes.get(), 2);
-                // Old reader remains unusable even though the source is
-                // fine, reports the mismatch rather than whatever the
-                // source would do next, and leaves the live generation
-                // — and so the fresh reader — alone.
                 let live = generation();
                 assert_eq!(
                     stale.read(),
@@ -1777,149 +1675,149 @@ mod tests {
     // ---- conversion --------------------------------------------------
 
     #[test]
-    fn linux_conversion_floors_and_checks_domain() {
-        assert_eq!(
-            RawSample::Linux { sec: 1, nsec: 999 }.to_micros(),
-            Ok(1_000_000)
-        );
-        assert_eq!(
-            RawSample::Linux {
-                sec: 1,
-                nsec: 1_999
-            }
-            .to_micros(),
-            Ok(1_000_001)
-        );
-        assert_eq!(
-            RawSample::Linux { sec: -1, nsec: 0 }.to_micros(),
-            Err(ClockFault::InvalidRaw)
-        );
-        assert_eq!(
-            RawSample::Linux {
-                sec: 0,
-                nsec: 1_000_000_000
-            }
-            .to_micros(),
-            Err(ClockFault::InvalidRaw)
-        );
-        assert_eq!(
-            RawSample::Linux { sec: 0, nsec: -1 }.to_micros(),
-            Err(ClockFault::InvalidRaw)
-        );
-    }
-
-    #[test]
-    fn linux_conversion_narrowing_boundary() {
-        // Largest sec whose micros still fit i64.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven RawSample::to_micros test matrix"
+    )]
+    fn raw_sample_to_micros_cases() {
         let max_sec = i64::MAX / 1_000_000;
         let rem = i64::MAX % 1_000_000;
-        let ok = RawSample::Linux {
-            sec: max_sec,
-            nsec: rem * 1_000,
-        };
-        assert_eq!(ok.to_micros(), Ok(max_sec * 1_000_000 + rem));
-        let over = RawSample::Linux {
-            sec: max_sec,
-            nsec: (rem + 1) * 1_000,
-        };
-        assert_eq!(over.to_micros(), Err(ClockFault::ConversionOverflow));
-        assert_eq!(
-            RawSample::Linux {
-                sec: i64::MAX,
-                nsec: 0
-            }
-            .to_micros(),
-            Err(ClockFault::ConversionOverflow)
-        );
-    }
-
-    #[test]
-    fn apple_conversion_scales_and_checks_timebase() {
-        // Apple Silicon timebase 125/3: 24 ticks = 1000 ns = 1 us.
-        assert_eq!(
-            RawSample::Apple {
-                ticks: 24,
-                numer: 125,
-                denom: 3
-            }
-            .to_micros(),
-            Ok(1)
-        );
-        assert_eq!(
-            RawSample::Apple {
-                ticks: 23,
-                numer: 125,
-                denom: 3
-            }
-            .to_micros(),
-            Ok(0)
-        );
-        // Intel 1/1: nanoseconds directly.
-        assert_eq!(
-            RawSample::Apple {
-                ticks: 2_999,
-                numer: 1,
-                denom: 1
-            }
-            .to_micros(),
-            Ok(2)
-        );
-        assert_eq!(
-            RawSample::Apple {
-                ticks: 1,
-                numer: 0,
-                denom: 1
-            }
-            .to_micros(),
-            Err(ClockFault::InvalidRaw)
-        );
-        assert_eq!(
-            RawSample::Apple {
-                ticks: 1,
-                numer: 1,
-                denom: 0
-            }
-            .to_micros(),
-            Err(ClockFault::InvalidRaw)
-        );
-    }
-
-    #[test]
-    fn apple_conversion_extreme_inputs_do_not_wrap() {
-        // u64::MAX ticks at 1/1 -> 1.8e13 us: fits i64.
-        assert_eq!(
-            RawSample::Apple {
-                ticks: u64::MAX,
-                numer: 1,
-                denom: 1
-            }
-            .to_micros(),
-            Ok(i64::try_from(u128::from(u64::MAX) / 1_000).unwrap())
-        );
-        // u64::MAX ticks * u32::MAX / 1 -> 7.9e28 ns -> 7.9e25 us: exceeds i64.
-        assert_eq!(
-            RawSample::Apple {
-                ticks: u64::MAX,
-                numer: u32::MAX,
-                denom: 1
-            }
-            .to_micros(),
-            Err(ClockFault::ConversionOverflow)
-        );
-    }
-
-    #[test]
-    fn windows_conversion_floors_and_fits() {
-        assert_eq!(RawSample::Windows { hundred_ns: 19 }.to_micros(), Ok(1));
-        assert_eq!(RawSample::Windows { hundred_ns: 0 }.to_micros(), Ok(0));
-        // u64::MAX / 10 < i64::MAX, so Windows cannot overflow.
-        assert_eq!(
-            RawSample::Windows {
-                hundred_ns: u64::MAX
-            }
-            .to_micros(),
-            Ok(i64::try_from(u64::MAX / 10).unwrap())
-        );
+        let cases = [
+            (
+                RawSample::Linux { sec: 1, nsec: 999 },
+                Ok(1_000_000),
+                "linux floor",
+            ),
+            (
+                RawSample::Linux {
+                    sec: 1,
+                    nsec: 1_999,
+                },
+                Ok(1_000_001),
+                "linux carry",
+            ),
+            (
+                RawSample::Linux { sec: -1, nsec: 0 },
+                Err(ClockFault::InvalidRaw),
+                "linux negative sec",
+            ),
+            (
+                RawSample::Linux {
+                    sec: 0,
+                    nsec: 1_000_000_000,
+                },
+                Err(ClockFault::InvalidRaw),
+                "linux nsec >= 1e9",
+            ),
+            (
+                RawSample::Linux { sec: 0, nsec: -1 },
+                Err(ClockFault::InvalidRaw),
+                "linux negative nsec",
+            ),
+            (
+                RawSample::Linux {
+                    sec: max_sec,
+                    nsec: rem * 1_000,
+                },
+                Ok(max_sec * 1_000_000 + rem),
+                "linux max fits",
+            ),
+            (
+                RawSample::Linux {
+                    sec: max_sec,
+                    nsec: (rem + 1) * 1_000,
+                },
+                Err(ClockFault::ConversionOverflow),
+                "linux max + 1us",
+            ),
+            (
+                RawSample::Linux {
+                    sec: i64::MAX,
+                    nsec: 0,
+                },
+                Err(ClockFault::ConversionOverflow),
+                "linux i64::MAX sec",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: 24,
+                    numer: 125,
+                    denom: 3,
+                },
+                Ok(1),
+                "apple silicon 1us",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: 23,
+                    numer: 125,
+                    denom: 3,
+                },
+                Ok(0),
+                "apple silicon floor",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: 2_999,
+                    numer: 1,
+                    denom: 1,
+                },
+                Ok(2),
+                "apple intel floor",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: 1,
+                    numer: 0,
+                    denom: 1,
+                },
+                Err(ClockFault::InvalidRaw),
+                "apple zero numer",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: 1,
+                    numer: 1,
+                    denom: 0,
+                },
+                Err(ClockFault::InvalidRaw),
+                "apple zero denom",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: u64::MAX,
+                    numer: 1,
+                    denom: 1,
+                },
+                Ok(i64::try_from(u128::from(u64::MAX) / 1_000).unwrap()),
+                "apple u64::MAX 1/1",
+            ),
+            (
+                RawSample::Apple {
+                    ticks: u64::MAX,
+                    numer: u32::MAX,
+                    denom: 1,
+                },
+                Err(ClockFault::ConversionOverflow),
+                "apple overflow",
+            ),
+            (
+                RawSample::Windows { hundred_ns: 19 },
+                Ok(1),
+                "windows floor",
+            ),
+            (RawSample::Windows { hundred_ns: 0 }, Ok(0), "windows zero"),
+            (
+                RawSample::Windows {
+                    hundred_ns: u64::MAX,
+                },
+                Ok(i64::try_from(u64::MAX / 10).unwrap()),
+                "windows u64::MAX",
+            ),
+        ];
+        for (sample, expected, label) in cases {
+            assert_eq!(sample.to_micros(), expected, "{label}");
+        }
     }
 
     #[test]
@@ -1968,62 +1866,41 @@ mod tests {
     // ---- adversarial regressions -------------------------------------
 
     #[test]
-    fn an_unsupported_source_is_refused_on_every_call_and_never_latches() {
-        // On a supported host the `Unsupported` arm is unreachable, so
-        // its runtime handling is only observable through the seam:
-        // every call is refused on its own terms, with no sticky state
-        // that would let a later call be answered without probing.
+    fn strict_faults_never_latch_and_always_reprobe() {
         let _x = test_sync::exclusive();
-        let probes = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&probes);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                Err(ClockFault::Unsupported)
-            },
-            || {
-                let before = generation();
-                for _ in 0..3 {
-                    assert_eq!(strict_read(), Err(ClockFault::Unsupported));
-                }
-                assert_eq!(probes.get(), 3, "one probe per strict call");
-                assert_eq!(
-                    generation(),
-                    before + 3,
-                    "each refusal retires its own generation"
-                );
-                // The legacy export degrades on the same seam rather
-                // than reporting: the two contracts differ on this
-                // fault exactly as they do on every other.
-                assert!(super::boottime_micros() >= 0);
-            },
-        );
-    }
-
-    #[test]
-    fn strict_re_probes_an_intermittently_faulting_source_on_every_call() {
-        // Fault, recovery, fault, recovery. The strict path remembers
-        // neither outcome: a success after a fault is reported as
-        // readily as the fault was, and nothing is served from memory.
-        let _x = test_sync::exclusive();
-        let probes = Rc::new(Cell::new(0u32));
-        let seen = Rc::clone(&probes);
-        let mut script = scripted(vec![
-            Err(ClockFault::SyscallFailed { errno: 4 }),
-            linux(1, 0),
-            Err(ClockFault::SyscallFailed { errno: 4 }),
-            linux(2, 0),
-        ]);
-        with_raw_override(
-            move || {
-                seen.set(seen.get() + 1);
-                script()
-            },
-            || {
+        with_counted_script(vec![Err(ClockFault::Unsupported)], |probes| {
+            let before = generation();
+            for _ in 0..3 {
+                assert_eq!(strict_read(), Err(ClockFault::Unsupported));
+            }
+            assert_eq!(probes.get(), 3, "one probe per strict call");
+            assert_eq!(generation(), before + 3);
+            assert!(super::boottime_micros() >= 0);
+        });
+        let timebase_err = ClockFault::TimebaseUnavailable {
+            kern_return: 5,
+            numer: 0,
+            denom: 0,
+        };
+        with_counted_script(
+            vec![
+                Err(ClockFault::SyscallFailed { errno: 4 }),
+                linux(1, 0),
+                Err(timebase_err),
+                Ok(RawSample::Apple {
+                    ticks: 24,
+                    numer: 125,
+                    denom: 3,
+                }),
+            ],
+            |probes| {
                 assert_eq!(strict_read(), Err(ClockFault::SyscallFailed { errno: 4 }));
                 assert_eq!(strict_read().map(|r| r.micros), Ok(1_000_000));
-                assert_eq!(strict_read(), Err(ClockFault::SyscallFailed { errno: 4 }));
-                assert_eq!(strict_read().map(|r| r.micros), Ok(2_000_000));
+                assert_eq!(strict_read(), Err(timebase_err));
+                assert_eq!(
+                    strict_read().map(|r| (r.micros, r.backend)),
+                    Ok((1, ClockBackend::AppleContinuous))
+                );
                 assert_eq!(probes.get(), 4);
             },
         );
@@ -2096,42 +1973,6 @@ mod tests {
     #[test]
     fn mirrored_kern_success_matches_mach2() {
         assert_eq!(KERN_SUCCESS, mach2::kern_return::KERN_SUCCESS);
-    }
-
-    #[test]
-    fn a_timebase_fault_does_not_latch_the_strict_path() {
-        // The per-call contract as the bridge sees it: a timebase fault
-        // is reported with the kernel's own fields, and the next read
-        // converts and attributes normally.
-        let _x = test_sync::exclusive();
-        with_raw_override(
-            scripted(vec![
-                Err(ClockFault::TimebaseUnavailable {
-                    kern_return: 5,
-                    numer: 0,
-                    denom: 0,
-                }),
-                Ok(RawSample::Apple {
-                    ticks: 24,
-                    numer: 125,
-                    denom: 3,
-                }),
-            ]),
-            || {
-                assert_eq!(
-                    strict_read(),
-                    Err(ClockFault::TimebaseUnavailable {
-                        kern_return: 5,
-                        numer: 0,
-                        denom: 0,
-                    })
-                );
-                assert_eq!(
-                    strict_read().map(|r| (r.micros, r.backend)),
-                    Ok((1, ClockBackend::AppleContinuous))
-                );
-            },
-        );
     }
 
     #[test]

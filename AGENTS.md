@@ -1899,7 +1899,7 @@ of these.
    would exceed `cap`, guaranteeing zero reallocation.
 
 4. **Prefer fixed-size arrays when the length is known statically.**
-   `SivKey`, `SivKey512`, and `Aes128GcmSivKey` in `nts/aead.rs` wrap
+   `SecretKey<N>` (inside `AeadKey`) in `nts/aead.rs` wraps
    `[u8; N]` rather than `Vec<u8>`. Arrays have no spare capacity and
    no reallocation history by construction.
 
@@ -1915,7 +1915,7 @@ of these.
 6. **Redact secret-bearing types in `Debug`.** Manual `impl
    std::fmt::Debug` implementations for `CustomRootsBytes`,
    `TrustMode`, `CookieJar`, `RecordKind` (for the `NewCookie`
-   variant), `SivKey`, `SivKey512`, and `Aes128GcmSivKey` render
+   variant), and `SecretKey<N>` (inside `AeadKey`) render
    placeholders (`<REDACTED: N bytes>`, count-only summaries) so
    accidental `{:?}` formatting in logs, panic messages, or
    diagnostic output cannot leak bytes.

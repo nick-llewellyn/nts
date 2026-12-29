@@ -18,7 +18,7 @@
 //!    backend is recorded, so consumers that want trend visibility should
 //!    read the four cumulative counters in (2) rather than this field.
 //!
-//! 2. Four cumulative counters — one per [`InternalTrustBackend`]
+//! 2. Four cumulative counters — one per [`KeTrustBackend`]
 //!    variant — bumped on every `record_default_backend` call (every
 //!    completed default-singleton session checkout before NTP, or
 //!    warm-cookies result; calls that fail before checkout or warm-up do
@@ -52,7 +52,7 @@
 //! `Release` on store and `Acquire` on
 //! `ProcessTrustState::android_platform_init_succeeded` (Android/test-only;
 //! intra-doc link omitted to keep private-item rustdoc warning-free on
-//! non-Android targets) so Android's `build_tls_config_inner` establishes a
+//! non-Android targets) so Android's `build_tls_config_android_with` establishes a
 //! happens-before edge with `ANDROID_VERIFIER` initialization before
 //! invoking the platform verifier.
 //! Per-counter monotonicity holds (the platform-init flag never
@@ -71,14 +71,14 @@ const BACKEND_PLATFORM_WITH_HYBRID_FALLBACK: u8 = 2;
 const BACKEND_WEBPKI_ROOTS: u8 = 3;
 const BACKEND_CUSTOM: u8 = 4;
 
-/// Local mirror of [`crate::api::nts::TrustBackend`] used only as the
-/// argument to [`ProcessTrustState::record_default_backend`]. The
-/// public enum lives in `api::nts` so it can be FRB-mirrored into
+/// Local mirror of [`crate::api::nts::TrustBackend`] shared by
+/// handshake attribution and [`ProcessTrustState::record_default_backend`].
+/// The public enum lives in `api::nts` so it can be FRB-mirrored into
 /// Dart; this enum exists in the protocol-internal `nts` module so
-/// the trust-state recording path does not introduce a circular
-/// dependency on the public API surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InternalTrustBackend {
+/// protocol and trust-state paths avoid a circular dependency on the
+/// public API surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeTrustBackend {
     Platform,
     PlatformWithHybridFallback,
     WebpkiRoots,
@@ -90,7 +90,7 @@ pub(crate) enum InternalTrustBackend {
 /// owns the `Option<TrustBackend>` translation for the unset state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrustStateSnapshot {
-    pub(crate) default_backend: Option<InternalTrustBackend>,
+    pub(crate) default_backend: Option<KeTrustBackend>,
     pub(crate) default_backend_platform_count: u64,
     pub(crate) default_backend_hybrid_count: u64,
     pub(crate) default_backend_webpki_count: u64,
@@ -148,19 +148,17 @@ impl ProcessTrustState {
     /// counter bump before the pointer flip or vice versa. The
     /// cross-counter weak-ordering caveat documented on the module
     /// docstring applies.
-    pub(crate) fn record_default_backend(&self, b: InternalTrustBackend) {
+    pub(crate) fn record_default_backend(&self, b: KeTrustBackend) {
         let (v, counter) = match b {
-            InternalTrustBackend::Platform => {
-                (BACKEND_PLATFORM, &self.default_backend_platform_count)
-            }
-            InternalTrustBackend::PlatformWithHybridFallback => (
+            KeTrustBackend::Platform => (BACKEND_PLATFORM, &self.default_backend_platform_count),
+            KeTrustBackend::PlatformWithHybridFallback => (
                 BACKEND_PLATFORM_WITH_HYBRID_FALLBACK,
                 &self.default_backend_hybrid_count,
             ),
-            InternalTrustBackend::WebpkiRoots => {
+            KeTrustBackend::WebpkiRoots => {
                 (BACKEND_WEBPKI_ROOTS, &self.default_backend_webpki_count)
             }
-            InternalTrustBackend::Custom => (BACKEND_CUSTOM, &self.default_backend_custom_count),
+            KeTrustBackend::Custom => (BACKEND_CUSTOM, &self.default_backend_custom_count),
         };
         self.default_backend.store(v, Ordering::Relaxed);
         counter.fetch_add(1, Ordering::Relaxed);
@@ -175,8 +173,9 @@ impl ProcessTrustState {
     /// Uses `Release` ordering paired with the `Acquire` load in
     /// `Self::android_platform_init_succeeded` (Android/test-only; intra-doc
     /// link omitted for non-Android private-item rustdoc) so any thread that
-    /// observes `true` in `ke.rs::build_tls_config_inner` also observes
+    /// observes `true` in `ke.rs::build_tls_config_android_with` also observes
     /// the initialized `ANDROID_VERIFIER` bridge.
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn record_android_init_success(&self) {
         self.android_platform_init_succeeded
             .store(true, Ordering::Release);
@@ -195,6 +194,7 @@ impl ProcessTrustState {
     /// Bump the Android hybrid-verifier fallback counter. Called from
     /// `HybridVerifier::verify_server_cert` every time the
     /// `webpki-roots` fallback overrides a platform verdict.
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn bump_hybrid_fallback(&self) {
         self.android_hybrid_fallback_count
             .fetch_add(1, Ordering::Relaxed);
@@ -202,12 +202,12 @@ impl ProcessTrustState {
 
     pub(crate) fn snapshot(&self) -> TrustStateSnapshot {
         let default_backend = match self.default_backend.load(Ordering::Relaxed) {
-            BACKEND_PLATFORM => Some(InternalTrustBackend::Platform),
+            BACKEND_PLATFORM => Some(KeTrustBackend::Platform),
             BACKEND_PLATFORM_WITH_HYBRID_FALLBACK => {
-                Some(InternalTrustBackend::PlatformWithHybridFallback)
+                Some(KeTrustBackend::PlatformWithHybridFallback)
             }
-            BACKEND_WEBPKI_ROOTS => Some(InternalTrustBackend::WebpkiRoots),
-            BACKEND_CUSTOM => Some(InternalTrustBackend::Custom),
+            BACKEND_WEBPKI_ROOTS => Some(KeTrustBackend::WebpkiRoots),
+            BACKEND_CUSTOM => Some(KeTrustBackend::Custom),
             _ => None,
         };
         TrustStateSnapshot {
@@ -255,50 +255,31 @@ mod tests {
     }
 
     #[test]
-    fn record_default_backend_round_trips_each_variant() {
-        for variant in [
-            InternalTrustBackend::Platform,
-            InternalTrustBackend::PlatformWithHybridFallback,
-            InternalTrustBackend::WebpkiRoots,
-            InternalTrustBackend::Custom,
-        ] {
-            let state = ProcessTrustState::new();
-            state.record_default_backend(variant);
-            assert_eq!(state.snapshot().default_backend, Some(variant));
-        }
-    }
-
-    #[test]
     fn record_default_backend_overwrites_previous_value() {
         let state = ProcessTrustState::new();
-        state.record_default_backend(InternalTrustBackend::Platform);
-        state.record_default_backend(InternalTrustBackend::WebpkiRoots);
+        state.record_default_backend(KeTrustBackend::Platform);
+        state.record_default_backend(KeTrustBackend::WebpkiRoots);
         assert_eq!(
             state.snapshot().default_backend,
-            Some(InternalTrustBackend::WebpkiRoots),
+            Some(KeTrustBackend::WebpkiRoots),
             "the most recent record_default_backend wins"
         );
     }
 
-    /// Each call to `record_default_backend` bumps exactly the counter
-    /// matching the variant being stored, and never any of the other
-    /// three. This is the trend-visibility guarantee documented on
-    /// `NtsTrustStatus::default_backend_*_count`: a dashboard reading
-    /// the four numbers can attribute every recorded default-singleton
-    /// backend event (completed session checkout before NTP, or
-    /// warm-cookies result) to its resolved session backend, even after
-    /// subsequent events overwrite the `default_backend` pointer.
+    /// Each call to `record_default_backend` stores the variant and bumps
+    /// exactly the matching counter.
     #[test]
     fn record_default_backend_bumps_only_the_matching_counter() {
         for (variant, expected_platform, expected_hybrid, expected_webpki, expected_custom) in [
-            (InternalTrustBackend::Platform, 1u64, 0u64, 0u64, 0u64),
-            (InternalTrustBackend::PlatformWithHybridFallback, 0, 1, 0, 0),
-            (InternalTrustBackend::WebpkiRoots, 0, 0, 1, 0),
-            (InternalTrustBackend::Custom, 0, 0, 0, 1),
+            (KeTrustBackend::Platform, 1u64, 0u64, 0u64, 0u64),
+            (KeTrustBackend::PlatformWithHybridFallback, 0, 1, 0, 0),
+            (KeTrustBackend::WebpkiRoots, 0, 0, 1, 0),
+            (KeTrustBackend::Custom, 0, 0, 0, 1),
         ] {
             let state = ProcessTrustState::new();
             state.record_default_backend(variant);
             let snap = state.snapshot();
+            assert_eq!(snap.default_backend, Some(variant));
             assert_eq!(
                 snap.default_backend_platform_count, expected_platform,
                 "platform counter after recording {variant:?}"
@@ -325,14 +306,14 @@ mod tests {
     #[test]
     fn record_default_backend_counters_are_cumulative_and_monotonic() {
         let state = ProcessTrustState::new();
-        state.record_default_backend(InternalTrustBackend::Platform);
-        state.record_default_backend(InternalTrustBackend::Platform);
-        state.record_default_backend(InternalTrustBackend::WebpkiRoots);
-        state.record_default_backend(InternalTrustBackend::PlatformWithHybridFallback);
-        state.record_default_backend(InternalTrustBackend::WebpkiRoots);
-        state.record_default_backend(InternalTrustBackend::WebpkiRoots);
-        state.record_default_backend(InternalTrustBackend::Custom);
-        state.record_default_backend(InternalTrustBackend::Custom);
+        state.record_default_backend(KeTrustBackend::Platform);
+        state.record_default_backend(KeTrustBackend::Platform);
+        state.record_default_backend(KeTrustBackend::WebpkiRoots);
+        state.record_default_backend(KeTrustBackend::PlatformWithHybridFallback);
+        state.record_default_backend(KeTrustBackend::WebpkiRoots);
+        state.record_default_backend(KeTrustBackend::WebpkiRoots);
+        state.record_default_backend(KeTrustBackend::Custom);
+        state.record_default_backend(KeTrustBackend::Custom);
         let snap = state.snapshot();
         assert_eq!(snap.default_backend_platform_count, 2);
         assert_eq!(snap.default_backend_hybrid_count, 1);
@@ -349,7 +330,7 @@ mod tests {
         // The overwrite-on-store pointer reflects only the most
         // recent store, regardless of how the counters partition the
         // history that preceded it.
-        assert_eq!(snap.default_backend, Some(InternalTrustBackend::Custom),);
+        assert_eq!(snap.default_backend, Some(KeTrustBackend::Custom),);
     }
 
     #[test]
@@ -392,14 +373,14 @@ mod tests {
         // bumps `default_backend_hybrid_count`; the other three
         // per-backend counters must stay zero, and the Android
         // hybrid-verifier counter (4) is touched independently below.
-        state.record_default_backend(InternalTrustBackend::PlatformWithHybridFallback);
+        state.record_default_backend(KeTrustBackend::PlatformWithHybridFallback);
         state.record_android_init_success();
         state.bump_hybrid_fallback();
         state.bump_hybrid_fallback();
         let snap = state.snapshot();
         assert_eq!(
             snap.default_backend,
-            Some(InternalTrustBackend::PlatformWithHybridFallback)
+            Some(KeTrustBackend::PlatformWithHybridFallback)
         );
         assert_eq!(snap.default_backend_platform_count, 0);
         assert_eq!(snap.default_backend_hybrid_count, 1);

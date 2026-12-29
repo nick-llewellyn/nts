@@ -37,6 +37,7 @@ pub const NEXT_PROTO_NTPV4: u16 = 0;
 /// and sees field deployment.
 pub mod aead {
     pub const AES_SIV_CMAC_256: u16 = 15;
+    #[cfg(test)]
     pub const AES_SIV_CMAC_384: u16 = 16;
     pub const AES_SIV_CMAC_512: u16 = 17;
     pub const AES_128_GCM_SIV: u16 = 30;
@@ -538,6 +539,7 @@ fn decode_u16_scalar(body: &[u8]) -> Result<u16, CodecError> {
 // on a multi-hundred-byte cookie body would be a misuse anyway; the
 // payload-bearing variants (`NewCookie`, `Unknown`) are unsuitable
 // hash keys regardless of the wrapper.
+#[cfg(test)]
 const _ASSERT_HASH_DERIVES: fn() = || {
     fn requires_hash<T: std::hash::Hash>() {}
     requires_hash::<ErrorCode>();
@@ -606,134 +608,204 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_header() {
-        let bytes = vec![0x80, 0x00, 0x00];
-        match parse_message(&bytes) {
-            Err(CodecError::TruncatedHeader) => {}
-            other => panic!("expected TruncatedHeader, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_body_overflow() {
-        // Header claims body of 8 bytes but only 2 follow.
-        let bytes = vec![0x80, 0x00, 0x00, 0x08, 0xAA, 0xBB];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyOverflow {
-                claimed: 8,
-                remaining: 2,
-            }) => {}
-            other => panic!("expected BodyOverflow, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_odd_u16_array_in_aead_record() {
-        // AEAD record (type 4) with body length 3 (not a multiple of 2).
-        let bytes = vec![0x80, 0x04, 0x00, 0x03, 0x00, 0x0F, 0x00];
-        match parse_message(&bytes) {
-            Err(CodecError::OddU16Array { len: 3 }) => {}
-            other => panic!("expected OddU16Array, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_missing_terminator() {
-        // Single non-EOM record (Port=123) with no End-of-Message after
-        // it. The bytes are hand-assembled rather than routed through
-        // `serialize_message` because the EOM-terminator guard in that
-        // helper (RFC 8915 §4) would panic on the missing terminator
-        // before we ever exercised the parser path under test.
-        //
-        // Wire layout: critical=0, type=NTPV4_PORT(7), len=2, body=0x007B.
-        let bytes = vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x02, 0x00, 0x7B];
-        match parse_message(&bytes) {
-            Err(CodecError::MissingTerminator) => {}
-            other => panic!("expected MissingTerminator, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_non_empty_end_of_message() {
-        // EOM (type 0, critical) with a non-empty body.
-        let bytes = vec![0x80, 0x00, 0x00, 0x02, 0xAA, 0xBB];
-        match parse_message(&bytes) {
-            Err(CodecError::NonEmptyEndOfMessage) => {}
-            other => panic!("expected NonEmptyEndOfMessage, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_bytes_after_terminator() {
-        let mut bytes = serialize_message(&[rec(true, RecordKind::EndOfMessage)]);
-        bytes.extend_from_slice(&[0x00, 0x07, 0x00, 0x02, 0x00, 0x7B]);
-        match parse_message(&bytes) {
-            Err(CodecError::BodyLengthMismatch {
-                actual: 6,
-                expected: 0,
-            }) => {}
-            other => panic!("expected BodyLengthMismatch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_utf8_in_server_record() {
-        // Server record (type 6) with body 0xFF 0xFE — invalid UTF-8 start byte.
-        let bytes = vec![0x00, 0x06, 0x00, 0x02, 0xFF, 0xFE, 0x80, 0x00, 0x00, 0x00];
-        match parse_message(&bytes) {
-            Err(CodecError::InvalidUtf8) => {}
-            other => panic!("expected InvalidUtf8, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_message_too_large() {
-        let bytes = vec![0u8; MAX_MESSAGE_BYTES + 1];
-        match parse_message(&bytes) {
-            Err(CodecError::MessageTooLarge { actual }) if actual == MAX_MESSAGE_BYTES + 1 => {}
-            other => panic!("expected MessageTooLarge, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_wrong_length_error_record() {
-        // Error record (type 2, critical) with body length 4 instead of 2.
-        let bytes = vec![
-            0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven malformed-wire parse_message test matrix"
+    )]
+    fn rejects_malformed_messages() {
+        let mut trailing_eom = serialize_message(&[rec(true, RecordKind::EndOfMessage)]);
+        trailing_eom.extend_from_slice(&[0x00, 0x07, 0x00, 0x02, 0x00, 0x7B]);
+        let over_cookie = crate::nts::cookies::MAX_COOKIE_LEN + 1;
+        let oversized_cookie = serialize_message(&[
+            Record {
+                critical: true,
+                kind: RecordKind::NewCookie(Zeroizing::new(vec![0xAB; over_cookie])),
+            },
+            Record {
+                critical: true,
+                kind: RecordKind::EndOfMessage,
+            },
+        ]);
+        let cases: Vec<(&str, Vec<u8>, CodecError)> = vec![
+            (
+                "truncated header",
+                vec![0x80, 0x00, 0x00],
+                CodecError::TruncatedHeader,
+            ),
+            (
+                "body overflow",
+                vec![0x80, 0x00, 0x00, 0x08, 0xAA, 0xBB],
+                CodecError::BodyOverflow {
+                    claimed: 8,
+                    remaining: 2,
+                },
+            ),
+            (
+                "odd u16 array in AEAD record",
+                vec![0x80, 0x04, 0x00, 0x03, 0x00, 0x0F, 0x00],
+                CodecError::OddU16Array { len: 3 },
+            ),
+            (
+                "missing terminator",
+                vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x02, 0x00, 0x7B],
+                CodecError::MissingTerminator,
+            ),
+            (
+                "non-empty end of message",
+                vec![0x80, 0x00, 0x00, 0x02, 0xAA, 0xBB],
+                CodecError::NonEmptyEndOfMessage,
+            ),
+            (
+                "bytes after terminator",
+                trailing_eom,
+                CodecError::BodyLengthMismatch {
+                    actual: 6,
+                    expected: 0,
+                },
+            ),
+            (
+                "invalid UTF-8 in server record",
+                vec![0x00, 0x06, 0x00, 0x02, 0xFF, 0xFE, 0x80, 0x00, 0x00, 0x00],
+                CodecError::InvalidUtf8,
+            ),
+            (
+                "message too large",
+                vec![0u8; MAX_MESSAGE_BYTES + 1],
+                CodecError::MessageTooLarge {
+                    actual: MAX_MESSAGE_BYTES + 1,
+                },
+            ),
+            (
+                "wrong-length error record",
+                vec![
+                    0x80, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+                ],
+                CodecError::BodyLengthMismatch {
+                    actual: 4,
+                    expected: 2,
+                },
+            ),
+            (
+                "port len=1",
+                vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x01, 0x00],
+                CodecError::BodyLengthMismatch {
+                    actual: 1,
+                    expected: 2,
+                },
+            ),
+            (
+                "port len=3",
+                vec![
+                    0x00,
+                    record_type::NTPV4_PORT as u8,
+                    0x00,
+                    0x03,
+                    0x00,
+                    0x7B,
+                    0x05,
+                ],
+                CodecError::BodyLengthMismatch {
+                    actual: 3,
+                    expected: 2,
+                },
+            ),
+            (
+                "port overflow",
+                vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x02, 0x00],
+                CodecError::BodyOverflow {
+                    claimed: 2,
+                    remaining: 1,
+                },
+            ),
+            (
+                "warning critical len=1",
+                vec![0x80, record_type::WARNING as u8, 0x00, 0x01, 0x00],
+                CodecError::BodyLengthMismatch {
+                    actual: 1,
+                    expected: 2,
+                },
+            ),
+            (
+                "warning critical len=3",
+                vec![
+                    0x80,
+                    record_type::WARNING as u8,
+                    0x00,
+                    0x03,
+                    0x12,
+                    0x34,
+                    0x56,
+                ],
+                CodecError::BodyLengthMismatch {
+                    actual: 3,
+                    expected: 2,
+                },
+            ),
+            (
+                "warning non-critical len=1",
+                vec![0x00, record_type::WARNING as u8, 0x00, 0x01, 0x00],
+                CodecError::BodyLengthMismatch {
+                    actual: 1,
+                    expected: 2,
+                },
+            ),
+            (
+                "warning non-critical len=3",
+                vec![
+                    0x00,
+                    record_type::WARNING as u8,
+                    0x00,
+                    0x03,
+                    0x12,
+                    0x34,
+                    0x56,
+                ],
+                CodecError::BodyLengthMismatch {
+                    actual: 3,
+                    expected: 2,
+                },
+            ),
+            (
+                "truncated new_cookie",
+                vec![0x80, record_type::NEW_COOKIE as u8, 0x00, 0x03, 0x01, 0x02],
+                CodecError::BodyOverflow {
+                    claimed: 3,
+                    remaining: 2,
+                },
+            ),
+            (
+                "oversized new_cookie",
+                oversized_cookie,
+                CodecError::CookieTooLarge {
+                    actual: over_cookie,
+                },
+            ),
+            (
+                "truncated server record",
+                vec![
+                    0x80,
+                    record_type::NTPV4_SERVER as u8,
+                    0x00,
+                    0x05,
+                    b'h',
+                    b'e',
+                    b'l',
+                ],
+                CodecError::BodyOverflow {
+                    claimed: 5,
+                    remaining: 3,
+                },
+            ),
         ];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyLengthMismatch {
-                actual: 4,
-                expected: 2,
-            }) => {}
-            other => panic!("expected BodyLengthMismatch, got {other:?}"),
+        for (label, bytes, expected) in cases {
+            let err = match parse_message(&bytes) {
+                Err(err) => err,
+                Ok(parsed) => panic!("{label}: expected Err({expected:?}), got Ok({parsed:?})"),
+            };
+            assert_eq!(format!("{err:?}"), format!("{expected:?}"), "{label}");
         }
     }
 
-    /// `serialize_message` accepts (and the round-trip test above
-    /// already exercises) a properly terminated record list. Pin
-    /// that the EOM-terminator assertion does *not* fire on a well-
-    /// formed input — otherwise the `assert!` would produce a noisy
-    /// false positive every time the codec is exercised in the test
-    /// suite.
-    #[test]
-    fn serialize_message_accepts_terminated_input() {
-        let msg = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        let _ = serialize_message(&msg);
-    }
-
-    /// Calling `serialize_message` without an `EndOfMessage`
-    /// terminator must panic at the offending call site rather than
-    /// producing a malformed message that would only fail at parse
-    /// time on the peer. The check uses `assert!` (not
-    /// `debug_assert!`) so the guard is load-bearing in both debug
-    /// and release builds — otherwise a release-mode regression in
-    /// any caller (or a future caller that builds the record list
-    /// dynamically) would silently emit a malformed wire packet.
-    /// This test runs in both build profiles to pin that contract.
     #[test]
     #[should_panic(expected = "RFC 8915 §4")]
     fn serialize_message_panics_when_eom_terminator_missing() {
@@ -741,134 +813,10 @@ mod tests {
         let _ = serialize_message(&msg);
     }
 
-    /// An empty record slice has no last record at all; the same
-    /// terminator-required invariant must hold there too. Same
-    /// release-build coverage rationale as
-    /// [`serialize_message_panics_when_eom_terminator_missing`].
     #[test]
     #[should_panic(expected = "RFC 8915 §4")]
     fn serialize_message_panics_on_empty_input() {
         let _ = serialize_message(&[]);
-    }
-
-    /// Per-variant body-length boundary for the NTPv4-Port record
-    /// (RFC 8915 §4.1.8 — 2-octet u16 port). A buggy or hostile
-    /// server emitting a 1- or 3-byte body around the fixed 2-byte
-    /// payload must surface `BodyLengthMismatch` from
-    /// `decode_u16_scalar` rather than silently truncating or
-    /// over-reading; a body declared longer than the bytes actually
-    /// present must surface `BodyOverflow` from the message-frame
-    /// boundary check before `decode_kind` is even consulted. Mirrors
-    /// `ntpd-rs ntp-proto/src/nts/record.rs::test_port` (v1.7.2).
-    #[test]
-    fn rejects_wrong_length_port_record() {
-        // body_len declared as 1, body present is `[0x00]`.
-        let bytes = vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x01, 0x00];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyLengthMismatch {
-                actual: 1,
-                expected: 2,
-            }) => {}
-            other => panic!("len-1 Port: expected BodyLengthMismatch, got {other:?}"),
-        }
-
-        // body_len declared as 3, body present is `[0x00, 0x7B, 0x05]`.
-        let bytes = vec![
-            0x00,
-            record_type::NTPV4_PORT as u8,
-            0x00,
-            0x03,
-            0x00,
-            0x7B,
-            0x05,
-        ];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyLengthMismatch {
-                actual: 3,
-                expected: 2,
-            }) => {}
-            other => panic!("len-3 Port: expected BodyLengthMismatch, got {other:?}"),
-        }
-
-        // body_len declared as 2, only 1 byte present after header.
-        let bytes = vec![0x00, record_type::NTPV4_PORT as u8, 0x00, 0x02, 0x00];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyOverflow {
-                claimed: 2,
-                remaining: 1,
-            }) => {}
-            other => panic!("under-supplied Port: expected BodyOverflow, got {other:?}"),
-        }
-    }
-
-    /// Per-variant body-length boundary for the Warning record
-    /// (RFC 8915 §4.1.4 — 2-octet u16 warning code). Same shape as
-    /// `rejects_wrong_length_port_record`; both critical (`0x80, 3`)
-    /// and non-critical (`0x00, 3`) wire encodings must trip the
-    /// same `BodyLengthMismatch` so the codec layer's per-variant
-    /// length check is independent of the critical-bit setting.
-    /// Mirrors `ntpd-rs ntp-proto/src/nts/record.rs::test_warning`
-    /// (v1.7.2).
-    #[test]
-    fn rejects_wrong_length_warning_record() {
-        for first_byte in [0x80u8, 0x00u8] {
-            // body_len 1.
-            let bytes = vec![first_byte, record_type::WARNING as u8, 0x00, 0x01, 0x00];
-            match parse_message(&bytes) {
-                Err(CodecError::BodyLengthMismatch {
-                    actual: 1,
-                    expected: 2,
-                }) => {}
-                other => panic!(
-                    "Warning(critical={}, len=1): expected BodyLengthMismatch, got {other:?}",
-                    first_byte == 0x80,
-                ),
-            }
-
-            // body_len 3.
-            let bytes = vec![
-                first_byte,
-                record_type::WARNING as u8,
-                0x00,
-                0x03,
-                0x12,
-                0x34,
-                0x56,
-            ];
-            match parse_message(&bytes) {
-                Err(CodecError::BodyLengthMismatch {
-                    actual: 3,
-                    expected: 2,
-                }) => {}
-                other => panic!(
-                    "Warning(critical={}, len=3): expected BodyLengthMismatch, got {other:?}",
-                    first_byte == 0x80,
-                ),
-            }
-        }
-    }
-
-    /// Per-variant boundary for NewCookie (RFC 8915 §4.1.6). The
-    /// record carries an opaque cookie blob with no fixed payload
-    /// width, so the codec has no per-variant length to check; the
-    /// only failure mode at the codec layer is a body declared longer
-    /// than the bytes actually present, which must surface
-    /// `BodyOverflow` from the message-frame check before
-    /// `decode_kind` is consulted. Mirrors
-    /// `ntpd-rs ntp-proto/src/nts/record.rs::test_new_cookie`
-    /// (v1.7.2).
-    #[test]
-    fn rejects_truncated_new_cookie_record() {
-        // critical=true, type=NEW_COOKIE(5), body_len=3, body present
-        // is only `[0x01, 0x02]` (2 bytes).
-        let bytes = vec![0x80, record_type::NEW_COOKIE as u8, 0x00, 0x03, 0x01, 0x02];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyOverflow {
-                claimed: 3,
-                remaining: 2,
-            }) => {}
-            other => panic!("under-supplied NewCookie: expected BodyOverflow, got {other:?}"),
-        }
     }
 
     /// A NewCookie body at exactly [`crate::nts::cookies::MAX_COOKIE_LEN`]
@@ -895,76 +843,7 @@ mod tests {
         }
     }
 
-    /// One octet past [`crate::nts::cookies::MAX_COOKIE_LEN`] must fail
-    /// the whole message. Without this bound a cookie is limited only by
-    /// [`MAX_MESSAGE_BYTES`], and its length propagates into every
-    /// subsequent NTP request through the placeholder sizing in
-    /// `crate::nts::ntp::build_client_request` (bd nts-r11f.4).
-    #[test]
-    fn rejects_oversized_new_cookie_record() {
-        let over = crate::nts::cookies::MAX_COOKIE_LEN + 1;
-        let bytes = serialize_message(&[
-            Record {
-                critical: true,
-                kind: RecordKind::NewCookie(Zeroizing::new(vec![0xAB; over])),
-            },
-            Record {
-                critical: true,
-                kind: RecordKind::EndOfMessage,
-            },
-        ]);
-        match parse_message(&bytes) {
-            Err(CodecError::CookieTooLarge { actual }) => assert_eq!(actual, over),
-            other => panic!("oversized NewCookie: expected CookieTooLarge, got {other:?}"),
-        }
-    }
-
-    /// Per-variant boundary for the NTPv4-Server record
-    /// (RFC 8915 §4.1.7 — variable-length UTF-8 hostname). The codec
-    /// has no per-variant length to enforce (the UTF-8 check fires
-    /// only on a non-UTF-8 body, covered by
-    /// `rejects_invalid_utf8_in_server_record`), so the only failure
-    /// mode at the codec layer is a body declared longer than the
-    /// bytes actually present, which must surface `BodyOverflow`
-    /// from the message-frame check. Mirrors
-    /// `ntpd-rs ntp-proto/src/nts/record.rs::test_server` (v1.7.2).
-    #[test]
-    fn rejects_truncated_server_record() {
-        // critical=true, type=NTPV4_SERVER(6), body_len=5, body
-        // present is only `[b'h', b'e', b'l']` (3 bytes).
-        let bytes = vec![
-            0x80,
-            record_type::NTPV4_SERVER as u8,
-            0x00,
-            0x05,
-            b'h',
-            b'e',
-            b'l',
-        ];
-        match parse_message(&bytes) {
-            Err(CodecError::BodyOverflow {
-                claimed: 5,
-                remaining: 3,
-            }) => {}
-            other => panic!("under-supplied Server: expected BodyOverflow, got {other:?}"),
-        }
-    }
-
-    /// The codec layer must preserve the critical bit verbatim for
-    /// every known record type, regardless of whether the variant
-    /// carries an RFC 8915 §4.1 critical-bit requirement. The
-    /// `validate_response` layer in `nts::ke` is the one that rejects
-    /// `NextProtocol`/`AeadAlgorithm` records without the critical
-    /// bit set (RFC 8915 §4.1.2 / §4.1.5); the codec itself must
-    /// tolerate either setting and round-trip it faithfully so the
-    /// validation logic can see the actual on-wire bit. A future edit
-    /// that pushes the critical-bit policy down into the codec would
-    /// silently re-classify a non-compliant server response as a
-    /// codec-level failure rather than a protocol-level one, losing
-    /// the attribution; this parameterised round-trip pins the
-    /// separation. Mirrors the implicit "parser tolerates either
-    /// critical-bit setting on known record types" property exercised
-    /// across `ntpd-rs ntp-proto/src/nts/record.rs::test_*` (v1.7.2).
+    /// Per-variant boundary for the NTPv4-Server record (RFC 8915 §4.1.7).
     #[test]
     fn parser_tolerates_either_critical_bit_per_known_variant() {
         // Per-variant minimal-body samples for each non-EOM record

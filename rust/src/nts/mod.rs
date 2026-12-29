@@ -13,12 +13,9 @@
 // Phase 2 added `aead` + `ntp` + `cookies` alongside.
 // Phase 3 wires the whole stack through `crate::api::nts`.
 //
-// `dead_code` stays allowed crate-locally because the API surface only
-// consumes a subset of the protocol primitives (e.g. `records::aead::*` IDs
-// that aren't currently negotiated, helper accessors on `CookieJar` reserved
-// for diagnostics). Removing it would force noisy `#[allow]` per-symbol.
-
-#![allow(dead_code)]
+// Items only needed on specific targets, tests, or fuzz builds are
+// gated per-item with `#[cfg(...)]` or a reasoned `#[expect(dead_code)]`
+// rather than a module-wide `#[allow(dead_code)]`.
 
 pub mod aead;
 pub mod boottime;

@@ -19,15 +19,20 @@
 //!
 //! Ticket: bd nts-wzg.
 
+#[cfg(test)]
 use zeroize::Zeroizing;
 
+#[cfg(test)]
 use crate::nts::aead::{AeadKey, RECOMMENDED_NONCE_LEN};
+#[cfg(test)]
 use crate::nts::ntp::{
     encode_authenticator_body, encode_extension, ext_type, mode, ClientRequest, NtpHeader,
     STRATUM_KISS_OF_DEATH, VERSION_4,
 };
+#[cfg(test)]
 use crate::nts::records::{Record, RecordKind};
 
+#[cfg(test)]
 const C2S: [u8; 32] = [0x11; 32];
 /// Canned server-to-client AEAD key bytes. `pub` (within the
 /// `pub(crate)` module) so the alternate-AEAD tests in `ntp.rs::tests`
@@ -37,18 +42,20 @@ const C2S: [u8; 32] = [0x11; 32];
 /// re-export it to the `parse_server_response` fuzz harness.
 pub const S2C: [u8; 32] = [0x22; 32];
 /// Canned client unique-id; mirrored back as the server's UID extension
-/// by [`craft_response_with`]. `pub` (within the `pub(crate)` module) so
+/// by `craft_response_with`. `pub` (within the `pub(crate)` module) so
 /// individual test cases that compare against it can import it
 /// alongside the helper, and so `crate::__internal_fuzz` can re-export
 /// it to the `parse_server_response` fuzz harness.
 pub const UID: [u8; 32] = [0x33; 32];
+#[cfg(test)]
 const NONCE: [u8; RECOMMENDED_NONCE_LEN] = [0x44; RECOMMENDED_NONCE_LEN];
 /// Canned cookie payload; `pub(crate)` so tests that build their own
 /// `ClientRequest` (rather than going through [`sample_request`]) can
 /// share the same value.
+#[cfg(test)]
 pub(crate) const COOKIE: &[u8] = &[0x55; 64];
 /// Canned client `transmit_timestamp` mirrored back as the server's
-/// `origin_timestamp` in [`craft_response_with`]. `pub` (within the
+/// `origin_timestamp` in `craft_response_with`. `pub` (within the
 /// `pub(crate)` module) so tests that drive `parse_server_response`
 /// directly can reference the same value the helper builds against,
 /// and so `crate::__internal_fuzz` can re-export it to the
@@ -59,6 +66,7 @@ pub const CLIENT_TX: u64 = 0xDEAD_BEEF_CAFE_F00D;
 /// the `fn rec` helpers that previously lived verbatim in
 /// `records.rs::tests` and `ke.rs::tests`; both now `use
 /// crate::nts::test_helpers::rec`.
+#[cfg(test)]
 pub(crate) fn rec(critical: bool, kind: RecordKind) -> Record {
     Record::new(critical, kind)
 }
@@ -66,6 +74,7 @@ pub(crate) fn rec(critical: bool, kind: RecordKind) -> Record {
 /// Construct the canonical `(c2s, s2c)` AEAD key pair used by every
 /// crafted-response test. Bytes are fixed so output is deterministic;
 /// the IANA AEAD ID `15` is `AES_SIV_CMAC_256` per RFC 8915 §5.1.
+#[cfg(test)]
 pub(crate) fn fresh_keys() -> (AeadKey, AeadKey) {
     (
         AeadKey::from_keying_material(15, &C2S).unwrap(),
@@ -76,6 +85,7 @@ pub(crate) fn fresh_keys() -> (AeadKey, AeadKey) {
 /// Canonical [`ClientRequest`] populated with the canned constants
 /// above. Used by tests that drive `build_client_request_packet` and
 /// related encoders without needing per-test fixture boilerplate.
+#[cfg(test)]
 pub(crate) fn sample_request() -> ClientRequest {
     ClientRequest {
         unique_id: UID.to_vec(),
@@ -90,6 +100,7 @@ pub(crate) fn sample_request() -> ClientRequest {
 /// server would send: header(mode=server) + UID + NewCookie extensions
 /// wrapped in an Authenticator extension sealed with the S2C key. Works
 /// for any AEAD by sizing the wire nonce from `s2c.nonce_len()`.
+#[cfg(test)]
 pub(crate) fn craft_response(uid: &[u8], fresh_cookies: &[&[u8]], s2c: &AeadKey) -> Vec<u8> {
     craft_response_with(uid, fresh_cookies, s2c, &[], |_| {})
 }
@@ -119,6 +130,7 @@ pub(crate) fn craft_response(uid: &[u8], fresh_cookies: &[&[u8]], s2c: &AeadKey)
 /// KoD, LI=3 alarm) under a wire-correct, authentic packet — anything
 /// that mutates the header *after* sealing would trip the AAD check
 /// and surface as an `Aead` error instead.
+#[cfg(test)]
 pub(crate) fn craft_response_with(
     uid: &[u8],
     fresh_cookies: &[&[u8]],
@@ -159,6 +171,7 @@ pub(crate) fn craft_response_with(
 /// negative tests), and explicitly NO Authenticator or Encrypted
 /// Extension Fields. The server has no usable session keys to
 /// AEAD-sign with, which is the whole reason §5.7 exists.
+#[cfg(test)]
 pub(crate) fn craft_unauthenticated_ntsn(uid_extension: Option<&[u8]>) -> Vec<u8> {
     let mut header = NtpHeader::client_request(0);
     header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;

@@ -96,7 +96,7 @@ mod tls_config {
         let build_bundled =
             build_tls_config(KeTrustMode::BundledOnly, None).expect("config builds");
         let expected_cfg =
-            build_webpki_only_config(KeCryptoPolicy::Standard, None).expect("webpki config builds");
+            build_webpki_config(KeCryptoPolicy::Standard, None).expect("webpki config builds");
         assert_eq!(
             build_bundled.config.alpn_protocols,
             expected_cfg.alpn_protocols
@@ -822,12 +822,9 @@ q8P9uhno9+zDMKKpnQ==\n\
             true,
             |_mode, policy, time| {
                 native_builder_called = true;
-                // `build_with_webpki_roots` leaves `alpn_protocols` empty,
-                // matching `build_with_native_verifier_android`, so the
-                // post-call assertion genuinely verifies the helper assigns
-                // `ALPN_NTSKE`.
-                let inner =
-                    build_with_webpki_roots(policy, time).expect("test ClientConfig stand-in");
+                let mut inner =
+                    build_webpki_config(policy, time).expect("test ClientConfig stand-in");
+                inner.alpn_protocols.clear();
                 assert!(inner.alpn_protocols.is_empty());
                 Ok((inner, 42u8))
             },
@@ -1020,15 +1017,15 @@ mod aead_negotiation {
 
     #[test]
     fn aead_key_lengths_match_rfc_8915() {
-        assert_eq!(aead_key_len(aead::AES_SIV_CMAC_256), Some(32));
+        assert_eq!(AeadKey::key_len(aead::AES_SIV_CMAC_256), Some(32));
         // RFC 8915 §5.1 — AES-SIV-CMAC-512 (AEAD ID 17) splits a
         // 64-byte key into a 32-byte CMAC-AES-256 subkey and a
         // 32-byte AES-256 encryption key.
-        assert_eq!(aead_key_len(aead::AES_SIV_CMAC_512), Some(64));
+        assert_eq!(AeadKey::key_len(aead::AES_SIV_CMAC_512), Some(64));
         // RFC 8452 §4 — AES-128-GCM-SIV uses a 128-bit key;
         // AES-256-GCM-SIV uses a 256-bit key.
-        assert_eq!(aead_key_len(aead::AES_128_GCM_SIV), Some(16));
-        assert_eq!(aead_key_len(aead::AES_256_GCM_SIV), Some(32));
+        assert_eq!(AeadKey::key_len(aead::AES_128_GCM_SIV), Some(16));
+        assert_eq!(AeadKey::key_len(aead::AES_256_GCM_SIV), Some(32));
         // SIV-CMAC-384 is a valid IANA registry entry (RFC 8915
         // §5.1) but is not in the supported set: the AEAD
         // constructor in `crate::nts::aead` does not implement it,
@@ -1036,32 +1033,19 @@ mod aead_negotiation {
         // an offered AEAD that exporter-key derivation immediately
         // fails on. The `aead_key_len_agrees_with_constructor`
         // test below pins the cross-surface invariant.
-        assert_eq!(aead_key_len(aead::AES_SIV_CMAC_384), None);
-        assert_eq!(aead_key_len(0xFFFF), None);
-        assert_eq!(aead_key_len(14), None);
+        assert_eq!(AeadKey::key_len(aead::AES_SIV_CMAC_384), None);
+        assert_eq!(AeadKey::key_len(0xFFFF), None);
+        assert_eq!(AeadKey::key_len(14), None);
     }
 
     /// Pin the cross-surface invariant documented on
     /// [`super::OFFERED_AEAD_IDS`]: every IANA AEAD ID that
-    /// [`super::aead_key_len`] reports as supported must also be
-    /// constructible by `AeadKey::from_keying_material` in
-    /// `crate::nts::aead`, and every ID that the constructor
-    /// rejects must also be absent from the lookup table. Drift
-    /// between the two surfaces would let `validate_response`
-    /// accept a server-picked AEAD that `establish_session` (in
-    /// `rust/src/api/nts.rs`) then `map_err`s into
-    /// `NtsError::Internal("KE produced unusable … key: …")` —
-    /// confusing for the caller because the handshake itself
-    /// succeeded — instead of the correct
-    /// `KeError::UnsupportedAead(id)`.
-    ///
-    /// The walked set covers the full IANA SIV-CMAC family (15-17)
-    /// plus both RFC 8452 GCM-SIV variants (30, 31) plus a handful
-    /// of out-of-registry / unsupported IDs (0, 14, 32, 0xFFFF) so
-    /// both arms of the invariant (positive and negative) are pinned.
+    /// [`AeadKey::key_len`] reports as supported must also be
+    /// constructible by `AeadKey::from_keying_material`, and every ID
+    /// the constructor rejects must be absent from `key_len`.
     #[test]
     fn aead_key_len_agrees_with_constructor() {
-        use crate::nts::aead::{AeadError, AeadKey};
+        use crate::nts::aead::AeadError;
         for id in [
             aead::AES_SIV_CMAC_256, // 15 — both Some / Ok
             aead::AES_SIV_CMAC_384, // 16 — both None / UnsupportedAlgorithm
@@ -1073,48 +1057,25 @@ mod aead_negotiation {
             32,
             0xFFFF,
         ] {
-            match aead_key_len(id) {
+            match AeadKey::key_len(id) {
                 Some(len) => {
-                    // Positive arm: the table reports a length, so
-                    // the constructor must accept a buffer of that
-                    // exact length.
                     let key_buf = vec![0u8; len];
                     AeadKey::from_keying_material(id, &key_buf).unwrap_or_else(|e| {
                         panic!(
-                            "aead_key_len({id}) = Some({len}) but constructor rejected \
-                             a {len}-byte buffer with {e:?} — the lookup table and the \
-                             AEAD constructor must agree on the supported set",
+                            "AeadKey::key_len({id}) = Some({len}) but constructor rejected \
+                             a {len}-byte buffer with {e:?}",
                         )
                     });
                 }
                 None => {
-                    // Negative arm: the table rejects the ID, so the
-                    // constructor must also reject it — *specifically*
-                    // with `UnsupportedAlgorithm(id)`, not any other
-                    // error. Asserting the variant (rather than just
-                    // `is_err()`) closes the drift Copilot flagged on
-                    // PR #46: a hypothetical future arm in
-                    // `from_keying_material` that requires a
-                    // non-64-byte key would return
-                    // `Err(InvalidKeyLength { .. })` against any 64-
-                    // byte probe buffer, satisfying a loose `is_err()`
-                    // check while leaving the table-vs-constructor
-                    // drift unobserved.
                     let probe = vec![0u8; 64];
                     match AeadKey::from_keying_material(id, &probe) {
                         Err(AeadError::UnsupportedAlgorithm(reported)) => {
-                            assert_eq!(
-                                reported, id,
-                                "constructor rejected ID {id} but reported \
-                                 UnsupportedAlgorithm({reported}) — variant payload \
-                                 must echo the ID under test",
-                            );
+                            assert_eq!(reported, id);
                         }
                         other => panic!(
-                            "aead_key_len({id}) = None but constructor returned {other:?} \
-                             — expected Err(UnsupportedAlgorithm({id})); a different error \
-                             variant means the constructor does recognise the ID, so the \
-                             lookup table is missing an entry",
+                            "AeadKey::key_len({id}) = None but constructor returned {other:?} \
+                             — expected Err(UnsupportedAlgorithm({id}))",
                         ),
                     }
                 }
@@ -1122,21 +1083,11 @@ mod aead_negotiation {
         }
     }
 
-    /// Stronger pin specifically for the offered-list surface:
-    /// every AEAD ID that `establish_session` is currently
-    /// configured to offer to the server (via
-    /// [`super::OFFERED_AEAD_IDS`]) must round-trip cleanly through
-    /// both [`super::aead_key_len`] and the AEAD constructor, so
-    /// the actual handshake path can never reach the
-    /// `NtsError::Internal("KE produced unusable … key")` branch
-    /// (in `rust/src/api/nts.rs::establish_session`) on a server
-    /// pick from the offered list.
     #[test]
     fn offered_aead_ids_are_supported_end_to_end() {
-        use crate::nts::aead::AeadKey;
         for &id in OFFERED_AEAD_IDS {
-            let len = aead_key_len(id)
-                .unwrap_or_else(|| panic!("offered AEAD {id} has no aead_key_len entry"));
+            let len = AeadKey::key_len(id)
+                .unwrap_or_else(|| panic!("offered AEAD {id} has no AeadKey::key_len entry"));
             let key_buf = vec![0u8; len];
             AeadKey::from_keying_material(id, &key_buf)
                 .unwrap_or_else(|e| panic!("offered AEAD {id} is not constructible: {e:?}"));
@@ -1907,10 +1858,127 @@ mod validate_response {
             other => panic!("expected ServerError(BadRequest), got {other:?}"),
         }
     }
+
+    #[test]
+    fn validate_response_preserves_error_precedence_on_combined_inputs() {
+        let offered = &[aead::AES_SIV_CMAC_256];
+        let np = || rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
+        let aead_rec = || rec(true, RecordKind::AeadAlgorithm(offered.to_vec()));
+        let eom = || rec(true, RecordKind::EndOfMessage);
+
+        // Trailing Error outranks earlier duplicates and missing records.
+        let dup_and_error = vec![
+            aead_rec(),
+            aead_rec(),
+            rec(true, RecordKind::Error(ErrorCode::BadRequest)),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_and_error),
+            Err(KeError::ServerError(ErrorCode::BadRequest))
+        ));
+
+        // Trailing unknown-critical outranks earlier duplicates and missing records.
+        let dup_and_unknown = vec![
+            aead_rec(),
+            aead_rec(),
+            rec(
+                true,
+                RecordKind::Unknown {
+                    record_type: 0x4242,
+                    body: vec![],
+                },
+            ),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_and_unknown),
+            Err(KeError::UnknownCritical(0x4242))
+        ));
+
+        // Competing duplicates preserve NextProtocol -> AeadAlgorithm -> Server -> Port order.
+        let dup_np_and_aead = vec![np(), np(), aead_rec(), aead_rec(), eom()];
+        assert!(matches!(
+            validate_response("h", offered, &dup_np_and_aead),
+            Err(KeError::DuplicateNextProtocol)
+        ));
+
+        let dup_aead_and_server = vec![
+            np(),
+            aead_rec(),
+            aead_rec(),
+            rec(false, RecordKind::Server("a.example".to_owned())),
+            rec(false, RecordKind::Server("b.example".to_owned())),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_aead_and_server),
+            Err(KeError::DuplicateAeadAlgorithm)
+        ));
+
+        let dup_server_and_port = vec![
+            np(),
+            aead_rec(),
+            rec(false, RecordKind::Server("a.example".to_owned())),
+            rec(false, RecordKind::Server("b.example".to_owned())),
+            rec(false, RecordKind::Port(123)),
+            rec(false, RecordKind::Port(456)),
+            eom(),
+        ];
+        assert!(matches!(
+            validate_response("h", offered, &dup_server_and_port),
+            Err(KeError::DuplicateServer)
+        ));
+
+        // Duplicate AeadAlgorithm outranks MissingNextProtocol.
+        let dup_aead_without_np = vec![aead_rec(), aead_rec(), eom()];
+        assert!(matches!(
+            validate_response("h", offered, &dup_aead_without_np),
+            Err(KeError::DuplicateAeadAlgorithm)
+        ));
+    }
 }
 
 mod connect {
     use super::*;
+
+    fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        timeout: Option<Duration>,
+    ) -> Result<ConnectedTcp, KeError> {
+        connect_with_timeout_using(
+            host,
+            port,
+            timeout,
+            crate::nts::dns::DEFAULT_MAX_INFLIGHT_DNS_LOOKUPS,
+            system_lookup,
+        )
+    }
+
+    fn connect_with_timeout_using<F>(
+        host: &str,
+        port: u16,
+        timeout: Option<Duration>,
+        dns_concurrency_cap: usize,
+        lookup: F,
+    ) -> Result<ConnectedTcp, KeError>
+    where
+        F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+    {
+        let clock = SequentialReader::bind();
+        let deadline = timeout
+            .map(|total| Deadline::new(&clock, total))
+            .transpose()?;
+        connect_with_deadline_using(
+            host,
+            port,
+            deadline.as_ref(),
+            dns_concurrency_cap,
+            None,
+            lookup,
+        )
+    }
 
     /// `connect_with_timeout` must honour the caller's deadline when the
     /// destination is blackholed. RFC 5737 reserves `192.0.2.0/24`
@@ -1974,7 +2042,7 @@ mod connect {
         // test in the suite that holds slots in the global resolver
         // pool. The test is pinning the slow-DNS → DnsTimeout mapping,
         // not the cap-exhaustion path (which has dedicated coverage in
-        // `dns::tests::cap_reached_returns_would_block`).
+        // `dns::tests::cap_exhaustion_returns_saturation_and_updates_only_refused`).
         let result =
             connect_with_timeout_using("ignored.invalid", 0, Some(budget), 64, |_host, _port| {
                 std::thread::sleep(Duration::from_secs(2));
@@ -2541,7 +2609,7 @@ mod deadline {
         }
         assert_transport_fault_translation(|t| {
             let mut conn = handshaking_connection();
-            read_to_end_capped(&mut Stream::new(&mut conn, t)).unwrap_err()
+            read_ke_message_capped(&mut Stream::new(&mut conn, t), NTS_KE_READ_BUDGET).unwrap_err()
         });
     }
 
@@ -2713,50 +2781,6 @@ mod deadline {
         assert!(!connected, "no connection may follow an exhausted budget");
     }
 
-    /// Phase-aware variant of `apply_to`. Translates an expired
-    /// budget directly to `KeError::PhaseTimeout(phase)` so the
-    /// phase tag survives without round-tripping through
-    /// `io::ErrorKind::TimedOut`. Pinning every supported phase here
-    /// ensures a future edit that hard-codes a single phase can't
-    /// silently regress the attribution.
-    #[test]
-    fn deadline_apply_to_with_phase_returns_phase_timeout_when_expired() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let clock = SequentialReader::bind();
-        for phase in [
-            KeTimeoutPhase::DnsSaturation,
-            KeTimeoutPhase::DnsTimeout,
-            KeTimeoutPhase::Connect,
-            KeTimeoutPhase::Tls,
-            KeTimeoutPhase::KeRecordIo,
-        ] {
-            let d = Deadline::new(&clock, Duration::from_micros(1)).expect("strict clock");
-            std::thread::sleep(Duration::from_millis(10));
-            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            match d.apply_to_with_phase(&tcp, phase) {
-                Err(KeError::PhaseTimeout(got)) => assert_eq!(got, phase),
-                other => panic!(
-                    "expired apply_to_with_phase({phase:?}) yielded {other:?}; \
-                     expected KeError::PhaseTimeout({phase:?})",
-                ),
-            }
-        }
-    }
-
-    /// Non-expired companion to the test above: when budget remains,
-    /// `apply_to_with_phase` must shrink the socket's read+write
-    /// timeouts to a strictly-positive value bounded above by the
-    /// configured budget. Same shape as
-    /// `deadline_apply_to_sets_socket_timeouts_within_remaining_budget`
-    /// but exercising the phase-aware entry point.
-    #[test]
-    fn deadline_apply_to_with_phase_sets_socket_timeouts_within_remaining() {
-        with_socket_budget(|d, tcp, _, _| {
-            d.apply_to_with_phase(&tcp, KeTimeoutPhase::Tls).unwrap();
-            assert_socket_budget(&tcp, 300);
-        });
-    }
-
     /// `check_or_timeout` is the funnel `connect_with_deadline_using`
     /// consults before each blocking step. An expired budget must
     /// short-circuit with the supplied phase tag; a live budget must
@@ -2824,63 +2848,66 @@ mod error_translation {
 
     /// Pins the four branches of `dns_error_to_ke`. The bounded-DNS
     /// resolver surfaces distinct refusal shapes and each must route
-    /// to a distinct `KeError` so the `From<KeError> for NtsError`
-    /// mapping in `api/nts.rs` preserves the difference between pool
-    /// saturation, worker-spawn refusal, deadline expiry, and a real
-    /// lookup failure.
-    ///
-    /// Saturation and spawn refusal share `ErrorKind::WouldBlock`
-    /// deliberately (see `resolve_with`), so the discriminator is the
-    /// `SPAWN_FAILED_PREFIX` message tag — asserted here in both
-    /// directions so a prefix drift on either side is caught.
+    /// `connect_with_deadline_using` preserves lookup `TimedOut` and
+    /// `WouldBlock` classifications as `PhaseTimeout` phases.
     #[test]
-    fn dns_error_to_ke_translates_each_io_kind() {
-        match dns_error_to_ke(std::io::Error::from(std::io::ErrorKind::WouldBlock)) {
+    fn connect_with_timeout_preserves_lookup_timeout_and_saturation_phases() {
+        let clock = SequentialReader::bind();
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, KeTimeoutPhase::DnsTimeout),
+            (
+                std::io::ErrorKind::WouldBlock,
+                KeTimeoutPhase::DnsSaturation,
+            ),
+        ] {
+            let deadline = Deadline::new(&clock, Duration::from_secs(1)).expect("deadline");
+            let err = connect_with_deadline_using(
+                "ignored.invalid",
+                0,
+                Some(&deadline),
+                64,
+                None,
+                move |_host, _port| Err(std::io::Error::new(kind, "lookup fault")),
+            )
+            .expect_err("lookup fault must fail");
+            assert!(
+                matches!(err, KeError::PhaseTimeout(phase) if phase == expected),
+                "expected PhaseTimeout({expected:?}) for {kind:?}, got {err:?}",
+            );
+        }
+    }
+
+    /// Pin the mapping from typed [`DnsError`] variants into `KeError`
+    /// so `From<KeError> for NtsError` in `api/nts.rs` preserves the
+    /// difference between pool saturation, worker-spawn refusal,
+    /// deadline expiry, and a real lookup failure.
+    #[test]
+    fn dns_error_to_ke_translates_each_variant() {
+        match dns_error_to_ke(DnsError::Saturation("full".into())) {
             KeError::PhaseTimeout(KeTimeoutPhase::DnsSaturation) => {}
-            other => panic!("WouldBlock -> {other:?}; expected DnsSaturation"),
+            other => panic!("Saturation -> {other:?}; expected DnsSaturation"),
         }
-        let spawn = std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            format!("{SPAWN_FAILED_PREFIX}host.invalid:4460: EAGAIN"),
-        );
-        match dns_error_to_ke(spawn) {
+        match dns_error_to_ke(DnsError::SpawnFailed("EAGAIN".into())) {
             KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed) => {}
-            other => panic!("prefixed WouldBlock -> {other:?}; expected DnsSpawnFailed"),
+            other => panic!("SpawnFailed -> {other:?}; expected DnsSpawnFailed"),
         }
-        match dns_error_to_ke(std::io::Error::from(std::io::ErrorKind::TimedOut)) {
+        match dns_error_to_ke(DnsError::Timeout("timed out".into())) {
             KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout) => {}
-            other => panic!("TimedOut -> {other:?}; expected DnsTimeout"),
+            other => panic!("Timeout -> {other:?}; expected DnsTimeout"),
         }
         let raw = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "nxdomain");
-        match dns_error_to_ke(raw) {
+        match dns_error_to_ke(DnsError::Io(raw)) {
             KeError::Io(e) => assert!(
                 e.to_string().contains("nxdomain"),
                 "Io passthrough lost diagnostic: {e}",
             ),
-            other => panic!("AddrNotAvailable -> {other:?}; expected KeError::Io"),
+            other => panic!("Io -> {other:?}; expected KeError::Io"),
         }
     }
 
-    /// Closes the loop between the producer of the spawn-failure
-    /// error shape (`nts::dns::resolve_with`) and its consumer
-    /// (`dns_error_to_ke`, above).
-    ///
-    /// `dns_error_to_ke_translates_each_io_kind` feeds a hand-built
-    /// `io::Error`, so it pins the mapping but not the claim that the
-    /// resolver ever emits that shape. This drives the real
-    /// spawn-failure branch through the `resolve_with_spawner` seam and
-    /// asserts the whole contract that branch owes: the `WouldBlock`
-    /// normalisation (both libc shapes — `EAGAIN`/`WouldBlock` and
-    /// `ENOMEM`/`OutOfMemory` — arrive at the mapping layers as
-    /// `WouldBlock`), the `SPAWN_FAILED_PREFIX` tag, the counter
-    /// accounting, and the resulting `KeTimeoutPhase`.
-    ///
-    /// Without this, a refactor that dropped or reformatted the prefix
-    /// would silently regress the phase to `DnsSaturation` — the exact
-    /// defect NTS-126 fixed — with no test failure.
     #[test]
     fn resolve_with_spawn_failure_reaches_dns_spawn_failed_phase() {
-        use crate::nts::dns::{resolve_with_spawner, snapshot_of, PoolStats, SPAWN_FAILED_PREFIX};
+        use crate::nts::dns::{resolve_with_spawner, snapshot_of, PoolStats};
 
         static STATS: PoolStats = PoolStats::new();
 
@@ -2896,22 +2923,18 @@ mod error_translation {
                 4460,
                 Duration::from_secs(60),
                 |_host, _port| panic!("lookup must not run when the spawn fails"),
-                // Takes the boxed worker by value and drops it, exactly
-                // as `thread::Builder::spawn` does on failure.
                 |_work| Err(std::io::Error::new(kind, "injected spawn refusal")),
             )
             .expect_err("a refused spawn must surface as an error");
 
-            assert_eq!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock,
-                "{kind:?} must be normalised to WouldBlock; got {:?}",
-                err.kind(),
-            );
             assert!(
-                err.to_string().starts_with(SPAWN_FAILED_PREFIX),
-                "spawn-failure error lost its prefix tag: {err}",
+                matches!(err, DnsError::SpawnFailed(_)),
+                "{kind:?} must map to DnsError::SpawnFailed; got {err:?}",
             );
+            assert!(matches!(
+                dns_error_to_ke(err),
+                KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed)
+            ));
 
             let after = snapshot_of(&STATS);
             assert_eq!(
@@ -2931,18 +2954,10 @@ mod error_translation {
                 after.in_flight, before.in_flight,
                 "the granted slot must be released on the failure path",
             );
-
-            match dns_error_to_ke(err) {
-                KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed) => {}
-                other => panic!(
-                    "{kind:?} spawn refusal -> {other:?}; expected \
-                     PhaseTimeout(DnsSpawnFailed)",
-                ),
-            }
         }
     }
 
-    /// Companion to `dns_error_to_ke_translates_each_io_kind` for the
+    /// Companion to `dns_error_to_ke_translates_each_variant` for the
     /// per-address connect leg. `TimedOut` is the only deadline
     /// signal `TcpStream::connect_timeout` raises; non-timeout
     /// kinds (`ConnectionRefused`, `NetworkUnreachable`, …) must
@@ -3428,7 +3443,7 @@ mod error_translation {
     /// and custom-roots failures, so the prefix was inaccurate for the
     /// latter; `PlatformOnly`-specific context is now embedded inside
     /// the inner message by the two call sites in
-    /// `build_tls_config_inner`. Pins the user-facing diagnostic
+    /// `build_tls_config_dispatch`. Pins the user-facing diagnostic
     /// contract for nts-o88.
     #[test]
     fn ke_error_display_trust_backend_unavailable_omits_platform_only_prefix() {
@@ -3529,7 +3544,7 @@ mod streaming_read {
     /// 65,536-octet (`64 KiB`) floor and match the codec ceiling
     /// [`crate::nts::records::MAX_MESSAGE_BYTES`], so every valid message up
     /// to 64 KiB passes both layers while oversized streams are rejected
-    /// mid-read in [`read_to_end_capped`] before
+    /// mid-read in [`read_ke_message_capped`] before
     /// [`super::records::parse_message`] runs.
     #[test]
     fn nts_ke_read_budget_meets_rfc8915_and_matches_codec_ceiling() {
@@ -3575,7 +3590,7 @@ mod streaming_read {
     /// accumulator grows past the budget, with the overshoot length
     /// surfaced in the diagnostic. Drives the cap-decision helper
     /// over a 100 KB body in 4 KiB chunks (matching the chunk size in
-    /// [`read_to_end_capped`]) so the assertion exercises the same
+    /// [`read_ke_message_capped`]) so the assertion exercises the same
     /// stride pattern the streaming loop uses, and pins both the
     /// trip-point (the chunk that crosses the budget) and the early-
     /// return semantics (no further chunks consumed once the cap is
@@ -6072,12 +6087,15 @@ pub(crate) mod loopback_preferred_aeads {
             let schemes = provider
                 .signature_verification_algorithms
                 .supported_schemes();
-            let mut config =
-                client_config_builder(provider, Arc::new(PreEpochSafeTimeProvider::new(false)))
-                    .map_err(KeError::from)?
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(RevokedVerifier(schemes)))
-                    .with_no_client_auth();
+            let mut config = ClientConfig::builder_with_details(
+                provider,
+                Arc::new(PreEpochSafeTimeProvider::new(false)),
+            )
+            .with_protocol_versions(TLS_PROTOCOL_VERSIONS)
+            .map_err(KeError::from)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(RevokedVerifier(schemes)))
+            .with_no_client_auth();
             config.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
             Ok(TlsConfigBuild {
                 config: Arc::new(config),
@@ -6109,7 +6127,7 @@ pub(crate) mod loopback_preferred_aeads {
         server.join().expect("revoked loopback server");
     }
 
-    /// End-to-end loopback regression for `read_to_end_capped`: once the
+    /// End-to-end loopback regression for `read_ke_message_capped`: once the
     /// TLS 1.3 handshake and ALPN check have succeeded, a post-handshake
     /// TLS record failure (here a corrupt encrypted application-data
     /// record triggering `rustls::Error::DecryptError`) flows through
@@ -6144,7 +6162,7 @@ pub(crate) mod loopback_preferred_aeads {
             }
             // Handshake and client request write have finished; inject a
             // corrupt TLS 1.3 application-data record directly on the
-            // socket so `read_to_end_capped` hits `DecryptError`.
+            // socket so `read_ke_message_capped` hits `DecryptError`.
             let mut corrupt_record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
             corrupt_record.extend_from_slice(&[0xAA; 32]);
             tcp.write_all(&corrupt_record)

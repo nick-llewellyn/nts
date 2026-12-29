@@ -195,7 +195,7 @@ the earlier `ring` provider:
   Every `ClientConfig` and `WebPkiServerVerifier` builder in
   `rust/src/nts/ke.rs` (and the Android `HybridVerifier` fallback in
   `rust/src/nts/hybrid_verifier.rs`) explicitly passes the shared
-  `nts_crypto_provider()` (`rustls::crypto::aws_lc_rs::default_provider()`)
+  `KeCryptoPolicy::crypto_provider()` (`rustls::crypto::aws_lc_rs::default_provider()`)
   instead of relying on the process-global default provider slot, so a
   Rust host with a classical-only default provider cannot silently
   downgrade NTS-KE. With `prefer-post-quantum` enabled, `kx_groups`
@@ -376,8 +376,9 @@ rejects the sample; the awake clock never meters the deadline.
 
 `nts::dns` provides the resolver shared by both paths. It offloads
 `getaddrinfo` to a detached worker and bounds the wait via
-`mpsc::Receiver::recv_timeout`, returning `io::ErrorKind::TimedOut`
-once the remaining budget is exhausted. The lookup is split into a
+`mpsc::Receiver::recv_timeout`, returning `DnsError::Timeout` once the
+remaining budget is exhausted (and preserving lookup-returned
+`io::ErrorKind::TimedOut` in the same variant). The lookup is split into a
 start and a wait: `resolve_with_global` only admits the lookup and
 starts the worker, returning a `PendingLookup`, and the KE and UDP
 callers re-read the absolute deadline *after* it returns before calling
@@ -386,7 +387,8 @@ is therefore charged to the same budget instead of being credited back
 as a fresh wait, and a budget already spent during startup fails as
 `DnsTimeout` without waiting. A global atomic counter caps
 in-flight resolver workers; cap exhaustion surfaces as
-`io::ErrorKind::WouldBlock` from the resolver entry point and is
+`DnsError::Saturation` from the resolver entry point (which also
+preserves lookup-returned `io::ErrorKind::WouldBlock`) and is
 mapped to `NtsError::Timeout` at both KE and UDP call sites. The
 detached-worker pattern intentionally leaks the OS thread on timeout
 because `getaddrinfo` is not cancellable on any major libc — the cap
@@ -444,11 +446,7 @@ a counter assertion or a slot-acquisition expectation against the
 global instance would flake on parallel-execution timing alone.
 Per-test pools keep cap-exhaustion, slot-release, and recovery
 assertions deterministic without serialising the suite or depending
-on a real adversarial nameserver. `zero_budget_surfaces_as_timed_out`
-is the deliberate exception: it routes through the production
-`resolve_with_timeout` entry point and therefore the global pool,
-but its assertion is on the zero-budget error shape rather than on
-pool state, so global-pool saturation has no effect on its outcome.
+on a real adversarial nameserver.
 
 ### Bridge admission gate (Dart side)
 
@@ -674,27 +672,28 @@ step of the pipeline: the budget ran out in the Dart admission gate or
 while waiting in the shared native worker queue, so no network work
 started (see "Bridge admission gate"). The three `Dns*` variants intentionally split
 the bounded resolver pool's three refusal modes, each with a different
-remediation — `DnsSaturation` is the `io::ErrorKind::WouldBlock` path
-published by `try_acquire_slot` (cap reached, no worker dispatched) and
+remediation — `DnsSaturation` is the `DnsError::Saturation` path
+published by `try_acquire_slot` (cap reached, no worker dispatched; also
+preserved for lookup-returned `io::ErrorKind::WouldBlock`) and
 points operators at raising `dns_concurrency_cap`; `DnsSpawnFailed` is
-the slot-granted-but-`thread::Builder::spawn`-refused path (`EAGAIN` /
-`ENOMEM`) and points the opposite way, since the cap was not the
-binding constraint and raising it would admit more work the process
+the `DnsError::SpawnFailed` slot-granted-but-`thread::Builder::spawn`-refused
+path (`EAGAIN` / `ENOMEM`) and points the opposite way, since the cap was
+not the binding constraint and raising it would admit more work the process
 cannot service — the process is at a thread or memory ceiling; whereas
-`DnsTimeout` is the `recv_timeout` shape (worker dispatched, resolver
-slow) and points operators at lengthening `timeout_ms` or replacing the
-recursive resolver.
+`DnsTimeout` is the `DnsError::Timeout` / `recv_timeout` shape (worker
+dispatched, resolver slow; also preserved for lookup-returned
+`io::ErrorKind::TimedOut`) and points operators at lengthening `timeout_ms`
+or replacing the recursive resolver.
 
 Because a refused spawn is reported by the OS as either `EAGAIN`
 (→ `WouldBlock`, indistinguishable from cap saturation) or `ENOMEM`
 (→ `OutOfMemory`, which would otherwise fall through the phase mapping
 and reach callers mislabelled as a plain `Network` lookup failure),
-`resolve_with` normalises both to `WouldBlock` and tags the message with
-a stable `SPAWN_FAILED_PREFIX`. The two mapping sites (`dns_error_to_ke`
-and the inline match in `api/nts.rs`) discriminate on that prefix, and
-`NtsDnsPoolStats.spawnFailed` counts the occurrences separately from
-`refused` so the cap-vs-ceiling distinction is observable without
-parsing error strings. `Connect`, `Tls`, and `KeRecordIo` correspond one-for-one
+the bounded resolver returns typed `DnsError::SpawnFailed` rather than
+`DnsError::Saturation`, and `NtsDnsPoolStats.spawnFailed` counts those
+occurrences separately from `refused` so the cap-vs-ceiling distinction
+is observable without parsing error strings. `Connect`, `Tls`, and
+`KeRecordIo` correspond one-for-one
 with the three blocking phases inside `perform_handshake` — the
 per-address `connect_timeout` loop, the rustls `Stream::write_all` /
 `flush` window (which in TLS 1.3 contains the
@@ -1468,7 +1467,7 @@ Process-global snapshot (`nts_trust_status() -> NtsTrustStatus`):
 State tracking lives in `rust/src/nts/trust_state.rs`. Diagnostic
 counters use `Relaxed` atomics, while `android_platform_init_succeeded`
 uses `Release` on store and `Acquire` on the Android TLS-config gate so
-`build_tls_config_inner` establishes a happens-before edge with
+`build_tls_config_android_with` establishes a happens-before edge with
 `PlatformInit.nativeInit` (which populates the `AndroidCertVerifier` JNI
 bridge). The snapshot itself
 is intended for human / dashboard consumption, not for cross-thread
