@@ -8,23 +8,17 @@ import java.security.KeyStore
 import java.security.KeyStoreException
 import java.security.cert.CertificateException
 import java.security.cert.CertificateExpiredException
-import java.security.cert.CertificateFactory
 import java.security.cert.CertificateNotYetValidException
 import java.security.cert.CertificateParsingException
 import java.security.cert.X509Certificate
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Callable
-import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.TrustManagerFactory
@@ -82,13 +76,6 @@ internal object AndroidCertVerifier {
         RevocationCheck.monotonicClockMs = { SystemClock.elapsedRealtime() }
     }
 
-    // Use `initialValue()` rather than `ThreadLocal.withInitial` (API 26+) so
-    // the plugin stays compatible with `minSdk = 24` (Android 7.x).
-    private val certFactory: ThreadLocal<CertificateFactory> =
-        object : ThreadLocal<CertificateFactory>() {
-            override fun initialValue(): CertificateFactory = CertificateFactory.getInstance("X.509")
-        }
-
     private class AnchorKey(
         private val encodedDer: ByteArray,
     ) {
@@ -125,14 +112,11 @@ internal object AndroidCertVerifier {
      * occupied, and capacity recovers automatically as workers finish (idle
      * threads exit after 10 s via `allowCoreThreadTimeOut`).
      */
-    private val chainVerifyThreads = ThreadPoolExecutor(
+    private val chainVerifyThreads = RevocationCheck.newDaemonPool(
         MAX_CHAIN_VERIFY_THREADS,
-        MAX_CHAIN_VERIFY_THREADS,
-        10L,
-        TimeUnit.SECONDS,
-        LinkedBlockingQueue(MAX_CHAIN_VERIFY_QUEUE),
-    ) { task -> Thread(task, "nts-chain-verify").apply { isDaemon = true } }
-        .apply { allowCoreThreadTimeOut(true) }
+        MAX_CHAIN_VERIFY_QUEUE,
+        "nts-chain-verify",
+    )
 
     private sealed class ChainCheckOutcome {
         class Trusted(val chain: List<X509Certificate>) : ChainCheckOutcome()
@@ -225,7 +209,7 @@ internal object AndroidCertVerifier {
             return format(CODE_INVALID_ENCODING, "empty certificate chain")
         }
 
-        val factory = certFactory.get()
+        val factory = RevocationCheck.certFactory.get()
         val certs = ArrayList<X509Certificate>(chain.size)
         for (der in chain) {
             val cert = try {
@@ -287,10 +271,6 @@ internal object AndroidCertVerifier {
         val keyStore = systemKeyStore
             ?: return format(CODE_UNAVAILABLE, "AndroidCAStore unavailable")
 
-        if (RevocationCheck.isExpired(deadlineMs)) {
-            return format(CODE_TIMED_OUT, "deadline expired before chain validation")
-        }
-
         val authType = authTypeForLeaf(leaf)
         val verifiedChain = when (
             val chainOutcome = checkServerTrustedWithDeadline(
@@ -308,6 +288,9 @@ internal object AndroidCertVerifier {
             return format(CODE_UNKNOWN_CERT, "trust manager returned unexpected chain")
         }
 
+        // Re-check after permit release and DER comparison so a preemption or
+        // suspend crossing the deadline never turns into CODE_OK (user root)
+        // or CODE_REVOCATION_UNAVAILABLE (direct system leaf fallback).
         if (RevocationCheck.isExpired(deadlineMs)) {
             return format(CODE_TIMED_OUT, "deadline expired during chain validation")
         }
@@ -469,49 +452,14 @@ internal object AndroidCertVerifier {
                     }
                 }
             }
-            try {
-                while (true) {
-                    val left = RevocationCheck.remainingMs(deadlineMs)
-                    if (left <= 0L) {
-                        abandonTask()
-                        return ChainCheckOutcome.Rejected(
-                            format(CODE_TIMED_OUT, "chain validation timed out"),
-                        )
-                    }
-                    val slice = left.coerceAtMost(5_000L)
-                    try {
-                        val outcome = task.get(slice, TimeUnit.MILLISECONDS)
-                        if (RevocationCheck.isExpired(deadlineMs)) {
-                            return ChainCheckOutcome.Rejected(
-                                format(CODE_TIMED_OUT, "deadline expired during chain validation"),
-                            )
-                        }
-                        return outcome
-                    } catch (_: TimeoutException) {
-                        // Loop and re-check remainingMs(deadlineMs) against the
-                        // suspend-inclusive clock.
-                    }
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                abandonTask()
-                return ChainCheckOutcome.Rejected(
-                    format(CODE_TIMED_OUT, "chain validation interrupted"),
-                )
-            } catch (e: ExecutionException) {
-                if (RevocationCheck.isExpired(deadlineMs)) {
-                    return ChainCheckOutcome.Rejected(
-                        format(CODE_TIMED_OUT, "deadline expired during chain validation"),
-                    )
-                }
-                return ChainCheckOutcome.Rejected(
-                    format(CODE_UNKNOWN_CERT, e.cause?.message ?: e.toString()),
-                )
-            } catch (_: CancellationException) {
-                return ChainCheckOutcome.Rejected(
-                    format(CODE_TIMED_OUT, "chain validation cancelled"),
-                )
-            }
+            return RevocationCheck.awaitTaskWithDeadline(
+                task = task,
+                deadlineMs = deadlineMs,
+                label = "chain validation",
+                onAbort = ::abandonTask,
+                onTimedOut = { ChainCheckOutcome.Rejected(format(CODE_TIMED_OUT, it)) },
+                onFailure = { ChainCheckOutcome.Rejected(format(CODE_UNKNOWN_CERT, it)) },
+            )
         } finally {
             liveChainPermits.release()
         }
