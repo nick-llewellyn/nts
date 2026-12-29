@@ -336,7 +336,7 @@ tarball.
   times out with `TimeoutPhase.ntp`, varying by network) and advises
   configuring a second server, and inaccurate RFC 8915 section numbers
   across API docs, code comments, and `ARCHITECTURE.md` have been
-  corrected.
+  corrected ([#546](https://github.com/nick-llewellyn/nts/pull/546)).
 
 ### Changed
 

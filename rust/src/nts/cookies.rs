@@ -18,10 +18,10 @@ use std::num::NonZeroUsize;
 use zeroize::Zeroizing;
 
 /// Default jar capacity. RFC 8915 §5.7 targets a pool of 8 unused cookies
-/// per server; this matches the cap several public deployments (e.g.
-/// Cloudflare) deliver in the initial KE response. The count returned by any
-/// given server is per RFC 8915 §4.1.6 a matter of server policy (servers
-/// SHOULD send at least one and MAY send up to eight).
+/// per server. When NTPv4 and an AEAD are negotiated, RFC 8915 §4.1.6
+/// requires servers to send at least one cookie (`MUST`) and recommends
+/// eight (`SHOULD`), with no protocol upper bound; the jar retains the
+/// newest `DEFAULT_CAPACITY` cookies.
 pub const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// Hard cap on a single cookie's length, in octets.

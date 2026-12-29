@@ -373,9 +373,9 @@ built from are public:
   sampling, e.g. to front-load the TLS cost at app startup or on a
   known-good network window. The returned
   `NtsWarmCookiesOutcome.freshCookies` reports how many single-use
-  cookies the server delivered (RFC 8915 §4.1.6 leaves the initial
-  count to server policy, up to eight), which bounds how many `ntsQuery`
-  calls can follow before the next implicit handshake.
+  cookies the server delivered (RFC 8915 §4.1.6 requires at least one
+  and recommends eight), which bounds how many `ntsQuery` calls can
+  follow before the next implicit handshake.
 - **`NtsClient`** — an owned client with its own session table and
   trust policy, for callers who need isolation from the default
   singleton or non-default `TrustMode`s. Carries per-client `query`
@@ -492,7 +492,7 @@ call. That part is yours.
   cellular/LTE while working over Wi-Fi, or other servers still answer
   on the same network). The library cannot distinguish this from packet
   loss or work around it on the wire, so configure at least a second
-  independent NTS server and fall over to it when one server
+  independent NTS server and fail over to it when one server
   consistently times out in the NTP phase despite a working key
   exchange.
 
