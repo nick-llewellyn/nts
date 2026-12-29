@@ -55,9 +55,14 @@ pub(crate) const SEMANTICS_VERSION: u32 = 1;
 pub(crate) const CONVERSION_VERSION: u32 = 1;
 
 /// Native source family a strict reading came from.
-// Each target OS constructs only its own variant outside tests; `NtsClockBackend`
-// and host tests construct all three.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "each target OS constructs only its own variant outside \
+                  tests; NtsClockBackend and host tests construct all three"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ClockBackend {
     /// `clock_gettime(CLOCK_BOOTTIME)` (Android, Linux).
