@@ -831,69 +831,6 @@ void wipeCustomRoots(List<int>? customRoots) {
   }
 }
 
-/// Buffers registered with [registerCustomRootsForWipe] and not yet
-/// wiped.
-final List<List<int>> _registeredCustomRoots = [];
-
-/// Track [customRoots] so any termination path can clear it through
-/// [wipeRegisteredCustomRoots] without the buffer being in scope.
-///
-/// The CLIs read their roots early, so an unreadable path is an
-/// argument error rather than a trust-policy one. That leaves several
-/// `exit` sites between the read and the client construction that
-/// consumes the bytes — remaining argument validation, catalog load,
-/// bridge init — and `exit` terminates the VM without unwinding, so a
-/// `finally` cannot cover them. Registering once lets each of those
-/// sites wipe without threading the buffer down to it.
-///
-/// Registering the same buffer twice is a no-op, so an entry point that
-/// re-registers defensively cannot grow the list without bound.
-void registerCustomRootsForWipe(List<int>? customRoots) {
-  if (customRoots == null) return;
-  if (_registeredCustomRoots.any((r) => identical(r, customRoots))) return;
-  _registeredCustomRoots.add(customRoots);
-}
-
-/// How many distinct buffers are currently registered. Exposed so a
-/// test can pin the de-duplication in [registerCustomRootsForWipe]
-/// without reaching into private state; not part of the CLI surface.
-int get registeredCustomRootsCountForTesting => _registeredCustomRoots.length;
-
-/// Wipe every buffer passed to [registerCustomRootsForWipe] and forget
-/// it. Idempotent: a second call has nothing left to wipe.
-///
-/// Reserved for the termination paths, which are about to end the
-/// process and so cannot strand another caller's bytes. A caller
-/// disposing of its *own* roots after a normal client construction
-/// must use [wipeAndDeregisterCustomRoots] instead: this one would
-/// also clear a concurrently-registered buffer whose constructor has
-/// not run yet, handing that call an all-zero bundle.
-void wipeRegisteredCustomRoots() {
-  for (final roots in _registeredCustomRoots) {
-    wipeCustomRoots(roots);
-  }
-  _registeredCustomRoots.clear();
-}
-
-/// Wipe [customRoots] and drop it from the registry, leaving every
-/// other registered buffer intact.
-///
-/// The registry is process-global and its entry points suspend
-/// (`await initBridge`), so two concurrent custom-policy calls can both
-/// be registered at once. A blanket [wipeRegisteredCustomRoots] on the
-/// first call's success path would zero the second call's bytes before
-/// its `NtsClient` constructor reads them. Scoping the wipe to the
-/// buffer the caller owns removes that window; the exit paths keep the
-/// blanket form, since nothing survives them to be starved.
-///
-/// A no-op on null, on an unregistered buffer, and on a second call
-/// for the same buffer.
-void wipeAndDeregisterCustomRoots(List<int>? customRoots) {
-  if (customRoots == null) return;
-  _registeredCustomRoots.removeWhere((r) => identical(r, customRoots));
-  wipeCustomRoots(customRoots);
-}
-
 /// Human rendering of a `--require-trust-backend` assertion failure:
 /// the call resolved a trust-anchor backend other than the one the run
 /// demanded.

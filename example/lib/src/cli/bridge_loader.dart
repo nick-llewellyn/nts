@@ -25,7 +25,6 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import 'package:nts/nts.dart' show NtsBridge, NtsBridgeState, NtsRustLib;
 
 import '../mock_api.dart';
-import '../state/nts_format.dart' show wipeRegisteredCustomRoots;
 
 /// Exit code used when the native engine itself fails to start. Mirrors
 /// the value documented in `CLI_GUIDE.md`.
@@ -100,11 +99,6 @@ BridgeDisposition bridgeDisposition(
 /// or a mock is installed and a native bridge was asked for) it
 /// writes a diagnostic to stderr and exits with [kExitBridgeFailure].
 ///
-/// Every one of those exits runs before the caller can construct the
-/// `NtsClient` that consumes a `--custom-roots` buffer, so each clears
-/// any registered buffer via [wipeRegisteredCustomRoots] first — `exit`
-/// terminates the VM without unwinding, leaving no later opportunity.
-///
 /// [onWarning] lets a structured output sink encode nonfatal diagnostics.
 /// Catalog tools keep the default plain stderr warning.
 Future<void> initBridge({
@@ -127,7 +121,6 @@ Future<void> initBridge({
       try {
         await NtsBridge.ensureInitialized();
       } catch (e) {
-        wipeRegisteredCustomRoots();
         stderr.writeln(
           'error: an earlier Rust bridge initialization failed and the '
           'entrypoint cannot be reinitialized in this process: $e',
@@ -136,7 +129,6 @@ Future<void> initBridge({
       }
       return;
     case BridgeDisposition.conflict:
-      wipeRegisteredCustomRoots();
       const mockWanted =
           'error: --mock requested but a native bridge is already '
           'initialized; the two cannot coexist in one process.';
@@ -153,7 +145,6 @@ Future<void> initBridge({
     try {
       NtsRustLib.initMock(api: MockNtsApi());
     } catch (e) {
-      wipeRegisteredCustomRoots();
       stderr.writeln('error: failed to initialize mock bridge: $e');
       exit(kExitBridgeFailure);
     }
@@ -161,7 +152,6 @@ Future<void> initBridge({
   }
   final resolved = libraryPath ?? autoLocateDylib();
   if (resolved == null) {
-    wipeRegisteredCustomRoots();
     stderr.writeln(
       'error: no nts_rust dylib found.\n'
       '       Build it with `cargo build --release` from the rust/\n'
@@ -170,7 +160,6 @@ Future<void> initBridge({
     exit(kExitBridgeFailure);
   }
   if (!File(resolved).existsSync()) {
-    wipeRegisteredCustomRoots();
     stderr.writeln('error: dylib not found at $resolved');
     exit(kExitBridgeFailure);
   }
@@ -183,7 +172,6 @@ Future<void> initBridge({
       externalLibrary: ExternalLibrary.open(resolved),
     );
   } catch (e) {
-    wipeRegisteredCustomRoots();
     stderr.writeln('error: failed to initialize Rust bridge: $e');
     exit(kExitBridgeFailure);
   }
