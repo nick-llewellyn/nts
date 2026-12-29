@@ -2,7 +2,7 @@
 //
 // Owns the loaded server catalog, the user's filter / search /
 // favourites inputs, the currently-selected server, and the live log
-// buffer. Exposes one computed signal — [filteredServers] — that
+// buffers. Exposes one computed signal — [filtered] — that
 // produces the list the UI renders after applying every active filter
 // and pulling favourites to the top.
 //
@@ -13,7 +13,7 @@
 //
 // The catalog itself is loaded once during bootstrap and never
 // mutated. Every other piece of state is a `Signal<…>` whose updates
-// propagate through `filteredServers` automatically thanks to the
+// propagate through `filtered` automatically thanks to the
 // signals-core dependency tracking.
 
 import 'dart:typed_data' show Uint8List;
@@ -30,7 +30,7 @@ import 'package:nts/nts.dart'
         TrustBackend,
         TrustMode;
 import 'package:signals/signals.dart'
-    show Computed, ReadonlySignal, Signal, computed, signal;
+    show ReadonlySignal, Signal, computed, signal;
 
 export 'clock_mode.dart' show ClockMode;
 
@@ -127,7 +127,7 @@ class AppState {
        customRootsLabel = signal<String>(''),
        clockMode = signal<ClockMode>(ClockMode.legacy),
        strictClock = signal<StrictClockSnapshot?>(null) {
-    filteredServers = computed<List<NtsServerEntry>>(_recomputeFiltered);
+    filtered = computed<List<NtsServerEntry>>(_recomputeFiltered);
     regions = _collectRegions(catalog);
   }
 
@@ -258,11 +258,7 @@ class AppState {
 
   /// Computed view: catalog → filtered & sorted with favourites first.
   /// Recomputes lazily whenever any of the input signals changes.
-  late final Computed<List<NtsServerEntry>> filteredServers;
-
-  /// Read-only handle suitable for passing to widgets that should
-  /// observe but not mutate.
-  ReadonlySignal<List<NtsServerEntry>> get filtered => filteredServers;
+  late final ReadonlySignal<List<NtsServerEntry>> filtered;
 
   List<NtsServerEntry> _recomputeFiltered() {
     final query = searchQuery.value.trim().toLowerCase();

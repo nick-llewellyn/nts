@@ -213,9 +213,7 @@ class _ServerTile extends StatelessWidget {
     final theme = Theme.of(context);
     return SignalBuilder(
       builder: (context) {
-        final isFavorite = state.favorites.favorites.value.contains(
-          entry.hostname,
-        );
+        final isFavorite = state.favorites.contains(entry.hostname);
         final isSelected = state.selected.value?.hostname == entry.hostname;
         final isPq = state.isPostQuantumServer(entry.hostname);
 

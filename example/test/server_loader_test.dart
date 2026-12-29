@@ -50,7 +50,6 @@ servers:
       expect(entries, hasLength(1));
       final e = entries.single;
       expect(e.hostname, 'time.cloudflare.com');
-      expect(e.displayUrl, isNull);
       expect(e.stratum, 3);
       expect(e.location, 'All');
       expect(e.owner, 'Cloudflare');
@@ -72,7 +71,6 @@ servers:
 ''';
       final e = parseServerYaml(yaml).single;
       expect(e.hostname, 'nts.teambelgium.net');
-      expect(e.displayUrl, 'https://ntp.teambelgium.net');
       expect(e.owner, 'ntp.br');
       expect(e.ownerUrl, 'https://ntp.br');
     });

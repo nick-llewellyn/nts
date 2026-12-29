@@ -36,16 +36,24 @@ import '../state/nts_format.dart';
 /// bridge-load exit: no host was contacted.
 const int kExitStrictClockUnavailable = 69;
 
+const Map<ClockMode, String> _clockModeFlags = {
+  ClockMode.legacy: 'legacy',
+  ClockMode.strict: 'strict',
+  ClockMode.compare: 'compare',
+};
+
 /// Accepted `--clock-mode` values, in [ClockMode] declaration order.
-const List<String> kClockModeFlagValues = ['legacy', 'strict', 'compare'];
+final List<String> kClockModeFlagValues = List.unmodifiable(
+  _clockModeFlags.values,
+);
 
 /// Inverse of [kClockModeFlagValues]; `null` for an unrecognised value.
-ClockMode? parseClockMode(String value) => switch (value) {
-  'legacy' => ClockMode.legacy,
-  'strict' => ClockMode.strict,
-  'compare' => ClockMode.compare,
-  _ => null,
-};
+ClockMode? parseClockMode(String value) {
+  for (final entry in _clockModeFlags.entries) {
+    if (entry.value == value) return entry.key;
+  }
+  return null;
+}
 
 /// Whether [mode] runs the strict path, and so needs a resolved
 /// [StrictClockContext].

@@ -124,10 +124,13 @@ void main() {
           0x11ec,
           0x11ed,
         ]) {
-          expect(isPostQuantumKeyExchangeGroup(pqGroup), isTrue);
+          expect(KeyExchange.fromGroup(pqGroup), KeyExchange.postQuantum);
         }
         for (final classical in [null, 0x0017, 0x0018, 0x001d, 0x001e]) {
-          expect(isPostQuantumKeyExchangeGroup(classical), isFalse);
+          expect(
+            KeyExchange.fromGroup(classical),
+            isNot(KeyExchange.postQuantum),
+          );
         }
         expect(is256BitTlsCipherSuite(0x1302), isTrue);
         expect(is256BitTlsCipherSuite(0x1303), isTrue);

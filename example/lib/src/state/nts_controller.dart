@@ -83,56 +83,30 @@ class NtsController {
   NtsController(
     this.state, {
     this._resolveStrictClock = StrictClockContext.resolve,
-  }) : // Initialize from the same source-of-truth that builds `_client`
-       // so the two cannot diverge if the caller starts the app under
-       // a non-default trust mode (e.g. a future deeplink that pre-
-       // populates `state.trustMode` to `platformOnly` before the
-       // controller is constructed).
-       _activeMode = state.trustMode.value,
-       _activeCryptoPolicy = state.cryptoPolicy.value {
+  }) {
     _client = _mintClient();
-    // Re-mint the per-instance NtsClient whenever the user toggles
-    // the trust-mode or crypto-policy signal. Both are construction-
-    // time parameters on the Rust side; replacing the handle is the
-    // only way to switch policies without restarting the app. Losing
-    // the previous client's cached cookie pool is intentional — the
-    // demo's whole point is to make the cold-start cost of each
-    // policy visible.
-    _unsubscribeTrustMode = state.trustMode.subscribe(
-      (_) => _onTrustModeChanged(),
-    );
-    _unsubscribeCryptoPolicy = state.cryptoPolicy.subscribe(
-      (_) => _onCryptoPolicyChanged(),
-    );
-    // Re-mint whenever custom roots change so the new roots take
-    // effect on the next handshake without requiring a trust-mode
-    // toggle. `subscribe` fires immediately with the current value
-    // on first listen; `_initialized` guards against that no-op
-    // initial call polluting the log before the user has done
-    // anything.
-    _unsubscribeCustomRoots = state.customRoots.subscribe((_) {
-      if (_initialized) _onCustomRootsChanged();
-    });
+    // Re-mint whenever trust mode, crypto policy, or custom roots change.
+    // `subscribe` fires immediately on first listen; `_initialized` skips
+    // that initial callback so construction posts no spurious log line.
+    _unsubscribes = [
+      state.trustMode.subscribe((_) => _onTrustModeChanged()),
+      state.cryptoPolicy.subscribe((_) => _onCryptoPolicyChanged()),
+      state.customRoots.subscribe((_) => _onCustomRootsChanged()),
+    ];
     _initialized = true;
   }
 
   final AppState state;
 
-  /// Signal-subscription cancellations, invoked by [dispose] so the
-  /// callbacks cannot fire against a torn-down controller and re-mint
-  /// a client nobody will ever release.
-  late final void Function() _unsubscribeTrustMode;
-  late final void Function() _unsubscribeCryptoPolicy;
-  late final void Function() _unsubscribeCustomRoots;
+  /// Signal-subscription cancellations, invoked by [dispose].
+  late final List<void Function()> _unsubscribes;
 
   /// Set once [dispose] has run. Guards the re-mint paths so a
   /// signal write that races teardown cannot resurrect [_client].
   bool _disposed = false;
 
   /// Set to `true` at the end of the constructor after subscriptions
-  /// are attached. Guards the `customRoots` subscription callback
-  /// against the immediate-fire that `subscribe` performs on first
-  /// listen, so construction does not post a spurious log line.
+  /// are attached.
   bool _initialized = false;
 
   /// Active per-instance NTS client, or `null` when
@@ -144,15 +118,6 @@ class NtsController {
   // Remember the first change that retired each in-flight client's handle
   // without keeping it alive or confusing it with a subsequent change.
   final _replacementReason = Expando<String>();
-
-  /// Trust mode the active [_client] was constructed with. Tracked
-  /// independently of [AppState.trustMode] so the subscription
-  /// callback can short-circuit redundant reconstructions when the
-  /// signal fires with the same value (e.g. during initial
-  /// listener attachment). Initialized from [AppState.trustMode] so
-  /// the two stay in lockstep from construction onward.
-  TrustMode _activeMode;
-  CryptoPolicy _activeCryptoPolicy;
 
   final StrictClockContext Function() _resolveStrictClock;
 
@@ -194,13 +159,15 @@ class NtsController {
   /// native side complete against the state they started with; the
   /// [_isCurrent] stale checks in the action methods keep their results
   /// out of `AppState`.
-  void _replaceClient(String reason) {
+  void _replaceClient(String reason, {required String resetSource}) {
     final previous = _client;
     _client = _mintClient();
     if (previous != null) {
       _replacementReason[previous] = reason;
       previous.dispose();
     }
+    _setLastHandshakeBackend(host: null, backend: null, source: resetSource);
+    state.lastHandshakeCrypto.value = null;
   }
 
   /// Whether a call started against `client` may still write to
@@ -218,75 +185,50 @@ class NtsController {
     return '\n    \u2514\u2500 ($cause; state intentionally not updated)';
   }
 
-  void _onTrustModeChanged() {
-    if (_disposed) return;
-    final next = state.trustMode.value;
-    if (next == _activeMode) return;
-    _activeMode = next;
-    _replaceClient('trust mode');
-    _setLastHandshakeBackend(
-      host: null,
-      backend: null,
-      source: 'trust_mode_toggle',
-    );
-    state.lastHandshakeCrypto.value = null;
-    final clientCreated = _client != null;
-    final suffix = clientCreated
+  void _logPolicyChange({
+    required String reason,
+    required String resetSource,
+    required String logMessage,
+    required String devMessage,
+    TrustMode? trustMode,
+  }) {
+    _replaceClient(reason, resetSource: resetSource);
+    final suffix = _client != null
         ? '(new NtsClient minted; cached sessions dropped)'
         : '(no roots loaded — actions will no-op until roots are applied)';
-    state.log.info(
-      'system',
-      'TrustMode → ${formatTrustMode(next)} $suffix',
+    state.log.info('system', '$logMessage $suffix', trustMode: trustMode);
+    developer.log('$devMessage $suffix', name: _kDeveloperLogName);
+  }
+
+  void _onTrustModeChanged() {
+    if (!_initialized || _disposed) return;
+    final next = state.trustMode.value;
+    _logPolicyChange(
+      reason: 'trust mode',
+      resetSource: 'trust_mode_toggle',
+      logMessage: 'TrustMode → ${formatTrustMode(next)}',
+      devMessage: 'TrustMode toggled → ${next.name}',
       trustMode: next,
-    );
-    developer.log(
-      'TrustMode toggled → ${next.name} $suffix',
-      name: _kDeveloperLogName,
     );
   }
 
   void _onCryptoPolicyChanged() {
-    if (_disposed) return;
+    if (!_initialized || _disposed) return;
     final next = state.cryptoPolicy.value;
-    if (next == _activeCryptoPolicy) return;
-    _activeCryptoPolicy = next;
-    _replaceClient('crypto policy');
-    _setLastHandshakeBackend(
-      host: null,
-      backend: null,
-      source: 'crypto_policy_toggle',
-    );
-    state.lastHandshakeCrypto.value = null;
-    final clientCreated = _client != null;
-    final suffix = clientCreated
-        ? '(new NtsClient minted; cached sessions dropped)'
-        : '(no roots loaded — actions will no-op until roots are applied)';
-    state.log.info(
-      'system',
-      'CryptoPolicy → ${formatCryptoPolicy(next)} $suffix',
-    );
-    developer.log(
-      'CryptoPolicy toggled → ${next.name} $suffix',
-      name: _kDeveloperLogName,
+    _logPolicyChange(
+      reason: 'crypto policy',
+      resetSource: 'crypto_policy_toggle',
+      logMessage: 'CryptoPolicy → ${formatCryptoPolicy(next)}',
+      devMessage: 'CryptoPolicy toggled → ${next.name}',
     );
   }
 
   void _onCustomRootsChanged() {
     // Roots only participate in client construction under
     // TrustMode.custom (_mintClient does not pass them otherwise).
-    // Re-minting here in a non-custom mode would drop cached sessions
-    // for no effect and post a misleading "Custom roots applied" log.
-    // The change is picked up when the user switches to custom mode,
-    // which re-mints via _onTrustModeChanged.
-    if (_disposed) return;
+    if (!_initialized || _disposed) return;
     if (state.trustMode.value != TrustMode.custom) return;
-    _replaceClient('custom roots');
-    _setLastHandshakeBackend(
-      host: null,
-      backend: null,
-      source: 'custom_roots_changed',
-    );
-    state.lastHandshakeCrypto.value = null;
+    _replaceClient('custom roots', resetSource: 'custom_roots_changed');
     final roots = state.customRoots.value;
     if (roots == null) {
       state.log.info(
@@ -360,7 +302,7 @@ class NtsController {
     state.lastHandshakeCrypto.value = crypto;
     // A successful `strictPostQuantum` handshake guarantees ML-KEM key
     // exchange, a 256-bit TLS 1.3 cipher suite, and a 256-bit NTS AEAD.
-    if (_activeCryptoPolicy == CryptoPolicy.strictPostQuantum) {
+    if (state.cryptoPolicy.value == CryptoPolicy.strictPostQuantum) {
       _recordObservedPostQuantum(host, true);
       return;
     }
@@ -423,115 +365,91 @@ class NtsController {
   /// buttons so the protocol cost remains visible — the contrast
   /// between a cold press and a warm press is part of what the demo is
   /// meant to illustrate.
-  Future<void> runQuery(NtsServerEntry entry) async {
+  NtsClient? _requireClient(String source, String host) {
     final client = _client;
     if (client == null) {
       state.log.warn(
-        'nts_query',
+        source,
         'No NtsClient available — load a custom root certificate first.',
-        host: entry.hostname,
-      );
-      return;
-    }
-    state.log.info('nts_query', 'Starting query', host: entry.hostname);
-    // Capture the active client identity at start. If the user flips
-    // the trust-mode toggle while this query is in-flight,
-    // `_onTrustModeChanged` will mint a new `_client`; the in-flight
-    // future then completes against a session that has been dropped.
-    // Comparing identity on resume lets the success / state-write
-    // path tell stale completions apart from live ones.
-    final clientAtStart = client;
-    try {
-      final sample = await clientAtStart.query(
-        spec: entry.spec,
-        timeout: _kTimeout,
-        // Explicit at its package default (4) to surface the
-        // Rust-side bounded DNS resolver pool; refusals when the
-        // pool is full fail fast as TimeoutPhase.dnsSaturation.
-        dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-      );
-      _logSuccess(
-        client: clientAtStart,
-        source: 'nts_query',
-        message: formatQuerySuccess(sample),
-        backend: sample.trustBackend,
-        crypto: HandshakeCryptoSummary(
-          host: entry.hostname,
-          tlsKeyExchangeGroup: sample.tlsKeyExchangeGroup,
-          tlsCipherSuite: sample.tlsCipherSuite,
-          aeadId: sample.aeadId,
-        ),
-      );
-    } on NtsError catch (err) {
-      _logError('nts_query', err, entry.hostname, clientAtStart);
-    } on FrbException catch (err, stack) {
-      _logSupersededClient(
-        'nts_query',
-        clientAtStart,
-        entry.hostname,
-        err,
-        stack,
-      );
-    } catch (err, stack) {
-      // Anything that escapes `NtsError` is unexpected — surface it
-      // loudly in the log so the developer can pair it with a
-      // platform-side stack trace.
-      state.log.error(
-        'nts_query',
-        'Unhandled: $err\n$stack',
-        host: entry.hostname,
+        host: host,
       );
     }
+    return client;
   }
 
-  Future<void> warmCookies(NtsServerEntry entry) async {
-    final client = _client;
-    if (client == null) {
-      state.log.warn(
-        'nts_warm_cookies',
-        'No NtsClient available — load a custom root certificate first.',
-        host: entry.hostname,
-      );
-      return;
-    }
-    state.log.info('nts_warm_cookies', 'Starting warm', host: entry.hostname);
-    final clientAtStart = client;
+  Future<({T? value, NtsError? error})> _runClientAction<T>({
+    required String source,
+    required String startMessage,
+    required NtsServerEntry entry,
+    required Future<T> Function(NtsClient client) call,
+    required void Function(NtsClient client, T result) onSuccess,
+  }) async {
+    final client = _requireClient(source, entry.hostname);
+    if (client == null) return (value: null, error: null);
+    state.log.info(source, startMessage, host: entry.hostname);
     try {
-      final outcome = await clientAtStart.warmCookies(
-        spec: entry.spec,
-        timeout: _kTimeout,
-        // Same bounded-DNS demonstration as `runQuery` above.
-        dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-      );
-      _logSuccess(
-        client: clientAtStart,
-        source: 'nts_warm_cookies',
-        message: formatWarmSuccess(outcome),
-        backend: outcome.trustBackend,
-        crypto: HandshakeCryptoSummary(
-          host: entry.hostname,
-          tlsKeyExchangeGroup: outcome.tlsKeyExchangeGroup,
-          tlsCipherSuite: outcome.tlsCipherSuite,
-        ),
-      );
+      final result = await call(client);
+      onSuccess(client, result);
+      return (value: result, error: null);
     } on NtsError catch (err) {
-      _logError('nts_warm_cookies', err, entry.hostname, clientAtStart);
+      _logError(source, err, entry.hostname, client);
+      return (value: null, error: err);
     } on FrbException catch (err, stack) {
-      _logSupersededClient(
-        'nts_warm_cookies',
-        clientAtStart,
-        entry.hostname,
-        err,
-        stack,
-      );
+      _logSupersededClient(source, client, entry.hostname, err, stack);
     } catch (err, stack) {
-      state.log.error(
-        'nts_warm_cookies',
-        'Unhandled: $err\n$stack',
-        host: entry.hostname,
-      );
+      state.log.error(source, 'Unhandled: $err\n$stack', host: entry.hostname);
     }
+    return (value: null, error: null);
   }
+
+  Future<void> runQuery(NtsServerEntry entry) => _runClientAction(
+    source: 'nts_query',
+    startMessage: 'Starting query',
+    entry: entry,
+    call: (client) => client.query(
+      spec: entry.spec,
+      timeout: _kTimeout,
+      // Explicit at its package default (4) to surface the
+      // Rust-side bounded DNS resolver pool; refusals when the
+      // pool is full fail fast as TimeoutPhase.dnsSaturation.
+      dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    ),
+    onSuccess: (client, sample) => _logSuccess(
+      client: client,
+      source: 'nts_query',
+      message: formatQuerySuccess(sample),
+      backend: sample.trustBackend,
+      crypto: HandshakeCryptoSummary(
+        host: entry.hostname,
+        tlsKeyExchangeGroup: sample.tlsKeyExchangeGroup,
+        tlsCipherSuite: sample.tlsCipherSuite,
+        aeadId: sample.aeadId,
+      ),
+    ),
+  );
+
+  Future<void> warmCookies(NtsServerEntry entry) => _runClientAction(
+    source: 'nts_warm_cookies',
+    startMessage: 'Starting warm',
+    entry: entry,
+    call: (client) => client.warmCookies(
+      spec: entry.spec,
+      timeout: _kTimeout,
+      // Same bounded-DNS demonstration as `runQuery` above.
+      dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
+    ),
+    onSuccess: (client, outcome) => _logSuccess(
+      client: client,
+      source: 'nts_warm_cookies',
+      message: formatWarmSuccess(outcome),
+      backend: outcome.trustBackend,
+      crypto: HandshakeCryptoSummary(
+        host: entry.hostname,
+        tlsKeyExchangeGroup: outcome.tlsKeyExchangeGroup,
+        tlsCipherSuite: outcome.tlsCipherSuite,
+      ),
+    ),
+  );
 
   /// Run the high-level `getTime` flow against `entry`: one warming
   /// handshake followed by a serial burst of authenticated queries,
@@ -554,49 +472,27 @@ class NtsController {
   Future<({NtsSyncedTime? time, String? kissCode})> _runGetTime(
     NtsServerEntry entry,
   ) async {
-    final client = _client;
-    if (client == null) {
-      state.log.warn(
-        'nts_get_time',
-        'No NtsClient available — load a custom root certificate first.',
-        host: entry.hostname,
-      );
-      return (time: null, kissCode: null);
-    }
-    state.log.info('nts_get_time', 'Starting getTime', host: entry.hostname);
-    final clientAtStart = client;
-    try {
-      final synced = await clientAtStart.getTime(spec: entry.spec);
-      _logSuccess(
-        client: clientAtStart,
+    final outcome = await _runClientAction(
+      source: 'nts_get_time',
+      startMessage: 'Starting getTime',
+      entry: entry,
+      call: (client) => client.getTime(spec: entry.spec),
+      onSuccess: (client, synced) => _logSuccess(
+        client: client,
         source: 'nts_get_time',
         message: formatGetTimeSuccess(synced),
         backend: synced.trustBackend,
         crypto: HandshakeCryptoSummary.legacy(entry.hostname, synced),
-      );
-      return (time: synced, kissCode: synced.kissCode);
-    } on NtsError catch (err) {
-      _logError('nts_get_time', err, entry.hostname, clientAtStart);
-      return (
-        time: null,
-        kissCode: err is NtsErrorNtpProtocol ? err.kissCode : null,
-      );
-    } on FrbException catch (err, stack) {
-      _logSupersededClient(
-        'nts_get_time',
-        clientAtStart,
-        entry.hostname,
-        err,
-        stack,
-      );
-    } catch (err, stack) {
-      state.log.error(
-        'nts_get_time',
-        'Unhandled: $err\n$stack',
-        host: entry.hostname,
-      );
-    }
-    return (time: null, kissCode: null);
+      ),
+    );
+    return (
+      time: outcome.value,
+      kissCode:
+          outcome.value?.kissCode ??
+          (outcome.error is NtsErrorNtpProtocol
+              ? (outcome.error! as NtsErrorNtpProtocol).kissCode
+              : null),
+    );
   }
 
   /// Run the strict `getTimeStrict` flow against `entry`: the same
@@ -802,15 +698,8 @@ class NtsController {
   Future<({StrictSyncedTime time, StrictClockContext context})?>
   _runGetTimeStrict(NtsServerEntry entry) async {
     const source = 'nts_get_time_strict';
-    final client = _client;
-    if (client == null) {
-      state.log.warn(
-        source,
-        'No NtsClient available — load a custom root certificate first.',
-        host: entry.hostname,
-      );
-      return null;
-    }
+    final client = _requireClient(source, entry.hostname);
+    if (client == null) return null;
     final context = _strictContext ?? resolveStrictClock();
     if (context == null) return null;
     final reason = context.invalidationReason;
@@ -980,9 +869,9 @@ class NtsController {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _unsubscribeTrustMode();
-    _unsubscribeCryptoPolicy();
-    _unsubscribeCustomRoots();
+    for (final cancel in _unsubscribes) {
+      cancel();
+    }
     _client?.dispose();
   }
 }

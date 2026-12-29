@@ -22,7 +22,7 @@
 
 import 'package:material_ui/material_ui.dart';
 import 'package:nts/nts.dart' show CryptoPolicy, TrustMode;
-import 'package:signals/signals_flutter.dart' show SignalBuilder;
+import 'package:signals/signals_flutter.dart' show Signal, SignalBuilder;
 
 import '../state/app_state.dart';
 import '../state/nts_controller.dart';
@@ -82,9 +82,72 @@ class ActionPanel extends StatelessWidget {
               );
             },
           ),
-          _TrustModeDropdown(state: state),
-          _CryptoPolicyDropdown(state: state),
-          _ClockModeDropdown(state: state),
+          _ActionDropdown<TrustMode>(
+            signal: state.trustMode,
+            label: 'Trust mode',
+            icon: Icons.shield_outlined,
+            items: const [
+              DropdownMenuItem<TrustMode>(
+                value: TrustMode.platformWithFallback,
+                child: Text(
+                  'Platform + fallback',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              DropdownMenuItem<TrustMode>(
+                value: TrustMode.platformOnly,
+                child: Text('Platform only', overflow: TextOverflow.ellipsis),
+              ),
+              DropdownMenuItem<TrustMode>(
+                value: TrustMode.bundledOnly,
+                child: Text('Bundled only', overflow: TextOverflow.ellipsis),
+              ),
+              DropdownMenuItem<TrustMode>(
+                value: TrustMode.custom,
+                child: Text('Custom roots', overflow: TextOverflow.ellipsis),
+              ),
+            ],
+          ),
+          _ActionDropdown<CryptoPolicy>(
+            signal: state.cryptoPolicy,
+            label: 'Crypto policy',
+            icon: Icons.enhanced_encryption_outlined,
+            items: const [
+              DropdownMenuItem<CryptoPolicy>(
+                value: CryptoPolicy.standard,
+                child: Text(
+                  'Standard (PQ preferred)',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              DropdownMenuItem<CryptoPolicy>(
+                value: CryptoPolicy.strictPostQuantum,
+                child: Text(
+                  'Strict PQ (256-bit)',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          _ActionDropdown<ClockMode>(
+            signal: state.clockMode,
+            label: 'Clock mode',
+            icon: Icons.timer_outlined,
+            items: const [
+              DropdownMenuItem<ClockMode>(
+                value: ClockMode.legacy,
+                child: Text('Legacy clock', overflow: TextOverflow.ellipsis),
+              ),
+              DropdownMenuItem<ClockMode>(
+                value: ClockMode.strict,
+                child: Text('Strict clock', overflow: TextOverflow.ellipsis),
+              ),
+              DropdownMenuItem<ClockMode>(
+                value: ClockMode.compare,
+                child: Text('Compare clocks', overflow: TextOverflow.ellipsis),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -96,101 +159,20 @@ bool _expandDropdown(BuildContext context, BoxConstraints constraints) =>
     constraints.maxWidth < 420 ||
     MediaQuery.textScalerOf(context).scale(16) > 16;
 
-/// Compact dropdown that picks the [TrustMode] applied to subsequent
-/// handshakes. Flipping the selection prompts [NtsController] to
-/// mint a fresh `NtsClient`, which drops the previous policy's
-/// cached cookie pool — see the controller's `_onTrustModeChanged`
-/// for the rationale.
-///
-/// Renders the current selection inline (no underline) so it sits
-/// flush with the action buttons in the same [Wrap] row, mirroring
-/// the styling of the Region dropdown in the filter bar above.
-class _TrustModeDropdown extends StatelessWidget {
-  const _TrustModeDropdown({required this.state});
+/// Compact inline dropdown wired directly to [signal], with matching
+/// [Semantics] and [Tooltip] labels for screen readers and pointer hover.
+class _ActionDropdown<T> extends StatelessWidget {
+  const _ActionDropdown({
+    required this.signal,
+    required this.label,
+    required this.icon,
+    required this.items,
+  });
 
-  final AppState state;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final narrow = _expandDropdown(context, constraints);
-        return SignalBuilder(
-          builder: (context) {
-            final mode = state.trustMode.value;
-            final dropdown = DropdownButton<TrustMode>(
-              value: mode,
-              isDense: true,
-              isExpanded: narrow,
-              underline: const SizedBox.shrink(),
-              onChanged: (v) {
-                if (v != null) state.trustMode.value = v;
-              },
-              items: const [
-                DropdownMenuItem<TrustMode>(
-                  value: TrustMode.platformWithFallback,
-                  child: Text(
-                    'Platform + fallback',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem<TrustMode>(
-                  value: TrustMode.platformOnly,
-                  child: Text('Platform only', overflow: TextOverflow.ellipsis),
-                ),
-                DropdownMenuItem<TrustMode>(
-                  value: TrustMode.bundledOnly,
-                  child: Text('Bundled only', overflow: TextOverflow.ellipsis),
-                ),
-                DropdownMenuItem<TrustMode>(
-                  value: TrustMode.custom,
-                  child: Text('Custom roots', overflow: TextOverflow.ellipsis),
-                ),
-              ],
-            );
-            // `Semantics(label: 'Trust mode', container: true)` collapses
-            // the icon + `DropdownButton` pair into a single accessibility
-            // node and announces "Trust mode, <selected value>" on screen
-            // readers, mirroring the labelling story the Region
-            // `DropdownButtonFormField` gets for free via its `labelText`.
-            // A sibling `Tooltip` on the icon gives sighted users the same
-            // label on hover (desktop) / long-press (mobile).
-            return Semantics(
-              label: 'Trust mode',
-              container: true,
-              child: Row(
-                mainAxisSize: narrow ? MainAxisSize.max : MainAxisSize.min,
-                children: [
-                  Tooltip(
-                    message: 'Trust mode',
-                    child: Icon(
-                      Icons.shield_outlined,
-                      size: 18,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  if (narrow) Expanded(child: dropdown) else dropdown,
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-/// Compact dropdown that picks the [CryptoPolicy] applied to subsequent
-/// handshakes (`standard` vs. `strictPostQuantum`). Flipping the
-/// selection prompts [NtsController] to mint a fresh `NtsClient` and
-/// drop the previous policy's cached sessions, mirroring
-/// [_TrustModeDropdown].
-class _CryptoPolicyDropdown extends StatelessWidget {
-  const _CryptoPolicyDropdown({required this.state});
-
-  final AppState state;
+  final Signal<T> signal;
+  final String label;
+  final IconData icon;
+  final List<DropdownMenuItem<T>> items;
 
   @override
   Widget build(BuildContext context) {
@@ -200,110 +182,26 @@ class _CryptoPolicyDropdown extends StatelessWidget {
         final narrow = _expandDropdown(context, constraints);
         return SignalBuilder(
           builder: (context) {
-            final policy = state.cryptoPolicy.value;
-            final dropdown = DropdownButton<CryptoPolicy>(
-              value: policy,
+            final dropdown = DropdownButton<T>(
+              value: signal.value,
               isDense: true,
               isExpanded: narrow,
               underline: const SizedBox.shrink(),
               onChanged: (v) {
-                if (v != null) state.cryptoPolicy.value = v;
+                if (v != null) signal.value = v;
               },
-              items: const [
-                DropdownMenuItem<CryptoPolicy>(
-                  value: CryptoPolicy.standard,
-                  child: Text(
-                    'Standard (PQ preferred)',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem<CryptoPolicy>(
-                  value: CryptoPolicy.strictPostQuantum,
-                  child: Text(
-                    'Strict PQ (256-bit)',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+              items: items,
             );
             return Semantics(
-              label: 'Crypto policy',
+              label: label,
               container: true,
               child: Row(
                 mainAxisSize: narrow ? MainAxisSize.max : MainAxisSize.min,
                 children: [
                   Tooltip(
-                    message: 'Crypto policy',
+                    message: label,
                     child: Icon(
-                      Icons.enhanced_encryption_outlined,
-                      size: 18,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  if (narrow) Expanded(child: dropdown) else dropdown,
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-/// Compact dropdown that picks the [ClockMode] the Get Time button
-/// runs on. Styled and labelled like [_TrustModeDropdown] beside it.
-class _ClockModeDropdown extends StatelessWidget {
-  const _ClockModeDropdown({required this.state});
-
-  final AppState state;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final narrow = _expandDropdown(context, constraints);
-        return SignalBuilder(
-          builder: (context) {
-            final mode = state.clockMode.value;
-            final dropdown = DropdownButton<ClockMode>(
-              value: mode,
-              isDense: true,
-              isExpanded: narrow,
-              underline: const SizedBox.shrink(),
-              onChanged: (v) {
-                if (v != null) state.clockMode.value = v;
-              },
-              items: const [
-                DropdownMenuItem<ClockMode>(
-                  value: ClockMode.legacy,
-                  child: Text('Legacy clock', overflow: TextOverflow.ellipsis),
-                ),
-                DropdownMenuItem<ClockMode>(
-                  value: ClockMode.strict,
-                  child: Text('Strict clock', overflow: TextOverflow.ellipsis),
-                ),
-                DropdownMenuItem<ClockMode>(
-                  value: ClockMode.compare,
-                  child: Text(
-                    'Compare clocks',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            );
-            return Semantics(
-              label: 'Clock mode',
-              container: true,
-              child: Row(
-                mainAxisSize: narrow ? MainAxisSize.max : MainAxisSize.min,
-                children: [
-                  Tooltip(
-                    message: 'Clock mode',
-                    child: Icon(
-                      Icons.timer_outlined,
+                      icon,
                       size: 18,
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

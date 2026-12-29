@@ -38,42 +38,33 @@ const String _bridgeMode = String.fromEnvironment(
   defaultValue: 'real',
 );
 
-class _Boot {
-  const _Boot({
+sealed class _Boot {
+  const _Boot();
+}
+
+final class _BootReady extends _Boot {
+  const _BootReady({
     required this.label,
     required this.loadError,
     required this.mockFallback,
     required this.catalog,
     required this.favorites,
-  }) : bridgeUsable = true;
-
-  /// The dead-end outcome: the bridge failed in a way that admits no
-  /// mock, so nothing after it ran. [catalog] is empty and [favorites]
-  /// is null, and [loadError] is the only meaningful field.
-  const _Boot.bridgeUnavailable(String this.loadError)
-    : label = 'bridge unavailable',
-      bridgeUsable = false,
-      mockFallback = false,
-      catalog = const [],
-      favorites = null;
+  });
 
   final String label;
   final String? loadError;
 
-  /// Whether a working bridge — real or mock — ended up installed. False
-  /// only on the post-install initialization failure, where no `NtsClient`
-  /// can be constructed and no query can be dispatched.
-  final bool bridgeUsable;
-
   /// Whether the mock stood in for a real bridge that failed to load.
-  /// Distinguishes the fallback from a run that asked for the mock, and
-  /// from a working bridge that merely hit a catalog error.
   final bool mockFallback;
   final List<NtsServerEntry> catalog;
+  final FavoritesStore favorites;
+}
 
-  /// Null exactly when [bridgeUsable] is false: that path returns
-  /// before `SharedPreferences` is touched.
-  final FavoritesStore? favorites;
+/// The dead-end outcome: the bridge failed in a way that admits no mock.
+final class _BootUnavailable extends _Boot {
+  const _BootUnavailable(this.loadError);
+
+  final String loadError;
 }
 
 Future<_Boot> _bootstrap(NtsLogBuffer log) async {
@@ -103,7 +94,7 @@ Future<_Boot> _bootstrap(NtsLogBuffer log) async {
       // never be built — either of which could throw over the top of
       // this error and lose it.
       if (NtsBridge.state != NtsBridgeState.uninitialized) {
-        return _Boot.bridgeUnavailable(detail);
+        return _BootUnavailable(detail);
       }
       NtsRustLib.initMock(api: MockNtsApi());
       label = 'mock (load failed)';
@@ -137,7 +128,7 @@ Future<_Boot> _bootstrap(NtsLogBuffer log) async {
   final favorites = await FavoritesStore.load(
     onWarning: (message) => log.warn('favourites', message),
   );
-  return _Boot(
+  return _BootReady(
     label: label,
     loadError: loadError,
     mockFallback: mockFallback,
@@ -157,30 +148,34 @@ Future<void> main() async {
   await _lockOrientationOnPhones();
   final log = NtsLogBuffer();
   final boot = await _bootstrap(log);
-  if (!boot.bridgeUsable) {
-    // No bridge to dispatch through, so there is nothing for the
-    // controller to drive: constructing one would mint an `NtsClient`
-    // over the half-built entrypoint and every button would throw.
-    // Report the failure and stop.
-    runApp(BridgeUnavailableApp(message: boot.loadError!));
-    return;
+  switch (boot) {
+    case _BootUnavailable(:final loadError):
+      // No bridge to dispatch through; report the failure and stop.
+      runApp(BridgeUnavailableApp(message: loadError));
+    case _BootReady(
+      :final label,
+      :final loadError,
+      :final mockFallback,
+      :final catalog,
+      :final favorites,
+    ):
+      final state = AppState(
+        bridgeMode: label,
+        bridgeLoadError: loadError,
+        mockFallback: mockFallback,
+        catalog: catalog,
+        favorites: favorites,
+        log: log,
+      );
+      state.log.info(
+        'system',
+        'Loaded ${catalog.length} server(s); bridge=$label',
+      );
+      if (loadError != null) {
+        state.log.warn('system', loadError);
+      }
+      runApp(NtsExampleApp(state: state));
   }
-  final state = AppState(
-    bridgeMode: boot.label,
-    bridgeLoadError: boot.loadError,
-    mockFallback: boot.mockFallback,
-    catalog: boot.catalog,
-    favorites: boot.favorites!,
-    log: log,
-  );
-  state.log.info(
-    'system',
-    'Loaded ${boot.catalog.length} server(s); bridge=${boot.label}',
-  );
-  if (boot.loadError != null) {
-    state.log.warn('system', boot.loadError!);
-  }
-  runApp(NtsExampleApp(state: state));
 }
 
 /// Locks the example app to portrait orientation when the launch
@@ -336,18 +331,6 @@ class _NtsExampleAppState extends State<NtsExampleApp> {
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: brandPrimary,
-          foregroundColor: Colors.white,
-          disabledBackgroundColor: brandedScheme.onSurface.withValues(
-            alpha: 0.12,
-          ),
-          disabledForegroundColor: brandedScheme.onSurface.withValues(
-            alpha: 0.38,
-          ),
-        ),
-      ),
-      elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
           backgroundColor: brandPrimary,
           foregroundColor: Colors.white,
           disabledBackgroundColor: brandedScheme.onSurface.withValues(

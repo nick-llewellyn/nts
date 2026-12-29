@@ -15,7 +15,7 @@ import 'dart:io';
 import 'dart:math' show Random;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
-    show PlatformInt64Util;
+    show PlatformInt64, PlatformInt64Util;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart'
@@ -60,6 +60,20 @@ class _PolicyBridge extends MockNtsApi {
   int? refuseAfterQueries;
   String? refuseCode;
   int _queriesRun = 0;
+  bool faultNextStrictRead = false;
+
+  @override
+  ffi.NtsStrictClockReading crateApiNtsNtsStrictClockRead({
+    PlatformInt64? boundGeneration,
+  }) {
+    if (faultNextStrictRead) {
+      faultNextStrictRead = false;
+      throw const ffi.NtsClockFault.syscallFailed(errno: 5);
+    }
+    return super.crateApiNtsNtsStrictClockRead(
+      boundGeneration: boundGeneration,
+    );
+  }
 
   void resetRefusal() {
     refuseAfterQueries = null;

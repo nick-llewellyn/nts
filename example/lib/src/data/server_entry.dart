@@ -30,7 +30,6 @@ class NtsServerEntry {
     required this.hostname,
     required this.location,
     required this.owner,
-    this.displayUrl,
     this.ownerUrl,
     this.stratum,
     this.notes,
@@ -41,11 +40,6 @@ class NtsServerEntry {
   /// Canonical DNS name used for SNI, certificate validation, and as
   /// the stable identity key for favourites / selection.
   final String hostname;
-
-  /// Optional companion URL extracted from the upstream Markdown link
-  /// form on the `hostname` field. Surfaced in the UI when present so
-  /// the user can navigate to the operator's about page.
-  final String? displayUrl;
 
   /// Operator name as written in the YAML (Markdown wrapper stripped).
   final String owner;
@@ -74,11 +68,6 @@ class NtsServerEntry {
 
   /// True when the catalog supplied a boolean, including explicit false.
   final bool vmKnown;
-
-  /// Stable identity for favourites persistence and selection
-  /// equality. Keyed off `hostname` because the catalog never
-  /// contains duplicates and we always speak the same TCP port.
-  String get id => hostname;
 
   /// FRB-friendly address record consumed by `ntsQuery` and
   /// `ntsWarmCookies`.

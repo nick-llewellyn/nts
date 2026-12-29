@@ -12,6 +12,8 @@
 
 import 'dart:async';
 
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show PlatformInt64;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -109,6 +111,23 @@ void _expectFieldKept(WidgetTester tester, Finder field, String text) {
   expect(editable.focusNode.hasFocus, isTrue);
   expect(editable.controller.text, text);
   expect(tester.testTextInput.isVisible, isTrue);
+}
+
+class _FaultingMockApi extends MockNtsApi {
+  bool faultNextStrictRead = false;
+
+  @override
+  ffi.NtsStrictClockReading crateApiNtsNtsStrictClockRead({
+    PlatformInt64? boundGeneration,
+  }) {
+    if (faultNextStrictRead) {
+      faultNextStrictRead = false;
+      throw const ffi.NtsClockFault.syscallFailed(errno: 5);
+    }
+    return super.crateApiNtsNtsStrictClockRead(
+      boundGeneration: boundGeneration,
+    );
+  }
 }
 
 class _RefusingMockApi extends MockNtsApi {
@@ -212,7 +231,7 @@ void main() {
     });
   });
 
-  final mockApi = MockNtsApi();
+  final mockApi = _FaultingMockApi();
 
   setUpAll(() {
     NtsRustLib.initMock(api: mockApi);

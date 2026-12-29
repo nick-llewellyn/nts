@@ -25,7 +25,6 @@ import 'package:nts/src/ffi/api/nts.dart'
         NtsClient,
         NtsClockBackend,
         NtsClockDescriptor,
-        NtsClockFault,
         NtsDnsPoolStats,
         NtsError,
         NtsServerSpec,
@@ -90,12 +89,6 @@ class MockNtsApi implements NtsRustLibApi {
 
   int _strictClockMicros() =>
       _kStrictClockBaseMicros + _strictClock.elapsedMicroseconds;
-
-  /// When set, the next strict clock read fails as a source fault (a
-  /// `clock_gettime` failure with `EIO`) and clears this flag. Lets
-  /// widget tests drive a clock fault through a strict call, which
-  /// invalidates the context it was read on.
-  bool faultNextStrictRead = false;
 
   /// Per-fake-client trust mode pinned at construction so the
   /// `client.trustMode()` getter round-trips. Uses an [Expando]
@@ -253,10 +246,6 @@ class MockNtsApi implements NtsRustLibApi {
     );
   }
 
-  @override
-  Future<PhaseTimings> crateApiNtsPhaseTimingsDefault() async =>
-      _mockPhaseTimings();
-
   // --- NtsClient surface --------------------------------------------
   //
   // Mirrors the `_RecordingApi` / `_FakeFfiNtsClient` pair in
@@ -265,32 +254,28 @@ class MockNtsApi implements NtsRustLibApi {
   // through `NtsRustLib.instance.api`, which dispatches to the stubs
   // below.
 
-  @override
-  NtsClient crateApiNtsNtsClientNew() {
-    final fake = _FakeMockNtsClient();
-    _clientTrustModes[fake] = const TrustMode.platformWithFallback();
-    _clientCryptoPolicies[fake] = CryptoPolicy.standard;
-    return fake;
-  }
-
-  @override
-  NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode}) {
-    final fake = _FakeMockNtsClient();
-    _clientTrustModes[fake] = trustMode;
-    _clientCryptoPolicies[fake] = CryptoPolicy.standard;
-    return fake;
-  }
-
-  @override
-  NtsClient crateApiNtsNtsClientWithPolicy({
-    required TrustMode trustMode,
-    required CryptoPolicy cryptoPolicy,
-  }) {
+  NtsClient _mintClient(TrustMode trustMode, CryptoPolicy cryptoPolicy) {
     final fake = _FakeMockNtsClient();
     _clientTrustModes[fake] = trustMode;
     _clientCryptoPolicies[fake] = cryptoPolicy;
     return fake;
   }
+
+  @override
+  NtsClient crateApiNtsNtsClientNew() => _mintClient(
+    const TrustMode.platformWithFallback(),
+    CryptoPolicy.standard,
+  );
+
+  @override
+  NtsClient crateApiNtsNtsClientWithTrustMode({required TrustMode trustMode}) =>
+      _mintClient(trustMode, CryptoPolicy.standard);
+
+  @override
+  NtsClient crateApiNtsNtsClientWithPolicy({
+    required TrustMode trustMode,
+    required CryptoPolicy cryptoPolicy,
+  }) => _mintClient(trustMode, cryptoPolicy);
 
   @override
   TrustMode crateApiNtsNtsClientTrustMode({required NtsClient that}) =>
@@ -363,17 +348,11 @@ class MockNtsApi implements NtsRustLibApi {
   @override
   NtsStrictClockReading crateApiNtsNtsStrictClockRead({
     PlatformInt64? boundGeneration,
-  }) {
-    if (faultNextStrictRead) {
-      faultNextStrictRead = false;
-      throw const NtsClockFault.syscallFailed(errno: 5);
-    }
-    return NtsStrictClockReading(
-      micros: PlatformInt64Util.from(_strictClockMicros()),
-      backend: _kStrictClockBackend,
-      generation: PlatformInt64Util.from(_kStrictClockGeneration),
-    );
-  }
+  }) => NtsStrictClockReading(
+    micros: PlatformInt64Util.from(_strictClockMicros()),
+    backend: _kStrictClockBackend,
+    generation: PlatformInt64Util.from(_kStrictClockGeneration),
+  );
 
   @override
   NtsDnsPoolStats crateApiNtsNtsDnsPoolStats() => NtsDnsPoolStats(
