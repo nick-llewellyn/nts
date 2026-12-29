@@ -48,7 +48,7 @@ const ALPN_NTSKE: &[u8] = b"ntske/1";
 /// RFC 8915 §4 states that clients SHOULD accept NTS-KE responses of at
 /// least 65,536 octets (64 KiB). Setting the streaming ceiling equal to
 /// [`super::records::MAX_MESSAGE_BYTES`] satisfies that floor while
-/// rejecting oversized responses mid-stream in [`read_to_end_capped`]
+/// rejecting oversized responses mid-stream in [`read_ke_message_capped`]
 /// before [`super::records::parse_message`] runs. Singleflight in
 /// `crate::api::nts` already coalesces concurrent handshakes per server,
 /// and the accumulator is pre-allocated once inside [`Zeroizing`] and
@@ -151,8 +151,8 @@ impl<'a> Deadline<'a> {
     /// syscall on that socket fires no later than the global deadline.
     /// Returns `io::ErrorKind::TimedOut` when the deadline has already
     /// elapsed and `io::ErrorKind::Other` on a clock fault; callers
-    /// that want typed errors should use
-    /// [`Deadline::apply_to_with_phase`] instead. [`DeadlineTransport`]
+    /// that want typed errors should map through `phase_io_to_ke`
+    /// after [`Deadline::apply_to`]. [`DeadlineTransport`]
     /// reapplies this before every underlying read, write and flush.
     fn apply_to(&self, tcp: &TcpStream) -> std::io::Result<Duration> {
         let remaining = self.remaining().map_err(std::io::Error::other)?;
@@ -669,13 +669,13 @@ pub enum KeTimeoutPhase {
     /// Pool slot was granted but the OS refused to create the resolver
     /// worker thread (`EAGAIN` / `ENOMEM`). Distinct from
     /// [`Self::DnsSaturation`] because the cap was *not* the limiting
-    /// factor: raising `dns_concurrency_cap` would make it worse. Also
-    /// surfaces as `io::ErrorKind::WouldBlock`, tagged with
-    /// [`crate::nts::dns::SPAWN_FAILED_PREFIX`], and is counted by
-    /// `PoolStats::spawn_failed`.
+    /// factor: raising `dns_concurrency_cap` would make it worse.
+    /// Produced by [`crate::nts::dns::DnsError::SpawnFailed`] and
+    /// counted by `PoolStats::spawn_failed`.
     DnsSpawnFailed,
-    /// Resolver took longer than the remaining budget. Surfaces as
-    /// `io::ErrorKind::TimedOut` from the bounded resolver.
+    /// Resolver took longer than the remaining budget. Produced by
+    /// [`crate::nts::dns::DnsError::Timeout`] (including lookup errors
+    /// with `io::ErrorKind::TimedOut`).
     DnsTimeout,
     /// Per-address `TcpStream::connect_timeout` budget elapsed before
     /// any candidate accepted, or the global deadline expired before
@@ -832,9 +832,9 @@ struct ConnectedTcp {
 /// cookies. The non-secret fields (`ntpv4_host`, `ntpv4_port`,
 /// `ntpv4_server_record`, `ke_peer`, `aead_id`, `warnings`,
 /// `phase_timings`, `trust_backend`) pass through verbatim. The
-/// redaction pattern matches `SivKey` and `Aes128GcmSivKey` in
-/// `aead.rs`, where manual `Debug` impls render the wrapped
-/// fixed-size key arrays as `<redacted>`.
+/// redaction pattern matches `SecretKey<N>` (wrapped in `AeadKey`) in
+/// `aead.rs`, where manual `Debug` impls render the fixed-size key
+/// arrays as `<redacted>`.
 #[derive(Clone)]
 pub struct KeOutcome {
     /// Server's chosen NTPv4 host (defaults to `request.host` when omitted).
@@ -1118,7 +1118,7 @@ pub enum KeError {
     /// may appear in a response. Same rationale as
     /// [`Self::DuplicateServer`].
     DuplicatePort,
-    /// Streaming-read accumulator in [`read_to_end_capped`] would
+    /// Streaming-read accumulator in [`read_ke_message_capped`] would
     /// exceed [`NTS_KE_READ_BUDGET`] (64 KiB, matching
     /// [`super::records::MAX_MESSAGE_BYTES`] and the RFC 8915 §4 floor)
     /// if the next chunk were appended. `received` is the post-append
@@ -1360,7 +1360,7 @@ impl From<CodecError> for KeError {
 /// [`tests::offered_aead_ids_are_supported_end_to_end`]): every
 /// entry here must satisfy
 ///
-/// 1. [`aead_key_len`] returns `Some(n)` for the ID, AND
+/// 1. [`AeadKey::key_len`] returns `Some(n)` for the ID, AND
 /// 2. `AeadKey::from_keying_material` (in `crate::nts::aead`)
 ///    constructs successfully when handed `n` bytes of keying
 ///    material.
@@ -1656,7 +1656,7 @@ impl std::fmt::Debug for KeOutcomePartial {
 /// `Platform` from `PlatformWithHybridFallback` for *this* chain.
 ///
 /// `pub(crate)` because every caller — [`build_tls_config`],
-/// [`build_tls_config_inner`] (both cfg arms), and
+/// [`build_tls_config_dispatch`] (both cfg arms), and
 /// [`perform_handshake`] — lives inside this module; the type is
 /// not part of the public Rust API surface.
 #[derive(Debug)]
@@ -1679,16 +1679,14 @@ pub(crate) struct TlsConfigBuild {
     pub(crate) hybrid: Option<Arc<crate::nts::hybrid_verifier::HybridVerifier>>,
 }
 
-/// Shared `aws-lc-rs` crypto provider (with `prefer-post-quantum`,
-/// which puts `X25519MLKEM768` first in `kx_groups` and enables
-/// `ML_DSA_{44,65,87}` verification schemes).
-///
-/// Passed explicitly to every `ClientConfig` and
-/// `WebPkiServerVerifier` builder rather than relying on the
-/// process-global `CryptoProvider::install_default()` slot, so linking
-/// `nts_rust` into a Rust host that already installed a classical-only
-/// provider cannot silently downgrade NTS-KE key exchange or signature
-/// verification.
+/// Test-only helper returning the standard `aws-lc-rs` crypto provider
+/// (with `prefer-post-quantum`, which puts `X25519MLKEM768` first in
+/// `kx_groups` and enables `ML_DSA_{44,65,87}` verification schemes).
+/// Production builders call [`KeCryptoPolicy::crypto_provider`]
+/// directly rather than relying on the process-global
+/// `CryptoProvider::install_default()` slot, so linking `nts_rust` into
+/// a Rust host with a classical-only provider cannot silently downgrade
+/// NTS-KE key exchange or signature verification.
 #[cfg(test)]
 pub(crate) fn nts_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     KeCryptoPolicy::Standard.crypto_provider()
@@ -2441,7 +2439,7 @@ where
     // `HybridVerifier::verify_server_cert` bumped its per-instance
     // counter past the snapshot we took above — which can only have
     // happened during the TLS handshake `write_all`/`flush` window
-    // that completes before `read_to_end_capped` reads the first
+    // that completes before `read_ke_message_capped` reads the first
     // KE record byte. That means a `KeFailure` raised by record
     // parsing or any later step correctly inherits the same
     // upgraded attribution that a successful handshake would have
@@ -2537,7 +2535,7 @@ where
         // `alpn_protocols = [ntske/1]` preference (either ignoring
         // ALPN entirely or selecting a different protocol). Without
         // this check, such a server's TLS payload would flow into
-        // `read_to_end_capped` and the failure would surface as a
+        // `read_ke_message_capped` and the failure would surface as a
         // less-specific record-parse error.
         check_negotiated_alpn(stream.conn.alpn_protocol()).map_err(attribute)?;
         // TLS handshake + request write complete; the remaining blocking
@@ -3015,7 +3013,7 @@ fn advance_ke_framing(buf: &[u8], scan_cursor: &mut usize) -> bool {
     false
 }
 
-/// Pure cap-budget decision extracted from [`read_to_end_capped`] so
+/// Pure cap-budget decision extracted from [`read_ke_message_capped`] so
 /// the streaming-budget guard can be exercised by a unit test without
 /// standing up a TLS stream. Returns `Ok(())` if appending `n` more
 /// bytes to a buffer of length `buf_len` would keep the total at or

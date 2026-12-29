@@ -24,7 +24,7 @@
 //! mobile devices, where each leaked thread costs ~512 KB-1 MB of
 //! committed stack on iOS/Android) and can be raised per-call by
 //! callers that knowingly run on hosts with more headroom. When the
-//! cap is reached the next call returns `io::ErrorKind::WouldBlock`
+//! cap is reached the next call returns [`DnsError::Saturation`]
 //! *without* spawning a thread — the caller can retry once the
 //! in-flight pool drains. Slots are tracked by a [`SlotGuard`] that is
 //! moved into the worker thread and decrements the global counter when
@@ -53,7 +53,7 @@
 //! prove cap-exhaustion and slot-release without depending on a real
 //! adversarial nameserver or interfering with other tests sharing the
 //! global pool. The production call sites pass [`system_lookup`] and
-//! the global counter via [`resolve_with_timeout`].
+//! the global counter via [`resolve_with_global`].
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -151,8 +151,8 @@ pub(crate) struct PoolStats {
     /// raising `dns_concurrency_cap` would make matters worse. A
     /// non-zero value means the process is at a thread or memory limit
     /// (`EAGAIN` / `ENOMEM`), which is the actionable distinction —
-    /// both refusal shapes surface as `WouldBlock` on the error
-    /// channel, so this counter is the only way to tell them apart.
+    /// reported via [`DnsError::SpawnFailed`] rather than
+    /// [`DnsError::Saturation`], and tracked separately by this counter.
     pub(crate) spawn_failed: AtomicU64,
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn snapshot_of(stats: &PoolStats) -> PoolSnapshot {
     }
 }
 
-/// Default lookup used by [`resolve_with_timeout`] and the production
+/// Default lookup used by [`resolve_with_global`] and the production
 /// callers in `nts::ke` and `api::nts`. Thin wrapper over the blocking
 /// system resolver; exposed at crate scope so the slow-DNS regression
 /// tests in those modules can hand-roll an injected resolver while the
@@ -219,15 +219,14 @@ pub(crate) fn system_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
     (host, port).to_socket_addrs().map(Iterator::collect)
 }
 
-/// RAII slot in the bounded resolver pool. The slot is acquired by
-/// [`try_acquire_slot`] before the worker thread is spawned and — via
-/// the [`PendingSlot`] handoff described on [`Self::into_pending`] —
-/// re-armed on the worker so the count is held until the resolver
-/// actually returns, even when the calling thread has already given up
-/// on `recv_timeout` and detached the worker. Construction is confined
-/// to `try_acquire_slot` and [`PendingSlot::arm`] (the field is private
-/// to the module), which keeps the increment/decrement balance
-/// auditable.
+/// RAII slot in the bounded resolver pool. [`try_acquire_slot`] returns
+/// a [`PendingSlot`] before the worker thread is spawned; once the
+/// worker starts, [`PendingSlot::arm`] turns it into a [`SlotGuard`] so
+/// the count stays held until the resolver actually returns, even when
+/// the calling thread has already given up on `recv_timeout` and
+/// detached the worker. Construction is confined to `try_acquire_slot`
+/// and [`PendingSlot::arm`] (the field is private to the module), which
+/// keeps the increment/decrement balance auditable.
 struct SlotGuard {
     stats: &'static PoolStats,
 }
@@ -417,7 +416,11 @@ impl PendingLookup<'_> {
             ));
         }
         match rx.recv_timeout(timeout) {
-            Ok(result) => result.map_err(DnsError::Io),
+            Ok(result) => result.map_err(|err| match err.kind() {
+                io::ErrorKind::TimedOut => DnsError::Timeout(err.to_string()),
+                io::ErrorKind::WouldBlock => DnsError::Saturation(err.to_string()),
+                _ => DnsError::Io(err),
+            }),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(DnsError::Timeout(format!(
                 "DNS lookup for {host}:{port} exceeded {timeout:?}"
             ))),
@@ -519,6 +522,43 @@ mod tests {
     }
 
     #[test]
+    fn lookup_timeout_and_would_block_preserve_dns_error_variants() {
+        static STATS: PoolStats = PoolStats::new();
+        let timeout_err = resolve_with(
+            &STATS,
+            1,
+            "ignored.invalid",
+            0,
+            Duration::from_secs(1),
+            |_host, _port| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+        )
+        .expect_err("TimedOut lookup error must fail");
+        assert!(matches!(timeout_err, DnsError::Timeout(_)));
+
+        let would_block_err = resolve_with(
+            &STATS,
+            1,
+            "ignored.invalid",
+            0,
+            Duration::from_secs(1),
+            |_host, _port| Err(io::Error::new(io::ErrorKind::WouldBlock, "busy")),
+        )
+        .expect_err("WouldBlock lookup error must fail");
+        assert!(matches!(would_block_err, DnsError::Saturation(_)));
+
+        let other_err = resolve_with(
+            &STATS,
+            1,
+            "ignored.invalid",
+            0,
+            Duration::from_secs(1),
+            |_host, _port| Err(io::Error::new(io::ErrorKind::NotFound, "nxdomain")),
+        )
+        .expect_err("other lookup error must fail");
+        assert!(matches!(other_err, DnsError::Io(_)));
+    }
+
+    #[test]
     fn mixed_caps_refusal_never_occupies_a_slot() {
         static STATS: PoolStats = PoolStats::new();
         let first = try_acquire_slot(&STATS, 1).expect("admit first worker");
@@ -612,7 +652,7 @@ mod tests {
         assert_eq!(after.recovered, before + 1);
     }
 
-    /// The `SlotGuard` -> `PendingSlot` handoff must not credit
+    /// The `PendingSlot` -> `SlotGuard` handoff must not credit
     /// `recovered` on the way to the worker.
     ///
     /// `thread::Builder::spawn` takes ownership of the closure and
@@ -620,18 +660,14 @@ mod tests {
     /// would therefore run `SlotGuard::drop` on that path and credit
     /// `recovered` — the counter module docs designate as the
     /// detached-worker-completion (libc wedge) signal — for a worker
-    /// that never existed. `PendingSlot` has no `Drop` impl precisely
-    /// so that discard is inert.
+    /// that never existed. Instead, `PendingSlot::drop` releases
+    /// `in_flight` without crediting `recovered`.
     ///
-    /// This pins the handoff primitive in isolation: `into_pending`
-    /// followed by dropping the `PendingSlot` (standing in for the
-    /// closure `spawn` discards) leaves `recovered` alone, while
-    /// `in_flight` stays held — which is what obliges the spawn-failure
-    /// branch in `resolve_with` to release it explicitly. That the
-    /// branch actually does so is asserted end-to-end through the
-    /// `resolve_with_spawner` seam by
-    /// `resolve_with_spawn_failure_reaches_dns_spawn_failed_phase` in
-    /// `nts::ke`.
+    /// This pins the handoff primitive in isolation: dropping an
+    /// unarmed `PendingSlot` (standing in for the closure `spawn`
+    /// discards) drains `in_flight` while leaving `recovered` alone.
+    /// That the spawn-failure branch maps cleanly is asserted
+    /// end-to-end through `resolve_with_spawner` in `nts::ke`.
     #[test]
     fn spawn_failure_does_not_credit_recovered() {
         static STATS: PoolStats = PoolStats::new();

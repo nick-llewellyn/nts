@@ -3003,6 +3003,42 @@ fn bind_connected_udp_reports_dns_failure() {
     }
 }
 
+#[test]
+fn bind_connected_udp_preserves_lookup_timeout_and_saturation_phases() {
+    for (kind, expected_phase) in [
+        (std::io::ErrorKind::TimedOut, TimeoutPhase::DnsTimeout),
+        (
+            std::io::ErrorKind::WouldBlock,
+            TimeoutPhase::DnsSaturation,
+        ),
+    ] {
+        let clock = SequentialReader::bind();
+        let err = bind_connected_udp_using(
+            &clock,
+            "example.invalid",
+            123,
+            NtpAddress::Lookup {
+                ke_peer: None,
+                from_server_record: false,
+            },
+            deadline_after(&clock, Duration::from_secs(1)),
+            64,
+            move |_host, _port| Err(std::io::Error::new(kind, "lookup fault")),
+        )
+        .expect_err("lookup fault must fail");
+        assert!(
+            matches!(
+                err,
+                NtsError::Timeout {
+                    phase,
+                    trust_backend: None,
+                } if phase == expected_phase
+            ),
+            "expected Timeout({expected_phase:?}) for {kind:?}, got {err:?}",
+        );
+    }
+}
+
 /// Slow-DNS regression guard for [`bind_connected_udp_using`]. Injects a
 /// resolver that blocks past the budget and asserts the call
 /// returns `NtsError::Timeout { phase: TimeoutPhase::DnsTimeout, trust_backend: None }` (not
@@ -3150,24 +3186,28 @@ fn bind_connected_udp_socket_timeouts_reflect_remaining_budget() {
 /// call-wide anchor.
 #[test]
 fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
-    let _shared = crate::nts::boottime::test_sync::shared();
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
     socket
         .set_write_timeout(Some(bind_time_value))
         .expect("seed initial write_timeout");
 
-    let clock = SequentialReader::bind();
     let total = Duration::from_millis(500);
-    let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
-    let remaining = dl
-        .arm_write(&socket)
-        .expect("non-zero remaining must yield Ok");
-
-    let write_t = socket
-        .write_timeout()
-        .expect("write_timeout call ok")
-        .expect("write timeout still set");
+    let (remaining, write_t) =
+        crate::nts::boottime::with_raw_override(scripted_clock([0, 200_000_000]), || {
+            let clock = SequentialReader::bind();
+            let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
+            let remaining = dl
+                .arm_write(&socket)
+                .expect("non-zero remaining must yield Ok");
+            let write_t = socket
+                .write_timeout()
+                .expect("write_timeout call ok")
+                .expect("write timeout still set");
+            (remaining, write_t)
+        });
+    assert_eq!(remaining, Duration::from_millis(300));
     assert_eq!(
         write_t, remaining,
         "set_write_timeout must reflect the helper's returned remaining",
@@ -3178,13 +3218,8 @@ fn arm_send_against_call_deadline_shrinks_write_timeout_against_call_anchor() {
          the seeded bind-time value {bind_time_value:?}",
     );
     assert!(
-        write_t <= total,
-        "re-armed write_timeout {write_t:?} must not exceed total {total:?}",
-    );
-    assert!(
-        write_t > Duration::ZERO,
-        "non-zero remaining must yield a strictly positive timeout, \
-         got {write_t:?}",
+        write_t < total,
+        "re-armed write_timeout {write_t:?} must be strictly less than total {total:?}",
     );
 }
 
@@ -3222,24 +3257,28 @@ fn arm_send_against_call_deadline_short_circuits_after_expiry() {
 /// call-wide deadline anchor.
 #[test]
 fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
-    let _shared = crate::nts::boottime::test_sync::shared();
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let bind_time_value = Duration::from_secs(5);
     socket
         .set_read_timeout(Some(bind_time_value))
         .expect("seed initial read_timeout");
 
-    let clock = SequentialReader::bind();
     let total = Duration::from_millis(500);
-    let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
-    let remaining = dl
-        .arm_read(&socket)
-        .expect("non-zero remaining must yield Ok");
-
-    let read_t = socket
-        .read_timeout()
-        .expect("read_timeout call ok")
-        .expect("read timeout still set");
+    let (remaining, read_t) =
+        crate::nts::boottime::with_raw_override(scripted_clock([0, 200_000_000]), || {
+            let clock = SequentialReader::bind();
+            let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
+            let remaining = dl
+                .arm_read(&socket)
+                .expect("non-zero remaining must yield Ok");
+            let read_t = socket
+                .read_timeout()
+                .expect("read_timeout call ok")
+                .expect("read timeout still set");
+            (remaining, read_t)
+        });
+    assert_eq!(remaining, Duration::from_millis(300));
     assert_eq!(
         read_t, remaining,
         "set_read_timeout must reflect the helper's returned remaining",
@@ -3250,13 +3289,8 @@ fn arm_recv_against_call_deadline_shrinks_read_timeout_against_call_anchor() {
          the seeded bind-time value {bind_time_value:?}",
     );
     assert!(
-        read_t <= total,
-        "re-armed read_timeout {read_t:?} must not exceed total {total:?}",
-    );
-    assert!(
-        read_t > Duration::ZERO,
-        "non-zero remaining must yield a strictly positive timeout, \
-         got {read_t:?}",
+        read_t < total,
+        "re-armed read_timeout {read_t:?} must be strictly less than total {total:?}",
     );
 }
 
@@ -6413,8 +6447,8 @@ fn warm_cookies_leader_refuses_zero_cookie_session() {
 }
 
 /// Round-trip every `TrustBackend` variant through the `From`
-/// conversion to `InternalTrustBackend` (used by the trust-state
-/// recording path) and back, pinning the bidirectional mapping. A
+/// conversion to `KeTrustBackend` (used by handshake attribution and the
+/// trust-state recording path) and back, pinning the bidirectional mapping. A
 /// future Rust-side variant addition surfaces as a non-compiling
 /// match arm in *both* `From` impls; this test additionally pins
 /// the invariant that the round-trip preserves identity for every

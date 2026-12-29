@@ -2769,15 +2769,39 @@ mod error_translation {
 
     /// Pins the four branches of `dns_error_to_ke`. The bounded-DNS
     /// resolver surfaces distinct refusal shapes and each must route
-    /// to a distinct `KeError` so the `From<KeError> for NtsError`
-    /// mapping in `api/nts.rs` preserves the difference between pool
-    /// saturation, worker-spawn refusal, deadline expiry, and a real
-    /// lookup failure.
-    ///
-    /// Saturation and spawn refusal share `ErrorKind::WouldBlock`
-    /// deliberately (see `resolve_with`), so the discriminator is the
-    /// `SPAWN_FAILED_PREFIX` message tag — asserted here in both
-    /// directions so a prefix drift on either side is caught.
+    /// `connect_with_deadline_using` preserves lookup `TimedOut` and
+    /// `WouldBlock` classifications as `PhaseTimeout` phases.
+    #[test]
+    fn connect_with_timeout_preserves_lookup_timeout_and_saturation_phases() {
+        let clock = SequentialReader::bind();
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, KeTimeoutPhase::DnsTimeout),
+            (
+                std::io::ErrorKind::WouldBlock,
+                KeTimeoutPhase::DnsSaturation,
+            ),
+        ] {
+            let deadline = Deadline::new(&clock, Duration::from_secs(1)).expect("deadline");
+            let err = connect_with_deadline_using(
+                "ignored.invalid",
+                0,
+                Some(&deadline),
+                64,
+                None,
+                move |_host, _port| Err(std::io::Error::new(kind, "lookup fault")),
+            )
+            .expect_err("lookup fault must fail");
+            assert!(
+                matches!(err, KeError::PhaseTimeout(phase) if phase == expected),
+                "expected PhaseTimeout({expected:?}) for {kind:?}, got {err:?}",
+            );
+        }
+    }
+
+    /// Pin the mapping from typed [`DnsError`] variants into `KeError`
+    /// so `From<KeError> for NtsError` in `api/nts.rs` preserves the
+    /// difference between pool saturation, worker-spawn refusal,
+    /// deadline expiry, and a real lookup failure.
     #[test]
     fn dns_error_to_ke_translates_each_variant() {
         match dns_error_to_ke(DnsError::Saturation("full".into())) {
@@ -3340,7 +3364,7 @@ mod error_translation {
     /// and custom-roots failures, so the prefix was inaccurate for the
     /// latter; `PlatformOnly`-specific context is now embedded inside
     /// the inner message by the two call sites in
-    /// `build_tls_config_inner`. Pins the user-facing diagnostic
+    /// `build_tls_config_dispatch`. Pins the user-facing diagnostic
     /// contract for nts-o88.
     #[test]
     fn ke_error_display_trust_backend_unavailable_omits_platform_only_prefix() {
@@ -3441,7 +3465,7 @@ mod streaming_read {
     /// 65,536-octet (`64 KiB`) floor and match the codec ceiling
     /// [`crate::nts::records::MAX_MESSAGE_BYTES`], so every valid message up
     /// to 64 KiB passes both layers while oversized streams are rejected
-    /// mid-read in [`read_to_end_capped`] before
+    /// mid-read in [`read_ke_message_capped`] before
     /// [`super::records::parse_message`] runs.
     #[test]
     fn nts_ke_read_budget_meets_rfc8915_and_matches_codec_ceiling() {
@@ -3487,7 +3511,7 @@ mod streaming_read {
     /// accumulator grows past the budget, with the overshoot length
     /// surfaced in the diagnostic. Drives the cap-decision helper
     /// over a 100 KB body in 4 KiB chunks (matching the chunk size in
-    /// [`read_to_end_capped`]) so the assertion exercises the same
+    /// [`read_ke_message_capped`]) so the assertion exercises the same
     /// stride pattern the streaming loop uses, and pins both the
     /// trip-point (the chunk that crosses the budget) and the early-
     /// return semantics (no further chunks consumed once the cap is
@@ -6024,7 +6048,7 @@ pub(crate) mod loopback_preferred_aeads {
         server.join().expect("revoked loopback server");
     }
 
-    /// End-to-end loopback regression for `read_to_end_capped`: once the
+    /// End-to-end loopback regression for `read_ke_message_capped`: once the
     /// TLS 1.3 handshake and ALPN check have succeeded, a post-handshake
     /// TLS record failure (here a corrupt encrypted application-data
     /// record triggering `rustls::Error::DecryptError`) flows through
@@ -6059,7 +6083,7 @@ pub(crate) mod loopback_preferred_aeads {
             }
             // Handshake and client request write have finished; inject a
             // corrupt TLS 1.3 application-data record directly on the
-            // socket so `read_to_end_capped` hits `DecryptError`.
+            // socket so `read_ke_message_capped` hits `DecryptError`.
             let mut corrupt_record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
             corrupt_record.extend_from_slice(&[0xAA; 32]);
             tcp.write_all(&corrupt_record)

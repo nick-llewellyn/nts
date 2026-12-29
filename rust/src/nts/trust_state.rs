@@ -18,7 +18,7 @@
 //!    backend is recorded, so consumers that want trend visibility should
 //!    read the four cumulative counters in (2) rather than this field.
 //!
-//! 2. Four cumulative counters — one per [`InternalTrustBackend`]
+//! 2. Four cumulative counters — one per [`KeTrustBackend`]
 //!    variant — bumped on every `record_default_backend` call (every
 //!    completed default-singleton session checkout before NTP, or
 //!    warm-cookies result; calls that fail before checkout or warm-up do
@@ -52,7 +52,7 @@
 //! `Release` on store and `Acquire` on
 //! `ProcessTrustState::android_platform_init_succeeded` (Android/test-only;
 //! intra-doc link omitted to keep private-item rustdoc warning-free on
-//! non-Android targets) so Android's `build_tls_config_inner` establishes a
+//! non-Android targets) so Android's `build_tls_config_android_with` establishes a
 //! happens-before edge with `ANDROID_VERIFIER` initialization before
 //! invoking the platform verifier.
 //! Per-counter monotonicity holds (the platform-init flag never
@@ -71,12 +71,12 @@ const BACKEND_PLATFORM_WITH_HYBRID_FALLBACK: u8 = 2;
 const BACKEND_WEBPKI_ROOTS: u8 = 3;
 const BACKEND_CUSTOM: u8 = 4;
 
-/// Local mirror of [`crate::api::nts::TrustBackend`] used only as the
-/// argument to [`ProcessTrustState::record_default_backend`]. The
-/// public enum lives in `api::nts` so it can be FRB-mirrored into
+/// Local mirror of [`crate::api::nts::TrustBackend`] shared by
+/// handshake attribution and [`ProcessTrustState::record_default_backend`].
+/// The public enum lives in `api::nts` so it can be FRB-mirrored into
 /// Dart; this enum exists in the protocol-internal `nts` module so
-/// the trust-state recording path does not introduce a circular
-/// dependency on the public API surface.
+/// protocol and trust-state paths avoid a circular dependency on the
+/// public API surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeTrustBackend {
     Platform,
@@ -173,7 +173,7 @@ impl ProcessTrustState {
     /// Uses `Release` ordering paired with the `Acquire` load in
     /// `Self::android_platform_init_succeeded` (Android/test-only; intra-doc
     /// link omitted for non-Android private-item rustdoc) so any thread that
-    /// observes `true` in `ke.rs::build_tls_config_inner` also observes
+    /// observes `true` in `ke.rs::build_tls_config_android_with` also observes
     /// the initialized `ANDROID_VERIFIER` bridge.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn record_android_init_success(&self) {

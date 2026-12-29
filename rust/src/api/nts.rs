@@ -2065,9 +2065,16 @@ struct HandshakeSlotOk {
 /// Classification of a singleflight failure published on [`HandshakeSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotFailureKind {
+    /// Post-bootstrap or definitive failure; reusable when ready.
     Final,
+    /// Failure observed before Android JNI bootstrap completed; excluded
+    /// from post-bootstrap reuse so a successor retries with platform trust.
     PreAndroidInit,
+    /// Failure eligible to retry through `post_init_successor` once Android
+    /// JNI bootstrap finishes (not overwritten by `with_pre_android_init`).
     RetryOnAndroidInit,
+    /// Retry leader expired before attempting a handshake; eligible waiters
+    /// with remaining budget replace this successor instead of inheriting it.
     NoAttemptDeadline,
 }
 
@@ -2208,8 +2215,9 @@ struct HandshakeSlot {
     /// joined; already-completed successors are reused only when
     /// `can_reuse_completed()` reports that Android JNI bootstrap is ready and
     /// the completed result is a genuine post-bootstrap outcome — excluding
-    /// `retire_on_android_platform_init` successes, `pre_android_init`
-    /// failures, and `no_attempt_deadline` failures (see
+    /// `retire_on_android_platform_init` successes,
+    /// [`SlotFailureKind::PreAndroidInit`] failures, and
+    /// [`SlotFailureKind::NoAttemptDeadline`] failures (see
     /// [`Self::can_join_as_successor`]) — so delayed post-bootstrap siblings
     /// share one outcome without inheriting pre-bootstrap outcomes, expired
     /// no-attempt timeouts, or (in a never-ready process) a shorter-deadline
@@ -2224,7 +2232,8 @@ struct HandshakeSlot {
     /// `retry_origin` in `SessionTable::elect_or_join`). Preserving this
     /// provenance lets a caller that joined this slot directly via
     /// `inflight[key]` (with no `retry_origin` of its own) use the slot as its
-    /// retry origin if the retry leader hits `no_attempt_deadline`, without
+    /// retry origin if the retry leader hits
+    /// [`SlotFailureKind::NoAttemptDeadline`], without
     /// broadening retry eligibility to unrelated non-retry slots.
     retry_successor: bool,
 }
@@ -3440,7 +3449,7 @@ fn android_platform_init_ready() -> bool {
 /// lives in [`OFFERED_AEAD_IDS`] (in `crate::nts::ke`) — adding or removing an
 /// algorithm requires a single-site edit there, and the cross-surface invariant
 /// tests in that module catch any drift between the offered list, the
-/// `aead_key_len` lookup table, and the `AeadKey::from_keying_material`
+/// `AeadKey::key_len` lookup table, and the `AeadKey::from_keying_material`
 /// constructor at CI time.
 ///
 /// Returns the `Session` together with the per-phase wall-clock
@@ -3870,8 +3879,9 @@ impl SessionTable {
     /// chain starting from `prev` under `self.inflight`:
     /// - If any slot along the chain is still in-flight — or already completed
     ///   with a genuine post-bootstrap outcome (not
-    ///   `retire_on_android_platform_init`, `pre_android_init`, or
-    ///   `no_attempt_deadline`) and `can_reuse_completed()` reports that
+    ///   `retire_on_android_platform_init`,
+    ///   [`SlotFailureKind::PreAndroidInit`], or
+    ///   [`SlotFailureKind::NoAttemptDeadline`]) and `can_reuse_completed()` reports that
     ///   Android JNI bootstrap is ready — flattens every visited node onto
     ///   that slot and joins it directly, so delayed waiters from earlier
     ///   pre-bootstrap rounds (`S0 → S1 → S2`) still share `S2` instead of
@@ -4179,10 +4189,10 @@ impl SessionTable {
     /// `retire_on_android_platform_init` is dropped on checkout, and any
     /// waiter that wakes from a retirable pre-bootstrap outcome (either a
     /// `retire_on_android_platform_init` success or a policy-eligible
-    /// `retry_on_android_platform_init` error) retries within its original
+    /// [`SlotFailureKind::RetryOnAndroidInit`] error) retries within its original
     /// `deadline` through a shared successor slot retained on the completed
     /// slot (`post_init_successor`). If a retry leader expires before
-    /// attempting a handshake (`no_attempt_deadline`), eligible waiters with
+    /// attempting a handshake ([`SlotFailureKind::NoAttemptDeadline`]), eligible waiters with
     /// remaining budget replace that successor rather than inheriting the
     /// expired caller's timeout.
     #[expect(
@@ -4441,9 +4451,10 @@ impl SessionTable {
     ///
     /// A post-bootstrap waiter (`is_android_init_ready() == true`) that wakes
     /// from a retirable pre-bootstrap outcome (`retire_on_android_platform_init`
-    /// on `Ok` or policy-eligible `retry_on_android_platform_init` on `Err`)
+    /// on `Ok` or policy-eligible [`SlotFailureKind::RetryOnAndroidInit`] on `Err`)
     /// retries within its original `deadline` through the completed slot's
-    /// shared `post_init_successor` (replacing a `no_attempt_deadline`
+    /// shared `post_init_successor` (replacing a
+    /// [`SlotFailureKind::NoAttemptDeadline`]
     /// successor if the prior retry leader expired before attempting a
     /// handshake), rather than returning stale pre-bootstrap results or
     /// rejecting valid `BundledOnly`/`Custom` outcomes.
@@ -5657,7 +5668,7 @@ where
     // serialises the header, the unique identifier, the cookie and its
     // placeholders before sealing them under the C2S key into the
     // authenticator; and the `set_write_timeout` re-arm in
-    // `arm_send_against_call_deadline` below. Neither blocks on I/O —
+    // `UdpDeadline::arm_write` below. Neither blocks on I/O —
     // the build and seal are memcpy-scale over a packet of a few hundred
     // bytes, the re-arm is a single non-blocking syscall — so the peer
     // delay δ = (T4−T1)−(T3−T2) no longer carries the UDP setup interval
@@ -5688,7 +5699,7 @@ where
     // worker can be preempted across it, so the bind-time value is
     // stale by an unbounded amount. Short-circuits to `Timeout(Ntp)`
     // rather than putting a packet on the wire once the budget is
-    // spent. See `arm_send_against_call_deadline`.
+    // spent. See `UdpDeadline::arm_write`.
     udp_deadline
         .arm_write(&socket)
         .map_err(attribute_post_handshake)?;

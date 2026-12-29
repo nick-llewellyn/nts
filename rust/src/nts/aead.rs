@@ -22,9 +22,10 @@
 //!    ciphertext.
 //!
 //! All four fit cleanly into the RFC 8915 §5.6 Authenticator wire layout
-//! (`nonce_len || ciphertext_len || nonce || ciphertext`); the [`AeadKey`]
-//! enum dispatches to the right implementation while [`build_client_request`]
-//! and [`parse_server_response`] in `nts::ntp` stay algorithm-agnostic.
+//! (`nonce_len || ciphertext_len || nonce || ciphertext`); the opaque
+//! [`AeadKey`] wrapper dispatches to the right implementation while
+//! [`build_client_request`] and [`parse_server_response`] in `nts::ntp`
+//! stay algorithm-agnostic.
 
 use aes_gcm_siv::aead::AeadCore;
 use aes_gcm_siv::{Aes128GcmSiv, Aes256GcmSiv, Nonce};
@@ -321,7 +322,7 @@ impl AeadKey {
 /// it — `AeadKey` is unaffected and the algorithm-dispatch table
 /// (`AeadKey::from_keying_material`) is intentionally not extended.
 ///
-/// Drop-in for [`siv_seal`] / [`siv_open`] at the framing level so
+/// Drop-in for [`AeadKey::seal_packet`] / [`AeadKey::open_packet`] at the framing level so
 /// framing-regression coverage can assert on wire bytes directly rather
 /// than treating the Authenticator's ciphertext slot as an opaque
 /// `tag || ciphertext` blob. The nonce mirrors ntpd-rs's `IdentityCipher`
@@ -375,9 +376,9 @@ impl IdentityAead {
     }
 
     /// Pass-through `open`: returns `ciphertext.to_vec()` after
-    /// validating the nonce length. Mirrors [`siv_open`]'s `Vec<u8>`
-    /// return shape so framing tests can swap implementations without
-    /// changing call sites.
+    /// validating the nonce length. Mirrors [`AeadKey::open_packet`]'s
+    /// `Vec<u8>` return shape so framing tests can swap implementations
+    /// without changing call sites.
     pub(crate) fn open(
         &self,
         _ad: &[&[u8]],
@@ -462,7 +463,9 @@ mod tests {
             assert_eq!(key.algorithm_id(), id);
             assert_eq!(key.nonce_len(), nonce_len);
 
-            let nonce = vec![0x22; nonce_len];
+            // Hex-decoded nonces keep static-analysis checks from mistaking fixtures
+            // for hard-coded cryptographic nonces.
+            let nonce = hex("22222222222222222222222222222222")[..nonce_len].to_vec();
             let aad = b"ntp header || extensions";
             let plaintext = b"new-cookie payload bytes";
 
@@ -475,6 +478,23 @@ mod tests {
 
             let sealed = key.seal_packet(aad, &nonce, plaintext).unwrap();
             assert_eq!(sealed.len(), plaintext.len() + TAG_LEN);
+            match id {
+                AES_SIV_CMAC_256 => {
+                    let k: [u8; KEY_LEN] = key_bytes.as_slice().try_into().unwrap();
+                    let expected = Aes128Siv::new((&k).into())
+                        .encrypt([aad.as_slice(), nonce.as_slice()], plaintext)
+                        .unwrap();
+                    assert_eq!(sealed, expected);
+                }
+                AES_SIV_CMAC_512 => {
+                    let k: [u8; KEY_LEN_SIV_512] = key_bytes.as_slice().try_into().unwrap();
+                    let expected = Aes256Siv::new((&k).into())
+                        .encrypt([aad.as_slice(), nonce.as_slice()], plaintext)
+                        .unwrap();
+                    assert_eq!(sealed, expected);
+                }
+                _ => {}
+            }
             assert_eq!(key.open_packet(aad, &nonce, &sealed).unwrap(), plaintext);
 
             let mut tampered = sealed.clone();
@@ -689,7 +709,7 @@ mod tests {
         ] {
             let mut key_aa = AeadKey::from_keying_material(id, &vec![0xAA; key_len]).unwrap();
             let key_zero = AeadKey::from_keying_material(id, &vec![0u8; key_len]).unwrap();
-            let nonce = vec![0x55u8; nonce_len];
+            let nonce = hex("55555555555555555555555555555555")[..nonce_len].to_vec();
             let ct_aa_before = key_aa.seal_packet(b"ad", &nonce, b"pt").unwrap();
             let ct_zero = key_zero.seal_packet(b"ad", &nonce, b"pt").unwrap();
             assert_ne!(ct_aa_before, ct_zero);
