@@ -1,10 +1,10 @@
-//! Single-server NTS cookie store (RFC 8915 §6).
+//! Single-server NTS cookie store (RFC 8915 §5.7).
 //!
 //! Holds one bounded FIFO queue. Each `nts_query` spends one cookie via
 //! [`CookieJar::take`] and ingests fresh cookies from the response via
-//! [`CookieJar::put_many`]. RFC 8915 §6 mandates that cookies be used at
-//! most once and that clients keep "no more than 8 unused cookies" per server
-//! to bound exposure if the host's KE state is later compromised.
+//! [`CookieJar::put_many`]. RFC 8915 §5.7 advises clients to avoid reusing
+//! cookies (for privacy/unlinkability; see §9.1) and target a pool of eight
+//! unused cookies per server.
 //!
 //! The jar holds cookies for exactly one server because its sole owner —
 //! `crate::api::nts::Session` — is itself 1:1 with a negotiated
@@ -17,11 +17,11 @@ use std::num::NonZeroUsize;
 
 use zeroize::Zeroizing;
 
-/// Default jar capacity. RFC 8915 §6 advises clients keep at most 8
-/// unused cookies per server to bound exposure if KE state is later
-/// compromised; this matches the cap several public deployments (e.g.
+/// Default jar capacity. RFC 8915 §5.7 targets a pool of 8 unused cookies
+/// per server; this matches the cap several public deployments (e.g.
 /// Cloudflare) deliver in the initial KE response. The count returned by any
-/// given server is per RFC 8915 §4 a matter of server policy.
+/// given server is per RFC 8915 §4.1.6 a matter of server policy (servers
+/// SHOULD send at least one and MAY send up to eight).
 pub const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// Hard cap on a single cookie's length, in octets.
@@ -52,7 +52,8 @@ pub const MAX_COOKIE_LEN: usize = 512;
 /// Eviction is FIFO: when the queue is at capacity, the oldest cookie is
 /// dropped to make room for the newest. `take` also pops from the front so
 /// the oldest cookie in the pool is spent first; combined this means a cookie
-/// is either spent or evicted (never reused), satisfying RFC 8915 §6.
+/// is either spent or evicted (never reused), satisfying RFC 8915 §5.7's
+/// single-use guidance.
 ///
 /// The jar holds one queue rather than a host-keyed map because its only
 /// owner, `crate::api::nts::Session`, is 1:1 with a negotiated

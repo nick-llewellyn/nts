@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 /// capping at 64 KiB satisfies the RFC floor while bounding memory use.
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 
-/// Record-type identifiers from the IANA registry (RFC 8915 §7.5).
+/// Record-type identifiers from the IANA registry (RFC 8915 §7.6).
 pub mod record_type {
     pub const END_OF_MESSAGE: u16 = 0;
     pub const NEXT_PROTOCOL: u16 = 1;
@@ -26,7 +26,7 @@ pub mod record_type {
     pub const NTPV4_PORT: u16 = 7;
 }
 
-/// IANA "Network Time Security Next Protocols" registry (RFC 8915 §7.6).
+/// IANA "Network Time Security Next Protocols" registry (RFC 8915 §7.7).
 pub const NEXT_PROTO_NTPV4: u16 = 0;
 
 /// IANA "AEAD Algorithm" registry — the IDs we either support or recognize.
@@ -1008,7 +1008,7 @@ mod tests {
         }
 
         // EndOfMessage as the sole record under both critical
-        // settings. RFC 8915 §4 says the EOM record SHOULD have the
+        // settings. RFC 8915 §4.1.1 requires the EOM record to have the
         // critical bit set; the codec must preserve whichever bit the
         // peer sent so the validation layer can apply policy.
         for critical in [true, false] {

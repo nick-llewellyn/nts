@@ -29,7 +29,7 @@ class NtsServerSpec {
   final String host;
 
   /// TCP port; pass `4460` (the IANA-assigned NTS-KE default,
-  /// RFC 8915 §6) unless the deployment overrides it.
+  /// RFC 8915 §4 / §7.1) unless the deployment overrides it.
   final int port;
 
   /// Construct a spec for `host:port`.
@@ -773,6 +773,16 @@ enum TrustMode {
   /// downloads without causing a timeout can still get a revoked
   /// certificate accepted under this mode.
   ///
+  /// **Revocation on other platforms:** Active fail-closed revocation
+  /// checking is Android-specific. On iOS/macOS (`Security.framework`
+  /// default SSL policy without `SecPolicyCreateRevocation`), Windows
+  /// (end-entity checks with
+  /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, which soft-fail
+  /// unknown/unreachable status), and Linux (`rustls-native-certs` +
+  /// `WebPkiServerVerifier`, no CRL or OCSP checking), revoked
+  /// certificates are not guaranteed to be rejected. See the README's
+  /// "Certificate revocation by platform" table for details.
+  ///
   /// **Security note:** Platform-managed trust stores on corporate
   /// or MDM-managed devices routinely include inspection CA
   /// certificates. If one is present, a TLS-inspection appliance
@@ -810,6 +820,18 @@ enum TrustMode {
   ///    reachable only via [TrustMode.platformWithFallback] (the
   ///    default).
   ///
+  /// **Revocation scope:** `platformOnly` prevents silent fallback to
+  /// `webpki-roots` (and on Android fails closed when revocation cannot
+  /// be checked), but it does **not** guarantee rejecting revoked
+  /// certificates on other platforms: iOS and macOS use Apple's default
+  /// SSL policy without `SecPolicyCreateRevocation` (iOS was observed
+  /// accepting a revoked public CA demo certificate under
+  /// `platformOnly`), Windows checks end-entity revocation with
+  /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS` (soft-failing
+  /// unknown/unreachable status), and Linux performs no CRL or OCSP
+  /// checking. See the README's "Certificate revocation by platform"
+  /// table for details.
+  ///
   /// **Security note:** `platformOnly` still consults the platform
   /// trust store and is therefore exposed to TLS-inspection
   /// appliances in the same way as [TrustMode.platformWithFallback].
@@ -820,8 +842,8 @@ enum TrustMode {
   platformOnly,
 
   /// Validates exclusively against the bundled `webpki-roots`
-  /// static set. No platform-store consultation and no silent
-  /// fallback.
+  /// static set. No platform-store consultation, no revocation
+  /// checking (neither CRL nor OCSP), and no silent fallback.
   ///
   /// Because the anchor set is fixed at library build time and
   /// does not include any CA the platform or an MDM profile may
@@ -840,7 +862,7 @@ enum TrustMode {
   /// Validates exclusively against caller-supplied root
   /// certificates (PEM or DER), passed as `customRoots` on the
   /// [NtsClient] constructor. No platform-store or bundled-roots
-  /// consultation.
+  /// consultation, and no revocation checking (neither CRL nor OCSP).
   ///
   /// Appropriate for on-premise or private-CA deployments where
   /// neither the platform store nor `webpki-roots` contains the

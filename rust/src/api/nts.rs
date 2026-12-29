@@ -78,7 +78,7 @@ use crate::nts::ke::{
 };
 use crate::nts::ntp::{build_client_request, parse_server_response, ClientRequest, NtpError};
 
-/// IANA-assigned NTS-KE port (RFC 8915 §6).
+/// IANA-assigned NTS-KE port (RFC 8915 §4 / §7.1).
 pub const DEFAULT_KE_PORT: u16 = 4460;
 
 /// Default UDP/TLS timeout when the caller passes 0.
@@ -106,8 +106,8 @@ const MAX_VERIFICATION_TIME_MS: i64 = 253_402_300_799_000;
 pub struct NtsServerSpec {
     /// Hostname for TLS SNI and certificate validation.
     pub host: String,
-    /// TCP port; pass `4460` (the IANA-assigned NTS-KE default, RFC 8915 §6)
-    /// unless the deployment overrides it.
+    /// TCP port; pass `4460` (the IANA-assigned NTS-KE default,
+    /// RFC 8915 §4 / §7.1) unless the deployment overrides it.
     pub port: u16,
 }
 
@@ -1183,6 +1183,14 @@ pub enum TrustMode {
     /// does not check revocation, so an attacker who can immediately
     /// break CRL or OCSP downloads without causing a timeout can still
     /// get a revoked certificate accepted under this mode.
+    ///
+    /// Active fail-closed revocation checking is Android-specific. On
+    /// iOS/macOS (`Security.framework` default SSL policy without
+    /// `SecPolicyCreateRevocation`), Windows (end-entity checks with
+    /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, soft-failing
+    /// unknown/unreachable status), and Linux (`rustls-native-certs` +
+    /// `WebPkiServerVerifier`, no CRL or OCSP checking), revoked
+    /// certificates are not guaranteed to be rejected.
     PlatformWithFallback,
     /// Refuses every silent fallback to the `webpki-roots` static
     /// bundle. Use when a pinned corporate CA or an MDM-installed
@@ -1209,10 +1217,21 @@ pub enum TrustMode {
     ///    [`TrustBackend::PlatformWithHybridFallback`]; that backend
     ///    is reachable only via [`TrustMode::PlatformWithFallback`]
     ///    (the default).
+    ///
+    /// `PlatformOnly` prevents silent fallback to `webpki-roots` (and
+    /// on Android fails closed when revocation cannot be checked), but
+    /// does not guarantee rejecting revoked certificates on other
+    /// platforms: iOS and macOS use Apple's default SSL policy without
+    /// `SecPolicyCreateRevocation`, Windows soft-fails unknown
+    /// revocation status via
+    /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, and Linux
+    /// performs no CRL or OCSP checking.
     PlatformOnly,
-    /// Webpki-roots static bundle only; no platform-store consultation at all.
+    /// Webpki-roots static bundle only; no platform-store consultation
+    /// and no revocation checking (neither CRL nor OCSP).
     BundledOnly,
-    /// Caller-supplied custom root certificates in PEM or DER format.
+    /// Caller-supplied custom root certificates in PEM or DER format;
+    /// no revocation checking (neither CRL nor OCSP).
     Custom(Vec<u8>),
 }
 
@@ -5774,12 +5793,12 @@ pub fn nts_query(
 /// Both byte-buffers are filled from `getrandom::fill`, which
 /// the `getrandom` crate maps to the OS CSPRNG (`getentropy(2)` on
 /// macOS/iOS, `getrandom(2)` on Linux/Android, `BCryptGenRandom` on
-/// Windows). RFC 8915 §5.6 requires the UID be unpredictable; a
-/// regression that swapped this call site for a constant-bytes stub
-/// during debugging — or `getrandom` itself selecting a broken
-/// backend at build time — would silently lose §5.6 replay
-/// protection because the UID echo check in `parse_server_response`
-/// would still match.
+/// Windows). RFC 8915 §5.3 and §5.7 require the UID to be
+/// unpredictable; a regression that swapped this call site for a
+/// constant-bytes stub during debugging — or `getrandom` itself
+/// selecting a broken backend at build time — would silently lose
+/// §5.3/§5.7 replay protection because the UID echo check in
+/// `parse_server_response` would still match.
 ///
 /// Returns `NtsError::Internal` (with the underlying `getrandom`
 /// diagnostic preserved verbatim) on the unreachable-in-practice

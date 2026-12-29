@@ -1215,7 +1215,8 @@ mod validate_response {
         assert!(p.ntpv4_server_record);
     }
 
-    /// RFC 8915 §4.1.3 — Warning records are advisory: the handshake
+    /// Deliberate deviation from RFC 8915 §4.1.4 — Warning records are
+    /// collected rather than treated as fatal errors: the handshake
     /// still succeeds, and the codes must reach the caller rather than
     /// being dropped by the record walk. The response also carries a
     /// Server record, so the two host values this function produces
@@ -1860,7 +1861,7 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.4 — unknown non-critical records MUST be ignored
+    /// RFC 8915 §4 — unknown non-critical records MUST be ignored
     /// (the response remains valid). The diagnostic-logging change in
     /// nts-b8x must not alter that behaviour: a well-formed response
     /// carrying a single unknown non-critical record must still parse

@@ -36,7 +36,7 @@ pub const MIN_REQUEST_COOKIE_LEN: usize = EXT_MIN_TOTAL - EXT_HEADER_LEN;
 /// RFC 5905 §7.3 extension-field header length (Field Type + Length).
 pub const EXT_HEADER_LEN: usize = 4;
 
-/// IANA "NTPv4 Extension Field Types" registry (RFC 8915 §7.3-§7.4).
+/// IANA "NTPv4 Extension Field Types" registry (RFC 8915 §7.5).
 pub mod ext_type {
     pub const UNIQUE_IDENTIFIER: u16 = 0x0104;
     pub const NTS_COOKIE: u16 = 0x0204;

@@ -318,6 +318,25 @@ tarball.
   and surfacing unrecognized Warning codes rather than failing the
   handshake is an intentional deviation from RFC 8915 §4.1.4
   ([#545](https://github.com/nick-llewellyn/nts/pull/545)).
+- **Documented per-platform certificate revocation behaviour, paths
+  that drop NTS-sized UDP packets, and corrected RFC 8915 section
+  citations.** `README.md`, `ARCHITECTURE.md`, and `TrustMode` API docs
+  now state what each supported platform's verifier actually asks of the
+  OS for certificate revocation (Android checks end-entity CRL/OCSP
+  actively within the call deadline; iOS/macOS use Apple's default SSL
+  policy without `SecPolicyCreateRevocation` and do not guarantee
+  rejecting revoked certificates even under `TrustMode.platformOnly`;
+  Windows checks end-entity revocation with
+  `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, soft-failing unknown
+  or unreachable status in both platform modes; Linux loads OS roots
+  into `WebPkiServerVerifier` with no CRL or OCSP checking;
+  `bundledOnly` and `custom` do not check revocation on any platform).
+  `README.md` also documents how to recognise networks that drop
+  NTS-sized NTP packets (key exchange succeeds while every NTP query
+  times out with `TimeoutPhase.ntp`, varying by network) and advises
+  configuring a second server, and inaccurate RFC 8915 section numbers
+  across API docs, code comments, and `ARCHITECTURE.md` have been
+  corrected.
 
 ### Changed
 
