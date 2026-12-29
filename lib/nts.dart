@@ -88,8 +88,10 @@ export 'src/api/clock.dart';
 // conversion hooks; none of them is for consumers.
 export 'src/api/strict_clock.dart'
     hide
+        abiMismatchMessage,
         attributeStrictReceipt,
         clockBackendFromFfi,
+        isAbiDecodeFailure,
         noteStrictClockBridgeReset,
         strictClockErrorFromFfi;
 

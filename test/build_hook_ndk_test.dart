@@ -54,44 +54,33 @@ String sourceProperties(String revision) =>
 
 void main() {
   group('androidNdkRoot', () {
-    test('resolves the root from an NDK clang path', () {
-      expect(
-        androidNdkRoot(
-          Uri.file(
-            '/opt/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/'
-            'darwin-x86_64/bin/aarch64-linux-android35-clang',
-          ),
-        ),
-        Uri.file('/opt/sdk/ndk/28.2.13676358/'),
-      );
-    });
-
     // The SDK passes the plain driver; `native_toolchain_rust` derives
     // the triple-prefixed one from it. Both shapes reach this hook
     // depending on which side of that derivation is being read.
-    test('resolves the root from an unprefixed clang path', () {
-      expect(
-        androidNdkRoot(
-          Uri.file(
-            '/opt/sdk/ndk/30.0.16138531/toolchains/llvm/prebuilt/'
+    for (final (name, clangPath, expectedRoot) in const [
+      (
+        'resolves the root from an NDK clang path',
+        '/opt/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/'
+            'darwin-x86_64/bin/aarch64-linux-android35-clang',
+        '/opt/sdk/ndk/28.2.13676358/',
+      ),
+      (
+        'resolves the root from an unprefixed clang path',
+        '/opt/sdk/ndk/30.0.16138531/toolchains/llvm/prebuilt/'
             'darwin-x86_64/bin/clang',
-          ),
-        ),
-        Uri.file('/opt/sdk/ndk/30.0.16138531/'),
-      );
-    });
-
-    test('resolves the root from a Windows-suffixed clang path', () {
-      expect(
-        androidNdkRoot(
-          Uri.file(
-            '/c/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/'
+        '/opt/sdk/ndk/30.0.16138531/',
+      ),
+      (
+        'resolves the root from a Windows-suffixed clang path',
+        '/c/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/'
             'windows-x86_64/bin/armv7a-linux-androideabi35-clang.cmd',
-          ),
-        ),
-        Uri.file('/c/sdk/ndk/28.2.13676358/'),
-      );
-    });
+        '/c/sdk/ndk/28.2.13676358/',
+      ),
+    ]) {
+      test(name, () {
+        expect(androidNdkRoot(Uri.file(clangPath)), Uri.file(expectedRoot));
+      });
+    }
 
     // Every one of these must fail open rather than guess: a compiler
     // that is not an NDK clang has no revision to read, and breaking

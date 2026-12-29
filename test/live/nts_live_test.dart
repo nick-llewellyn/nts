@@ -511,38 +511,19 @@ void main() {
         String label,
         Future<NtsTimeSample> Function() op,
       ) async {
-        const attempts = 3;
-        for (var attempt = 1; ; attempt++) {
-          try {
-            await op();
-            fail('$label: expected certificate-validity NtsErrorKeProtocol');
-          } on NtsErrorKeProtocol catch (e) {
-            if (e.message.contains('invalid peer certificate')) return e;
-            fail(
-              '$label: expected certificate failure, got protocol error: $e',
-            );
-          } on NtsErrorNetwork catch (e) {
-            if (attempt >= attempts) {
-              fail(
-                '$label: expected certificate failure, got transport '
-                'error: $e',
-              );
-            }
-            stderr.writeln(
-              '$label: transient transport error on attempt '
-              '$attempt/$attempts: $e; retrying',
-            );
-            await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
-          } on NtsErrorTimeout catch (e) {
-            if (attempt >= attempts) {
-              fail('$label: timed out waiting for certificate failure: $e');
-            }
-            stderr.writeln(
-              '$label: transient timeout on attempt $attempt/$attempts: '
-              '$e; retrying',
-            );
-            await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
-          }
+        try {
+          await _queryWithRetry(label, op);
+          fail('$label: expected certificate-validity NtsErrorKeProtocol');
+        } on NtsErrorKeProtocol catch (e) {
+          if (e.message.contains('invalid peer certificate')) return e;
+          fail('$label: expected certificate failure, got protocol error: $e');
+        } on NtsErrorNetwork catch (e) {
+          fail(
+            '$label: expected certificate failure, got transport '
+            'error: $e',
+          );
+        } on NtsErrorTimeout catch (e) {
+          fail('$label: timed out waiting for certificate failure: $e');
         }
       }
 

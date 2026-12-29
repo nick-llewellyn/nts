@@ -164,23 +164,20 @@ Map<String, String> appleDeploymentTargetEnv(
   Map<String, String>? environment,
 }) {
   final env = environment ?? Platform.environment;
-  if (codeConfig.targetOS == OS.iOS) {
-    final existing = env['IPHONEOS_DEPLOYMENT_TARGET'];
-    if (existing != null && existing.isNotEmpty) return const {};
-    final version = codeConfig.iOS.deploymentVersion;
-    if (version.major <= 0) return const {};
-    return {
-      'IPHONEOS_DEPLOYMENT_TARGET': _formatAppleDeploymentVersion(version),
-    };
-  }
-  if (codeConfig.targetOS == OS.macOS) {
-    final existing = env['MACOSX_DEPLOYMENT_TARGET'];
-    if (existing != null && existing.isNotEmpty) return const {};
-    final version = codeConfig.macOS.deploymentVersion;
-    if (version.major <= 0) return const {};
-    return {'MACOSX_DEPLOYMENT_TARGET': _formatAppleDeploymentVersion(version)};
-  }
-  return const {};
+  final target = switch (codeConfig.targetOS) {
+    OS.iOS => ('IPHONEOS_DEPLOYMENT_TARGET', codeConfig.iOS.deploymentVersion),
+    OS.macOS => (
+      'MACOSX_DEPLOYMENT_TARGET',
+      codeConfig.macOS.deploymentVersion,
+    ),
+    _ => null,
+  };
+  if (target == null) return const {};
+  final (envKey, version) = target;
+  final existing = env[envKey];
+  if (existing != null && existing.isNotEmpty) return const {};
+  if (version.major <= 0) return const {};
+  return {envKey: _formatAppleDeploymentVersion(version)};
 }
 
 String _formatAppleDeploymentVersion(AppleVersion version) => version.patch > 0

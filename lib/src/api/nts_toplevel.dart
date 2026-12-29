@@ -191,46 +191,13 @@ Future<NtsTimeSample> ntsQuery({
   int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
   VerificationTime? verificationTime,
   StrictClockContext? context,
-}) => _defaultQuery(
+}) => _dispatchQuery(
   spec: spec,
   timeout: timeout,
   dnsConcurrencyCap: dnsConcurrencyCap,
   bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-);
-
-// [ntsQuery] with the per-attempt limit `getTime` needs; see `_dispatch`.
-Future<NtsTimeSample> _defaultQuery({
-  required NtsServerSpec spec,
-  required Duration timeout,
-  required int dnsConcurrencyCap,
-  required int bridgeConcurrencyCap,
-  required VerificationTime? verificationTime,
-  required StrictClockContext? context,
-  Duration? attemptLimit,
-}) => _dispatch(
-  spec: spec,
-  timeout: timeout,
-  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
-  verificationTime: verificationTime,
-  context: context,
-  attemptLimit: attemptLimit,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
-      _publicSample(
-        budget != null
-            ? await budget.queryDefault(
-                spec: ffiSpec,
-                dnsConcurrencyCap: dnsConcurrencyCap,
-                verificationTime: ffiVerificationTime,
-              )
-            : await ffi.ntsQuery(
-                spec: ffiSpec,
-                timeoutMs: ffiTimeoutMs,
-                dnsConcurrencyCap: dnsConcurrencyCap,
-                verificationTime: ffiVerificationTime,
-              ),
-      ),
 );
 
 /// One-call "give me the correct time" convenience built on
@@ -396,37 +363,47 @@ Future<NtsSyncedTime> ntsGetTime({
   List<int>? customRoots,
   CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   VerificationTime? verificationTime,
+}) => _withCallScopedClient(
+  spec: spec,
+  trustMode: trustMode,
+  customRoots: customRoots,
+  cryptoPolicy: cryptoPolicy,
+  verificationTime: verificationTime,
+  body: (resolved, client) =>
+      _getTimeWithResolved(spec: spec, resolved: resolved, client: client),
+);
+
+Future<T> _withCallScopedClient<T>({
+  required NtsServerSpec spec,
+  required TrustMode trustMode,
+  required List<int>? customRoots,
+  required CryptoPolicy cryptoPolicy,
+  required VerificationTime? verificationTime,
+  required Future<T> Function(
+    _ResolvedVerificationTime? resolved,
+    NtsClient? client,
+  )
+  body,
 }) async {
-  // Validate ahead of the branch below so an out-of-range spec is
-  // reported before the pair-validation the NtsClient factory would
-  // raise first. `_getTimeFor` re-runs the same checks on both paths.
-  _validateGetTime(spec: spec, verificationTime: verificationTime);
-  if (trustMode != TrustMode.platformWithFallback ||
-      customRoots != null ||
-      cryptoPolicy != CryptoPolicy.standard) {
-    // Non-default policy: run the whole warm+burst against a private,
-    // call-scoped client so the singleton's session table (and its
-    // construction-time policy invariant) is never touched. The
-    // NtsClient factory owns the trustMode/customRoots pair
-    // validation, so the two surfaces cannot drift. Disposing the
-    // native handle eagerly releases the throwaway session table
-    // rather than waiting for the GC finalizer.
-    final client = NtsClient(
-      trustMode: trustMode,
-      customRoots: customRoots,
-      cryptoPolicy: cryptoPolicy,
-    );
-    try {
-      return await _getTimeFor(
-        spec: spec,
-        verificationTime: verificationTime,
-        client: client,
-      );
-    } finally {
-      client.dispose();
-    }
+  // Validate spec and verificationTime before constructing NtsClient so
+  // out-of-range inputs are reported before trustMode/customRoots pair checks.
+  _validateSpec(spec);
+  final resolved = _resolveVerificationTime(verificationTime);
+  if (trustMode == TrustMode.platformWithFallback &&
+      customRoots == null &&
+      cryptoPolicy == CryptoPolicy.standard) {
+    return body(resolved, null);
   }
-  return _getTimeFor(spec: spec, verificationTime: verificationTime);
+  final client = NtsClient(
+    trustMode: trustMode,
+    customRoots: customRoots,
+    cryptoPolicy: cryptoPolicy,
+  );
+  try {
+    return await body(resolved, client);
+  } finally {
+    client.dispose();
+  }
 }
 
 /// Strict counterpart of [ntsGetTime]: the same warm + burst against
@@ -485,33 +462,19 @@ Future<StrictSyncedTime> ntsGetTimeStrict({
   List<int>? customRoots,
   CryptoPolicy cryptoPolicy = CryptoPolicy.standard,
   VerificationTime? verificationTime,
-}) async {
-  _validateGetTime(spec: spec, verificationTime: verificationTime);
-  if (trustMode != TrustMode.platformWithFallback ||
-      customRoots != null ||
-      cryptoPolicy != CryptoPolicy.standard) {
-    final client = NtsClient(
-      trustMode: trustMode,
-      customRoots: customRoots,
-      cryptoPolicy: cryptoPolicy,
-    );
-    try {
-      return await _getTimeStrictFor(
-        spec: spec,
-        context: context,
-        verificationTime: verificationTime,
-        client: client,
-      );
-    } finally {
-      client.dispose();
-    }
-  }
-  return _getTimeStrictFor(
+}) => _withCallScopedClient(
+  spec: spec,
+  trustMode: trustMode,
+  customRoots: customRoots,
+  cryptoPolicy: cryptoPolicy,
+  verificationTime: verificationTime,
+  body: (resolved, client) => _getTimeStrictWithResolved(
     spec: spec,
     context: context,
-    verificationTime: verificationTime,
-  );
-}
+    resolved: resolved,
+    client: client,
+  ),
+);
 
 /// Force a fresh NTS-KE handshake against `spec` and return the cookie
 /// count along with the per-phase wall-clock breakdown of the handshake.
@@ -568,27 +531,13 @@ Future<NtsWarmCookiesOutcome> ntsWarmCookies({
   int bridgeConcurrencyCap = kDefaultBridgeConcurrencyCap,
   VerificationTime? verificationTime,
   StrictClockContext? context,
-}) => _dispatch(
+}) => _dispatchWarmCookies(
   spec: spec,
   timeout: timeout,
-  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
+  dnsConcurrencyCap: dnsConcurrencyCap,
+  bridgeConcurrencyCap: bridgeConcurrencyCap,
   verificationTime: verificationTime,
   context: context,
-  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
-      _publicWarm(
-        budget != null
-            ? await budget.warmCookiesDefault(
-                spec: ffiSpec,
-                dnsConcurrencyCap: dnsConcurrencyCap,
-                verificationTime: ffiVerificationTime,
-              )
-            : await ffi.ntsWarmCookies(
-                spec: ffiSpec,
-                timeoutMs: ffiTimeoutMs,
-                dnsConcurrencyCap: dnsConcurrencyCap,
-                verificationTime: ffiVerificationTime,
-              ),
-      ),
 );
 
 /// Snapshot the bounded DNS resolver pool counters. Synchronous (no

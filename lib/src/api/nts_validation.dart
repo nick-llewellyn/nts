@@ -94,19 +94,6 @@ _ResolvedVerificationTime? _resolveVerificationTime(
   return (isAtLeast: isAtLeast, ms: ms);
 }
 
-// Re-wraps a resolved verification-time policy as a canonical UTC
-// `VerificationTime` (whole-ms precision, idempotent under re-resolution)
-// for forwarding through the underlying wrappers in `getTime`.
-VerificationTime? _canonicalVerificationTime(
-  _ResolvedVerificationTime? resolved,
-) {
-  if (resolved == null) return null;
-  final instant = DateTime.fromMillisecondsSinceEpoch(resolved.ms, isUtc: true);
-  return resolved.isAtLeast
-      ? VerificationTime.atLeast(instant)
-      : VerificationTime.exact(instant);
-}
-
 // --- ABI-mismatch interception ----------------------------------------
 //
 // A call can dispatch into the native library successfully and still
@@ -142,29 +129,13 @@ VerificationTime? _canonicalVerificationTime(
 //   own documented remediation, and the four entry points' dartdoc
 //   already promises it passes through unconverted.
 //
-// The wrapper validates its own integer arguments up front
-// (`_validateRanges`), so an encode-side `RangeError` cannot reach
-// here; anything of these shapes crossing this boundary originates
-// in the decode path.
-bool _isAbiDecodeFailure(Object e) =>
-    e is RangeError || e is UnimplementedError;
-
-// Rebuild guidance carried on every converted decode failure. The
-// example CLI warns about the common case ahead of the call by
-// comparing timestamps, but that check cannot fire for a library
-// loaded from outside a crate tree, a prebuilt binary shipped
-// without sources, or one built for another architecture — those
-// land here instead.
-NtsError _abiMismatchError(Object cause) => NtsError.abiMismatch(
-  message:
-      'the loaded native library and these Dart bindings disagree on '
-      'the wire layout of a value crossing the FFI boundary '
-      '($cause) — rebuild the native library from the Rust sources '
-      'matching this package version (`cargo build --release` in '
-      '`rust/`, then regenerate bindings with '
-      '`dart run tool/check_bindings.dart` if the Rust API '
-      'changed)',
-);
+// The wrapper validates its own arguments up front (via
+// `_validateRanges` on the public entry points, or caller-side
+// validation plus per-dispatch `_validateSpec` on `*Validated`), so an
+// encode-side `RangeError` cannot reach here; anything of these shapes
+// crossing this boundary originates in the decode path.
+NtsError _abiMismatchError(Object cause) =>
+    NtsError.abiMismatch(message: abiMismatchMessage(cause));
 
 // Synchronous entry points dispatch through the same FRB table and
 // decode through the same codecs, so they carry the same exposure.
@@ -174,7 +145,7 @@ T _syncGuard<T>(T Function() body) {
   try {
     return body();
   } catch (e, stack) {
-    if (!_isAbiDecodeFailure(e)) rethrow;
+    if (!isAbiDecodeFailure(e)) rethrow;
     Error.throwWithStackTrace(_abiMismatchError(e), stack);
   }
 }
@@ -222,7 +193,7 @@ class _WorkerQueueWait {
       _fail(_publicError(error), stack);
     } catch (error, stack) {
       _fail(
-        _isAbiDecodeFailure(error) ? _abiMismatchError(error) : error,
+        isAbiDecodeFailure(error) ? _abiMismatchError(error) : error,
         stack,
       );
     }
@@ -234,19 +205,174 @@ class _WorkerQueueWait {
   }
 }
 
-// Shared validate -> gate -> convert -> catch scaffolding for the four
-// query/warmCookies entry points. The per-client wrappers also pass the
+// Validating entry points for query and warmCookies, paired with their
+// `*Validated` counterparts below. The per-client wrappers also pass the
 // handle used by `call` so it can be checked after bridge admission.
+Future<NtsTimeSample> _dispatchQuery({
+  required NtsServerSpec spec,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required VerificationTime? verificationTime,
+  required StrictClockContext? context,
+  ffi.NtsClient? client,
+}) async {
+  final resolved = _validateRanges(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+  return _dispatchQueryValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: context,
+    client: client,
+  );
+}
+
+Future<NtsTimeSample> _dispatchQueryValidated({
+  required NtsServerSpec spec,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required _ResolvedVerificationTime? resolvedVerificationTime,
+  required StrictClockContext? context,
+  Duration? attemptLimit,
+  ffi.NtsClient? client,
+}) => _dispatchValidated(
+  spec: spec,
+  timeout: timeout,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
+  resolvedVerificationTime: resolvedVerificationTime,
+  context: context,
+  attemptLimit: attemptLimit,
+  client: client,
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicSample(
+        budget != null
+            ? (client != null
+                  ? await budget.query(
+                      client: client,
+                      spec: ffiSpec,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )
+                  : await budget.queryDefault(
+                      spec: ffiSpec,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    ))
+            : (client != null
+                  ? await client.query(
+                      spec: ffiSpec,
+                      timeoutMs: ffiTimeoutMs,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )
+                  : await ffi.ntsQuery(
+                      spec: ffiSpec,
+                      timeoutMs: ffiTimeoutMs,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )),
+      ),
+);
+
+Future<NtsWarmCookiesOutcome> _dispatchWarmCookies({
+  required NtsServerSpec spec,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required VerificationTime? verificationTime,
+  required StrictClockContext? context,
+  ffi.NtsClient? client,
+}) async {
+  final resolved = _validateRanges(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    verificationTime: verificationTime,
+  );
+  return _dispatchWarmCookiesValidated(
+    spec: spec,
+    timeout: timeout,
+    dnsConcurrencyCap: dnsConcurrencyCap,
+    bridgeConcurrencyCap: bridgeConcurrencyCap,
+    resolvedVerificationTime: resolved,
+    context: context,
+    client: client,
+  );
+}
+
+Future<NtsWarmCookiesOutcome> _dispatchWarmCookiesValidated({
+  required NtsServerSpec spec,
+  required Duration timeout,
+  required int dnsConcurrencyCap,
+  required int bridgeConcurrencyCap,
+  required _ResolvedVerificationTime? resolvedVerificationTime,
+  required StrictClockContext? context,
+  ffi.NtsClient? client,
+}) => _dispatchValidated(
+  spec: spec,
+  timeout: timeout,
+  caps: (dns: dnsConcurrencyCap, bridge: bridgeConcurrencyCap),
+  resolvedVerificationTime: resolvedVerificationTime,
+  context: context,
+  client: client,
+  call: (ffiSpec, ffiTimeoutMs, ffiVerificationTime, budget) async =>
+      _publicWarm(
+        budget != null
+            ? (client != null
+                  ? await budget.warmCookies(
+                      client: client,
+                      spec: ffiSpec,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )
+                  : await budget.warmCookiesDefault(
+                      spec: ffiSpec,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    ))
+            : (client != null
+                  ? await client.warmCookies(
+                      spec: ffiSpec,
+                      timeoutMs: ffiTimeoutMs,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )
+                  : await ffi.ntsWarmCookies(
+                      spec: ffiSpec,
+                      timeoutMs: ffiTimeoutMs,
+                      dnsConcurrencyCap: dnsConcurrencyCap,
+                      verificationTime: ffiVerificationTime,
+                    )),
+      ),
+);
+
+// Shared gate -> convert -> catch scaffolding for already-validated
+// query and warmCookies dispatches.
+//
+// Preconditions: callers have validated `caps`, `timeout`, and
+// `resolvedVerificationTime`. `spec` is still revalidated on every
+// dispatch here because `NtsServerSpec` is not `final` and a subclass
+// getter may mutate between `getTime`'s warm-up await and a burst leg.
 //
 // `attemptLimit` shortens the budget handed to the native side without
 // shortening the wait for a bridge slot, which stays bounded by `timeout`.
 // `getTime` uses it so that queueing behind other calls does not eat into
 // the time one datagram has to be answered.
-Future<T> _dispatch<T>({
+Future<T> _dispatchValidated<T>({
   required NtsServerSpec spec,
   required Duration timeout,
   required ({int dns, int bridge}) caps,
-  required VerificationTime? verificationTime,
+  required _ResolvedVerificationTime? resolvedVerificationTime,
   required StrictClockContext? context,
   Duration? attemptLimit,
   required Future<T> Function(
@@ -258,13 +384,7 @@ Future<T> _dispatch<T>({
   call,
   ffi.NtsClient? client,
 }) async {
-  final resolvedVerificationTime = _validateRanges(
-    spec: spec,
-    timeout: timeout,
-    dnsConcurrencyCap: caps.dns,
-    bridgeConcurrencyCap: caps.bridge,
-    verificationTime: verificationTime,
-  );
+  _validateSpec(spec);
   // The caller may finish before FRB dequeues expired work. Only the
   // actual dispatch future releases the gate slot, even on late error.
   final expiry = Completer<T>();
@@ -311,7 +431,7 @@ Future<T> _dispatch<T>({
         // decode what came back. Preserve the stack for the same
         // reason as above — it points into the codec frame that
         // detected the layout disagreement.
-        if (!_isAbiDecodeFailure(e)) rethrow;
+        if (!isAbiDecodeFailure(e)) rethrow;
         Error.throwWithStackTrace(_abiMismatchError(e), stack);
       } finally {
         wait?.dispose();
@@ -335,10 +455,6 @@ void _validateSpec(NtsServerSpec spec) {
   if (spec.host.trim().isEmpty) {
     throw const NtsError.invalidSpec(message: 'host must be non-empty');
   }
-  _validatePort(spec);
-}
-
-void _validatePort(NtsServerSpec spec) {
   if (spec.port < 1 || spec.port > 65535) {
     throw NtsError.invalidSpec(
       message: 'port ${spec.port} is outside the valid range 1..65535',
@@ -405,20 +521,3 @@ _ResolvedVerificationTime? _validateRanges({
   }
   return _resolveVerificationTime(verificationTime);
 }
-
-// `getTime` validation front-loads the same checks its underlying
-// warm/query calls would run, so an invalid argument surfaces as
-// `NtsError.invalidSpec` before the warming handshake ever dispatches
-// (rather than after a successful handshake has already replaced the
-// cached session). The tuning knobs themselves are internal constants
-// and need no range check.
-_ResolvedVerificationTime? _validateGetTime({
-  required NtsServerSpec spec,
-  VerificationTime? verificationTime,
-}) => _validateRanges(
-  spec: spec,
-  timeout: _kGetTimeTimeout,
-  dnsConcurrencyCap: kDefaultDnsConcurrencyCap,
-  bridgeConcurrencyCap: kDefaultBridgeConcurrencyCap,
-  verificationTime: verificationTime,
-);
