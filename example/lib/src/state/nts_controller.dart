@@ -319,6 +319,43 @@ class NtsController {
     }
   }
 
+  NtsClient? _requireClient(String source, String host) {
+    final client = _client;
+    if (client == null) {
+      state.log.warn(
+        source,
+        'No NtsClient available — load a custom root certificate first.',
+        host: host,
+      );
+    }
+    return client;
+  }
+
+  Future<({T? value, NtsError? error})> _runClientAction<T>({
+    required String source,
+    required String startMessage,
+    required NtsServerEntry entry,
+    required Future<T> Function(NtsClient client) call,
+    required void Function(NtsClient client, T result) onSuccess,
+  }) async {
+    final client = _requireClient(source, entry.hostname);
+    if (client == null) return (value: null, error: null);
+    state.log.info(source, startMessage, host: entry.hostname);
+    try {
+      final result = await call(client);
+      onSuccess(client, result);
+      return (value: result, error: null);
+    } on NtsError catch (err) {
+      _logError(source, err, entry.hostname, client);
+      return (value: null, error: err);
+    } on FrbException catch (err, stack) {
+      _logSupersededClient(source, client, entry.hostname, err, stack);
+    } catch (err, stack) {
+      state.log.error(source, 'Unhandled: $err\n$stack', host: entry.hostname);
+    }
+    return (value: null, error: null);
+  }
+
   /// Run a single authenticated NTPv4 query against `entry`.
   ///
   /// ### Cold start (first call for a given host:port)
@@ -365,43 +402,6 @@ class NtsController {
   /// buttons so the protocol cost remains visible — the contrast
   /// between a cold press and a warm press is part of what the demo is
   /// meant to illustrate.
-  NtsClient? _requireClient(String source, String host) {
-    final client = _client;
-    if (client == null) {
-      state.log.warn(
-        source,
-        'No NtsClient available — load a custom root certificate first.',
-        host: host,
-      );
-    }
-    return client;
-  }
-
-  Future<({T? value, NtsError? error})> _runClientAction<T>({
-    required String source,
-    required String startMessage,
-    required NtsServerEntry entry,
-    required Future<T> Function(NtsClient client) call,
-    required void Function(NtsClient client, T result) onSuccess,
-  }) async {
-    final client = _requireClient(source, entry.hostname);
-    if (client == null) return (value: null, error: null);
-    state.log.info(source, startMessage, host: entry.hostname);
-    try {
-      final result = await call(client);
-      onSuccess(client, result);
-      return (value: result, error: null);
-    } on NtsError catch (err) {
-      _logError(source, err, entry.hostname, client);
-      return (value: null, error: err);
-    } on FrbException catch (err, stack) {
-      _logSupersededClient(source, client, entry.hostname, err, stack);
-    } catch (err, stack) {
-      state.log.error(source, 'Unhandled: $err\n$stack', host: entry.hostname);
-    }
-    return (value: null, error: null);
-  }
-
   Future<void> runQuery(NtsServerEntry entry) => _runClientAction(
     source: 'nts_query',
     startMessage: 'Starting query',

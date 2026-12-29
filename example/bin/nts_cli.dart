@@ -296,6 +296,7 @@ Future<void> main(List<String> argv) async {
     useMock: simulated,
     libraryPath: args['library'] as String?,
     onWarning: ctx.bridgeWarning,
+    customRoots: policy.customRoots,
   );
 
   final client = mintCliClient(

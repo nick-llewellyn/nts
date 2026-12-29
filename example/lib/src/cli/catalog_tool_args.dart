@@ -128,7 +128,10 @@ CliPolicyArgs parseCliPolicyArgs(
     trustMode: trustMode,
     customRoots: customRoots,
   );
-  if (pairingError != null) onUsageError(pairingError);
+  if (pairingError != null) {
+    wipeCustomRoots(customRoots);
+    onUsageError(pairingError);
+  }
 
   return (
     trustMode: trustMode,
@@ -270,8 +273,14 @@ int? posInt(String? raw, {int min = 1, int? max}) {
   return (v == null || v < min || (max != null && v > max)) ? null : v;
 }
 
-/// Print [message] and [usage] to stderr, then exit [kExitUsage].
-Never usageError(String message, {required String usage}) {
+/// Print [message] and [usage] to stderr, wiping [customRoots] if loaded,
+/// then exit [kExitUsage].
+Never usageError(
+  String message, {
+  required String usage,
+  List<int>? customRoots,
+}) {
+  wipeCustomRoots(customRoots);
   stderr.writeln('argument error: $message');
   stderr.writeln(usage);
   exit(kExitUsage);
@@ -543,24 +552,31 @@ class CatalogProbeOutcome {
 /// every host through the shared runner. Exits [kExitUsage] on a
 /// missing/empty/unparseable file (bridge failures exit via `initBridge`).
 Future<CatalogProbeOutcome> loadAndProbeCatalog(CommonProbeArgs common) async {
+  Never failUsage(String message) {
+    wipeCustomRoots(common.customRoots);
+    stderr.writeln(message);
+    exit(kExitUsage);
+  }
+
   final file = File(common.path);
   if (!file.existsSync()) {
-    stderr.writeln('error: server list not found at ${common.path}');
-    exit(kExitUsage);
+    failUsage('error: server list not found at ${common.path}');
   }
   final List<NtsServerEntry> entries;
   try {
     entries = parseServerYaml(file.readAsStringSync());
   } catch (e) {
-    stderr.writeln('error: failed to parse ${common.path}: $e');
-    exit(kExitUsage);
+    failUsage('error: failed to parse ${common.path}: $e');
   }
   if (entries.isEmpty) {
-    stderr.writeln('error: ${common.path} parsed to zero servers');
-    exit(kExitUsage);
+    failUsage('error: ${common.path} parsed to zero servers');
   }
 
-  await initBridge(useMock: common.useMock, libraryPath: common.libraryPath);
+  await initBridge(
+    useMock: common.useMock,
+    libraryPath: common.libraryPath,
+    customRoots: common.customRoots,
+  );
 
   final (:dnsCap, :bridgeCap) = resolveCliConcurrencyCaps(
     fanOut: common.concurrency,

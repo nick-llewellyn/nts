@@ -25,6 +25,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import 'package:nts/nts.dart' show NtsBridge, NtsBridgeState, NtsRustLib;
 
 import '../mock_api.dart';
+import '../state/nts_format.dart' show wipeCustomRoots;
 
 /// Exit code used when the native engine itself fails to start. Mirrors
 /// the value documented in `CLI_GUIDE.md`.
@@ -100,12 +101,20 @@ BridgeDisposition bridgeDisposition(
 /// writes a diagnostic to stderr and exits with [kExitBridgeFailure].
 ///
 /// [onWarning] lets a structured output sink encode nonfatal diagnostics.
-/// Catalog tools keep the default plain stderr warning.
+/// Catalog tools keep the default plain stderr warning. If [customRoots]
+/// is provided, its bytes are wiped before any fatal exit.
 Future<void> initBridge({
   required bool useMock,
   required String? libraryPath,
   void Function(String message)? onWarning,
+  List<int>? customRoots,
 }) async {
+  Never failBridge(String message) {
+    wipeCustomRoots(customRoots);
+    stderr.writeln(message);
+    exit(kExitBridgeFailure);
+  }
+
   switch (bridgeDisposition(NtsBridge.state, useMock: useMock)) {
     case BridgeDisposition.reuse:
       // A mock is usable the moment `initMock()` returns, so there is
@@ -121,11 +130,10 @@ Future<void> initBridge({
       try {
         await NtsBridge.ensureInitialized();
       } catch (e) {
-        stderr.writeln(
+        failBridge(
           'error: an earlier Rust bridge initialization failed and the '
           'entrypoint cannot be reinitialized in this process: $e',
         );
-        exit(kExitBridgeFailure);
       }
       return;
     case BridgeDisposition.conflict:
@@ -136,8 +144,7 @@ Future<void> initBridge({
           'error: a mock bridge is already initialized; a native bridge '
           'cannot replace it in one process. Rerun with --mock, or in a '
           'fresh process.';
-      stderr.writeln(useMock ? mockWanted : nativeWanted);
-      exit(kExitBridgeFailure);
+      failBridge(useMock ? mockWanted : nativeWanted);
     case BridgeDisposition.fresh:
       break;
   }
@@ -145,23 +152,20 @@ Future<void> initBridge({
     try {
       NtsRustLib.initMock(api: MockNtsApi());
     } catch (e) {
-      stderr.writeln('error: failed to initialize mock bridge: $e');
-      exit(kExitBridgeFailure);
+      failBridge('error: failed to initialize mock bridge: $e');
     }
     return;
   }
   final resolved = libraryPath ?? autoLocateDylib();
   if (resolved == null) {
-    stderr.writeln(
+    failBridge(
       'error: no nts_rust dylib found.\n'
       '       Build it with `cargo build --release` from the rust/\n'
       '       directory, pass --library <path>, or run with --mock.',
     );
-    exit(kExitBridgeFailure);
   }
   if (!File(resolved).existsSync()) {
-    stderr.writeln('error: dylib not found at $resolved');
-    exit(kExitBridgeFailure);
+    failBridge('error: dylib not found at $resolved');
   }
   final staleness = dylibStalenessWarning(resolved);
   if (staleness != null) {
@@ -172,8 +176,7 @@ Future<void> initBridge({
       externalLibrary: ExternalLibrary.open(resolved),
     );
   } catch (e) {
-    stderr.writeln('error: failed to initialize Rust bridge: $e');
-    exit(kExitBridgeFailure);
+    failBridge('error: failed to initialize Rust bridge: $e');
   }
 }
 

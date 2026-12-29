@@ -61,7 +61,11 @@ Future<void> main(List<String> argv) async {
   final common = parseCommonProbeArgs(args, usage: usage);
   final perRegion = posInt(args['per-region'] as String);
   if (perRegion == null) {
-    usageError('--per-region must be >= 1', usage: usage);
+    usageError(
+      '--per-region must be >= 1',
+      usage: usage,
+      customRoots: common.customRoots,
+    );
   }
 
   final output = args['output'] as String?;
@@ -75,12 +79,17 @@ Future<void> main(List<String> argv) async {
             File(common.path).resolveSymbolicLinksSync(),
             destination.resolveSymbolicLinksSync(),
           )) {
-        usageError('--output must not name the input catalog', usage: usage);
+        usageError(
+          '--output must not name the input catalog',
+          usage: usage,
+          customRoots: common.customRoots,
+        );
       }
     } on FileSystemException catch (e) {
       usageError(
         'cannot check --output against input catalog: $e',
         usage: usage,
+        customRoots: common.customRoots,
       );
     }
   }

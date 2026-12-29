@@ -194,28 +194,16 @@ String formatTrustBackend(TrustBackend backend) => switch (backend) {
   TrustBackend.custom => 'custom',
 };
 
-const Map<TrustMode, String> _trustModeFlags = {
-  TrustMode.platformWithFallback: 'platform-with-fallback',
-  TrustMode.platformOnly: 'platform-only',
-  TrustMode.bundledOnly: 'bundled-only',
-  TrustMode.custom: 'custom',
+String _formatTrustBackendFlag(TrustBackend backend) => switch (backend) {
+  TrustBackend.platform => 'platform',
+  TrustBackend.platformWithHybridFallback => 'platform-with-hybrid-fallback',
+  TrustBackend.webpkiRoots => 'webpki-roots',
+  TrustBackend.custom => 'custom',
 };
 
-const Map<CryptoPolicy, String> _cryptoPolicyFlags = {
-  CryptoPolicy.standard: 'standard',
-  CryptoPolicy.strictPostQuantum: 'strict-post-quantum',
-};
-
-const Map<TrustBackend, String> _trustBackendFlags = {
-  TrustBackend.platform: 'platform',
-  TrustBackend.platformWithHybridFallback: 'platform-with-hybrid-fallback',
-  TrustBackend.webpkiRoots: 'webpki-roots',
-  TrustBackend.custom: 'custom',
-};
-
-T? _parseFlag<T>(Map<T, String> flags, String value) {
-  for (final entry in flags.entries) {
-    if (entry.value == value) return entry.key;
+T? _parseFlag<T>(List<T> values, String Function(T) format, String value) {
+  for (final candidate in values) {
+    if (format(candidate) == value) return candidate;
   }
   return null;
 }
@@ -223,19 +211,27 @@ T? _parseFlag<T>(Map<T, String> flags, String value) {
 /// Human label for a [TrustMode] used in the toggle, status panel,
 /// and any log line that needs to attribute a query to a specific
 /// build-time fallback policy.
-String formatTrustMode(TrustMode mode) => _trustModeFlags[mode]!;
+String formatTrustMode(TrustMode mode) => switch (mode) {
+  TrustMode.platformWithFallback => 'platform-with-fallback',
+  TrustMode.platformOnly => 'platform-only',
+  TrustMode.bundledOnly => 'bundled-only',
+  TrustMode.custom => 'custom',
+};
 
 /// Human label for a [CryptoPolicy] used in toggles, logs, and CLI flags.
-String formatCryptoPolicy(CryptoPolicy policy) => _cryptoPolicyFlags[policy]!;
+String formatCryptoPolicy(CryptoPolicy policy) => switch (policy) {
+  CryptoPolicy.standard => 'standard',
+  CryptoPolicy.strictPostQuantum => 'strict-post-quantum',
+};
 
 /// Accepted `--crypto-policy` values, in [CryptoPolicy] declaration order.
 final List<String> kCryptoPolicyFlagValues = List.unmodifiable(
-  _cryptoPolicyFlags.values,
+  CryptoPolicy.values.map(formatCryptoPolicy),
 );
 
 /// Inverse of [formatCryptoPolicy]; `null` for an unrecognised value.
 CryptoPolicy? parseCryptoPolicy(String value) =>
-    _parseFlag(_cryptoPolicyFlags, value);
+    _parseFlag(CryptoPolicy.values, formatCryptoPolicy, value);
 
 /// Inclusive package limit for timeout milliseconds and both concurrency
 /// caps. Check raw integers before converting milliseconds to a Duration.
@@ -247,7 +243,7 @@ const int kMaxProbeValue = 0xffffffff;
 /// rejects an unknown value with usage text before [parseTrustMode]
 /// ever runs.
 final List<String> kTrustModeFlagValues = List.unmodifiable(
-  _trustModeFlags.values,
+  TrustMode.values.map(formatTrustMode),
 );
 
 /// Accepted `--require-trust-backend` values, in [TrustBackend]
@@ -259,16 +255,17 @@ final List<String> kTrustModeFlagValues = List.unmodifiable(
 /// `webpki-fallback`, which reads well in a log line but is a poor
 /// flag value because it does not name the mode that produced it.
 final List<String> kTrustBackendFlagValues = List.unmodifiable(
-  _trustBackendFlags.values,
+  TrustBackend.values.map(_formatTrustBackendFlag),
 );
 
 /// Inverse of [formatTrustMode]; `null` for an unrecognised value.
-TrustMode? parseTrustMode(String value) => _parseFlag(_trustModeFlags, value);
+TrustMode? parseTrustMode(String value) =>
+    _parseFlag(TrustMode.values, formatTrustMode, value);
 
 /// Maps a [kTrustBackendFlagValues] entry onto its [TrustBackend];
 /// `null` for an unrecognised value.
 TrustBackend? parseTrustBackend(String value) =>
-    _parseFlag(_trustBackendFlags, value);
+    _parseFlag(TrustBackend.values, _formatTrustBackendFlag, value);
 
 /// Diagnostic for a `--trust-mode` / `--custom-roots` combination the
 /// `NtsClient` constructor would reject, or `null` when the pair
@@ -936,22 +933,6 @@ String _timeCrypto(int? group, int? cipher, int? aead) =>
 
 String _kissCodeSegment(String? code) => code == null ? '' : '  kiss=$code';
 
-/// Two-line success rendering of a `getTime` result.
-///
-/// Mirrors the [formatQuerySuccess] headline / continuation shape so
-/// the log stays visually uniform. The headline carries the winning
-/// sample's RTT, the burst size that fed the lowest-delay selection,
-/// the projected current UTC ([NtsSyncedTime.utcNow], not the anchored
-/// instant — reading it at format time demonstrates the monotonic
-/// projection the type exists for), and `kiss=<code>` when the server
-/// refused the rest of the burst ([NtsSyncedTime.kissCode]). The
-/// continuation carries the worst-case error bound
-/// ([NtsSyncedTime.errorBoundMicros], the RFC 5905 root-distance
-/// recipe: half the winning sample's network delay plus the
-/// server-reported root delay/dispersion contribution plus burst
-/// jitter) and the trust-backend attribution. The bound is rounded up to
-/// the displayed precision, never to nearest, so the figure shown is
-/// never below the real bound.
 String _formatSyncedTimeLines({
   required int roundTripMicros,
   required int samplesUsed,
@@ -973,6 +954,22 @@ String _formatSyncedTimeLines({
       '${_timeCrypto(tlsKeyExchangeGroup, tlsCipherSuite, aeadId)}';
 }
 
+/// Two-line success rendering of a `getTime` result.
+///
+/// Mirrors the [formatQuerySuccess] headline / continuation shape so
+/// the log stays visually uniform. The headline carries the winning
+/// sample's RTT, the burst size that fed the lowest-delay selection,
+/// the projected current UTC ([NtsSyncedTime.utcNow], not the anchored
+/// instant — reading it at format time demonstrates the monotonic
+/// projection the type exists for), and `kiss=<code>` when the server
+/// refused the rest of the burst ([NtsSyncedTime.kissCode]). The
+/// continuation carries the worst-case error bound
+/// ([NtsSyncedTime.errorBoundMicros], the RFC 5905 root-distance
+/// recipe: half the winning sample's network delay plus the
+/// server-reported root delay/dispersion contribution plus burst
+/// jitter) and the trust-backend attribution. The bound is rounded up to
+/// the displayed precision, never to nearest, so the figure shown is
+/// never below the real bound.
 String formatGetTimeSuccess(NtsSyncedTime time) => _formatSyncedTimeLines(
   roundTripMicros: time.roundTripMicros,
   samplesUsed: time.samplesUsed,
@@ -1278,6 +1275,18 @@ String errorTypeName(NtsError err) => switch (err) {
   NtsErrorClockFault() => 'ClockFault',
 };
 
+/// Shared TLS key-exchange and cipher-suite fields for JSON records.
+Map<String, Object?> jsonTlsTelemetry(int? kxGroup, int? cipherSuite) => {
+  'tls_kx_group': kxGroup,
+  'tls_kx_group_label': kxGroup == null
+      ? null
+      : tlsKeyExchangeGroupLabel(kxGroup),
+  'tls_cipher_suite': cipherSuite,
+  'tls_cipher_suite_label': cipherSuite == null
+      ? null
+      : tlsCipherSuiteLabel(cipherSuite),
+};
+
 /// JSON-shaped success payload for an `ntsQuery` result. Carries
 /// the raw numeric fields the GUI / log already display, plus the
 /// human AEAD label so consumers don't need to reimplement
@@ -1291,18 +1300,6 @@ String errorTypeName(NtsError err) => switch (err) {
 /// null-presence branch. The text renderings drop the segment when
 /// empty instead; a human log line and a schema have opposite
 /// tolerances for a field that is almost always vacuous.
-/// Shared TLS key-exchange and cipher-suite fields for JSON records.
-Map<String, Object?> jsonTlsTelemetry(int? kxGroup, int? cipherSuite) => {
-  'tls_kx_group': kxGroup,
-  'tls_kx_group_label': kxGroup == null
-      ? null
-      : tlsKeyExchangeGroupLabel(kxGroup),
-  'tls_cipher_suite': cipherSuite,
-  'tls_cipher_suite_label': cipherSuite == null
-      ? null
-      : tlsCipherSuiteLabel(cipherSuite),
-};
-
 Map<String, Object?> jsonQuerySuccess(NtsTimeSample sample) => {
   'utc_unix_micros': sample.utcUnixMicros,
   'utc': DateTime.fromMicrosecondsSinceEpoch(
@@ -1383,12 +1380,7 @@ Map<String, Object?> jsonStrictClock({
   'clock_generation': generation,
 };
 
-/// JSON-shaped success payload for an `NtsClient.getTime` result.
-///
-/// `utc` / `utc_unix_micros` are the *projected current* instant
-/// ([NtsSyncedTime.utcNow]), as in [formatGetTimeSuccess]; the instant
-/// the sample was anchored to is `anchor_utc_unix_micros`. The legacy
-/// clock carries no provenance, so `clock` is the fixed tag `legacy`.
+/// Shared fields for legacy and strict `getTime` JSON success payloads.
 Map<String, Object?> _jsonSyncedTimeBase({
   required String clock,
   required DateTime utcNow,
@@ -1417,6 +1409,12 @@ Map<String, Object?> _jsonSyncedTimeBase({
   };
 }
 
+/// JSON-shaped success payload for an `NtsClient.getTime` result.
+///
+/// `utc` / `utc_unix_micros` are the *projected current* instant
+/// ([NtsSyncedTime.utcNow]), as in [formatGetTimeSuccess]; the instant
+/// the sample was anchored to is `anchor_utc_unix_micros`. The legacy
+/// clock carries no provenance, so `clock` is the fixed tag `legacy`.
 Map<String, Object?> jsonGetTimeSuccess(NtsSyncedTime time) =>
     _jsonSyncedTimeBase(
       clock: 'legacy',
