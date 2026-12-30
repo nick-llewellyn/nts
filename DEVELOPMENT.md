@@ -741,7 +741,7 @@ need to agree.
 | Layer | Used for | Reach |
 |-------|----------|-------|
 | Inline directive (`// coverage:ignore-file`, tarpaulin attributes) | Generators that emit the directive themselves (Freezed: `*.freezed.dart`) | Local artifact + IDE + dashboard |
-| Tool-level filter (`rust/tarpaulin.toml` `exclude_files`) | FRB-generated Rust and platform init shims — the source can't carry a directive and the filter must propagate into the local lcov artifact | Local artifact + dashboard |
+| Tool-level filter (`rust/tarpaulin.toml` `exclude-files`) | FRB-generated Rust and platform init shims — the source can't carry a directive and the filter must propagate into the local lcov artifact | Local artifact + dashboard |
 | Repo-level (`.codecov.yml` `ignore:`) | Same set as tool-level, plus FRB-generated Dart (where no equivalent CLI filter is wired up) | Dashboard only |
 
 Concrete partitioning today:
@@ -754,7 +754,7 @@ Concrete partitioning today:
   `rust/src/ios_init.rs`, and `rust/src/api/simple.rs` (which holds
   only the `#[frb(init)]` lifecycle hook `init_app`, fired on dylib
   load and unreachable from `cargo test --lib`). Listed in
-  `rust/tarpaulin.toml`'s `exclude_files` so local `cargo tarpaulin`
+  `rust/tarpaulin.toml`'s `exclude-files` so local `cargo tarpaulin`
   matches CI, and in `.codecov.yml` `ignore:` so the dashboard agrees
   with the artifact.
 - **Repo-level only:** `lib/src/ffi/frb_generated.dart`,
@@ -792,7 +792,7 @@ decision tree:
    do nothing else.
 2. **Generated, but the generator cannot emit a directive
    (e.g. FRB)?** Add to `.codecov.yml` `ignore:`. If it is Rust,
-   also add to `rust/tarpaulin.toml`'s `exclude_files` so the
+   also add to `rust/tarpaulin.toml`'s `exclude-files` so the
    local artifact matches.
 3. **Hand-written but globally untestable on the CI runner**
    (e.g. JNI / Obj-C++ init shims)? Same as case 2. Do not gate

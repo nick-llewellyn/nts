@@ -2,7 +2,7 @@
 #
 # `[default]` is the implicit run-config tarpaulin loads when invoked
 # without `--config-name`, so `cd rust && cargo tarpaulin` picks up
-# the `exclude_files` list below automatically. This keeps the local
+# the `exclude-files` list below automatically. This keeps the local
 # `lcov.info` artifact in sync with the one CI uploads to Codecov,
 # and matches the `ignore:` block in `.codecov.yml` so the dashboard
 # agrees with the artifact.
@@ -26,7 +26,7 @@
 #     `*_init.rs` shims above.
 #
 [default]
-exclude_files = [
+exclude-files = [
   "src/frb_generated.rs",
   "src/android_init.rs",
   "src/ios_init.rs",
