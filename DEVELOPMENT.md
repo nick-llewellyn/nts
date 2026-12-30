@@ -868,7 +868,7 @@ tool paths. This tests job selection, not GitHub's event delivery.
 | `pubspec.yaml` edit | All three runtime jobs run, plus `cargo-deny` and `android-kgp-gate` (FRB pin sits there, in the `rust` filter). |
 | Workflow file edit | All three runtime jobs plus `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, and `cargo-deny` run (validates the change end-to-end and re-asserts the hook-enforcement layer still parses *and* still enforces, since every gate trips on `ci`). |
 | Hook script change (`tool/hooks/**`) | `hooks-syntax` and `hooks-behaviour` run; the runtime jobs skip. |
-| Android change (`android/**`, `example/android/**`, `example/pubspec.yaml`, `tool/check_android_jni_contract.py`, `tool/test_android_kgp_gate.sh`, `tool/test_revocation_check.sh`) | `android-kgp-gate` runs; an `example/**` diff (`example/android/**`, `example/pubspec.yaml`) also trips the `dart` filter, so `build` runs alongside it. |
+| Android change (`android/**`, `example/android/**`, `example/pubspec.yaml`, `tool/check_android_jni_contract.py`, `tool/test_check_android_jni_contract.py`, `tool/android_jvm_stubs/**`, `tool/test_android_kgp_gate.sh`, `tool/test_revocation_check.sh`) | `android-kgp-gate` runs; an `example/**` diff (`example/android/**`, `example/pubspec.yaml`) also trips the `dart` filter, so `build` runs alongside it. |
 
 ## Contribution workflow
 
