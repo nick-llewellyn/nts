@@ -64,16 +64,15 @@ fun verifyAndroid(
     nowMs: Long = System.currentTimeMillis(),
     timeoutMs: Long = 5_000L,
 ): String =
-    AndroidCertVerifier.verifyCertificateChain(
-        "nts.example.test",
-        ocsp,
-        nowMs,
-        if (timeoutMs > 0L) {
+    verifyAndroidAtDeadline(
+        *chainNames,
+        ocsp = ocsp,
+        nowMs = nowMs,
+        deadlineBoottimeMs = if (timeoutMs > 0L) {
             RevocationCheck.monotonicClockMs() + timeoutMs
         } else {
             RevocationCheck.DEADLINE_UNBOUNDED_MS
         },
-        chainNames.map { cert(it).encoded }.toTypedArray(),
     )
 
 fun verifyAndroidAtDeadline(
@@ -143,6 +142,27 @@ private fun sendBytes(exchange: HttpExchange, body: ByteArray, contentType: Stri
     }
     exchange.sendResponseHeaders(200, body.size.toLong())
     exchange.responseBody.use { it.write(body) }
+}
+
+private fun streamChunks(
+    exchange: HttpExchange,
+    chunk: ByteArray,
+    count: Int,
+    delayMs: Long = 0L,
+) {
+    exchange.sendResponseHeaders(200, 0)
+    try {
+        exchange.responseBody.use { out ->
+            repeat(count) {
+                out.write(chunk)
+                if (delayMs > 0L) {
+                    out.flush()
+                    Thread.sleep(delayMs)
+                }
+            }
+        }
+    } catch (_: Exception) {
+    }
 }
 
 private fun serveOcsp(
@@ -346,6 +366,17 @@ fun main() {
         "pss-mgf1-sha1" to "pss_mgf1_sha1.crl",
         "pss-sha256" to "pss_sha256.crl",
     )
+    val delayedInterCrlMs = mapOf(
+        "expire-mid-fetch" to 250L,
+        "sleep-wait" to 450L,
+        "slow-sf" to 200L,
+        "mixed-sf2" to 300L,
+    )
+    val redirects = mapOf(
+        "redirect-ok" to "/clean",
+        "redirect-loop" to "/redirect-loop",
+        "redirect-file" to "file:///etc/hosts",
+    )
     val stdOcspPaths = setOf(
         "ocsp-good",
         "ocsp-revoked",
@@ -378,64 +409,18 @@ fun main() {
                 releaseOcspStalls.await()
                 exchange.sendResponseHeaders(404, -1)
             }
-            path == "trickle" -> {
-                exchange.sendResponseHeaders(200, 0)
-                try {
-                    exchange.responseBody.use { out ->
-                        val chunk = ByteArray(64)
-                        repeat(30) {
-                            out.write(chunk)
-                            out.flush()
-                            Thread.sleep(60)
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            path == "slow-drip" -> {
-                exchange.sendResponseHeaders(200, 0)
-                try {
-                    exchange.responseBody.use { out ->
-                        val one = byteArrayOf(0x30)
-                        repeat(8) {
-                            out.write(one)
-                            out.flush()
-                            Thread.sleep(200)
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            path == "expire-mid-fetch" -> {
-                Thread.sleep(250)
-                sendBytes(exchange, File("intermediate.crl").readBytes())
-            }
-            path == "sleep-wait" -> {
-                Thread.sleep(450)
-                sendBytes(exchange, File("intermediate.crl").readBytes())
-            }
-            path == "slow-sf" -> {
-                Thread.sleep(200)
+            path == "trickle" -> streamChunks(exchange, ByteArray(64), 30, delayMs = 60L)
+            path == "slow-drip" -> streamChunks(exchange, byteArrayOf(0x30), 8, delayMs = 200L)
+            path in delayedInterCrlMs -> {
+                Thread.sleep(delayedInterCrlMs.getValue(path))
                 sendBytes(exchange, File("intermediate.crl").readBytes())
             }
             path == "mixed-sf" -> {
                 Thread.sleep(if (mixedAttempt.incrementAndGet() == 1) 450 else 50)
                 sendBytes(exchange, File("intermediate.crl").readBytes())
             }
-            path == "mixed-sf2" -> {
-                Thread.sleep(300)
-                sendBytes(exchange, File("intermediate.crl").readBytes())
-            }
-            path == "redirect-ok" -> {
-                exchange.responseHeaders.add("Location", "/clean")
-                exchange.sendResponseHeaders(302, -1)
-            }
-            path == "redirect-loop" -> {
-                exchange.responseHeaders.add("Location", "/redirect-loop")
-                exchange.sendResponseHeaders(302, -1)
-            }
-            path == "redirect-file" -> {
-                exchange.responseHeaders.add("Location", "file:///etc/hosts")
+            path in redirects -> {
+                exchange.responseHeaders.add("Location", redirects.getValue(path))
                 exchange.sendResponseHeaders(302, -1)
             }
             path in setOf("fail-503", "dp-mirror-a-503", "dp-overlap-a-503", "dp-overlap-c-503") -> {
@@ -450,18 +435,7 @@ fun main() {
                 exchange.sendResponseHeaders(200, (RevocationCheck.MAX_CRL_BYTES + 1).toLong())
             }
             path == "oversized-chunked" -> {
-                exchange.sendResponseHeaders(200, 0)
-                try {
-                    exchange.responseBody.use { out ->
-                        val chunk = ByteArray(64 * 1024)
-                        var sent = 0
-                        while (sent <= RevocationCheck.MAX_CRL_BYTES + 65536) {
-                            out.write(chunk)
-                            sent += chunk.size
-                        }
-                    }
-                } catch (_: Exception) {
-                }
+                streamChunks(exchange, ByteArray(64 * 1024), RevocationCheck.MAX_CRL_BYTES / (64 * 1024) + 2)
             }
             path == "bad-sig" -> {
                 val body = File("intermediate.crl.der").readBytes()
@@ -664,23 +638,37 @@ fun main() {
     expect("subsequent call refetches instead of using expired cache", RevocationCheck.RESULT_OK, checkRev("expire-mid-fetch", nowMs = now).code)
     expect("subsequent call hit HTTP", 2, hits["expire-mid-fetch"]?.get())
 
+    fun assertCleanCrlExpiredWithFetch(
+        rejectLabel: String,
+        reasonLabel: String,
+        fetchLabel: String,
+        atNowMs: Long,
+    ) {
+        val before = hits["clean"]?.get() ?: 0
+        val res = checkRev("clean", nowMs = atNowMs, timeoutMs = 5_000L)
+        expect(rejectLabel, RevocationCheck.RESULT_UNAVAILABLE, res.code)
+        expect(reasonLabel, true, res.message?.contains("nextUpdate") == true)
+        expect(fetchLabel, before + 1, hits["clean"]?.get())
+    }
+
     // Expiry during CRL validation (cached & freshly fetched).
     RevocationCheck.clearCacheForTesting()
     expect("prime clean CRL before validation-expiry test", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
-    val cleanHitsBeforeCachedExpiry = hits["clean"]?.get() ?: 0
     try {
         RevocationCheck.crlValidateHookForTesting = { SystemClock.offsetMs += 250L }
-        val cachedExpRes = checkRev("clean", nowMs = interCrl.nextUpdate.time - 100L, timeoutMs = 5_000L)
-        expect("cached CRL expiring during validation rejected (not OK)", RevocationCheck.RESULT_UNAVAILABLE, cachedExpRes.code)
-        expect("cached CRL validation-expiry reason mentions nextUpdate", true, cachedExpRes.message?.contains("nextUpdate") == true)
-        expect("cached CRL validation-expiry evicted cache and retried fetch", cleanHitsBeforeCachedExpiry + 1, hits["clean"]?.get())
-
+        assertCleanCrlExpiredWithFetch(
+            "cached CRL expiring during validation rejected (not OK)",
+            "cached CRL validation-expiry reason mentions nextUpdate",
+            "cached CRL validation-expiry evicted cache and retried fetch",
+            interCrl.nextUpdate.time - 100L,
+        )
         RevocationCheck.clearCacheForTesting()
-        val cleanHitsBeforeFetchExpiry = hits["clean"]?.get() ?: 0
-        val fetchedExpRes = checkRev("clean", nowMs = interCrl.nextUpdate.time - 100L, timeoutMs = 5_000L)
-        expect("fetched CRL expiring during validation rejected (not OK)", RevocationCheck.RESULT_UNAVAILABLE, fetchedExpRes.code)
-        expect("fetched CRL validation-expiry reason mentions nextUpdate", true, fetchedExpRes.message?.contains("nextUpdate") == true)
-        expect("fetched CRL validation-expiry fetched once", cleanHitsBeforeFetchExpiry + 1, hits["clean"]?.get())
+        assertCleanCrlExpiredWithFetch(
+            "fetched CRL expiring during validation rejected (not OK)",
+            "fetched CRL validation-expiry reason mentions nextUpdate",
+            "fetched CRL validation-expiry fetched once",
+            interCrl.nextUpdate.time - 100L,
+        )
     } finally {
         RevocationCheck.crlValidateHookForTesting = null
     }
@@ -690,18 +678,19 @@ fun main() {
 
     // Exclusive nextUpdate boundary.
     expect("CRL valid just before nextUpdate", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = interCrl.nextUpdate.time - 1_000L).code)
-    val cleanHitsBeforeExactCached = hits["clean"]?.get() ?: 0
-    val exactCachedRes = checkRev("clean", nowMs = interCrl.nextUpdate.time)
-    expect("cached CRL rejected at exact nextUpdate boundary", RevocationCheck.RESULT_UNAVAILABLE, exactCachedRes.code)
-    expect("cached CRL exact nextUpdate reason mentions nextUpdate", true, exactCachedRes.message?.contains("nextUpdate") == true)
-    expect("cached CRL exact nextUpdate evicted cache and retried fetch", cleanHitsBeforeExactCached + 1, hits["clean"]?.get())
-
+    assertCleanCrlExpiredWithFetch(
+        "cached CRL rejected at exact nextUpdate boundary",
+        "cached CRL exact nextUpdate reason mentions nextUpdate",
+        "cached CRL exact nextUpdate evicted cache and retried fetch",
+        interCrl.nextUpdate.time,
+    )
     RevocationCheck.clearCacheForTesting()
-    val cleanHitsBeforeExactFetch = hits["clean"]?.get() ?: 0
-    val exactFetchRes = checkRev("clean", nowMs = interCrl.nextUpdate.time)
-    expect("freshly fetched CRL rejected at exact nextUpdate boundary", RevocationCheck.RESULT_UNAVAILABLE, exactFetchRes.code)
-    expect("freshly fetched CRL exact nextUpdate reason mentions nextUpdate", true, exactFetchRes.message?.contains("nextUpdate") == true)
-    expect("freshly fetched CRL exact nextUpdate fetched once", cleanHitsBeforeExactFetch + 1, hits["clean"]?.get())
+    assertCleanCrlExpiredWithFetch(
+        "freshly fetched CRL rejected at exact nextUpdate boundary",
+        "freshly fetched CRL exact nextUpdate reason mentions nextUpdate",
+        "freshly fetched CRL exact nextUpdate fetched once",
+        interCrl.nextUpdate.time,
+    )
     val cleanHitsAfterExactFetch = hits["clean"]?.get() ?: 0
     expect("CRL rejected at exact nextUpdate was not cached", RevocationCheck.RESULT_OK, checkRev("clean", nowMs = now).code)
     expect("recovery after exact nextUpdate refetched from HTTP", cleanHitsAfterExactFetch + 1, hits["clean"]?.get())
