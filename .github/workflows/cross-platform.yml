@@ -65,6 +65,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/cross-platform.yml'
+      - '.github/actions/setup-rust-crate/**'
 
 permissions:
   contents: read
@@ -110,18 +111,8 @@ jobs:
       - name: Pin PUB_CACHE
         run: echo "PUB_CACHE=${RUNNER_TEMP}/pub-cache" >> "$GITHUB_ENV"
 
-      # No `with: targets:` -- each leg builds for its own host triple.
-      # On `windows-latest` that is `x86_64-pc-windows-msvc`, so the
-      # Windows-specific clock code is compiled and linked.
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      # The action keys on `runner.os` automatically, so the two legs
-      # get separate caches without a manual discriminator.
-      - name: Cache cargo registry + crate target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
+      - name: Setup Rust toolchain and cache
+        uses: ./.github/actions/setup-rust-crate
 
       # Deliberately the whole `--lib` suite, not a name filter: (a) it
       # is the identical command `ci.yml` runs, so the Windows leg

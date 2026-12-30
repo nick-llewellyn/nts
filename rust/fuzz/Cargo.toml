@@ -20,12 +20,9 @@
 #   rustup toolchain install nightly
 #   cd rust/fuzz && cargo +nightly fuzz run parse_extensions
 #
-# CI: `.github/workflows/fuzz.yml` runs every target nightly in a
-# per-target matrix. A new `[[bin]]` below must also be added to that
-# workflow's `matrix.target` list — that workflow's `matrix-parity`
-# job enforces the pairing mechanically by diffing `cargo fuzz list`
-# against the matrix, so a missed mirror fails red instead of going
-# silently un-fuzzed (bd nts-o54o / NTS-68).
+# CI: `.github/workflows/fuzz.yml` discovers every `[[bin]]` target
+# below dynamically (via Python stdlib `tomllib` in its `discover` job)
+# and runs each target nightly in a per-target matrix.
 
 [package]
 name = "nts_rust-fuzz"

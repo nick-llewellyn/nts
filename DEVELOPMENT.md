@@ -550,12 +550,10 @@ nightly fuzz signal is an actionable finding to triage, not a
 per-commit merge blocker. It is also a sibling workflow to
 `ci.yml`, not a job within it, so the per-toolchain split is
 clean: `ci.yml` stays on stable, `fuzz.yml` installs nightly.
-The workflow's `matrix-parity` job mechanically enforces that the
-`[[bin]]` targets in `rust/fuzz/Cargo.toml` and the workflow's
-`matrix.target` list stay in lockstep: it diffs `cargo fuzz list`
-against the matrix and fails on any mismatch, in either direction,
-so a new fuzz target that is not mirrored into the matrix (or a
-stale matrix entry) fails red instead of drifting silently.
+The workflow's `discover` job reads the `[[bin]]` targets directly
+from `rust/fuzz/Cargo.toml` via Python stdlib `tomllib`, so adding or
+removing a target updates the nightly matrix automatically with no
+duplicate list to maintain.
 
 ## Rust log verbosity
 
@@ -743,7 +741,7 @@ need to agree.
 | Layer | Used for | Reach |
 |-------|----------|-------|
 | Inline directive (`// coverage:ignore-file`, tarpaulin attributes) | Generators that emit the directive themselves (Freezed: `*.freezed.dart`) | Local artifact + IDE + dashboard |
-| Tool-level filter (`rust/tarpaulin.toml` `exclude_files`, `tarpaulin --exclude-files`) | FRB-generated Rust and platform init shims — the source can't carry a directive and the filter must propagate into the local lcov artifact | Local artifact + dashboard |
+| Tool-level filter (`rust/tarpaulin.toml` `exclude_files`) | FRB-generated Rust and platform init shims — the source can't carry a directive and the filter must propagate into the local lcov artifact | Local artifact + dashboard |
 | Repo-level (`.codecov.yml` `ignore:`) | Same set as tool-level, plus FRB-generated Dart (where no equivalent CLI filter is wired up) | Dashboard only |
 
 Concrete partitioning today:
@@ -803,14 +801,11 @@ decision tree:
    `cargo check` type-checking pass and let signature drift in.
 
 The Rust-side duplication between `rust/tarpaulin.toml` and
-`.codecov.yml` is intentional: tarpaulin filters the local artifact
-so contributors running `cd rust && cargo tarpaulin` get the same
-denominator as CI, and Codecov filters the dashboard so the
-displayed percentage agrees with the artifact. The explicit
-`--exclude-files` flags in `.github/workflows/ci.yml` are redundant
-with `rust/tarpaulin.toml` (tarpaulin picks the file up
-automatically) but kept as in-workflow documentation; the comment
-block above the step calls out the synchronization requirement.
+`.codecov.yml` is intentional: tarpaulin filters the local and CI
+artifacts automatically via `rust/tarpaulin.toml` so contributors
+running `cd rust && cargo tarpaulin` get the same denominator as CI,
+and Codecov filters the dashboard so the displayed percentage agrees
+with the artifact.
 
 ### Filter-driven gating
 
@@ -822,7 +817,7 @@ skipped unless the diff actually requires them. Filters and gates:
 | `rust` | `rust/**`, `hook/**`, `flutter_rust_bridge.yaml`, `pubspec.yaml` | `build`, `rust`, `rust-bridge-sync`, `cargo-deny`, `android-kgp-gate` |
 | `bindings` | `lib/src/ffi/**`, `tool/check_bindings.dart` | `build`, `rust-bridge-sync` |
 | `dart` | `lib/**`, `test/**`, `example/**`, `pubspec.yaml`, `analysis_options.yaml`, `sonar-project.properties`, `tool/**/*.dart`, `dart_test.yaml` | `build` (whole job), Dart coverage upload step |
-| `ci` | `.github/workflows/**` | `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, `cargo-deny`, Dart coverage upload |
+| `ci` | `.github/workflows/**`, `.github/actions/**` | `build`, `rust`, `rust-bridge-sync`, `hooks-syntax`, `hooks-behaviour`, `android-kgp-gate`, `doc-snippets`, `cargo-deny`, Dart coverage upload |
 | `hooks` | `tool/hooks/**` | `hooks-syntax`, `hooks-behaviour` |
 | `android` | `android/**`, `example/android/**`, `example/pubspec.yaml`, `tool/check_android_jni_contract.py`, `tool/test_android_kgp_gate.sh`, `tool/test_revocation_check.sh` | `android-kgp-gate` |
 | `docs` | `**.md`, `tool/check_doc_snippets.dart` | `doc-snippets` |

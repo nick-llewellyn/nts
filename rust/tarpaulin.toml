@@ -25,12 +25,6 @@
 #     `cargo test --lib` does not do; same justification as the
 #     `*_init.rs` shims above.
 #
-# The CI step in `.github/workflows/ci.yml` re-states these flags
-# explicitly via `--exclude-files`. The duplication is redundant in
-# behaviour but kept for in-workflow discoverability — a contributor
-# reading the workflow can see what is filtered without opening this
-# file.
-
 [default]
 exclude_files = [
   "src/frb_generated.rs",
