@@ -18,7 +18,7 @@ import check_android_jni_contract as checker  # noqa: E402
 
 
 def _sub_once(text: str, pattern: str, replacement: str, label: str) -> str:
-    mutated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+    mutated, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
     if count != 1:
         raise AssertionError(f"test setup failed ({label}): pattern {pattern!r} matched {count} times")
     return mutated
@@ -454,14 +454,17 @@ class TestRulesAndParser(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     checker.demangle_jni_symbol(bad_sym)
 
-        rust_bad_ret = _sub_once(_FIXTURE_RUST, r"\) -> jboolean", ") -> f64", "rust f64 return")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(AssertionError):
+            _sub_once("a a", "a", "b", "ambiguous")
+
+        rust_bad_ret = _sub_once(_FIXTURE_RUST, r"\) -> jboolean\s*\{", ") -> f64 {", "rust f64 return")
+        with self.assertRaisesRegex(ValueError, "unsupported Rust JNI export return type"):
             checker.parse_rust_jni_contract(rust_bad_ret, _FIXTURE_KT, _FIXTURE_PUBSPEC)
 
         rust_bad_arg = _sub_once(
             _FIXTURE_RUST, r"context: JObject<'local>", "context: JString<'local>", "rust JString arg"
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "unsupported Rust JNI type"):
             checker.parse_rust_jni_contract(rust_bad_arg, _FIXTURE_KT, _FIXTURE_PUBSPEC)
 
     def test_qualified_and_aliased_kotlin_builtins(self) -> None:
