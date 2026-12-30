@@ -413,19 +413,25 @@ def parse_kotlin_external_methods(
 
     def kt_type_to_jvm(raw: str) -> tuple[str, str]:
         t = raw.strip()
-        if t.endswith("?"):
-            base = t[:-1].rstrip()
-            if base in _KOTLIN_PRIMITIVES or base.endswith("?"):
+        nullable = t.endswith("?")
+        if nullable:
+            t = t[:-1].rstrip()
+            if t.endswith("?"):
                 raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
-        else:
-            base = t
-        if base in _KOTLIN_TYPES:
-            return _KOTLIN_TYPES[base]
-        if base in imports:
-            fq = imports[base]
-            return "L" + fq.replace(".", "/") + ";", fq
-        if _FQDN_RE.fullmatch(base):
-            return "L" + base.replace(".", "/") + ";", base
+        resolved = imports.get(t, t)
+        if resolved.startswith("kotlin."):
+            builtin = resolved[len("kotlin.") :]
+            if nullable and builtin in _KOTLIN_PRIMITIVES:
+                raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
+            if builtin in _KOTLIN_TYPES:
+                return _KOTLIN_TYPES[builtin]
+            raise ValueError(f"unsupported Kotlin JNI type {raw!r} in {fq_class}")
+        if nullable and resolved in _KOTLIN_PRIMITIVES:
+            raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
+        if resolved in _KOTLIN_TYPES:
+            return _KOTLIN_TYPES[resolved]
+        if _FQDN_RE.fullmatch(resolved):
+            return "L" + resolved.replace(".", "/") + ";", resolved
         raise ValueError(f"unsupported Kotlin JNI type {raw!r} in {fq_class}")
 
     results: dict[tuple[str, str], KotlinExternalMethod] = {}

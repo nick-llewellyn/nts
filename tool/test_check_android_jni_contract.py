@@ -464,6 +464,44 @@ class TestRulesAndParser(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.parse_rust_jni_contract(rust_bad_arg, _FIXTURE_KT, _FIXTURE_PUBSPEC)
 
+    def test_qualified_and_aliased_kotlin_builtins(self) -> None:
+        kt_sample = (
+            "package p\n"
+            "import kotlin.Int as KInt\n"
+            "object O {\n"
+            "    external fun f(\n"
+            "        a: kotlin.Boolean,\n"
+            "        b: kotlin.Int,\n"
+            "        c: kotlin.ByteArray,\n"
+            "        d: kotlin.ByteArray?,\n"
+            "        e: kotlin.String,\n"
+            "        f: KInt,\n"
+            "    ): kotlin.Boolean\n"
+            "}\n"
+        )
+        method = checker.parse_kotlin_external_methods(kt_sample)[("p.O", "f")]
+        self.assertEqual(method.jni_descriptor, "(ZI[B[BLjava/lang/String;I)Z")
+
+        # Qualified kotlin.Int must not pass as an object descriptor against Rust JObject.
+        kt_qual_int = _sub_once(
+            _FIXTURE_KT, r"context:\s*Context", "context: kotlin.Int", "kt kotlin.Int"
+        )
+        with self.assertRaises(ValueError):
+            checker.parse_rust_jni_contract(_FIXTURE_RUST, kt_qual_int, _FIXTURE_PUBSPEC)
+
+        for bad_kt in (
+            "package p\nobject O { external fun f(x: kotlin.Int?): Boolean }\n",
+            "package p\nobject O { external fun f(x: kotlin.Boolean?): Boolean }\n",
+            "package p\nobject O { external fun f(): kotlin.Unit }\n",
+            "package p\nobject O { external fun f(x: kotlin.Byte): Boolean }\n",
+            "package p\nobject O { external fun f(x: kotlin.Any): Boolean }\n",
+            "package p\nimport kotlin.Int as KInt\nobject O { external fun f(x: KInt?): Boolean }\n",
+            "package p\nimport kotlin.Any as KAny\nobject O { external fun f(x: KAny): Boolean }\n",
+        ):
+            with self.subTest(bad_kt=bad_kt):
+                with self.assertRaises(ValueError):
+                    checker.parse_kotlin_external_methods(bad_kt)
+
     def test_fail_closed_unclosed_comment_and_string(self) -> None:
         with self.assertRaises(ValueError):
             checker.mask_comments_and_literals("/* unclosed", rust_raw_strings=True)
