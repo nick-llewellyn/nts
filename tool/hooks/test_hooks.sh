@@ -43,25 +43,26 @@ assert_grep() {
   fi
 }
 
-assert_not_grep() {
-  if grep -qF -- "$1" "$2"; then
+_assert_not_match() {
+  _nm_flag="$1"; _nm_pat="$2"; _nm_file="$3"; _nm_label="$4"
+  set +e
+  grep "$_nm_flag" -- "$_nm_pat" "$_nm_file" >/dev/null 2>&1
+  _nm_rc=$?
+  set -e
+  if [ "$_nm_rc" -eq 1 ]; then
+    pass=$((pass + 1)); echo "  PASS: $_nm_label"
+  elif [ "$_nm_rc" -eq 0 ]; then
     fail=$((fail + 1))
-    echo "  FAIL: $3 (unexpected needle='$1' in $2)" >&2
-    sed 's/^/    | /' "$2" >&2
+    echo "  FAIL: $_nm_label (unexpected match='$_nm_pat' in $_nm_file)" >&2
+    sed 's/^/    | /' "$_nm_file" >&2
   else
-    pass=$((pass + 1)); echo "  PASS: $3"
+    fail=$((fail + 1))
+    echo "  FAIL: $_nm_label (grep $_nm_flag exited $_nm_rc on $_nm_file)" >&2
   fi
 }
 
-assert_not_egrep() {
-  if grep -qE -- "$1" "$2"; then
-    fail=$((fail + 1))
-    echo "  FAIL: $3 (unexpected pattern='$1' in $2)" >&2
-    sed 's/^/    | /' "$2" >&2
-  else
-    pass=$((pass + 1)); echo "  PASS: $3"
-  fi
-}
+assert_not_grep() { _assert_not_match -qF "$1" "$2" "$3"; }
+assert_not_egrep() { _assert_not_match -qE "$1" "$2" "$3"; }
 
 # run_pre_push <out-file> <stdin-line> [remote-name [remote-url]]
 # Sets global rc to the hook exit code.
