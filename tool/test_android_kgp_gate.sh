@@ -40,11 +40,13 @@ trap 'exit 143' TERM
 if [ "${1:-}" = --test-startup ]; then
   # Exercise the actual registration, JNI lookup, and invocation contract, not
   # a copy of the latch. First verify the Rust <-> Kotlin <-> consumer-rules.pro
-  # contract (with negative self-tests), then generate the C JNI library's
-  # exported symbol, class name, and GetStaticMethodID descriptors directly from
-  # rust/src/android_init.rs so renaming a method or changing a signature on
-  # either side fails real JVM JNI resolution.
+  # contract, XML policy pins, and unit/negative test suite, then generate the C
+  # JNI library's exported symbol, class name, and GetStaticMethodID descriptors
+  # directly from rust/src/android_init.rs so renaming a method or changing a
+  # signature on either side fails real JVM JNI resolution.
   python3 "$REPO_ROOT/tool/check_android_jni_contract.py" check-rules
+  python3 "$REPO_ROOT/tool/check_android_jni_contract.py" check-xml
+  python3 -m unittest discover -s "$REPO_ROOT/tool" -p "test_check_android_jni_contract.py"
   case $(uname -s) in
     Darwin) os=darwin; suffix=dylib; link=-dynamiclib ;;
     Linux) os=linux; suffix=so; link=-shared ;;
@@ -164,104 +166,41 @@ PY
   cc -fPIC "$link" -x c /dev/null -o "libnts_rust.$suffix"
   cc -fPIC "$link" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/$os" \
     linked.c -o "liblinked.$suffix"
-  cat > Context.kt <<'EOF'
-package android.content
-class Context {
-    var reads = 0
-    val applicationContext: Context get() { reads++; return this }
-    fun getClassLoader(): ClassLoader = Context::class.java.classLoader
-}
-EOF
-  cat > Log.kt <<'EOF'
-package android.util
-object Log {
-    var errors = 0
-    fun e(tag: String, message: String, cause: Throwable) {
-        check(cause is UnsatisfiedLinkError && "nativeInit" in cause.message.orEmpty())
-        errors++
-    }
-    fun e(tag: String, message: String): Int = 0
-    fun w(tag: String, message: String): Nothing = error(message)
-}
-EOF
-  cat > SystemClockStubs.kt <<'EOF'
-package android.os
-object SystemClock {
-    fun elapsedRealtime(): Long = System.nanoTime() / 1_000_000L
-}
-EOF
-  cat > TrustManagerStubs.kt <<'EOF'
-package android.net.http
-import java.security.cert.X509Certificate
-import javax.net.ssl.X509TrustManager
-class X509TrustManagerExtensions(private val tm: X509TrustManager) {
-    fun checkServerTrusted(
-        chain: Array<X509Certificate>,
-        authType: String,
-        host: String,
-    ): List<X509Certificate> = chain.toList()
-    fun isUserAddedCertificate(cert: X509Certificate): Boolean = false
-}
-EOF
   cat > Registration.kt <<'EOF'
 package io.flutter.embedding.engine.plugins
 import android.content.Context
 import android.util.Log
 import com.nllewellyn.nts.NtsPlugin
-import java.io.InputStream
-import java.io.OutputStream
-import java.security.Key
-import java.security.KeyStoreSpi
-import java.security.Provider
-import java.security.Security
-import java.security.cert.Certificate
-import java.util.Collections
-import java.util.Date
-import java.util.Enumeration
+import nts.test.stubs.StubAndroidCAStore
 interface FlutterPlugin {
     class FlutterPluginBinding(val applicationContext: Context)
     fun onAttachedToEngine(binding: FlutterPluginBinding)
     fun onDetachedFromEngine(binding: FlutterPluginBinding)
 }
-class EmptyAndroidCAStore : KeyStoreSpi() {
-    override fun engineAliases(): Enumeration<String> = Collections.emptyEnumeration()
-    override fun engineContainsAlias(alias: String) = false
-    override fun engineSize() = 0
-    override fun engineIsCertificateEntry(alias: String) = false
-    override fun engineGetCertificate(alias: String): Certificate? = null
-    override fun engineLoad(stream: InputStream?, password: CharArray?) = Unit
-    override fun engineIsKeyEntry(alias: String) = false
-    override fun engineGetKey(alias: String, password: CharArray?): Key? = null
-    override fun engineGetCertificateChain(alias: String): Array<Certificate>? = null
-    override fun engineGetCreationDate(alias: String): Date? = null
-    override fun engineGetCertificateAlias(cert: Certificate): String? = null
-    override fun engineSetKeyEntry(a: String, k: Key, p: CharArray?, c: Array<Certificate>?) = TODO()
-    override fun engineSetKeyEntry(a: String, k: ByteArray, c: Array<Certificate>?) = TODO()
-    override fun engineSetCertificateEntry(a: String, c: Certificate) = TODO()
-    override fun engineDeleteEntry(a: String) = TODO()
-    override fun engineStore(stream: OutputStream?, password: CharArray?) = TODO()
-}
-class EmptyAndroidCAStoreProvider : Provider("EmptyAndroidCAStore", "1", "") {
-    init {
-        put("KeyStore.AndroidCAStore", EmptyAndroidCAStore::class.java.name)
-    }
-}
 fun main() {
-    Security.addProvider(EmptyAndroidCAStoreProvider())
+    var errors = 0
+    Log.onError = { _, _, cause ->
+        check(cause is UnsatisfiedLinkError && "nativeInit" in cause.message.orEmpty())
+        errors++
+    }
+    Log.onWarn = { _, message -> error(message) }
+    StubAndroidCAStore.registerProvider()
     val context = Context()
     val binding = FlutterPlugin.FlutterPluginBinding(context)
     NtsPlugin().onAttachedToEngine(binding)
-    check(Log.errors == 1 && context.reads == 1)
+    check(errors == 1 && context.reads == 1)
     System.loadLibrary("linked")
     NtsPlugin().onAttachedToEngine(binding)
-    check(Log.errors == 1 && context.reads == 2)
+    check(errors == 1 && context.reads == 2)
     NtsPlugin().onAttachedToEngine(binding)
-    check(Log.errors == 1 && context.reads == 2)
+    check(errors == 1 && context.reads == 2)
     println("PASS: missing JNI symbol, Rust-derived JNI lookup & invocation, retry, duplicate registration")
 }
 EOF
+  stubs="$REPO_ROOT/tool/android_jvm_stubs"
   src="$REPO_ROOT/android/src/main/kotlin/com/nllewellyn/nts"
-  kotlinc Context.kt Log.kt SystemClockStubs.kt TrustManagerStubs.kt Registration.kt \
+  kotlinc "$stubs/Context.kt" "$stubs/Log.kt" "$stubs/SystemClock.kt" \
+    "$stubs/TrustManager.kt" "$stubs/StubAndroidCAStore.kt" Registration.kt \
     "$src/NtsPlugin.kt" "$src/PlatformInit.kt" \
     "$src/AndroidCertVerifier.kt" "$src/RevocationCheck.kt" \
     -include-runtime -d registration.jar
@@ -436,6 +375,22 @@ probe true  false reject -
 probe false false ok     true
 probe false true  ok     false
 
+probe_classpath() {
+  mode=$1
+  out="$WORK_DIR/out.txt"
+  set +e
+  run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
+    && ! grep -qF 'rustls-platform-verifier' "$out"; then
+    pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under $mode without verifier AAR"
+  else
+    fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under $mode (rc=$rc)" >&2
+    sed 's/^/    | /' "$out" >&2
+  fi
+}
+
 echo
 echo "=== Runtime classpath under RepositoriesMode.FAIL_ON_PROJECT_REPOS ==="
 cat > "$WORK_DIR/gradle.properties" <<EOF
@@ -443,18 +398,7 @@ android.useAndroidX=true
 android.newDsl=false
 android.builtInKotlin=false
 EOF
-out="$WORK_DIR/out.txt"
-set +e
-run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
-rc=$?
-set -e
-if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
-  && ! grep -qF 'rustls-platform-verifier' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under FAIL_ON_PROJECT_REPOS without verifier AAR"
-else
-  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under FAIL_ON_PROJECT_REPOS (rc=$rc)" >&2
-  sed 's/^/    | /' "$out" >&2
-fi
+probe_classpath FAIL_ON_PROJECT_REPOS
 
 echo
 echo "=== Runtime classpath under Flutter allprojects repositories ==="
@@ -467,215 +411,17 @@ allprojects {
     }
 }
 EOF
-set +e
-run_gradle :nts:ntsProbeRuntimeClasspath >"$out" 2>&1
-rc=$?
-set -e
-if [ "$rc" -eq 0 ] && grep -qxF 'NTS_PROBE classpath_resolved=true' "$out" \
-  && ! grep -qF 'rustls-platform-verifier' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: resolves runtime classpath under allprojects without verifier AAR"
-else
-  fail=$((fail + 1)); echo "  FAIL: runtime classpath check failed under allprojects (rc=$rc)" >&2
-  sed 's/^/    | /' "$out" >&2
-fi
+probe_classpath allprojects
 
 echo
-echo "=== Bundled network_security_config.xml XML & negative-test check ==="
-nsc="$REPO_ROOT/android/src/main/res/xml/network_security_config.xml"
-manifest="$REPO_ROOT/android/src/main/AndroidManifest.xml"
+echo "=== Bundled network_security_config.xml XML policy check ==="
+out="$WORK_DIR/out.txt"
 set +e
-python3 - "$manifest" "$nsc" "$WORK_DIR" >"$out" 2>&1 <<'PY'
-import hashlib, os, sys, xml.etree.ElementTree as ET
-
-manifest_path, nsc_path, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
-EXPECTED_DOMAIN_COUNT = 393
-EXPECTED_DOMAIN_SHA256 = "3b5522a7ef21290eb14d4375d6890fc45c35e2cd3af9741f6eda87b01d571154"
-REQUIRED_SPOT_DOMAINS = (
-    "c.pki.goog",
-    "crl.buypass.no",
-    "crl.certigna.fr",
-    "crl.ssl.com",
-    "crl3.digicert.com",
-    "e384-dvtlsca2026-crl.e-szigno.hu",
-    "x1.c.lencr.org",
-)
-
-def validate_manifest(path):
-    root = ET.parse(path).getroot()
-    if root.tag != "manifest":
-        raise ValueError(f"expected <manifest> root, got <{root.tag}>")
-    perms = list(root.iter("uses-permission"))
-    if perms:
-        raise ValueError(f"plugin manifest must not declare uses-permission: {[p.attrib for p in perms]}")
-    apps = root.findall("application")
-    if len(apps) != 1:
-        raise ValueError(f"expected 1 <application> element, got {len(apps)}")
-    cfg = apps[0].attrib.get(f"{ANDROID_NS}networkSecurityConfig")
-    if cfg != "@xml/network_security_config":
-        raise ValueError(f"unexpected android:networkSecurityConfig={cfg!r}")
-
-def validate_nsc(path):
-    root = ET.parse(path).getroot()
-    if root.tag != "network-security-config":
-        raise ValueError(f"expected <network-security-config>, got <{root.tag}>")
-    if root.attrib:
-        raise ValueError(f"unexpected root attributes: {root.attrib}")
-    top_children = list(root)
-    if [c.tag for c in top_children] != ["base-config", "domain-config"]:
-        raise ValueError(f"expected exact root children [base-config, domain-config], got {[c.tag for c in top_children]}")
-    base_cfg, dom_cfg = top_children
-    if base_cfg.attrib != {"cleartextTrafficPermitted": "false"}:
-        raise ValueError(f"unexpected <base-config> attributes: {base_cfg.attrib}")
-    if list(base_cfg):
-        raise ValueError(f"<base-config> must be empty, got {[c.tag for c in base_cfg]}")
-    if dom_cfg.attrib != {"cleartextTrafficPermitted": "true"}:
-        raise ValueError(f"unexpected <domain-config> attributes: {dom_cfg.attrib}")
-    entries = []
-    for child in dom_cfg:
-        if child.tag != "domain":
-            raise ValueError(f"unexpected element <{child.tag}> inside <domain-config>")
-        if list(child):
-            raise ValueError(f"<domain> must not have child elements: {[c.tag for c in child]}")
-        host = (child.text or "").strip()
-        if child.attrib != {"includeSubdomains": "true"} or not host or host != host.lower():
-            raise ValueError(f"invalid domain entry host={host!r} attrib={child.attrib!r}")
-        entries.append((host, "true"))
-    if entries != sorted(entries) or len(entries) != len(set(entries)):
-        raise ValueError("domain entries must be strictly sorted and unique")
-    if len(entries) != EXPECTED_DOMAIN_COUNT:
-        raise ValueError(f"expected {EXPECTED_DOMAIN_COUNT} domains, got {len(entries)}")
-    hosts = {h for h, _ in entries}
-    for req in REQUIRED_SPOT_DOMAINS:
-        if req not in hosts:
-            raise ValueError(f"missing required CRL host {req}")
-    digest = hashlib.sha256(
-        ("\n".join(f"{h}:{inc}" for h, inc in entries) + "\n").encode("utf-8")
-    ).hexdigest()
-    if digest != EXPECTED_DOMAIN_SHA256:
-        raise ValueError(f"domain fixture sha256 mismatch: got {digest}")
-
-def expect_reject(label, fn, path):
-    try:
-        fn(path)
-    except ValueError:
-        return
-    raise AssertionError(f"negative test failed: {label} was unexpectedly accepted")
-
-# 1. Validate real repository files.
-validate_manifest(manifest_path)
-validate_nsc(nsc_path)
-
-# 2. Negative self-tests proving comments, stripped policies, or unpinned trust
-#    elements cannot slip past (using parsed-XML mutations where applicable so
-#    harmless XML formatting changes cannot turn mutations into silent no-ops).
-ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
-ET.register_namespace("tools", "http://schemas.android.com/tools")
-
-def mutate_xml(src_path, dst_path, mutate_fn):
-    tree = ET.parse(src_path)
-    mutate_fn(tree.getroot())
-    tree.write(dst_path, encoding="utf-8", xml_declaration=True)
-
-def require_child(parent, tag):
-    child = parent.find(tag)
-    if child is None:
-        raise AssertionError(f"negative test setup failed: missing <{tag}>")
-    return child
-
-def require_domain(dom_cfg, target_host):
-    for child in dom_cfg.findall("domain"):
-        if (child.text or "").strip() == target_host:
-            return child
-    raise AssertionError(f"negative test setup failed: missing domain {target_host}")
-
-# Remove <application> from the parsed manifest and inject a synthetic comment
-# referencing @xml/network_security_config so this test proves comment-only
-# wiring is rejected without depending on the real manifest's comment text.
-neg_no_app = os.path.join(work_dir, "manifest_no_app.xml")
-def strip_app_add_comment(root):
-    root.remove(require_child(root, "application"))
-    root.append(ET.Comment(' android:networkSecurityConfig="@xml/network_security_config" '))
-
-mutate_xml(manifest_path, neg_no_app, strip_app_add_comment)
-if "@xml/network_security_config" not in open(neg_no_app, encoding="utf-8").read():
-    raise AssertionError("negative test setup failed: synthetic comment missing from fixture")
-expect_reject("manifest missing <application> wiring (comment only)", validate_manifest, neg_no_app)
-
-neg_perm = os.path.join(work_dir, "manifest_internet.xml")
-mutate_xml(
-    manifest_path,
-    neg_perm,
-    lambda root: root.insert(0, ET.Element("uses-permission", {f"{ANDROID_NS}name": "android.permission.INTERNET"})),
-)
-expect_reject("manifest declaring INTERNET permission", validate_manifest, neg_perm)
-
-neg_base = os.path.join(work_dir, "nsc_base_true.xml")
-mutate_xml(
-    nsc_path,
-    neg_base,
-    lambda root: require_child(root, "base-config").set("cleartextTrafficPermitted", "true"),
-)
-expect_reject("base-config permitting cleartext", validate_nsc, neg_base)
-
-def add_user_trust_anchors(parent):
-    ta = ET.SubElement(parent, "trust-anchors")
-    ET.SubElement(ta, "certificates", {"src": "user"})
-
-neg_trust_anchors = os.path.join(work_dir, "nsc_base_trust_anchors.xml")
-mutate_xml(
-    nsc_path,
-    neg_trust_anchors,
-    lambda root: add_user_trust_anchors(require_child(root, "base-config")),
-)
-expect_reject("base-config with added <trust-anchors>", validate_nsc, neg_trust_anchors)
-
-neg_dom_trust_anchors = os.path.join(work_dir, "nsc_dom_trust_anchors.xml")
-mutate_xml(
-    nsc_path,
-    neg_dom_trust_anchors,
-    lambda root: add_user_trust_anchors(require_child(root, "domain-config")),
-)
-expect_reject("domain-config with added <trust-anchors>", validate_nsc, neg_dom_trust_anchors)
-
-neg_debug_overrides = os.path.join(work_dir, "nsc_debug_overrides.xml")
-mutate_xml(
-    nsc_path,
-    neg_debug_overrides,
-    lambda root: add_user_trust_anchors(ET.SubElement(root, "debug-overrides")),
-)
-expect_reject("top-level <debug-overrides>", validate_nsc, neg_debug_overrides)
-
-def drop_domain(root):
-    dom_cfg = require_child(root, "domain-config")
-    dom_cfg.remove(require_domain(dom_cfg, "x1.c.lencr.org"))
-
-neg_drop = os.path.join(work_dir, "nsc_missing_domain.xml")
-mutate_xml(nsc_path, neg_drop, drop_domain)
-expect_reject("removed domain entry", validate_nsc, neg_drop)
-
-neg_sub = os.path.join(work_dir, "nsc_no_subdomains.xml")
-mutate_xml(
-    nsc_path,
-    neg_sub,
-    lambda root: require_domain(require_child(root, "domain-config"), "x1.c.lencr.org").set("includeSubdomains", "false"),
-)
-expect_reject("includeSubdomains=false", validate_nsc, neg_sub)
-
-neg_no_domcfg = os.path.join(work_dir, "nsc_no_domain_config.xml")
-mutate_xml(
-    nsc_path,
-    neg_no_domcfg,
-    lambda root: root.remove(require_child(root, "domain-config")),
-)
-expect_reject("missing domain-config", validate_nsc, neg_no_domcfg)
-
-print("XML_POLICY_OK")
-PY
+python3 "$REPO_ROOT/tool/check_android_jni_contract.py" check-xml >"$out" 2>&1
 rc=$?
 set -e
-if [ "$rc" -eq 0 ] && grep -qxF 'XML_POLICY_OK' "$out"; then
-  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring, pinned domain policy fixture, and 9 negative self-tests"
+if [ "$rc" -eq 0 ] && grep -qF 'Android XML policy verified:' "$out"; then
+  pass=$((pass + 1)); echo "  PASS: XML-parsed manifest wiring and pinned domain policy fixture"
 else
   fail=$((fail + 1)); echo "  FAIL: bundled network_security_config.xml / AndroidManifest.xml validation failed (rc=$rc)" >&2
   sed 's/^/    | /' "$out" >&2
