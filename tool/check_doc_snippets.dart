@@ -267,12 +267,12 @@ Future<void> main(List<String> args) async {
 /// bodies are written through [redactSnippetSecrets] as a best-effort
 /// defence-in-depth pass (not a guarantee -- the body is verbatim doc source).
 ///
-/// [failed] is the set of snippet-file paths that attribution could pin the
-/// failure to. The `stdout.contains(path)` match behind it is fragile
-/// (robustness is tracked as NTS-22); when it comes back empty the verbose
-/// path falls back to printing every snippet in [snippetMeta] so the opt-in
-/// flag still yields something to triage. The suppression branch is
-/// unconditional regardless of [failed], so the default never leaks a body.
+/// [failed] is the set of snippet-file paths produced by [attributeFailures]
+/// over parsed `--format=machine` diagnostics; when it comes back empty (e.g.
+/// on an analyzer crash or unattributable output), the verbose path falls back
+/// to printing every snippet in [snippetMeta] so the opt-in flag still yields
+/// something to triage. The suppression branch is unconditional regardless of
+/// [failed], so the default never leaks a body.
 ///
 /// Takes a [StringSink] (rather than writing to `stderr` directly) so the gate
 /// can be exercised by unit tests with a [StringBuffer]; [errorPrefix] defaults
@@ -343,8 +343,8 @@ typedef MachineDiagnostic = ({
 List<MachineDiagnostic> parseMachineDiagnostics(String output) {
   final diagnostics = <MachineDiagnostic>[];
   for (final line in const LineSplitter().convert(output)) {
-    if (!_isMachineDiagnosticRow(line)) continue;
-    final fields = _splitMachineFields(line);
+    final fields = _parseMachineRowFields(line);
+    if (fields == null) continue;
     diagnostics.add((
       severity: fields[0],
       code: _unescapeMachineField(fields[2]),
@@ -397,15 +397,16 @@ List<String> _splitMachineFields(String line) {
   return fields;
 }
 
-/// True when [line] is a `--format=machine` diagnostic row: eight or more
-/// fields (split on unescaped `|`) led by a known severity. Shared by
-/// [parseMachineDiagnostics] (to select rows to parse) and
-/// [stripMachineDiagnosticLines] (to select rows to drop), so the two cannot
-/// drift apart on what counts as a diagnostic line.
-bool _isMachineDiagnosticRow(String line) {
-  if (line.isEmpty) return false;
+/// Returns the split fields when [line] is a `--format=machine` diagnostic
+/// row (eight or more fields split on unescaped `|` led by a known severity),
+/// or `null` otherwise. Shared by [parseMachineDiagnostics] and
+/// [stripMachineDiagnosticLines] so the two agree and rows are scanned once.
+List<String>? _parseMachineRowFields(String line) {
+  if (line.isEmpty) return null;
   final fields = _splitMachineFields(line);
-  return fields.length >= 8 && _machineSeverities.contains(fields[0]);
+  return fields.length >= 8 && _machineSeverities.contains(fields[0])
+      ? fields
+      : null;
 }
 
 /// Removes `--format=machine` diagnostic rows from [text], preserving every
@@ -417,7 +418,7 @@ bool _isMachineDiagnosticRow(String line) {
 /// keeps the report compact while still surfacing non-diagnostic stderr noise.
 String stripMachineDiagnosticLines(String text) => const LineSplitter()
     .convert(text)
-    .where((line) => !_isMachineDiagnosticRow(line))
+    .where((line) => _parseMachineRowFields(line) == null)
     .join('\n');
 
 /// Reverses the backslash escaping `--format=machine` applies inside fields

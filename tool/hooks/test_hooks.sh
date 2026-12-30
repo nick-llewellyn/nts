@@ -43,6 +43,63 @@ assert_grep() {
   fi
 }
 
+assert_not_grep() {
+  if grep -qF -- "$1" "$2"; then
+    fail=$((fail + 1))
+    echo "  FAIL: $3 (unexpected needle='$1' in $2)" >&2
+    sed 's/^/    | /' "$2" >&2
+  else
+    pass=$((pass + 1)); echo "  PASS: $3"
+  fi
+}
+
+assert_not_egrep() {
+  if grep -qE -- "$1" "$2"; then
+    fail=$((fail + 1))
+    echo "  FAIL: $3 (unexpected pattern='$1' in $2)" >&2
+    sed 's/^/    | /' "$2" >&2
+  else
+    pass=$((pass + 1)); echo "  PASS: $3"
+  fi
+}
+
+# run_pre_push <out-file> <stdin-line> [remote-name [remote-url]]
+# Sets global rc to the hook exit code.
+run_pre_push() {
+  out="$1"
+  stdin_line="$2"
+  shift 2
+  set +e
+  if [ "$#" -gt 0 ]; then
+    printf '%s\n' "$stdin_line" | "$HOOKS_DIR/pre-push" "$@" >"$out" 2>&1
+  else
+    printf '%s\n' "$stdin_line" | "$HOOKS_DIR/pre-push" >"$out" 2>&1
+  fi
+  rc=$?
+  set -e
+}
+
+# Verify a local protected branch pushed to a protected destination:
+# recipe branches off $src_branch and reset cross-link targets $src_branch, never $dst_branch.
+assert_protected_source_reset() {
+  _out="$1"
+  _label="$2"
+  _src="$3"
+  _dst="$4"
+  assert_grep "Your work is on local '$_src'" "$_out" \
+    "pre-push $_label recipe header names source '$_src'"
+  assert_grep "git switch -c <type>/<short-slug> $_src" "$_out" \
+    "pre-push $_label recipe branches from local '$_src' tip"
+  assert_grep "resetting local '$_src'" "$_out" \
+    "pre-push $_label epilogue points reset at source '$_src', not destination '$_dst'"
+  assert_grep "origin/$_src" "$_out" \
+    "pre-push $_label epilogue names canonical 'origin/$_src' reset target"
+  assert_not_grep "resetting local '$_dst'" "$_out" \
+    "pre-push $_label epilogue does not point reset at destination '$_dst'"
+  assert_not_grep "origin/$_dst" "$_out" \
+    "pre-push $_label epilogue does not name 'origin/$_dst' as reset target"
+}
+
 cd "$WORK_DIR"
 # Pin the initial branch name so the test does not depend on the
 # caller's `init.defaultBranch`. `git init -b main` lands HEAD on an
@@ -171,17 +228,14 @@ echo "=== pre-push ==="
 sha=$(git rev-parse HEAD)
 zero=0000000000000000000000000000000000000000
 
-out="$WORK_DIR/pp_main.out"
 source_sha=$(git rev-parse feat/test)
 assert_eq feat/merge-target "$(git branch --show-current)" "checkout differs from the push source"
-set +e
-echo "refs/heads/feat/test $source_sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_main.out" \
+  "refs/heads/feat/test $source_sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses push to refs/heads/main"
 assert_grep "refs/heads/main" "$out" "pre-push prints destination ref"
-# Run the printed push against a local remote, with gh recording every
-# invocation. An unqualified merge would operate on feat/merge-target.
+# Execute the printed push against a local bare remote with a stubbed gh.
 git init -q --bare -b main "$WORK_DIR/.git/remote.git"
 git remote add origin "$WORK_DIR/.git/remote.git"
 recipe=$(awk '/^  (git|gh) / {print}' "$out")
@@ -197,303 +251,102 @@ if [ "$recipe" = "$expected" ]; then
     "only the intended PR is opened"
 fi
 
-out="$WORK_DIR/pp_master.out"
-set +e
-echo "refs/heads/feat/test $sha refs/heads/master $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+# Feature branch -> master: target --base master and suppress local-reset epilogue.
+run_pre_push "$WORK_DIR/pp_master.out" \
+  "refs/heads/feat/test $sha refs/heads/master $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses push to refs/heads/master"
 assert_grep "refs/heads/master" "$out" "pre-push prints destination ref for master"
 assert_grep 'git push -u origin feat/test' "$out" \
   "pre-push recipe pushes the local_ref branch by name (master case)"
-# Round-26 master-base pin: the user pushed to 'master' but
-# 'gh pr create --fill' alone defaults to the repo's default
-# branch ('main' in this repo). That silent retarget would land
-# 'master'-intended work on 'main' with no signal to the user.
-# '--base master' surfaces the intent: if 'master' exists on
-# the remote, the PR opens there; if not, 'gh pr create' fails
-# loudly rather than retargeting silently.
 assert_grep 'gh pr create --fill --base master --head feat/test' "$out" \
   "pre-push recipe targets PR at the rejected destination (master case)"
-# Negative pin: a regression that drops '--base $protected_branch'
-# would emit the bare-fill form. Anchor on the recipe indent
-# (two spaces) plus a trailing whitespace gap before the comment
-# marker so the assertion does not collide with prose mentions
-# of 'gh pr create --fill' elsewhere in the output.
-set +e
-grep -E '^  gh pr create --fill[[:space:]]+#' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_egrep '^  gh pr create --fill[[:space:]]+#' "$out" \
   "pre-push master recipe does not regress to bare 'gh pr create --fill'"
-# Negative pin on the NO arm: the rejected push is 'feat/test:master'
-# -- local refs/heads/master is untouched, so the epilogue's "reset
-# local '$protected_branch'" cross-link must NOT fire here. A
-# regression that re-emits the cross-link unconditionally would
-# direct a contributor at the AGENTS.md "Recovery when the rule is
-# broken" recipe (which resets local master to origin/master) for
-# a push that did not put any commits on local master, potentially
-# blowing away unrelated local work. The 'master:master' YES-arm
-# coverage that pins the cross-link's *presence* lives in
-# pp_master_local below; this assertion locks the suppression in
-# on the NO arm.
-set +e
-grep -F "Recovery when the rule is broken" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep "Recovery when the rule is broken" "$out" \
   "pre-push epilogue suppresses recovery cross-link on feat:master (NO-arm)"
 
-# Pin the 'main:main' (and 'master:master') push shape: local_ref is
-# refs/heads/main and remote_ref is refs/heads/main, so the recovery
-# message must (a) tell the user to start the new feature branch from
-# the local 'main' tip rather than ambient HEAD (HEAD may be checked
-# out elsewhere; switching from HEAD would lose the rejected commits)
-# and (b) push the new branch by name rather than 'HEAD'.
-out="$WORK_DIR/pp_main_local.out"
-set +e
-echo "refs/heads/main $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+# Local protected branches pushed to themselves (YES-arm epilogue).
+run_pre_push "$WORK_DIR/pp_main_local.out" \
+  "refs/heads/main $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses main:main push"
 assert_grep 'git switch -c <type>/<short-slug> main' "$out" \
   "pre-push recipe branches from local_ref tip (not HEAD) for main:main"
 assert_grep 'git push -u origin <type>/<short-slug>' "$out" \
   "pre-push recipe pushes the new branch by name for main:main"
-# Positive pin on the YES arm: the rejected push originated from
-# local refs/heads/main, so commits really did land on local 'main'
-# and the recovery cross-link to AGENTS.md is the right next read.
-# A regression that drops the cross-link on the YES arm would leave
-# a 'main:main' pusher with only the in-arm "branch off the tip"
-# advice and no pointer to the reset-local-main recipe.
 assert_grep "Recovery when the rule is broken" "$out" \
   "pre-push epilogue emits recovery cross-link on main:main (YES-arm)"
 
-# Round-24 master:master coverage: the inner 'refs/heads/main|
-# refs/heads/master)' arm extracts $local_branch from $local_ref
-# and uses it in 'git switch -c <type>/<short-slug> $local_branch'.
-# The 'main:main' shape is pinned by pp_main_local above, but a
-# regression that hardcodes 'main' in either the branch-off line
-# or the recipe header would still pass that test. The hook only
-# parses stdin, so 'master' need not exist locally -- the
-# refspec strings are enough to drive the case-match through the
-# 'refs/heads/main|refs/heads/master)' arm.
-out="$WORK_DIR/pp_master_local.out"
-set +e
-echo "refs/heads/master $sha refs/heads/master $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_master_local.out" \
+  "refs/heads/master $sha refs/heads/master $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses master:master push"
 assert_grep 'git switch -c <type>/<short-slug> master' "$out" \
   "pre-push recipe branches from local_ref tip for master:master"
 assert_grep "Your work is on local 'master'" "$out" \
   "pre-push recipe header names 'master' (not 'main') for master:master"
-# Negative pin: a regression that hardcodes 'main' in the
-# branch-off recipe would emit 'git switch -c <type>/<short-slug>
-# main' here, telling a 'master' contributor to seed their branch
-# from a ref that may not exist locally (the test repo deletes
-# 'master' before reaching this point) and would discard the
-# rejected commits if it did.
-set +e
-grep -F 'git switch -c <type>/<short-slug> main' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep 'git switch -c <type>/<short-slug> main' "$out" \
   "pre-push master:master recipe does not seed branch from 'main'"
-# Positive pin on the YES arm: same rationale as pp_main_local
-# above, but locks in the master-side coverage. The cross-link
-# fires here because local 'master' really did receive the
-# rejected commits.
 assert_grep "Recovery when the rule is broken" "$out" \
   "pre-push epilogue emits recovery cross-link on master:master (YES-arm)"
-# Round-22 epilogue parameterisation pin (relocated from the NO
-# arm pp_master): the shared epilogue's reset-pointer reference
-# must be parameterised off remote_ref -- a regression that
-# hardcodes 'origin/main' would send a 'master' contributor to
-# the wrong reset target. The 'main' epilogue is implicitly
-# covered by every other pp_main_local-side assertion; this one
-# pins the 'master' arm. It belongs on the YES arm because the
-# epilogue is now suppressed entirely on NO arms.
 assert_grep "origin/master" "$out" \
   "pre-push epilogue points 'master' YES-arm pushers at origin/master, not origin/main"
 
-# Pin the HEAD-shape recovery branch added to the recovery recipe.
-# `git push <remote> HEAD:main` (or pushing from a detached HEAD) makes
-# git pass local_ref=HEAD; the original 'git push -u $remote_name HEAD'
-# recipe is wrong from detached HEAD and papers over the src:dst
-# override otherwise. The fix routes that shape to a separate branch
-# of the recovery message; this assertion locks the routing in so a
-# regression that drops the case arm and falls back to the generic
-# feature-branch recipe would fail here. The round-23 rewrite added
-# an inner 'git symbolic-ref' resolution, so HEAD must be on a known
-# branch to make the assertion deterministic; explicit checkout
-# decouples this test from whatever the pre-merge-commit section
-# left HEAD pointing at.
+# HEAD refspec routing across feature branch, main, and detached HEAD.
 git checkout -q feat/test
-out="$WORK_DIR/pp_head.out"
-set +e
-echo "HEAD $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_head.out" \
+  "HEAD $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses HEAD:main push"
 assert_grep "HEAD points to 'feat/test'" "$out" \
   "pre-push routes HEAD push (attached to feature branch) to '*)' sub-arm"
 assert_grep 'git push -u origin feat/test' "$out" \
   "pre-push HEAD '*)' sub-arm pushes the resolved branch by name"
 
-# Round-23 HEAD-on-main routing pin: `git push <remote> HEAD:main`
-# while local HEAD is attached to 'main' (or 'master') passes
-# local_ref=HEAD just like the detached and feature-branch cases,
-# but the recovery message must NOT suggest 'git push -u <remote>
-# main' (which is the literal substitution a contributor reading
-# the previous two-case message would make). The inner case must
-# resolve HEAD via 'git symbolic-ref' and route the protected-
-# branch attachment to the 'branch off the protected tip' recipe
-# instead. Without coverage here a regression that drops the
-# 'main|master)' sub-arm would leave Hooks-behaviour green.
 git checkout -q main
-out="$WORK_DIR/pp_head_on_main.out"
-set +e
-echo "HEAD $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_head_on_main.out" \
+  "HEAD $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses HEAD:main push from local main"
 assert_grep "HEAD is attached to" "$out" \
   "pre-push HEAD-on-main routes to 'main|master' sub-arm (not '*)')"
 assert_grep 'git switch -c <type>/<short-slug> main' "$out" \
   "pre-push HEAD-on-main recipe branches from local 'main' tip"
-# Negative pin: a regression that drops the inner main|master arm
-# and falls back to the '*)' sub-arm would emit
-# 'git push -u origin main' here, re-pushing the protected branch.
-set +e
-grep -F 'git push -u origin main' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep 'git push -u origin main' "$out" \
   "pre-push HEAD-on-main does not emit 'git push -u origin main'"
-git checkout -q feat/test
 
-# Round-24 DETACHED sub-arm coverage: the round-23 'HEAD)' rewrite
-# has three sub-arms ('main|master)', 'DETACHED)', '*)'). The
-# 'main|master)' arm is pinned by pp_head_on_main and the '*)' arm
-# by pp_head, but the 'DETACHED)' arm -- the original
-# detached-HEAD recovery path that prompted the round-21 work in
-# the first place -- has been untested since the round-23
-# refactor. A regression that drops the case-arm or its body
-# (e.g. emits the same '*)' fallback message for detached HEAD)
-# would leave Hooks-behaviour green. Genuinely detach HEAD by
-# pointing it at $sha rather than just simulating local_ref=HEAD;
-# 'git symbolic-ref --short HEAD' in the hook will exit non-zero
-# under detached HEAD and route into the 'DETACHED)' sub-arm.
 git checkout -q --detach "$sha"
-out="$WORK_DIR/pp_head_detached.out"
-set +e
-echo "HEAD $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_head_detached.out" \
+  "HEAD $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses HEAD:main push from detached HEAD"
 assert_grep 'pushed from detached HEAD' "$out" \
   "pre-push routes detached HEAD to 'DETACHED' sub-arm"
 assert_grep 'git switch -c <type>/<short-slug>' "$out" \
   "pre-push DETACHED recipe attaches HEAD to a new feature branch"
-# Negative pin: a regression that drops the 'DETACHED)' arm and
-# falls back to the '*)' sub-arm would emit "HEAD points to
-# 'DETACHED'" (the literal echo fallback in the hook's
-# 'current_head=$(git symbolic-ref ... || echo "DETACHED")'
-# expression) -- valid output but wrong recovery shape, since
-# the '*)' recipe assumes HEAD points at a real branch by name.
-set +e
-grep -F "HEAD points to 'DETACHED'" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep "HEAD points to 'DETACHED'" "$out" \
   "pre-push DETACHED arm does not fall through to '*)' fallback message"
 git checkout -q feat/test
 
-# Round-28 cross-protected fixture (master:main): `git push origin
-# master:main` sends commits that live on local refs/heads/master to
-# refs/heads/main on the remote. The hook routes the shape through
-# the 'refs/heads/main|refs/heads/master)' arm with $local_branch =
-# 'master' and $protected_branch = 'main'. The round-27 fix used a
-# binary needs_protected_reset flag and emitted the cross-link with
-# "reset local '$protected_branch'" -- which would tell the user to
-# reset local 'main' even though the rejected commits live on
-# local 'master'. The round-28 fix keys the cross-link off
-# $local_branch_to_reset (= $local_branch here) so the recovery
-# names the source branch. A regression that re-introduces the
-# destination-keyed cross-link would say "resetting local 'main'"
-# and "origin/main" here, rewinding unrelated work on local main.
-out="$WORK_DIR/pp_master_to_main.out"
-set +e
-echo "refs/heads/master $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+# Cross-protected pushes key the reset cross-link off the local source branch.
+run_pre_push "$WORK_DIR/pp_master_to_main.out" \
+  "refs/heads/master $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses master:main push"
-assert_grep "Your work is on local 'master'" "$out" \
-  "pre-push master:main recipe header names source 'master'"
-assert_grep 'git switch -c <type>/<short-slug> master' "$out" \
-  "pre-push master:main recipe branches from local 'master' tip"
-assert_grep "resetting local 'master'" "$out" \
-  "pre-push master:main epilogue points reset at source 'master', not destination 'main'"
-assert_grep "origin/master" "$out" \
-  "pre-push master:main epilogue names canonical 'origin/master' reset target"
-# Negative pins: a regression keying the cross-link off
-# $protected_branch (the destination) would emit these strings.
-set +e
-grep -F "resetting local 'main'" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-push master:main epilogue does not point reset at destination 'main'"
-set +e
-grep -F "origin/main" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-push master:main epilogue does not name 'origin/main' as reset target"
+assert_protected_source_reset "$out" "master:main" master main
 
-# Round-28 cross-protected fixture (main:master): the mirror of
-# master:main. Locks in the symmetry so a regression that
-# special-cases one direction (e.g. always resetting whichever
-# protected branch is named in $remote_ref) is caught.
-out="$WORK_DIR/pp_main_to_master.out"
-set +e
-echo "refs/heads/main $sha refs/heads/master $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_main_to_master.out" \
+  "refs/heads/main $sha refs/heads/master $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses main:master push"
-assert_grep "Your work is on local 'main'" "$out" \
-  "pre-push main:master recipe header names source 'main'"
-assert_grep 'git switch -c <type>/<short-slug> main' "$out" \
-  "pre-push main:master recipe branches from local 'main' tip"
-assert_grep "resetting local 'main'" "$out" \
-  "pre-push main:master epilogue points reset at source 'main', not destination 'master'"
-assert_grep "origin/main" "$out" \
-  "pre-push main:master epilogue names canonical 'origin/main' reset target"
-set +e
-grep -F "resetting local 'master'" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-push main:master epilogue does not point reset at destination 'master'"
-set +e
-grep -F "origin/master" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-push main:master epilogue does not name 'origin/master' as reset target"
+assert_protected_source_reset "$out" "main:master" main master
 
-# Round-28 asymmetric HEAD fixture (HEAD:main while on local
-# master): `git push origin HEAD:main` while HEAD is attached to
-# local 'master' routes through the 'HEAD)' -> 'main|master)'
-# sub-arm. The round-27 binary flag emitted the cross-link with
-# "reset local '$protected_branch'" = 'main', but the rejected
-# commits actually live on local 'master' (the branch HEAD points
-# at). Round-28 keys the cross-link off $current_head so the
-# recovery names the local source branch. A regression keying the
-# cross-link off $protected_branch would say "resetting local
-# 'main'" / "origin/main" and rewind unrelated local main work.
-# Genuinely create local 'master' and attach HEAD to it; the hook
-# resolves HEAD via 'git symbolic-ref --short' so the test must
-# put HEAD on a real branch named 'master' rather than just
-# simulating the refspec.
+# HEAD:main while attached to local master must reset local master, not main.
 git checkout -q -b master
-out="$WORK_DIR/pp_head_on_master_to_main.out"
-set +e
-echo "HEAD $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_head_on_master_to_main.out" \
+  "HEAD $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses HEAD:main push from local master"
 assert_grep "HEAD is attached to" "$out" \
   "pre-push HEAD-on-master routes to 'main|master' sub-arm"
@@ -503,150 +356,68 @@ assert_grep "resetting local 'master'" "$out" \
   "pre-push HEAD-on-master epilogue points reset at source 'master', not destination 'main'"
 assert_grep "origin/master" "$out" \
   "pre-push HEAD-on-master epilogue names canonical 'origin/master' reset target"
-set +e
-grep -F "resetting local 'main'" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep "resetting local 'main'" "$out" \
   "pre-push HEAD-on-master epilogue does not point reset at destination 'main'"
-set +e
-grep -F "origin/main" "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep "origin/main" "$out" \
   "pre-push HEAD-on-master epilogue does not name 'origin/main' as reset target"
 git checkout -q feat/test
 git branch -q -D master
 
-# Pin the '(delete)' shape: `git push <remote> :main` (or `:master`)
-# sets local_ref to the literal string '(delete)' and local_sha to
-# 40 zeros. Before the round-21 fix, this fell into the generic '*)'
-# arm and produced 'git push origin (delete)' as the recovery recipe,
-# which is not a valid command. The fix routes the shape to its own
-# arm with a "no recovery" message; these assertions pin (a) routing
-# (the dead-end recipe substring is gone) and (b) the substantive
-# message ("Deleting the protected branch is itself forbidden").
-out="$WORK_DIR/pp_delete_main.out"
-set +e
-echo "(delete) $zero refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
-assert_eq 1 "$rc" "pre-push refuses delete of refs/heads/main"
-assert_grep "Deleting the protected branch is itself forbidden" "$out" \
-  "pre-push routes ':main' delete shape to no-recovery message"
-# Negative assertion: a regression that drops the '(delete)' arm and
-# falls through to '*)' would emit this exact substring. grep -F with
-# the parenthesised literal would succeed; we want it to fail (rc=1)
-# so we invert with !.
-set +e
-grep -F 'git push origin (delete)' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
-  "pre-push does not emit invalid 'git push origin (delete)' recipe"
+# Deletion of protected branches emits a no-recovery message.
+for target in main master; do
+  run_pre_push "$WORK_DIR/pp_delete_${target}.out" \
+    "(delete) $zero refs/heads/$target $zero" \
+    origin git@example.invalid:repo.git
+  assert_eq 1 "$rc" "pre-push refuses delete of refs/heads/$target"
+  assert_grep "Deleting the protected branch is itself forbidden" "$out" \
+    "pre-push routes ':$target' delete shape to no-recovery message"
+  if [ "$target" = main ]; then
+    assert_not_grep 'git push origin (delete)' "$out" \
+      "pre-push does not emit invalid 'git push origin (delete)' recipe"
+  fi
+done
 
-out="$WORK_DIR/pp_delete_master.out"
-set +e
-echo "(delete) $zero refs/heads/master $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
-assert_eq 1 "$rc" "pre-push refuses delete of refs/heads/master"
-assert_grep "Deleting the protected branch is itself forbidden" "$out" \
-  "pre-push routes ':master' delete shape to no-recovery message"
-
-# Round-22 non-branch-fallback pin: legitimate refspecs like
-# 'git push origin v1.0:main' set local_ref to 'refs/tags/v1.0'
-# (or any non-refs/heads/* ref) which falls into the '*)' arm of
-# the inner case. Without coverage here, a regression that drops
-# the '*)' arm would leave the recovery message blank for these
-# shapes and Hooks-behaviour would still report green.
-out="$WORK_DIR/pp_tag_main.out"
-set +e
-echo "refs/tags/v1.0 $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+# Non-branch refs fall back to pushing the ref under its own name.
+run_pre_push "$WORK_DIR/pp_tag_main.out" \
+  "refs/tags/v1.0 $sha refs/heads/main $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 1 "$rc" "pre-push refuses non-branch ref pushed to main"
 assert_grep 'not a branch under refs/heads/' "$out" \
   "pre-push routes non-branch refs to the fallback recovery message"
 assert_grep 'git push origin refs/tags/v1.0' "$out" \
   "pre-push fallback recipe pushes the non-branch ref under its own name"
 
-out="$WORK_DIR/pp_feat.out"
-set +e
-echo "refs/heads/feat/test $sha refs/heads/feat/test $zero" \
-  | "$HOOKS_DIR/pre-push" origin git@example.invalid:repo.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_feat.out" \
+  "refs/heads/feat/test $sha refs/heads/feat/test $zero" \
+  origin git@example.invalid:repo.git
 assert_eq 0 "$rc" "pre-push allows push to feature branch"
 
-# Pin the remote-name parameterization added in the round-16 fix.
-# Git invokes pre-push as `pre-push <remote-name> <remote-url>`; the
-# recovery recipe must interpolate $1 so fork-remote contributors see
-# accurate commands. A regression that hardcodes 'origin' again would
-# leave the previous three tests green. The recipe pushes the
-# local_ref branch by name (feat/test), not HEAD, per the round-20
-# fix above.
-out="$WORK_DIR/pp_main_fork.out"
-set +e
-echo "refs/heads/feat/test $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" fork git@example.invalid:fork.git >"$out" 2>&1
-rc=$?; set -e
+# Alternate remote name interpolation and canonical origin reset target.
+run_pre_push "$WORK_DIR/pp_main_fork.out" \
+  "refs/heads/feat/test $sha refs/heads/main $zero" \
+  fork git@example.invalid:fork.git
 assert_eq 1 "$rc" "pre-push refuses push to main on alternate remote"
 assert_grep 'git push -u fork feat/test' "$out" \
   "pre-push interpolates alternate remote name in recipe"
-# Round-25 NO-arm epilogue suppression pin: the rejected push is
-# 'feat/test:main' on remote 'fork' -- local refs/heads/main is
-# untouched, so the entire "reset local '$protected_branch'"
-# epilogue (and its fork-safety caveat) must be suppressed. A
-# regression that re-emits the epilogue unconditionally would
-# point a contributor at the AGENTS.md recovery recipe for a push
-# that did not put commits on local main. The canonical-target
-# property ('origin/main' rather than 'fork/main') still matters
-# but now lives on the YES-arm pp_main_fork_local test below; on
-# this NO arm we lock in *neither* string appearing.
-set +e
-grep -F 'fork/main' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep 'fork/main' "$out" \
   "pre-push NO-arm fork epilogue suppressed: no 'fork/main' in output"
-set +e
-grep -F 'origin/main' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep 'origin/main' "$out" \
   "pre-push NO-arm fork epilogue suppressed: no 'origin/main' in output"
 
-# Round-25 YES-arm fork-remote pin: the rejected push is
-# 'main:main' on remote 'fork' -- local refs/heads/main carries
-# the rejected commits, so the recovery cross-link fires AND the
-# fork-safety caveat applies (the reset target must be the
-# canonical origin, not the destination remote). The earlier
-# pp_main_fork covers the NO-arm suppression; this test covers the
-# YES-arm where both the cross-link and the fork-safety property
-# have observable work to do. A regression that hardcodes
-# '$remote_name/$protected_branch' in the reset cross-link would
-# emit 'fork/main' here and silently rewind a fork-pushing
-# contributor's local 'main' to the fork's history.
-out="$WORK_DIR/pp_main_fork_local.out"
-set +e
-echo "refs/heads/main $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" fork git@example.invalid:fork.git >"$out" 2>&1
-rc=$?; set -e
+run_pre_push "$WORK_DIR/pp_main_fork_local.out" \
+  "refs/heads/main $sha refs/heads/main $zero" \
+  fork git@example.invalid:fork.git
 assert_eq 1 "$rc" "pre-push refuses main:main push to alternate remote"
 assert_grep "Recovery when the rule is broken" "$out" \
   "pre-push epilogue emits recovery cross-link on main:main fork (YES-arm)"
-set +e
-grep -F 'fork/main' "$out" >/dev/null
-grep_rc=$?; set -e
-assert_eq 1 "$grep_rc" \
+assert_not_grep 'fork/main' "$out" \
   "pre-push YES-arm fork epilogue does not point reset at fork/main"
 assert_grep 'origin/main' "$out" \
   "pre-push YES-arm fork epilogue points reset at origin/main (canonical)"
 
-# Pin the ${1:-origin} fallback for the no-args invocation path. Some
-# tooling (test harnesses, ad-hoc invocations, future shell wrappers)
-# may run the script without args; the fallback must keep the recipe
-# coherent rather than emitting a 'git push -u  feat/test' line.
-out="$WORK_DIR/pp_main_noargs.out"
-set +e
-echo "refs/heads/feat/test $sha refs/heads/main $zero" \
-  | "$HOOKS_DIR/pre-push" >"$out" 2>&1
-rc=$?; set -e
+# No-args invocation falls back to 'origin'.
+run_pre_push "$WORK_DIR/pp_main_noargs.out" \
+  "refs/heads/feat/test $sha refs/heads/main $zero"
 assert_eq 1 "$rc" "pre-push refuses push to main with no-args invocation"
 assert_grep 'git push -u origin feat/test' "$out" \
   "pre-push falls back to 'origin' when invoked with no args"

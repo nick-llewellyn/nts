@@ -2,9 +2,7 @@
 // equivalent of the CI `Verify FRB bindings are in sync` job. Runs
 // `flutter_rust_bridge_codegen generate`, applies the post-codegen patches
 // FRB cannot emit on its own (see `_lintIgnorePatches`,
-// `_patchFrbGeneratedUnimplementedMessages`,
-// `_patchDartFrbGeneratedUnimplementedMessages`, `_patchDartIntraDocLinks`,
-// and `_patchDartFrbGeneratedDcoUnreachableMessages`), formats the
+// `_patchGeneratedText`, and `_patchDartIntraDocLinks`), formats the
 // regenerated Dart bindings, checks for orphaned generated modules
 // (see `_checkForOrphanedApiModules`), and fails non-zero if
 // `lib/src/ffi/` or `rust/src/frb_generated.rs` differ from the committed
@@ -109,8 +107,16 @@ String get _errorPrefix => Platform.environment.containsKey('GITHUB_ACTIONS')
     : 'error: ';
 
 Future<void> main(List<String> args) async {
-  final pinnedVersion = _readPinnedFrbVersion();
-  final rustPinnedVersion = _readRustPinnedFrbVersion();
+  final pinnedVersion = _readPinnedVersion(
+    'pubspec.yaml',
+    dartFrbPin,
+    'could not find pinned `flutter_rust_bridge:` version in pubspec.yaml',
+  );
+  final rustPinnedVersion = _readPinnedVersion(
+    'rust/Cargo.toml',
+    cargoFrbPin,
+    'expected an exact `flutter_rust_bridge = "=x.y.z"` pin in rust/Cargo.toml',
+  );
 
   if (pinnedVersion != rustPinnedVersion) {
     stderr.writeln(
@@ -130,10 +136,38 @@ Future<void> main(List<String> args) async {
   // Apply lint-suppression patches that FRB does not emit on its own. Run
   // before `dart format` so the formatter sees the final content.
   _lintIgnorePatches.forEach(_addLintsToIgnoreForFile);
-  _patchFrbGeneratedUnimplementedMessages();
-  _patchDartFrbGeneratedUnimplementedMessages();
+  _patchGeneratedText(
+    path: 'rust/src/frb_generated.rs',
+    needle: 'unimplemented!("");',
+    replacement:
+        'unimplemented!("flutter_rust_bridge generated codec: '
+        'unexpected enum variant tag in SSE wire format");',
+    patchLabel: 'post-codegen FRB-unimplemented patch',
+    armDescription: 'empty `unimplemented!("")` arm(s)',
+  );
+  _patchGeneratedText(
+    path: 'lib/src/ffi/frb_generated.dart',
+    needle: "throw UnimplementedError('');",
+    replacement:
+        'throw UnimplementedError(\n'
+        "          'flutter_rust_bridge generated codec: "
+        "unexpected enum variant tag: \$tag_',\n"
+        '        );',
+    patchLabel: 'post-codegen Dart FRB-unimplemented patch',
+    armDescription: "empty UnimplementedError('') arm(s)",
+  );
   _patchDartIntraDocLinks();
-  final dcoPatched = _patchDartFrbGeneratedDcoUnreachableMessages();
+  final dcoPatched = _patchGeneratedText(
+    path: 'lib/src/ffi/frb_generated.dart',
+    needle: "throw Exception('unreachable');",
+    replacement:
+        'throw Exception(\n'
+        "          'flutter_rust_bridge generated codec: "
+        "unexpected enum variant tag in DCO wire format: \${raw[0]}',\n"
+        '        );',
+    patchLabel: 'post-codegen Dart FRB-DCO-unreachable patch',
+    armDescription: "`Exception('unreachable')` DCO arm(s)",
+  );
   if (dcoPatched == 0) {
     stderr.writeln(
       '${_errorPrefix}DCO unreachable patcher found zero matches. '
@@ -196,20 +230,19 @@ Future<void> main(List<String> args) async {
   stdout.writeln('FRB bindings are in sync');
 }
 
-String _readPinnedFrbVersion() {
-  final pubspec = File('pubspec.yaml');
-  if (!pubspec.existsSync()) {
-    stderr.writeln(
-      '${_errorPrefix}pubspec.yaml not found (run from repo root)',
-    );
+String _readPinnedVersion(
+  String path,
+  String? Function(String) extract,
+  String missingPinMessage,
+) {
+  final file = File(path);
+  if (!file.existsSync()) {
+    stderr.writeln('$_errorPrefix$path not found (run from repo root)');
     exit(1);
   }
-  final version = dartFrbPin(pubspec.readAsStringSync());
+  final version = extract(file.readAsStringSync());
   if (version == null) {
-    stderr.writeln(
-      '${_errorPrefix}could not find pinned `flutter_rust_bridge:` '
-      'version in pubspec.yaml',
-    );
+    stderr.writeln('$_errorPrefix$missingPinMessage');
     exit(1);
   }
   return version;
@@ -239,25 +272,6 @@ String? codegenVersion(String output) =>
     RegExp('^flutter_rust_bridge_codegen\\s+$_frbVersion\$')
         .firstMatch(output.trim())
         ?.group(1);
-
-String _readRustPinnedFrbVersion() {
-  final cargoToml = File('rust/Cargo.toml');
-  if (!cargoToml.existsSync()) {
-    stderr.writeln(
-      '${_errorPrefix}rust/Cargo.toml not found (run from repo root)',
-    );
-    exit(1);
-  }
-  final version = cargoFrbPin(cargoToml.readAsStringSync());
-  if (version == null) {
-    stderr.writeln(
-      '${_errorPrefix}expected an exact `flutter_rust_bridge = "=x.y.z"` '
-      'pin in rust/Cargo.toml',
-    );
-    exit(1);
-  }
-  return version;
-}
 
 void _ensureCodegenAvailable(String pinnedVersion) {
   final installHint =
@@ -475,32 +489,25 @@ void _addLintsToIgnoreForFile(String path, List<String> lintsToAdd) {
   );
 }
 
-// Replace the `unimplemented!("")` arms FRB 2.12 emits as the defensive
-// catch-all for `#[non_exhaustive]` enum support in its generated SSE
-// encode/decode/`IntoDart` impls. The arms are unreachable for the
-// exhaustive enums in `crate::api::*`, but the empty message means a
-// future wire-format mismatch panics with no diagnostic context. Replace
-// the empty string with a fixed marker so any unexpected panic in
-// generated codec code is greppable back to its FRB origin without
-// changing the runtime semantics (still `unimplemented!`, still
-// unreachable in practice).
-//
-// Idempotent: the pattern only matches the FRB-emitted empty form, so
-// running the patcher twice in a row is a no-op on the second run.
-int _patchFrbGeneratedUnimplementedMessages() {
-  const path = 'rust/src/frb_generated.rs';
+// Idempotently replace a generated FRB fallback expression with a
+// diagnostic-bearing form so unexpected wire-format mismatches remain
+// greppable back to their FRB origin. Only the FRB-emitted bare form
+// matches, so running twice is a no-op on the second run.
+int _patchGeneratedText({
+  required String path,
+  required String needle,
+  required String replacement,
+  required String patchLabel,
+  required String armDescription,
+}) {
   final file = File(path);
   if (!file.existsSync()) {
     stderr.writeln(
       '$_errorPrefix expected generated file not found: $path '
-      '(post-codegen FRB-unimplemented patch cannot be applied)',
+      '($patchLabel cannot be applied)',
     );
     exit(1);
   }
-  const needle = 'unimplemented!("");';
-  const replacement =
-      'unimplemented!("flutter_rust_bridge generated codec: '
-      'unexpected enum variant tag in SSE wire format");';
   final original = file.readAsStringSync();
   if (!original.contains(needle)) return 0;
   final patched = original.replaceAll(needle, replacement);
@@ -508,86 +515,8 @@ int _patchFrbGeneratedUnimplementedMessages() {
       needle.allMatches(original).length - needle.allMatches(patched).length;
   file.writeAsStringSync(patched);
   stdout.writeln(
-    'Patched $path: replaced $replaced empty `unimplemented!("")` arm(s) '
+    'Patched $path: replaced $replaced $armDescription '
     'with diagnostic-bearing form',
-  );
-  return replaced;
-}
-
-// Patches the FRB-generated Dart file to include the unexpected enum variant
-// tag in the UnimplementedError message thrown by each SSE codec default arm.
-// FRB emits `throw UnimplementedError('');` for these arms; the patched form
-// includes `$tag_` (in scope at every default arm site) so callers can
-// diagnose which wire tag triggered the error.
-//
-// Idempotent: the pattern only matches the FRB-emitted empty-string form, so
-// running the patcher twice in a row is a no-op on the second run.
-int _patchDartFrbGeneratedUnimplementedMessages() {
-  const path = 'lib/src/ffi/frb_generated.dart';
-  final file = File(path);
-  if (!file.existsSync()) {
-    stderr.writeln(
-      '$_errorPrefix expected generated file not found: $path '
-      '(post-codegen Dart FRB-unimplemented patch cannot be applied)',
-    );
-    exit(1);
-  }
-  const needle = "throw UnimplementedError('');";
-  const replacement =
-      'throw UnimplementedError(\n'
-      "          'flutter_rust_bridge generated codec: "
-      "unexpected enum variant tag: \$tag_',\n"
-      '        );';
-  final original = file.readAsStringSync();
-  if (!original.contains(needle)) return 0;
-  final patched = original.replaceAll(needle, replacement);
-  final replaced =
-      needle.allMatches(original).length - needle.allMatches(patched).length;
-  file.writeAsStringSync(patched);
-  stdout.writeln(
-    "Patched $path: replaced $replaced empty UnimplementedError('') "
-    'arm(s) with diagnostic-bearing form',
-  );
-  return replaced;
-}
-
-// Patches the FRB-generated Dart file to include the unexpected enum variant
-// tag in the `Exception('unreachable')` thrown by each DCO codec default arm.
-// FRB emits `throw Exception("unreachable");` for these arms, which the
-// `dart fix` pass FRB runs during generation rewrites to single quotes
-// (the project enables `prefer_single_quotes`); the patched form
-// includes `${raw[0]}` (the tag local in scope at every DCO default arm site
-// for tagged-variant decoders) so callers can diagnose which wire tag
-// triggered the error. Symmetric to the SSE-codec patcher above, but matches
-// the DCO codec's exception type and tag-access shape.
-//
-// Idempotent: the pattern only matches the FRB-emitted bare-'unreachable'
-// form, so running the patcher twice in a row is a no-op on the second run.
-int _patchDartFrbGeneratedDcoUnreachableMessages() {
-  const path = 'lib/src/ffi/frb_generated.dart';
-  final file = File(path);
-  if (!file.existsSync()) {
-    stderr.writeln(
-      '$_errorPrefix expected generated file not found: $path '
-      '(post-codegen Dart FRB-DCO-unreachable patch cannot be applied)',
-    );
-    exit(1);
-  }
-  const needle = "throw Exception('unreachable');";
-  const replacement =
-      'throw Exception(\n'
-      "          'flutter_rust_bridge generated codec: "
-      "unexpected enum variant tag in DCO wire format: \${raw[0]}',\n"
-      '        );';
-  final original = file.readAsStringSync();
-  if (!original.contains(needle)) return 0;
-  final patched = original.replaceAll(needle, replacement);
-  final replaced =
-      needle.allMatches(original).length - needle.allMatches(patched).length;
-  file.writeAsStringSync(patched);
-  stdout.writeln(
-    "Patched $path: replaced $replaced `Exception('unreachable')` "
-    'DCO arm(s) with diagnostic-bearing form',
   );
   return replaced;
 }
