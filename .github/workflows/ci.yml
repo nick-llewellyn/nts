@@ -89,6 +89,7 @@ jobs:
               - 'dart_test.yaml'
             ci:
               - '.github/workflows/**'
+              - '.github/actions/**'
             docs:
               - '**.md'
               - 'tool/check_doc_snippets.dart'
@@ -113,8 +114,8 @@ jobs:
           cd "$dir"
           git init -q -b fixture
           git -c user.name=Fixture -c user.email=fixture@example.test commit -q --allow-empty -m baseline
-          mkdir -p screenshots .beads tool/clock_evidence/deeper rust/src
-          touch LICENSE .gitignore screenshots/app.png .beads/data.json README.md rust/src/lib.rs
+          mkdir -p screenshots .beads .github/actions/test tool/clock_evidence/deeper rust/src
+          touch LICENSE .gitignore screenshots/app.png .beads/data.json .github/actions/test/action.yml README.md rust/src/lib.rs
           touch tool/top.dart tool/clock_evidence/check_evidence_matrix.dart \
             tool/clock_evidence/deeper/sub.dart tool/clock_evidence/notes.txt tool/not.dart.bak
           git add -f .
@@ -135,7 +136,8 @@ jobs:
           MATCHES: ${{ toJSON(steps.classified.outputs) }}
         run: |
           jq -e '
-            (.changes | fromjson | sort) == ["dart", "docs", "rust"] and
+            (.changes | fromjson | sort) == ["ci", "dart", "docs", "rust"] and
+            (.ci_files | fromjson) == [".github/actions/test/action.yml"] and
             (.docs_files | fromjson) == ["README.md"] and
             (.rust_files | fromjson) == ["rust/src/lib.rs"] and
             (.dart_files | fromjson | sort) == [
@@ -439,19 +441,16 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       needs.changes.outputs.rust == 'true' ||
       needs.changes.outputs.ci == 'true'
+    env:
+      TARPAULIN_VERSION: '0.35.2'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      - name: Cache cargo registry + crate target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
+      - name: Setup Rust toolchain and cache
+        uses: ./.github/actions/setup-rust-crate
 
       - name: Build Rust crate (--locked)
         working-directory: rust
@@ -482,9 +481,8 @@ jobs:
       # $ANDROID_NDK_LATEST_HOME. API level 21 is used purely to select an
       # always-present per-API clang wrapper; it does not affect the
       # type-check result.
-      - name: Add Android aarch64 Rust target
-        run: rustup target add aarch64-linux-android
-
+      # `aarch64-linux-android` is declared in `rust/rust-toolchain.toml`,
+      # so rustup installs it automatically when cargo runs in `rust/`.
       - name: Type-check Android JNI shim (cargo check)
         working-directory: rust
         run: |
@@ -501,64 +499,17 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tc/aarch64-linux-android${api}-clang"
           cargo check --lib --locked --target aarch64-linux-android
 
-      # Tarpaulin install is the dominant cold-build cost of the
-      # coverage step (~3-5 min from source). Caching the binary by
-      # runner OS + version keeps subsequent runs at ~5 s for this
-      # step. The version is embedded in the cache key so a deliberate
-      # bump (edit both lines below) actually invalidates the cache
-      # and reinstalls; floating to whatever `latest` resolved to on a
-      # cold miss would silently change CI behaviour.
-      - name: Cache cargo-tarpaulin binary
-        id: tarpaulin-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Cache and install cargo-tarpaulin
+        uses: ./.github/actions/install-cargo-tool
         with:
-          path: ~/.cargo/bin/cargo-tarpaulin
-          key: cargo-tarpaulin-${{ runner.os }}-0.35.2
+          crate: cargo-tarpaulin
+          version: ${{ env.TARPAULIN_VERSION }}
 
-      - name: Install cargo-tarpaulin
-        if: steps.tarpaulin-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-tarpaulin --locked --version 0.35.2
-
-      # `--lib` mirrors the test-runner step above so coverage and
-      # unit-test execution see the same target set. `--skip-clean`
-      # reuses the build artifacts produced by `cargo build` /
-      # `cargo test` above (tarpaulin defaults to a clean rebuild
-      # otherwise, doubling wall time). `--out Lcov` emits
-      # rust/coverage/lcov.info, the format Codecov accepts without
-      # additional conversion.
-      #
-      # `--exclude-files` patterns are evaluated relative to the
-      # tarpaulin manifest dir (`rust/`) and must mirror both the
-      # `ignore:` block in `.codecov.yml` (so the uploaded artifact
-      # and the dashboard report agree on the denominator) and the
-      # `exclude_files` list in `rust/tarpaulin.toml` (so contributors
-      # running `cd rust && cargo tarpaulin` locally see the same
-      # denominator as CI). The flags here are functionally redundant
-      # with `rust/tarpaulin.toml` — tarpaulin loads `[default]`
-      # automatically — but kept explicit so the filtered set is
-      # discoverable from the workflow without opening a second file.
-      # See `DEVELOPMENT.md` → "Coverage exclusion policy" for the
-      # decision tree governing additions to this list. Four files
-      # are filtered:
-      #   - `src/frb_generated.rs`: regenerated verbatim by
-      #     `dart run tool/check_bindings.dart`; the rust-bridge-sync
-      #     job is the source of truth for its correctness, not coverage.
-      #   - `src/android_init.rs` / `src/ios_init.rs`: JNI / Obj-C++
-      #     init shims only loaded on-device; unreachable from the
-      #     `ubuntu-latest` runner that produces the rust flag.
-      #   - `src/api/simple.rs`: holds only the `#[frb(init)]`
-      #     lifecycle hook (`init_app`). Fires on dylib load, which
-      #     `cargo test --lib` does not perform; same justification
-      #     as the `*_init.rs` shims above.
+      # `--exclude-files` lives in `rust/tarpaulin.toml` (loaded automatically
+      # by tarpaulin so local runs and CI agree; mirrored in `.codecov.yml`).
       - name: Run Rust coverage (cargo-tarpaulin)
         working-directory: rust
-        run: |
-          cargo tarpaulin --lib --locked --skip-clean \
-            --exclude-files 'src/frb_generated.rs' \
-            --exclude-files 'src/android_init.rs' \
-            --exclude-files 'src/ios_init.rs' \
-            --exclude-files 'src/api/simple.rs' \
-            --out Lcov --output-dir coverage
+        run: cargo tarpaulin --lib --locked --skip-clean --out Lcov --output-dir coverage
 
       - name: Upload Rust coverage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -601,32 +552,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Setup Rust toolchain and cache
+        uses: ./.github/actions/setup-rust-crate
 
-      - name: Cache cargo registry + crate target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Read pinned FRB version from pubspec.yaml
+        id: frb-version
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys
+          ids = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+          pat = rf'^[ \t]+flutter_rust_bridge:[ \t]*(\d+\.\d+\.\d+(?:-{ids})?(?:\+{ids})?)(?:[ \t]+#.*)?[ \t]*$'
+          m = re.search(pat, open('pubspec.yaml', encoding='utf-8').read(), re.M)
+          if not m:
+              sys.exit('could not find pinned flutter_rust_bridge version in pubspec.yaml')
+          print(f'version={m.group(1)}')
+          PY
+
+      - name: Cache and install flutter_rust_bridge_codegen
+        uses: ./.github/actions/install-cargo-tool
         with:
-          workspaces: rust
-
-      - name: Cache flutter_rust_bridge_codegen binary
-        id: frb-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ~/.cargo/bin/flutter_rust_bridge_codegen
-          key: frb-codegen-2.13.0-${{ runner.os }}
-
-      - name: Install flutter_rust_bridge_codegen (=2.13.0)
-        if: steps.frb-cache.outputs.cache-hit != 'true'
-        # `--force` because the miss that brings us here is a *version*
-        # miss: the key above is version-scoped, but `Swatinem/rust-cache`
-        # restores `~/.cargo/bin` wholesale and can put the previous
-        # pin's binary back before this step runs. Without `--force`,
-        # cargo refuses with "binary already exists in destination" and
-        # the job fails on the first run after every pin bump.
-        run: >-
-          cargo install flutter_rust_bridge_codegen
-          --version "=2.13.0" --locked --force
+          crate: flutter_rust_bridge_codegen
+          version: ${{ steps.frb-version.outputs.version }}
 
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2

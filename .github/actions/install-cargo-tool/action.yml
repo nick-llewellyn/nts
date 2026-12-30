@@ -1,0 +1,45 @@
+name: Install Cargo tool
+description: Cache and install an exact-version Cargo binary tool into ~/.cargo/bin.
+
+inputs:
+  crate:
+    description: Crate name to install via `cargo install`.
+    required: true
+  binary:
+    description: Binary filename under ~/.cargo/bin (defaults to crate).
+    required: false
+    default: ''
+  version:
+    description: Exact crate version to install (e.g. 0.35.2).
+    required: true
+  locked:
+    description: Pass --locked to `cargo install` ('true' or 'false').
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache cargo tool binary
+      id: tool-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      with:
+        path: ~/.cargo/bin/${{ inputs.binary || inputs.crate }}
+        key: ${{ inputs.crate }}-${{ runner.os }}-${{ inputs.version }}
+
+    # `--force` ensures a version bump replaces any older binary restored by
+    # Swatinem/rust-cache before this step runs.
+    - name: Install cargo tool
+      if: steps.tool-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        INPUT_CRATE: ${{ inputs.crate }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_LOCKED: ${{ inputs.locked }}
+      run: |
+        set -euo pipefail
+        args=(install "$INPUT_CRATE" --version "=$INPUT_VERSION" --force)
+        if [ "$INPUT_LOCKED" = 'true' ]; then
+          args+=(--locked)
+        fi
+        cargo "${args[@]}"

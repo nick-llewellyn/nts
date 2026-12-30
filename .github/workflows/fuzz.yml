@@ -19,16 +19,11 @@ name: Nightly fuzz
 #     not a per-commit merge blocker. The required-checks list
 #     stays at the eight entries from `ci.yml`.
 #
-# Workflow runs the five fuzz targets under `rust/fuzz/`
-# (`parse_extensions`, `parse_message`, `validate_response`,
-# `parse_authenticator_body`, `parse_server_response`) in a
-# per-target matrix so a crash on one target does not short-circuit
-# the others. New crash reproducers are uploaded as artefacts so a
-# red run is actionable without re-running locally. The
-# `matrix-parity` job cross-checks `cargo fuzz list` against the
-# `matrix.target` list so a `[[bin]]` in `rust/fuzz/Cargo.toml` that
-# is not mirrored here fails red instead of going silently un-fuzzed
-# (bd nts-o54o / NTS-68).
+# Workflow discovers every `[[bin]]` target in `rust/fuzz/Cargo.toml`
+# dynamically via Python's stdlib `tomllib` in the `discover` job and
+# runs them in a per-target matrix so a crash on one target does not
+# short-circuit the others. New crash reproducers are uploaded as
+# artefacts so a red run is actionable without re-running locally.
 #
 # Out of scope: surfacing fuzz coverage as a percentage, integrating
 # the corpus into Codecov, or feeding crashes back into the
@@ -58,6 +53,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/fuzz.yml'
+      - '.github/actions/setup-rust-crate/**'
+      - '.github/actions/install-cargo-tool/**'
       - 'rust/fuzz/**'
 
 # Workflow-wide GITHUB_TOKEN baseline: `contents: read` is the
@@ -90,8 +87,32 @@ env:
   CARGO_FUZZ_VERSION: '0.13.1'
 
 jobs:
+  discover:
+    name: Discover fuzz targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read [[bin]] targets from rust/fuzz/Cargo.toml
+        id: targets
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys, tomllib
+          with open('rust/fuzz/Cargo.toml', 'rb') as f:
+              targets = sorted(b['name'] for b in tomllib.load(f).get('bin', []))
+          if not targets:
+              sys.exit('no [[bin]] targets found in rust/fuzz/Cargo.toml')
+          print('matrix=' + json.dumps({'target': targets}))
+          PY
+
   fuzz:
     name: Fuzz ${{ matrix.target }}
+    needs: discover
     runs-on: ubuntu-latest
     strategy:
       # A crash on one target should surface alongside the green
@@ -99,82 +120,33 @@ jobs:
       # independent: separate cache key, separate artefact bundle,
       # separate runner.
       fail-fast: false
-      matrix:
-        target:
-          - parse_extensions
-          - parse_message
-          - validate_response
-          - parse_authenticator_body
-          - parse_server_response
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # cargo-fuzz requires nightly for the sanitizer-coverage
-      # instrumentation `cargo fuzz {build,run}` injects into the
-      # target binary. `dtolnay/rust-toolchain@nightly` installs
-      # the latest nightly snapshot and sets it as the default
-      # toolchain on the runner. The explicit `cargo +nightly`
-      # invocations below double-pin against any future regression
-      # that changes default-toolchain semantics.
-      - name: Install Rust nightly toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # nightly
-
-      # cargo-fuzz writes incremental build output to
-      # `rust/fuzz/target/`. Including `${{ matrix.target }}` in the
-      # key keeps per-leg caches separate so one leg's incremental
-      # state does not stomp on another's. `workspaces` points at
-      # the standalone `rust/fuzz/` Cargo workspace (intentionally
-      # separate from the parent `rust/` workspace -- see
-      # `rust/fuzz/Cargo.toml` for the rationale).
-      - name: Cache cargo registry + fuzz target dir
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # cargo-fuzz requires nightly for sanitizer-coverage instrumentation.
+      # Explicit `cargo +nightly` below double-pins against default changes.
+      - name: Setup Rust nightly toolchain and cache
+        uses: ./.github/actions/setup-rust-crate
         with:
+          toolchain: nightly
           workspaces: rust/fuzz
-          key: ${{ matrix.target }}
+          cache-key: ${{ matrix.target }}
 
-      # `cargo install cargo-fuzz` is the dominant cold-build cost
-      # of this workflow (~2-3 min from source). The version is
-      # interpolated from the job-level `CARGO_FUZZ_VERSION` env
-      # var (defined at the top of this job) into both the cache
-      # key below and the install step's `--version` arg further
-      # down, so a deliberate bump propagates to both sites in
-      # lockstep. Without the env-var indirection a bump would
-      # require updating two literals and silently degrade to a
-      # stale cache hit if either was missed; floating to whatever
-      # `latest` resolved to on a cold miss would silently change
-      # CI behaviour.
-      - name: Cache cargo-fuzz binary
-        id: cargo-fuzz-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      # Deliberately locked: 'false' here: cargo-fuzz 0.13.1 ships a
+      # Cargo.lock pinning rustix v0.36.5, which uses unstable rustc_attrs
+      # rejected by current nightlies. Letting cargo resolve fresh deps
+      # keeps cargo-fuzz itself pinned to CARGO_FUZZ_VERSION. Re-evaluate
+      # when bumping CARGO_FUZZ_VERSION.
+      - name: Cache and install cargo-fuzz
+        uses: ./.github/actions/install-cargo-tool
         with:
-          path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
-
-      # Deliberately no `--locked` here: the cargo-fuzz version
-      # currently pinned by `CARGO_FUZZ_VERSION` (0.13.1, released
-      # Jun 2025) ships a `Cargo.lock` that pins `rustix v0.36.5`,
-      # which uses the unstable `rustc_attrs` feature attribute (via
-      # `#[cfg_attr(rustc_attrs, rustc_layout_scalar_valid_range_*)]`)
-      # without enabling the corresponding nightly feature gate. The
-      # current `dtolnay/rust-toolchain@nightly` snapshot has tightened
-      # its handling of those attributes and rejects the build with
-      # `cannot find attribute rustc_layout_scalar_valid_range_start
-      # in this scope`. Letting cargo resolve a fresh `rustix` (and
-      # the rest of cargo-fuzz's tooling deps) sidesteps the
-      # stale-lockfile failure without affecting the version of
-      # cargo-fuzz itself (still pinned via `--version "$CARGO_FUZZ_VERSION"`
-      # below). Re-evaluate when bumping `CARGO_FUZZ_VERSION`: a newer
-      # release may ship a lockfile that resolves cleanly, in which
-      # case `--locked` can be restored.
-      # Diverges from the `--locked` pattern used for cargo-tarpaulin
-      # in `ci.yml`; cargo-tarpaulin 0.35.2 is much newer and its
-      # lockfile still resolves cleanly against current nightlies.
-      - name: Install cargo-fuzz
-        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+          crate: cargo-fuzz
+          version: ${{ env.CARGO_FUZZ_VERSION }}
+          locked: 'false'
 
       # `cargo fuzz run <target>` exits non-zero on a crash; libFuzzer
       # writes the reproducer to `rust/fuzz/artifacts/<target>/crash-*`.
@@ -214,76 +186,3 @@ jobs:
           path: rust/fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: warn
           retention-days: 30
-
-  # Parity gate for the `fuzz` job's matrix. The requirement that
-  # every `[[bin]]` in `rust/fuzz/Cargo.toml` is mirrored in
-  # `matrix.target` above was previously comment-enforced only; a
-  # drifted entry manifested as a silently un-fuzzed target with no
-  # red signal. This job makes the parity mechanical: it compares
-  # `cargo fuzz list` (the same enumeration `cargo fuzz run`
-  # consumes) against the matrix parsed out of this workflow file,
-  # and fails on any difference in either direction. It shares the
-  # workflow's triggers, so the PR paths filter covers both drift
-  # sources: a new fuzz target under `rust/fuzz/**`, or a matrix
-  # edit to this file. Like the fuzz legs, it is intentionally NOT
-  # in branch protection's required status checks (bd nts-o54o /
-  # NTS-68).
-  matrix-parity:
-    name: Fuzz matrix parity
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Explicit stable install (same pinned action as `ci.yml`)
-      # rather than relying on whatever toolchain happens to be
-      # preinstalled on ubuntu-latest. Stable, not nightly: `cargo
-      # fuzz list` only enumerates `[[bin]]` targets from the fuzz
-      # manifest — no build, so the sanitizer-instrumentation
-      # nightly requirement of the `fuzz` job never applies here.
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      # Same key as the fuzz legs' cache step, so this restores the
-      # binary those legs (or a previous run of this job) already
-      # built; the install step below only pays the ~2-3 min source
-      # build on a cold miss.
-      - name: Cache cargo-fuzz binary
-        id: cargo-fuzz-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
-
-      # No `--locked`, same rationale as the `fuzz` job's install
-      # step.
-      - name: Install cargo-fuzz
-        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION"
-
-      # Sorted-set comparison, symmetric: an un-mirrored `[[bin]]`
-      # (silently un-fuzzed target) and a stale matrix entry (leg
-      # that fails at `cargo fuzz run` with "no bin target") both
-      # trip it. PyYAML is preinstalled on ubuntu-latest runners.
-      # Explicit `shell: bash` (which runs with `-o pipefail`) plus
-      # `set -euo pipefail` so a `cargo fuzz list` failure inside
-      # the command substitution cannot be masked by `sort`
-      # succeeding.
-      - name: Compare cargo fuzz list against the workflow matrix
-        shell: bash
-        run: |
-          set -euo pipefail
-          actual="$(cd rust/fuzz && cargo fuzz list | sort)"
-          expected="$(python3 -c 'import yaml; print("\n".join(sorted(yaml.safe_load(open(".github/workflows/fuzz.yml"))["jobs"]["fuzz"]["strategy"]["matrix"]["target"])))')"
-          echo "matrix.target entries:"
-          printf '%s\n' "$expected"
-          echo "cargo fuzz list targets:"
-          printf '%s\n' "$actual"
-          if [ "$expected" != "$actual" ]; then
-            echo "::error file=.github/workflows/fuzz.yml::fuzz-target/matrix drift: 'cargo fuzz list' and jobs.fuzz.strategy.matrix.target disagree (diff below; < matrix-only, > manifest-only)"
-            diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
-            exit 1
-          fi
-          echo "parity OK: ${expected//$'\n'/, }"
