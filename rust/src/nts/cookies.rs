@@ -384,11 +384,10 @@ mod tests {
     /// [`crate::nts::ke::KeOutcome::s2c_key`] in `ke/tests.rs`.
     #[test]
     fn take_returns_zeroizing_wrapped_cookie() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
         let mut jar = CookieJar::new();
         jar.put(vec![0xAB; 64]);
         let cookie = jar.take().expect("just-put cookie must pop");
-        assert_zeroizing_vec(&cookie);
+        crate::nts::test_helpers::assert_zeroizing_vec(&cookie);
         // Sanity-check the inner bytes survive the wrapper (the
         // wipe happens only on drop, not on construction).
         assert_eq!(cookie.len(), 64);

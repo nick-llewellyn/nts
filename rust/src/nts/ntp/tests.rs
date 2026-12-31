@@ -3,9 +3,26 @@ use zeroize::Zeroizing;
 
 use crate::nts::aead::{AeadKey, IdentityAead, NONCE_LEN_GCM_SIV};
 use crate::nts::test_helpers::{
-    craft_response, craft_response_with, craft_unauthenticated_ntsn, fresh_keys, sample_request,
-    CLIENT_TX, COOKIE, S2C, UID,
+    assert_zeroizing_vec, craft_response, craft_response_with, craft_unauthenticated_ntsn,
+    fresh_keys, sample_request, CLIENT_TX, COOKIE, S2C, UID,
 };
+
+fn seal_reply_with_plaintext(s2c: &AeadKey, plaintext: &[u8]) -> Vec<u8> {
+    let mut header = NtpHeader::client_request(0);
+    header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+    header.stratum = 1;
+    header.origin_timestamp = CLIENT_TX;
+    let mut pkt = header.to_bytes().to_vec();
+    pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+    let mut nonce = vec![0u8; s2c.nonce_len()];
+    getrandom::fill(&mut nonce).expect("generate test nonce");
+    let ct = s2c
+        .seal_packet(&pkt, &nonce, plaintext)
+        .expect("seal reply");
+    let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
+    pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+    pkt
+}
 
 mod header {
     use super::*;
@@ -77,32 +94,22 @@ mod extensions {
     }
 
     #[test]
-    fn parse_extensions_rejects_unaligned_length() {
-        let mut bytes = vec![0x01, 0x04, 0x00, 0x11];
-        bytes.extend_from_slice(&[0u8; 13]);
-        match parse_extensions(&bytes) {
-            Err(NtpError::InvalidExtensionLength) => {}
-            other => panic!("expected InvalidExtensionLength, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_extensions_rejects_below_minimum() {
-        let bytes = vec![
+    fn parse_extensions_rejects_invalid_lengths() {
+        let mut unaligned = vec![0x01, 0x04, 0x00, 0x11];
+        unaligned.extend_from_slice(&[0u8; 13]);
+        let below_min = vec![
             0x01, 0x04, 0x00, 0x0C, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         ];
-        match parse_extensions(&bytes) {
-            Err(NtpError::InvalidExtensionLength) => {}
-            other => panic!("expected InvalidExtensionLength, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_extensions_rejects_overflow() {
-        let bytes = vec![0x01, 0x04, 0x00, 0x18, 0u8, 0u8, 0u8, 0u8];
-        match parse_extensions(&bytes) {
-            Err(NtpError::InvalidExtensionLength) => {}
-            other => panic!("expected InvalidExtensionLength, got {other:?}"),
+        let overflow = vec![0x01, 0x04, 0x00, 0x18, 0u8, 0u8, 0u8, 0u8];
+        for (label, bytes) in [
+            ("unaligned_length", unaligned.as_slice()),
+            ("below_minimum", below_min.as_slice()),
+            ("overflow", overflow.as_slice()),
+        ] {
+            match parse_extensions(bytes) {
+                Err(NtpError::InvalidExtensionLength) => {}
+                other => panic!("{label}: expected InvalidExtensionLength, got {other:?}"),
+            }
         }
     }
 }
@@ -390,7 +397,6 @@ mod parse_response {
     /// the cookie *count* but never the cookie *bytes*.
     #[test]
     fn fresh_cookies_are_zeroizing_wrapped_and_debug_redacted() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
         let (_, s2c) = fresh_keys();
         let packet = craft_response(&UID, &[&[0xAB; 64]], &s2c);
         let parsed = parse_server_response(&packet, &UID, CLIENT_TX, &s2c).unwrap();
@@ -625,23 +631,6 @@ mod parse_response {
             .expect_err("8-octet cleartext trailing extension violates RFC 7822");
         assert!(matches!(err, NtpError::InvalidExtensionLength));
         assert!(!err.is_authenticated() && !err.is_rekey_signal());
-    }
-
-    fn seal_reply_with_plaintext(s2c: &AeadKey, plaintext: &[u8]) -> Vec<u8> {
-        let mut header = NtpHeader::client_request(0);
-        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-        header.stratum = 1;
-        header.origin_timestamp = CLIENT_TX;
-        let mut pkt = header.to_bytes().to_vec();
-        pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
-        let mut nonce = vec![0u8; s2c.nonce_len()];
-        getrandom::fill(&mut nonce).expect("generate test nonce");
-        let ct = s2c
-            .seal_packet(&pkt, &nonce, plaintext)
-            .expect("seal reply");
-        let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
-        pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
-        pkt
     }
 
     /// RFC 8915 §5.6 (`nts-lge4.9`): encrypted extension fields inside the
@@ -903,144 +892,116 @@ mod ntsn_kod {
         }
     }
 
-    /// Off-path-attacker guard: an NTSN-shaped reply that fails to
-    /// echo the client's Unique Identifier carries no trust signal.
-    /// Without UID matching, an attacker who never observed the
-    /// request could spam a host with forged NTSNs to force endless
-    /// re-handshakes. The parser must fall through to
-    /// `MissingAuthenticator` so the caller treats it as malformed
-    /// and leaves the cached session intact.
+    /// Off-path-attacker and precedence guards: unauthenticated NTSN replies
+    /// with a wrong or missing UID, and non-NTSN kiss codes (e.g. `RATE`)
+    /// without an Authenticator, carry no §5.7 NAK trust signal and must fall
+    /// through to `MissingAuthenticator` so callers do not evict cached
+    /// sessions.
     #[test]
-    fn parse_response_rejects_unauthenticated_ntsn_with_wrong_uid() {
+    fn parse_response_rejects_unauthenticated_non_evicting_kods() {
         let (_, s2c) = fresh_keys();
         let other_uid = [0x99u8; 32];
-        let packet = craft_unauthenticated_ntsn(Some(&other_uid));
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::MissingAuthenticator) => {}
-            other => panic!(
-                "expected MissingAuthenticator for wrong-UID NTSN (no eviction trust), got {other:?}"
+        let mut rate_header = NtpHeader::client_request(0);
+        rate_header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
+        rate_header.stratum = STRATUM_KISS_OF_DEATH;
+        rate_header.reference_id = *b"RATE";
+        let mut non_ntsn_kod = rate_header.to_bytes().to_vec();
+        non_ntsn_kod.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
+
+        for (label, packet) in [
+            (
+                "wrong_uid_ntsn",
+                craft_unauthenticated_ntsn(Some(&other_uid)),
             ),
+            ("missing_uid_ntsn", craft_unauthenticated_ntsn(None)),
+            ("non_ntsn_kod", non_ntsn_kod),
+        ] {
+            match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
+                Err(NtpError::MissingAuthenticator) => {}
+                other => panic!(
+                    "{label}: expected MissingAuthenticator (no eviction trust), got {other:?}"
+                ),
+            }
         }
     }
 
-    /// Companion to the wrong-UID test: an NTSN-shaped reply with no
-    /// UID extension at all is also untrustworthy and must NOT
-    /// surface as `StaleCookie`. RFC 8915 §5.7 mandates the UID echo
-    /// precisely so clients have something to authenticate the NAK
-    /// against; a server that omits it (or an attacker forging a
-    /// stripped packet) gives us nothing to trust.
+    /// LI=3 (alarm / unsynchronized) and Stratum 16 (`STRATUM_UNSYNCHRONIZED_FLOOR`)
+    /// on otherwise wire-correct, AEAD-authentic replies must short-circuit to
+    /// `Unsynchronized` before any `NtsTimeSample` can be constructed.
+    /// Mutations happen pre-seal so the AAD covers the mutated header bytes.
     #[test]
-    fn parse_response_rejects_unauthenticated_ntsn_without_uid() {
+    fn parse_response_rejects_unsynchronized_states() {
+        type HeaderTweak = fn(&mut NtpHeader);
         let (_, s2c) = fresh_keys();
-        let packet = craft_unauthenticated_ntsn(None);
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::MissingAuthenticator) => {}
-            other => panic!(
-                "expected MissingAuthenticator for UID-less NTSN (no eviction trust), got {other:?}"
+        let cases: &[(&str, HeaderTweak)] = &[
+            ("unsynchronized_alarm", |h| {
+                // LL=11, VVV=100 (v4), MMM=100 (server) → 0xE4.
+                h.li_vn_mode = (LI_UNSYNCHRONIZED << 6) | (VERSION_4 << 3) | mode::SERVER;
+            }),
+            ("invalid_high_stratum", |h| {
+                h.stratum = STRATUM_UNSYNCHRONIZED_FLOOR;
+                // Leave LI=0 so the rejection is attributable purely to
+                // the stratum ceiling, not a bleed-through from the
+                // sibling LI=3 check.
+                assert_eq!(h.leap(), 0, "test setup must keep LI clean");
+            }),
+        ];
+        for (label, tweak) in cases {
+            let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], tweak);
+            match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
+                Err(NtpError::Unsynchronized) => {}
+                other => panic!("{label}: expected Unsynchronized, got {other:?}"),
+            }
+        }
+    }
+
+    /// Authenticated Stratum-0 replies must surface as `KissOfDeath`,
+    /// preserving ASCII kiss codes verbatim (`RATE`), tolerating non-ASCII
+    /// `reference_id` bytes via lossy UTF-8 decoding, and taking precedence
+    /// over LI=3 `Unsynchronized` when both are set (`NTSN`).
+    #[test]
+    fn parse_response_rejects_authenticated_kiss_of_death() {
+        type HeaderTweak = fn(&mut NtpHeader);
+        let (_, s2c) = fresh_keys();
+        let cases: &[(&str, HeaderTweak, Option<&str>)] = &[
+            (
+                "ascii_rate_code",
+                |h| {
+                    h.stratum = STRATUM_KISS_OF_DEATH;
+                    h.reference_id = *b"RATE";
+                },
+                Some("RATE"),
             ),
-        }
-    }
-
-    /// Precedence pin: a non-NTSN kiss code (e.g. `RATE`) without an
-    /// Authenticator is NOT a §5.7 NAK shape — RFC 8915 only assigns
-    /// "no-auth response is acceptable" semantics to NTSN. Such a
-    /// reply must surface as `MissingAuthenticator` so an authentic
-    /// `RATE`/`DENY` (which a correctly-configured server *would*
-    /// AEAD-sign, since those don't require dropping the keys) cannot
-    /// be spoofed off-path into a session eviction.
-    #[test]
-    fn parse_response_rejects_unauthenticated_non_ntsn_kod() {
-        let (_, s2c) = fresh_keys();
-        let mut header = NtpHeader::client_request(0);
-        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-        header.stratum = STRATUM_KISS_OF_DEATH;
-        header.reference_id = *b"RATE";
-        let mut packet = header.to_bytes().to_vec();
-        packet.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::MissingAuthenticator) => {}
-            other => panic!(
-                "expected MissingAuthenticator for unauthenticated non-NTSN kiss code, got {other:?}"
+            (
+                "non_ascii_refid",
+                |h| {
+                    h.stratum = STRATUM_KISS_OF_DEATH;
+                    h.reference_id = [0xFF, 0xFE, 0xFD, 0xFC];
+                },
+                None,
             ),
-        }
-    }
-
-    /// LI=3 (alarm / unsynchronized) on an otherwise wire-correct,
-    /// AEAD-authentic reply must short-circuit to `Unsynchronized`
-    /// before any `NtsTimeSample` could be constructed. The mutation
-    /// happens *before* sealing so the AAD covers the bad LI; this
-    /// proves the post-AEAD ordering of the new check.
-    #[test]
-    fn parse_response_rejects_unsynchronized_alarm() {
-        let (_, s2c) = fresh_keys();
-        let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], |h| {
-            // LL=11, VVV=100 (v4), MMM=100 (server) → 0xE4.
-            h.li_vn_mode = (LI_UNSYNCHRONIZED << 6) | (VERSION_4 << 3) | mode::SERVER;
-        });
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::Unsynchronized) => {}
-            other => panic!("expected Unsynchronized, got {other:?}"),
-        }
-    }
-
-    /// Stratum 16 is RFC 5905 §7.3's explicit "unsynchronized" marker;
-    /// `17`–`255` are reserved. An authenticated reply carrying any
-    /// such value conveys no usable time and must surface as
-    /// `Unsynchronized` even when the Leap Indicator is clean (LI=0).
-    /// The mutation happens pre-seal so the AAD covers the stratum
-    /// byte; this pins the post-AEAD ordering of the new check
-    /// against off-path stratum spoofing.
-    #[test]
-    fn parse_response_rejects_invalid_high_stratum() {
-        let (_, s2c) = fresh_keys();
-        let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], |h| {
-            h.stratum = STRATUM_UNSYNCHRONIZED_FLOOR;
-            // Leave LI=0 so the rejection is attributable purely to
-            // the stratum ceiling, not a bleed-through from the
-            // sibling LI=3 check.
-            assert_eq!(h.leap(), 0, "test setup must keep LI clean");
-        });
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::Unsynchronized) => {}
-            other => panic!("expected Unsynchronized for stratum=16, got {other:?}"),
-        }
-    }
-
-    /// Stratum-0 reply with the well-known `RATE` kiss code (RFC 5905
-    /// §7.4) must surface as `KissOfDeath("RATE")`. Mutated pre-seal
-    /// so the AEAD authenticates the kiss state; verifies the
-    /// reference-id-to-ASCII conversion preserves standard codes
-    /// byte-for-byte.
-    #[test]
-    fn parse_response_rejects_kiss_of_death_with_ascii_code() {
-        let (_, s2c) = fresh_keys();
-        let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], |h| {
-            h.stratum = STRATUM_KISS_OF_DEATH;
-            h.reference_id = *b"RATE";
-        });
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::KissOfDeath(code)) => assert_eq!(code, "RATE"),
-            other => panic!("expected KissOfDeath(\"RATE\"), got {other:?}"),
-        }
-    }
-
-    /// Defensive: a malformed Stratum-0 reply whose `reference_id`
-    /// carries non-printable bytes must still be classified as KoD
-    /// rather than silently slipping through. `from_utf8_lossy`
-    /// substitutes the Unicode replacement character (U+FFFD) for
-    /// any invalid sequence; the test only requires the variant to
-    /// be `KissOfDeath` so the diagnostic is preserved without
-    /// pinning the exact lossy representation.
-    #[test]
-    fn parse_response_rejects_kiss_of_death_with_non_ascii_refid() {
-        let (_, s2c) = fresh_keys();
-        let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], |h| {
-            h.stratum = STRATUM_KISS_OF_DEATH;
-            h.reference_id = [0xFF, 0xFE, 0xFD, 0xFC];
-        });
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::KissOfDeath(_)) => {}
-            other => panic!("expected KissOfDeath, got {other:?}"),
+            (
+                "kod_precedence_over_li_alarm",
+                |h| {
+                    h.li_vn_mode = (LI_UNSYNCHRONIZED << 6) | (VERSION_4 << 3) | mode::SERVER;
+                    h.stratum = STRATUM_KISS_OF_DEATH;
+                    // `NTSN` is the NTS-specific kiss code (RFC 8915 §5.7) the
+                    // client uses as the trigger to re-handshake.
+                    h.reference_id = *b"NTSN";
+                },
+                Some("NTSN"),
+            ),
+        ];
+        for (label, tweak, expected_code) in cases {
+            let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], tweak);
+            match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
+                Err(NtpError::KissOfDeath(code)) => {
+                    if let Some(expected) = expected_code {
+                        assert_eq!(code, *expected, "{label}");
+                    }
+                }
+                other => panic!("{label}: expected KissOfDeath, got {other:?}"),
+            }
         }
     }
 
@@ -1060,143 +1021,73 @@ mod ntsn_kod {
             other => panic!("expected Aead failure on post-seal tamper, got {other:?}"),
         }
     }
-
-    /// Precedence pin: a real-world KoD reply almost always carries
-    /// LI=3 alongside Stratum=0, because a server that is refusing to
-    /// serve has no synchronised time to advertise (RFC 5905 §7.4).
-    /// The classification must surface as `KissOfDeath` so the kiss
-    /// code (`NTSN`, `RATE`, `DENY`, …) reaches the caller; collapsing
-    /// it to the generic `Unsynchronized` arm would silently discard
-    /// the back-off signal that distinguishes "rotate cookies" from
-    /// "rate-limited" from "permission denied".
-    #[test]
-    fn parse_response_prefers_kod_over_unsynchronized_when_both_set() {
-        let (_, s2c) = fresh_keys();
-        let packet = craft_response_with(&UID, &[&[0xAA; 64]], &s2c, &[], |h| {
-            h.li_vn_mode = (LI_UNSYNCHRONIZED << 6) | (VERSION_4 << 3) | mode::SERVER;
-            h.stratum = STRATUM_KISS_OF_DEATH;
-            // `NTSN` is the NTS-specific kiss code (RFC 8915 §5.7) the
-            // client uses as the trigger to re-handshake. Pinning it
-            // here documents the precise back-off path that depends on
-            // the kiss code surviving the parse.
-            h.reference_id = *b"NTSN";
-        });
-        match parse_server_response(&packet, &UID, CLIENT_TX, &s2c) {
-            Err(NtpError::KissOfDeath(code)) => assert_eq!(code, "NTSN"),
-            other => panic!("expected KissOfDeath(\"NTSN\"), got {other:?}"),
-        }
-    }
 }
 
 mod alt_aead {
     use super::*;
 
-    /// End-to-end round trip under AES-128-GCM-SIV (AEAD ID 30): the same
-    /// `build_client_request` / `parse_server_response` callers, just with a
-    /// different `AeadKey` variant, must produce a packet that decrypts
-    /// cleanly and yields the fresh cookies the synthetic server embedded.
+    /// End-to-end round trip under AES-128-GCM-SIV (AEAD ID 30, 16-byte key)
+    /// and AES-256-GCM-SIV (AEAD ID 31, 32-byte key): the same
+    /// `build_client_request` / `parse_server_response` callers must produce a
+    /// packet that decrypts cleanly and yields the fresh cookies embedded by
+    /// the synthetic server.
     #[test]
-    fn build_and_parse_round_trip_under_aes_128_gcm_siv() {
-        // 16-byte keys (RFC 8452 §4 / IANA AEAD ID 30); deliberately distinct
-        // from the SIV-CMAC `C2S` / `S2C` constants above.
-        let c2s = AeadKey::from_keying_material(30, &[0x77; 16]).unwrap();
-        let s2c = AeadKey::from_keying_material(30, &[0x88; 16]).unwrap();
-        assert_eq!(c2s.algorithm_id(), 30);
-        assert_eq!(s2c.nonce_len(), NONCE_LEN_GCM_SIV);
+    fn build_and_parse_round_trip_under_gcm_siv() {
+        for (alg_id, key_len) in [(30u16, 16usize), (31, 32)] {
+            let c2s_bytes = vec![0x77u8; key_len];
+            let s2c_bytes = vec![0x88u8; key_len];
+            let c2s = AeadKey::from_keying_material(alg_id, &c2s_bytes).unwrap();
+            let s2c = AeadKey::from_keying_material(alg_id, &s2c_bytes).unwrap();
+            assert_eq!(c2s.algorithm_id(), alg_id);
+            assert_eq!(s2c.nonce_len(), NONCE_LEN_GCM_SIV);
 
-        // GCM-SIV requires a 12-byte wire nonce — the request struct carries
-        // whatever the caller produced, so substitute a 12-byte one here.
-        let req = ClientRequest {
-            unique_id: UID.to_vec(),
-            cookie: Zeroizing::new(COOKIE.to_vec()),
-            placeholder_count: 0,
-            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
-            transmit_timestamp: CLIENT_TX,
-        };
-        let packet = build_client_request(&req, &c2s).unwrap();
-        let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
-        let auth_ext = exts.last().unwrap();
-        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
+            // GCM-SIV requires a 12-byte wire nonce — the request struct carries
+            // whatever the caller produced, so substitute a 12-byte one here.
+            let req = ClientRequest {
+                unique_id: UID.to_vec(),
+                cookie: Zeroizing::new(COOKIE.to_vec()),
+                placeholder_count: 0,
+                nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
+                transmit_timestamp: CLIENT_TX,
+            };
+            let packet = build_client_request(&req, &c2s).unwrap();
+            let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
+            let auth_ext = exts.last().unwrap();
+            assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
 
-        // Verify the request authenticator itself: the preceding bytes
-        // (NTP header + non-authenticator extensions) are the AAD, the
-        // transmitted nonce must match `req.nonce`, opening with `c2s`
-        // must yield empty plaintext, and tampering with AAD must fail.
-        let auth_offset = packet.len() - (EXT_HEADER_LEN + auth_ext.body.len());
-        let parsed_auth = parse_authenticator_body(&auth_ext.body).unwrap();
-        assert_eq!(parsed_auth.nonce, req.nonce.as_slice());
-        let opened_req = c2s
-            .open_packet(
-                &packet[..auth_offset],
-                parsed_auth.nonce,
-                parsed_auth.ciphertext,
-            )
-            .expect("request authenticator must open under C2S key");
-        assert!(opened_req.is_empty());
+            // Verify the request authenticator itself: the preceding bytes
+            // (NTP header + non-authenticator extensions) are the AAD, the
+            // transmitted nonce must match `req.nonce`, opening with `c2s`
+            // must yield empty plaintext, and tampering with AAD must fail.
+            let auth_offset = packet.len() - (EXT_HEADER_LEN + auth_ext.body.len());
+            let parsed_auth = parse_authenticator_body(&auth_ext.body).unwrap();
+            assert_eq!(parsed_auth.nonce, req.nonce.as_slice());
+            let opened_req = c2s
+                .open_packet(
+                    &packet[..auth_offset],
+                    parsed_auth.nonce,
+                    parsed_auth.ciphertext,
+                )
+                .expect("request authenticator must open under C2S key");
+            assert!(opened_req.is_empty());
 
-        let mut tampered_aad = packet[..auth_offset].to_vec();
-        tampered_aad[0] ^= 0x01;
-        match c2s.open_packet(&tampered_aad, parsed_auth.nonce, parsed_auth.ciphertext) {
-            Err(crate::nts::aead::AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed on tampered request AAD, got {other:?}"),
+            let mut tampered_aad = packet[..auth_offset].to_vec();
+            tampered_aad[0] ^= 0x01;
+            match c2s.open_packet(&tampered_aad, parsed_auth.nonce, parsed_auth.ciphertext) {
+                Err(crate::nts::aead::AeadError::OpenFailed) => {}
+                other => {
+                    panic!(
+                        "alg {alg_id}: expected OpenFailed on tampered request AAD, got {other:?}"
+                    )
+                }
+            }
+
+            let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
+            let response = craft_response(&UID, cookies, &s2c);
+            let parsed = parse_server_response(&response, &UID, CLIENT_TX, &s2c).unwrap();
+            assert_eq!(parsed.fresh_cookies.len(), 2);
+            assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
         }
-
-        let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
-        let response = craft_response(&UID, cookies, &s2c);
-        let parsed = parse_server_response(&response, &UID, CLIENT_TX, &s2c).unwrap();
-        assert_eq!(parsed.fresh_cookies.len(), 2);
-        assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
-    }
-
-    /// End-to-end round trip under AES-256-GCM-SIV (AEAD ID 31): mirrors
-    /// `build_and_parse_round_trip_under_aes_128_gcm_siv` with a 32-byte key.
-    #[test]
-    fn build_and_parse_round_trip_under_aes_256_gcm_siv() {
-        let c2s = AeadKey::from_keying_material(31, &[0x77; 32]).unwrap();
-        let s2c = AeadKey::from_keying_material(31, &[0x88; 32]).unwrap();
-        assert_eq!(c2s.algorithm_id(), 31);
-        assert_eq!(s2c.nonce_len(), NONCE_LEN_GCM_SIV);
-
-        let req = ClientRequest {
-            unique_id: UID.to_vec(),
-            cookie: Zeroizing::new(COOKIE.to_vec()),
-            placeholder_count: 0,
-            nonce: IdentityAead::new(NONCE_LEN_GCM_SIV).nonce(),
-            transmit_timestamp: CLIENT_TX,
-        };
-        let packet = build_client_request(&req, &c2s).unwrap();
-        let exts = parse_extensions(&packet[HEADER_LEN..]).unwrap();
-        let auth_ext = exts.last().unwrap();
-        assert_eq!(auth_ext.field_type, ext_type::NTS_AUTHENTICATOR);
-
-        // Verify the request authenticator itself: the preceding bytes
-        // (NTP header + non-authenticator extensions) are the AAD, the
-        // transmitted nonce must match `req.nonce`, opening with `c2s`
-        // must yield empty plaintext, and tampering with AAD must fail.
-        let auth_offset = packet.len() - (EXT_HEADER_LEN + auth_ext.body.len());
-        let parsed_auth = parse_authenticator_body(&auth_ext.body).unwrap();
-        assert_eq!(parsed_auth.nonce, req.nonce.as_slice());
-        let opened_req = c2s
-            .open_packet(
-                &packet[..auth_offset],
-                parsed_auth.nonce,
-                parsed_auth.ciphertext,
-            )
-            .expect("request authenticator must open under C2S key");
-        assert!(opened_req.is_empty());
-
-        let mut tampered_aad = packet[..auth_offset].to_vec();
-        tampered_aad[0] ^= 0x01;
-        match c2s.open_packet(&tampered_aad, parsed_auth.nonce, parsed_auth.ciphertext) {
-            Err(crate::nts::aead::AeadError::OpenFailed) => {}
-            other => panic!("expected OpenFailed on tampered request AAD, got {other:?}"),
-        }
-
-        let cookies: &[&[u8]] = &[&[0xAA; 64], &[0xBB; 64]];
-        let response = craft_response(&UID, cookies, &s2c);
-        let parsed = parse_server_response(&response, &UID, CLIENT_TX, &s2c).unwrap();
-        assert_eq!(parsed.fresh_cookies.len(), 2);
-        assert_eq!(*parsed.fresh_cookies[0], cookies[0]);
     }
 
     /// Cross-algorithm key confusion must fail closed: a packet sealed under
@@ -1239,13 +1130,13 @@ mod alt_aead {
 ///
 /// - Replacing `return Err(NtpError::TruncatedExtension)` (the
 ///   `bytes.len() - pos < EXT_HEADER_LEN` arm) with `panic!()`
-///   trips
-///   `parse_extensions_does_not_panic_on_truncated_extension_header`.
+///   trips the `test_undersized_ef` case of
+///   `parse_extensions_does_not_panic_on_ntpd_rs_corpus`.
 /// - Replacing `return Err(NtpError::InvalidExtensionLength)`
 ///   (the `len < EXT_MIN_TOTAL || !len.is_multiple_of(4) ||
-///   pos + len > bytes.len()` arm) with `panic!()` trips both
-///   `parse_extensions_does_not_panic_on_undersized_nonce` and
-///   `parse_extensions_does_not_panic_on_undersized_encryption_ef`.
+///   pos + len > bytes.len()` arm) with `panic!()` trips both the
+///   `test_undersized_nonce` and `test_undersized_encryption_ef`
+///   cases of `parse_extensions_does_not_panic_on_ntpd_rs_corpus`.
 ///
 /// `test_undersized_ef_in_encrypted_data` (the fourth ntpd-rs
 /// fixture) is intentionally omitted: it exercises the
@@ -1255,65 +1146,44 @@ mod alt_aead {
 mod regression {
     use super::{parse_extensions, HEADER_LEN};
 
-    /// Regression input: ntpd-rs
-    /// `ntp-proto/src/packet/mod.rs::test_undersized_ef`
-    /// (v1.7.2 lines 2319-2328). 50-byte packet — valid 48-byte
-    /// NTP header followed by 2 bytes of a truncated
-    /// extension-field header. Property: parser must not panic
-    /// on the missing 2 bytes of the EF length prefix.
+    /// Verbatim ntpd-rs `ntp-proto/src/packet/mod.rs` (v1.7.2) regression
+    /// corpus:
+    /// - `test_undersized_ef` (lines 2319-2328): 50-byte packet with 2 bytes
+    ///   of a truncated extension-field header.
+    /// - `test_undersized_nonce` (lines 2330-2340): 77-byte packet whose
+    ///   nonce-length field exceeds the remaining EF body.
+    /// - `test_undersized_encryption_ef` (lines 2342-2351): 80-byte packet
+    ///   with inner-vs-outer length skew on an encrypted EF.
     #[test]
-    fn parse_extensions_does_not_panic_on_truncated_extension_header() {
-        const PACKET: [u8; 50] = [
+    fn parse_extensions_does_not_panic_on_ntpd_rs_corpus() {
+        const UNDERSIZED_EF: [u8; 50] = [
             35, 2, 6, 232, 0, 0, 3, 255, 0, 0, 3, 125, 94, 198, 159, 15, 229, 246, 98, 152, 123,
             97, 185, 175, 229, 246, 99, 102, 123, 100, 153, 93, 229, 246, 99, 102, 129, 64, 85,
             144, 229, 246, 99, 168, 118, 29, 222, 72, 4, 4,
         ];
-        assert!(
-            parse_extensions(&PACKET[HEADER_LEN..]).is_err(),
-            "extension parser must reject truncated EF header without panicking",
-        );
-    }
-
-    /// Regression input: ntpd-rs
-    /// `ntp-proto/src/packet/mod.rs::test_undersized_nonce`
-    /// (v1.7.2 lines 2330-2340). 77-byte packet — header
-    /// followed by an extension-field whose nonce-length field
-    /// declares more bytes than remain in the EF body.
-    /// Property: parser must not panic on the underflowing
-    /// inner-length arithmetic.
-    #[test]
-    fn parse_extensions_does_not_panic_on_undersized_nonce() {
-        const PACKET: [u8; 77] = [
+        const UNDERSIZED_NONCE: [u8; 77] = [
             32, 206, 206, 206, 77, 206, 206, 255, 216, 216, 216, 127, 0, 0, 0, 0, 0, 0, 0, 216,
             216, 216, 216, 206, 217, 216, 216, 216, 216, 216, 216, 206, 206, 206, 1, 0, 0, 0, 206,
             206, 206, 4, 44, 4, 4, 4, 4, 4, 4, 4, 0, 4, 206, 206, 222, 206, 206, 206, 206, 0, 0, 0,
             206, 206, 206, 0, 0, 0, 206, 206, 206, 206, 206, 206, 131, 206, 206,
         ];
-        assert!(
-            parse_extensions(&PACKET[HEADER_LEN..]).is_err(),
-            "extension parser must reject undersized-nonce EF without panicking",
-        );
-    }
-
-    /// Regression input: ntpd-rs
-    /// `ntp-proto/src/packet/mod.rs::test_undersized_encryption_ef`
-    /// (v1.7.2 lines 2342-2351). 80-byte packet — header
-    /// followed by an encrypted EF whose declared length is
-    /// consistent at the outer level but whose inner padding /
-    /// nonce arithmetic underflows. Property: parser must not
-    /// panic on the inner-vs-outer length skew.
-    #[test]
-    fn parse_extensions_does_not_panic_on_undersized_encryption_ef() {
-        const PACKET: [u8; 80] = [
+        const UNDERSIZED_ENCRYPTION_EF: [u8; 80] = [
             32, 206, 206, 206, 77, 206, 216, 216, 127, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 216, 216, 216,
             216, 206, 217, 216, 216, 216, 216, 216, 216, 206, 206, 206, 1, 0, 0, 0, 206, 206, 206,
             4, 44, 4, 4, 4, 4, 4, 4, 4, 0, 4, 4, 0, 12, 206, 206, 222, 206, 206, 206, 206, 0, 0, 0,
             12, 206, 206, 222, 206, 206, 206, 206, 206, 206, 206, 206, 131, 206, 206,
         ];
-        assert!(
-            parse_extensions(&PACKET[HEADER_LEN..]).is_err(),
-            "extension parser must reject undersized-encryption EF without panicking",
-        );
+        let cases: &[(&str, &[u8])] = &[
+            ("test_undersized_ef", &UNDERSIZED_EF),
+            ("test_undersized_nonce", &UNDERSIZED_NONCE),
+            ("test_undersized_encryption_ef", &UNDERSIZED_ENCRYPTION_EF),
+        ];
+        for (label, packet) in cases {
+            assert!(
+                parse_extensions(&packet[HEADER_LEN..]).is_err(),
+                "{label}: extension parser must reject malformed EF without panicking",
+            );
+        }
     }
 }
 
@@ -1329,7 +1199,6 @@ mod client_request {
     /// time if the field is reverted to a bare `Vec<u8>`.
     #[test]
     fn cookie_field_is_zeroizing_wrapped() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
         let req = sample_request();
         assert_zeroizing_vec(&req.cookie);
     }
@@ -1513,19 +1382,7 @@ mod encrypted_extension_zeroization {
         bad_len_pt.extend_from_slice(&[0x02, 0x04, 0x00, 0x06, 0, 0]);
 
         for (plaintext, is_truncated) in [(truncated_pt, true), (bad_len_pt, false)] {
-            let mut header = NtpHeader::client_request(0);
-            header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-            header.stratum = 1;
-            header.origin_timestamp = CLIENT_TX;
-            let mut pkt = header.to_bytes().to_vec();
-            pkt.extend_from_slice(&encode_extension(ext_type::UNIQUE_IDENTIFIER, &UID));
-            let mut nonce = vec![0u8; s2c.nonce_len()];
-            getrandom::fill(&mut nonce).expect("generate test nonce");
-            let ct = s2c
-                .seal_packet(&pkt, &nonce, &plaintext)
-                .expect("seal reply");
-            let auth = encode_authenticator_body(&nonce, &ct, 0).expect("encode auth");
-            pkt.extend_from_slice(&encode_extension(ext_type::NTS_AUTHENTICATOR, &auth));
+            let pkt = seal_reply_with_plaintext(&s2c, &plaintext);
 
             let err = parse_server_response(&pkt, &UID, CLIENT_TX, &s2c)
                 .expect_err("malformed trailing encrypted extension must fail");
