@@ -2,6 +2,13 @@ use super::*;
 use crate::nts::records::record_type;
 use crate::nts::test_helpers::{assert_zeroizing_vec, rec};
 
+fn unwrap_ke_io(err: KeError) -> (std::io::ErrorKind, String) {
+    match err {
+        KeError::Io(e) => (e.kind(), e.to_string()),
+        other => panic!("expected KeError::Io, got {other:?}"),
+    }
+}
+
 mod tls_config {
     use super::*;
 
@@ -185,130 +192,76 @@ q8P9uhno9+zDMKKpnQ==\n\
 -----END CERTIFICATE-----";
 
     #[test]
-    fn build_tls_config_custom_pem_succeeds() {
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(TEST_CERT_PEM.as_bytes().to_vec()));
-        let build = build_tls_config(mode, None).expect("custom PEM config builds");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::Custom);
+    fn build_tls_config_custom_roots_succeeds() {
+        let cases = [
+            ("pem", TEST_CERT_PEM.as_bytes().to_vec()),
+            ("der", TEST_CERT_DER.to_vec()),
+            (
+                "pem_with_pkcs7_preamble",
+                format!(
+                    "subject=CN = localhost\nissuer=CN = localhost\n{}",
+                    TEST_CERT_PEM,
+                )
+                .into_bytes(),
+            ),
+            (
+                "pem_with_bag_attributes_preamble",
+                format!(
+                    "Bag Attributes\n    friendlyName: localhost\n    localKeyID: 01 02 03 04\n{}",
+                    TEST_CERT_PEM,
+                )
+                .into_bytes(),
+            ),
+        ];
+        for (label, bytes) in cases {
+            let mode = KeTrustMode::Custom(CustomRootsBytes::new(bytes));
+            let build = build_tls_config(mode, None)
+                .unwrap_or_else(|e| panic!("{label}: custom roots config must build: {e:?}"));
+            assert_eq!(
+                build.config.alpn_protocols,
+                vec![ALPN_NTSKE.to_vec()],
+                "{label}"
+            );
+            assert_eq!(build.initial_backend, KeTrustBackend::Custom, "{label}");
+        }
     }
 
     #[test]
-    fn build_tls_config_custom_der_succeeds() {
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(TEST_CERT_DER.to_vec()));
-        let build = build_tls_config(mode, None).expect("custom DER config builds");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::Custom);
-    }
-
-    #[test]
-    fn build_tls_config_custom_malformed_pem_surfaces_diagnostic_substring() {
-        let malformed_pem = "-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----";
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(malformed_pem.as_bytes().to_vec()));
-        let build = build_tls_config(mode, None);
-        // Manual error extraction because TlsConfigBuild is not Debug
-        let err = match build {
-            Err(e) => e,
-            Ok(_) => panic!("malformed PEM must fail"),
-        };
-        let msg = format!("{}", err);
-        // Pin the stable substring required by nts-o88
-        assert!(
-            msg.contains("PEM certificate"),
-            "expected 'PEM certificate' in error, got: {}",
-            msg
-        );
-    }
-
-    #[test]
-    fn build_tls_config_custom_malformed_der_surfaces_diagnostic_substring() {
-        // Not a PEM, so it falls through to DER parsing which fails in `roots.add(cert)`
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(b"not-a-valid-cert-bytes".to_vec()));
-        let build = build_tls_config(mode, None);
-        let err = match build {
-            Err(e) => e,
-            Ok(_) => panic!("malformed DER must fail"),
-        };
-        let msg = format!("{}", err);
-        // Pin the stable substring required by nts-o88
-        assert!(
-            msg.contains("custom root certificate"),
-            "expected 'custom root certificate' in error, got: {}",
-            msg
-        );
-    }
-
-    #[test]
-    fn build_tls_config_custom_empty_pem_surfaces_diagnostic_substring() {
-        // Contains the marker so `is_pem` is true, but `pem_slice_iter` will
-        // find no valid certificate blocks.
-        let empty_pem = "text that contains -----BEGIN CERTIFICATE----- but no actual cert";
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(empty_pem.as_bytes().to_vec()));
-        let build = build_tls_config(mode, None);
-        let err = match build {
-            Err(e) => e,
-            Ok(_) => panic!("empty PEM must fail"),
-        };
-        let msg = format!("{}", err);
-        // Pin the stable substring required by nts-o88
-        assert!(
-            msg.contains("No custom certificates"),
-            "expected 'No custom certificates' in error, got: {}",
-            msg
-        );
-    }
-
-    #[test]
-    fn build_tls_config_custom_pem_with_pkcs7_preamble_succeeds() {
-        // PKCS7-style preamble as `openssl pkcs7 -print_certs` would
-        // emit it: attribute lines before the first BEGIN marker.
-        // `pem_slice_iter` ignores bytes before the first recognised
-        // PEM section, so detection only needs to notice the BEGIN
-        // marker is present anywhere in the input — not at the start.
-        let pem_with_preamble = format!(
-            "subject=CN = localhost\nissuer=CN = localhost\n{}",
-            TEST_CERT_PEM,
-        );
-        let mode =
-            KeTrustMode::Custom(CustomRootsBytes::new(pem_with_preamble.as_bytes().to_vec()));
-        let build = build_tls_config(mode, None).expect("custom PEM-with-preamble config builds");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::Custom);
-    }
-
-    #[test]
-    fn build_tls_config_custom_pem_with_bag_attributes_preamble_succeeds() {
-        // OpenSSL-style "Bag Attributes" preamble (common in PKCS12
-        // exports), same shape as the PKCS7 case above.
-        let pem_with_preamble = format!(
-            "Bag Attributes\n    friendlyName: localhost\n    localKeyID: 01 02 03 04\n{}",
-            TEST_CERT_PEM,
-        );
-        let mode =
-            KeTrustMode::Custom(CustomRootsBytes::new(pem_with_preamble.as_bytes().to_vec()));
-        let build = build_tls_config(mode, None).expect("custom PEM-with-bag-attrs config builds");
-        assert_eq!(build.config.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        assert_eq!(build.initial_backend, KeTrustBackend::Custom);
-    }
-
-    #[test]
-    fn build_tls_config_custom_multi_cert_pem_bundle_parses_all_anchors() {
-        // A valid certificate followed by a malformed one.
-        // If the iterator incorrectly stopped after the first certificate,
-        // `build_tls_config` would succeed. Success requires processing both blocks,
-        // so the malformed second one must trigger an error. This verifies that
-        // the iterator is fully consumed.
+    fn build_tls_config_custom_roots_rejects_invalid_inputs() {
         let invalid_cert = "-----BEGIN CERTIFICATE-----\nINVALID-BASE64\n-----END CERTIFICATE-----";
-        let bundle = format!("{}\n\n{}", TEST_CERT_PEM, invalid_cert);
-        let mode = KeTrustMode::Custom(CustomRootsBytes::new(bundle.as_bytes().to_vec()));
-
-        let err = build_tls_config(mode, None)
-            .expect_err("multi-cert bundle with malformed second cert should fail");
-        let msg = format!("{}", err);
-        assert!(
-            msg.contains("Failed to parse PEM certificate"),
-            "error should mention PEM failure: {}",
-            msg
-        );
+        let cases = [
+            (
+                "malformed_pem",
+                "-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----"
+                    .as_bytes()
+                    .to_vec(),
+                "PEM certificate",
+            ),
+            (
+                "malformed_der",
+                b"not-a-valid-cert-bytes".to_vec(),
+                "custom root certificate",
+            ),
+            (
+                "empty_pem",
+                "text that contains -----BEGIN CERTIFICATE----- but no actual cert"
+                    .as_bytes()
+                    .to_vec(),
+                "No custom certificates",
+            ),
+            (
+                "multi_cert_bundle_with_malformed_second",
+                format!("{}\n\n{}", TEST_CERT_PEM, invalid_cert).into_bytes(),
+                "Failed to parse PEM certificate",
+            ),
+        ];
+        for (label, bytes, expected_substring) in cases {
+            let (_, msg) = custom_roots_failure(bytes);
+            assert!(
+                msg.contains(expected_substring),
+                "{label}: expected {expected_substring:?} in error, got: {msg}",
+            );
+        }
     }
 
     /// Build a TLS config from `bytes` as custom roots and return the
@@ -663,27 +616,16 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert_eq!(custom.as_slice(), bytes.as_slice());
     }
 
-    #[test]
-    fn android_uninitialized_jni_falls_back_to_webpki_under_platform_with_fallback() {
-        let mut native_builder_called = false;
-        let (cfg, backend, hybrid, fallback_uninit) = build_tls_config_android_with::<_, ()>(
-            KeTrustMode::PlatformWithFallback,
-            KeCryptoPolicy::StrictPostQuantum,
-            None,
-            false,
-            |_mode, _policy, _time| {
-                native_builder_called = true;
-                unreachable!("must not construct Android platform verifier before JNI init");
-            },
-        )
-        .expect("PlatformWithFallback must fall back to webpki-roots when JNI init did not run");
+    type AndroidBuildResult =
+        Result<(Arc<rustls::ClientConfig>, KeTrustBackend, Option<()>, bool), KeFailure>;
 
-        assert!(!native_builder_called);
+    fn assert_android_webpki_fallback(res: AndroidBuildResult, expected_uninit_flag: bool) {
+        let (cfg, backend, hybrid, fallback_uninit) =
+            res.expect("PlatformWithFallback must route to webpki-roots");
         assert_eq!(backend, KeTrustBackend::WebpkiRoots);
         assert!(hybrid.is_none());
-        assert!(fallback_uninit);
-        // Verify the fallback config preserves the caller's CryptoPolicy
-        // (StrictPostQuantum omits classical X25519).
+        assert_eq!(fallback_uninit, expected_uninit_flag);
+        assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
         let groups: Vec<rustls::NamedGroup> = cfg
             .crypto_provider()
             .kx_groups
@@ -693,10 +635,39 @@ q8P9uhno9+zDMKKpnQ==\n\
         assert!(!groups.contains(&rustls::NamedGroup::X25519));
     }
 
+    fn assert_android_platform_only_refusal(
+        res: AndroidBuildResult,
+        expected_uninit_flag: bool,
+    ) -> String {
+        let failure = res.expect_err("PlatformOnly must fail closed");
+        assert_eq!(failure.due_to_uninit_android_jni, expected_uninit_flag);
+        match failure.error {
+            KeError::TrustBackendUnavailable(msg) => msg,
+            other => panic!("expected KeError::TrustBackendUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn android_uninitialized_jni_falls_back_to_webpki_under_platform_with_fallback() {
+        let mut native_builder_called = false;
+        let res = build_tls_config_android_with::<_, ()>(
+            KeTrustMode::PlatformWithFallback,
+            KeCryptoPolicy::StrictPostQuantum,
+            None,
+            false,
+            |_mode, _policy, _time| {
+                native_builder_called = true;
+                unreachable!("must not construct Android platform verifier before JNI init");
+            },
+        );
+        assert!(!native_builder_called);
+        assert_android_webpki_fallback(res, true);
+    }
+
     #[test]
     fn android_uninitialized_jni_returns_trust_backend_unavailable_under_platform_only() {
         let mut native_builder_called = false;
-        let failure = build_tls_config_android_with::<_, ()>(
+        let res = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformOnly,
             KeCryptoPolicy::Standard,
             None,
@@ -705,49 +676,43 @@ q8P9uhno9+zDMKKpnQ==\n\
                 native_builder_called = true;
                 unreachable!("must not construct Android platform verifier before JNI init");
             },
-        )
-        .expect_err("PlatformOnly must refuse when Android JNI init did not run");
-
+        );
         assert!(!native_builder_called);
-        assert!(failure.due_to_uninit_android_jni);
-        match failure.error {
-            KeError::TrustBackendUnavailable(msg) => {
-                assert_eq!(
-                    msg,
-                    format!("PlatformOnly mode: {ANDROID_JNI_UNINITIALIZED_REASON}"),
-                );
-            }
-            other => panic!("expected KeError::TrustBackendUnavailable, got {other:?}"),
-        }
+        let msg = assert_android_platform_only_refusal(res, true);
+        assert_eq!(
+            msg,
+            format!("PlatformOnly mode: {ANDROID_JNI_UNINITIALIZED_REASON}"),
+        );
     }
 
     #[test]
     fn android_uninitialized_jni_leaves_bundled_and_custom_modes_unaffected() {
-        let (_, bundled_backend, bundled_hybrid, bundled_uninit) =
-            build_tls_config_android_with::<_, ()>(
+        for (label, mode, expected_backend) in [
+            (
+                "BundledOnly",
                 KeTrustMode::BundledOnly,
-                KeCryptoPolicy::Standard,
-                None,
-                false,
-                |_mode, _policy, _time| unreachable!("BundledOnly never touches platform verifier"),
-            )
-            .expect("BundledOnly must succeed regardless of Android JNI init");
-        assert_eq!(bundled_backend, KeTrustBackend::WebpkiRoots);
-        assert!(bundled_hybrid.is_none());
-        assert!(!bundled_uninit);
-
-        let (_, custom_backend, custom_hybrid, custom_uninit) =
-            build_tls_config_android_with::<_, ()>(
+                KeTrustBackend::WebpkiRoots,
+            ),
+            (
+                "Custom",
                 KeTrustMode::Custom(CustomRootsBytes::new(TEST_CERT_DER.to_vec())),
+                KeTrustBackend::Custom,
+            ),
+        ] {
+            let (_, backend, hybrid, uninit) = build_tls_config_android_with::<_, ()>(
+                mode,
                 KeCryptoPolicy::Standard,
                 None,
                 false,
-                |_mode, _policy, _time| unreachable!("Custom never touches platform verifier"),
+                |_mode, _policy, _time| unreachable!("{label} never touches platform verifier"),
             )
-            .expect("Custom must succeed regardless of Android JNI init");
-        assert_eq!(custom_backend, KeTrustBackend::Custom);
-        assert!(custom_hybrid.is_none());
-        assert!(!custom_uninit);
+            .unwrap_or_else(|e| {
+                panic!("{label} must succeed regardless of Android JNI init: {e:?}")
+            });
+            assert_eq!(backend, expected_backend, "{label}");
+            assert!(hybrid.is_none(), "{label}");
+            assert!(!uninit, "{label}");
+        }
     }
 
     /// Android's `X509TrustManagerExtensions.checkServerTrusted` cannot accept
@@ -769,7 +734,7 @@ q8P9uhno9+zDMKKpnQ==\n\
         ] {
             for init_ready in [false, true] {
                 let mut native_called = false;
-                let failure = build_tls_config_android_with::<_, ()>(
+                let res = build_tls_config_android_with::<_, ()>(
                     KeTrustMode::PlatformOnly,
                     KeCryptoPolicy::Standard,
                     Some(policy),
@@ -778,36 +743,27 @@ q8P9uhno9+zDMKKpnQ==\n\
                         native_called = true;
                         unreachable!("Android native verifier must not be built for PlatformOnly + VerificationTime");
                     },
-                )
-                .expect_err("Android PlatformOnly + VerificationTime must fail closed");
+                );
                 assert!(!native_called);
-                assert!(!failure.due_to_uninit_android_jni);
-                match failure.error {
-                    KeError::TrustBackendUnavailable(msg) => assert!(
-                        msg.contains(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
-                        "unexpected message: {msg}",
-                    ),
-                    other => panic!("expected TrustBackendUnavailable, got {other:?}"),
-                }
+                let msg = assert_android_platform_only_refusal(res, false);
+                assert!(
+                    msg.contains(ANDROID_VERIFICATION_TIME_UNSUPPORTED_REASON),
+                    "unexpected message: {msg}",
+                );
 
                 let mut fallback_native_called = false;
-                let (cfg, backend, hybrid, fallback_uninit) =
-                    build_tls_config_android_with::<_, ()>(
-                        KeTrustMode::PlatformWithFallback,
-                        KeCryptoPolicy::StrictPostQuantum,
-                        Some(policy),
-                        init_ready,
-                        |_mode, _crypto, _vt| {
-                            fallback_native_called = true;
-                            unreachable!("Android native verifier must not be built for PlatformWithFallback + VerificationTime");
-                        },
-                    )
-                    .expect("Android PlatformWithFallback + VerificationTime must route to webpki-roots");
+                let fallback_res = build_tls_config_android_with::<_, ()>(
+                    KeTrustMode::PlatformWithFallback,
+                    KeCryptoPolicy::StrictPostQuantum,
+                    Some(policy),
+                    init_ready,
+                    |_mode, _crypto, _vt| {
+                        fallback_native_called = true;
+                        unreachable!("Android native verifier must not be built for PlatformWithFallback + VerificationTime");
+                    },
+                );
                 assert!(!fallback_native_called);
-                assert_eq!(backend, KeTrustBackend::WebpkiRoots);
-                assert!(hybrid.is_none());
-                assert!(!fallback_uninit);
-                assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
+                assert_android_webpki_fallback(fallback_res, false);
             }
         }
     }
@@ -841,7 +797,7 @@ q8P9uhno9+zDMKKpnQ==\n\
     #[test]
     fn android_initialized_jni_native_error_falls_back_to_webpki_under_platform_with_fallback() {
         let mut native_builder_called = false;
-        let (cfg, backend, hybrid, fallback_uninit) = build_tls_config_android_with::<_, ()>(
+        let res = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformWithFallback,
             KeCryptoPolicy::StrictPostQuantum,
             None,
@@ -852,28 +808,16 @@ q8P9uhno9+zDMKKpnQ==\n\
                     "simulated native verifier failure".to_owned(),
                 ))
             },
-        )
-        .expect("PlatformWithFallback must fall back to webpki-roots on native builder error");
-
+        );
         assert!(native_builder_called);
-        assert_eq!(backend, KeTrustBackend::WebpkiRoots);
-        assert!(hybrid.is_none());
-        assert!(!fallback_uninit);
-        assert_eq!(cfg.alpn_protocols, vec![ALPN_NTSKE.to_vec()]);
-        let groups: Vec<rustls::NamedGroup> = cfg
-            .crypto_provider()
-            .kx_groups
-            .iter()
-            .map(|g| g.name())
-            .collect();
-        assert!(!groups.contains(&rustls::NamedGroup::X25519));
+        assert_android_webpki_fallback(res, false);
     }
 
     #[test]
     fn android_initialized_jni_native_error_returns_trust_backend_unavailable_under_platform_only()
     {
         let mut native_builder_called = false;
-        let failure = build_tls_config_android_with::<_, ()>(
+        let res = build_tls_config_android_with::<_, ()>(
             KeTrustMode::PlatformOnly,
             KeCryptoPolicy::Standard,
             None,
@@ -884,24 +828,17 @@ q8P9uhno9+zDMKKpnQ==\n\
                     "simulated native verifier failure".to_owned(),
                 ))
             },
-        )
-        .expect_err("PlatformOnly must surface TrustBackendUnavailable on native builder error");
-
+        );
         assert!(native_builder_called);
-        assert!(!failure.due_to_uninit_android_jni);
-        match failure.error {
-            KeError::TrustBackendUnavailable(msg) => {
-                assert!(
-                    msg.starts_with("PlatformOnly mode: "),
-                    "expected PlatformOnly tag, got {msg:?}",
-                );
-                assert!(
-                    msg.contains("simulated native verifier failure"),
-                    "expected underlying builder error, got {msg:?}",
-                );
-            }
-            other => panic!("expected KeError::TrustBackendUnavailable, got {other:?}"),
-        }
+        let msg = assert_android_platform_only_refusal(res, false);
+        assert!(
+            msg.starts_with("PlatformOnly mode: "),
+            "expected PlatformOnly tag, got {msg:?}",
+        );
+        assert!(
+            msg.contains("simulated native verifier failure"),
+            "expected underlying builder error, got {msg:?}",
+        );
     }
 
     #[cfg(target_os = "android")]
@@ -1208,35 +1145,208 @@ mod validate_response {
     }
 
     #[test]
-    fn validate_response_propagates_server_error() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(true, RecordKind::Error(ErrorCode::InternalServerError)),
-            rec(true, RecordKind::EndOfMessage),
+    fn validate_response_rejects_malformed_record_lists() {
+        type ErrorCheck = fn(&KeError) -> bool;
+        let np = || rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
+        let aead_ok = || {
+            rec(
+                true,
+                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+            )
+        };
+        let cookie = || rec(false, RecordKind::NewCookie(Zeroizing::new(vec![0; 8])));
+        let eom = || rec(true, RecordKind::EndOfMessage);
+
+        let cases: Vec<(&str, Vec<Record>, ErrorCheck)> = vec![
+            (
+                "propagates_server_error",
+                vec![
+                    np(),
+                    rec(true, RecordKind::Error(ErrorCode::InternalServerError)),
+                    eom(),
+                ],
+                |e| matches!(e, KeError::ServerError(ErrorCode::InternalServerError)),
+            ),
+            (
+                "unknown_critical",
+                vec![
+                    np(),
+                    rec(
+                        true,
+                        RecordKind::Unknown {
+                            record_type: 0x4242,
+                            body: vec![],
+                        },
+                    ),
+                    eom(),
+                ],
+                |e| matches!(e, KeError::UnknownCritical(0x4242)),
+            ),
+            (
+                "unoffered_protocol",
+                vec![
+                    rec(true, RecordKind::NextProtocol(vec![0xFFFF])),
+                    aead_ok(),
+                    cookie(),
+                    eom(),
+                ],
+                |e| matches!(e, KeError::UnofferedProtocol(0xFFFF)),
+            ),
+            (
+                "unsupported_aead",
+                vec![
+                    np(),
+                    rec(true, RecordKind::AeadAlgorithm(vec![999])),
+                    cookie(),
+                    eom(),
+                ],
+                |e| matches!(e, KeError::UnsupportedAead(999)),
+            ),
+            ("no_cookies", vec![np(), aead_ok(), eom()], |e| {
+                matches!(e, KeError::NoCookies)
+            }),
+            (
+                "honors_non_critical_error_record",
+                vec![
+                    np(),
+                    rec(false, RecordKind::Error(ErrorCode::BadRequest)),
+                    eom(),
+                ],
+                |e| matches!(e, KeError::ServerError(ErrorCode::BadRequest)),
+            ),
         ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::ServerError(ErrorCode::InternalServerError)) => {}
-            other => panic!("expected ServerError(InternalServerError), got {other:?}"),
+
+        for (label, records, check) in cases {
+            match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
+                Err(err) => assert!(check(&err), "{label}: unexpected error {err:?}"),
+                Ok(_) => panic!("{label}: expected validation error, got Ok"),
+            }
+        }
+    }
+
+    type MutateFn = fn(&mut Vec<Record>);
+    type ErrorCheck = fn(&KeError) -> bool;
+
+    fn assert_mutated_responses_rejected(cases: &[(&str, &str, MutateFn, ErrorCheck)]) {
+        for (label, host, mutate, check) in cases {
+            let mut records = well_formed_response();
+            mutate(&mut records);
+            match validate_response(host, &[aead::AES_SIV_CMAC_256], &records) {
+                Err(err) => assert!(check(&err), "{label}: unexpected error {err:?}"),
+                Ok(_) => panic!("{label}: expected validation error, got Ok"),
+            }
         }
     }
 
     #[test]
-    fn validate_response_rejects_unknown_critical() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(
-                true,
-                RecordKind::Unknown {
-                    record_type: 0x4242,
-                    body: vec![],
+    fn validate_response_rejects_duplicate_and_invalid_redirect_records() {
+        assert_mutated_responses_rejected(&[
+            (
+                "duplicate_aead_algorithm",
+                "h",
+                |r| {
+                    let pos = r.len() - 1;
+                    r.insert(
+                        pos,
+                        rec(
+                            true,
+                            RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+                        ),
+                    );
                 },
+                |e| matches!(e, KeError::DuplicateAeadAlgorithm),
             ),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::UnknownCritical(0x4242)) => {}
-            other => panic!("expected UnknownCritical, got {other:?}"),
-        }
+            (
+                "duplicate_next_protocol",
+                "h",
+                |r| {
+                    let pos = r.len() - 1;
+                    r.insert(
+                        pos,
+                        rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+                    );
+                },
+                |e| matches!(e, KeError::DuplicateNextProtocol),
+            ),
+            (
+                "empty_server_record",
+                "ke.example.com",
+                |r| r.insert(2, rec(false, RecordKind::Server(String::new()))),
+                |e| matches!(e, KeError::EmptyServer),
+            ),
+            (
+                "zero_port_record",
+                "ke.example.com",
+                |r| r.insert(2, rec(false, RecordKind::Port(0))),
+                |e| matches!(e, KeError::ZeroPort),
+            ),
+            (
+                "duplicate_server",
+                "ke.example.com",
+                |r| {
+                    r.insert(
+                        2,
+                        rec(false, RecordKind::Server("ntp.alt.example".to_owned())),
+                    );
+                    r.insert(
+                        3,
+                        rec(false, RecordKind::Server("ntp.other.example".to_owned())),
+                    );
+                },
+                |e| matches!(e, KeError::DuplicateServer),
+            ),
+            (
+                "duplicate_port",
+                "ke.example.com",
+                |r| {
+                    r.insert(2, rec(false, RecordKind::Port(4123)));
+                    r.insert(3, rec(false, RecordKind::Port(4124)));
+                },
+                |e| matches!(e, KeError::DuplicatePort),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn validate_response_rejects_critical_bit_and_trailing_error_mutations() {
+        assert_mutated_responses_rejected(&[
+            (
+                "extra_error_record_after_handshake",
+                "h",
+                |r| {
+                    let pos = r.len() - 1;
+                    r.insert(
+                        pos,
+                        rec(false, RecordKind::Error(ErrorCode::Unknown(0xBEEF))),
+                    );
+                },
+                |e| matches!(e, KeError::ServerError(ErrorCode::Unknown(0xBEEF))),
+            ),
+            (
+                "non_critical_next_protocol",
+                "h",
+                |r| r[0] = rec(false, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
+                |e| matches!(e, KeError::NonCriticalNextProtocol),
+            ),
+            (
+                "non_critical_next_protocol_first",
+                "h",
+                |r| {
+                    r[0] = rec(false, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
+                    r[1] = rec(
+                        false,
+                        RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
+                    );
+                },
+                |e| matches!(e, KeError::NonCriticalNextProtocol),
+            ),
+            (
+                "non_critical_empty_aead_is_negotiation_refusal",
+                "h",
+                |r| r[1] = rec(false, RecordKind::AeadAlgorithm(vec![])),
+                |e| matches!(e, KeError::AeadNegotiationRefused),
+            ),
+        ]);
     }
 
     #[test]
@@ -1302,119 +1412,6 @@ mod validate_response {
             validate_response("h", STRICT_256BIT_AEAD_IDS, &records),
             Err(KeError::UnsupportedAead(aead::AES_SIV_CMAC_256))
         ));
-    }
-
-    #[test]
-    fn validate_response_rejects_unoffered_protocol() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![0xFFFF])),
-            rec(
-                true,
-                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
-            ),
-            rec(false, RecordKind::NewCookie(Zeroizing::new(vec![0; 8]))),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::UnofferedProtocol(0xFFFF)) => {}
-            other => panic!("expected UnofferedProtocol(0xFFFF), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_response_rejects_unsupported_aead() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(true, RecordKind::AeadAlgorithm(vec![999])),
-            rec(false, RecordKind::NewCookie(Zeroizing::new(vec![0; 8]))),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::UnsupportedAead(999)) => {}
-            other => panic!("expected UnsupportedAead(999), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_response_rejects_no_cookies() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(
-                true,
-                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
-            ),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::NoCookies) => {}
-            other => panic!("expected NoCookies, got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.5 — the AEAD Algorithm Negotiation record MUST
-    /// appear exactly once. The codec layer (`parse_message`) is
-    /// happy to return two AeadAlgorithm records in the same
-    /// message; the validator must refuse them, otherwise `find_map`
-    /// would silently take the first occurrence and an on-path tamper
-    /// could inject a duplicate to mask a genuine downgrade. Mirrors
-    /// the request-side guard ntpd-rs ships in
-    /// `ntp-proto/src/nts/messages.rs::test_request_basic_reject_multiple`
-    /// (v1.7.2).
-    #[test]
-    fn validate_response_rejects_duplicate_aead_algorithm() {
-        let mut records = well_formed_response();
-        // Insert a second critical AeadAlgorithm record before the EOM
-        // (which lives at the tail in `well_formed_response`). The
-        // duplicate is materially equivalent to the first, so the only
-        // signal driving the rejection is the duplicate-record count.
-        let eom_pos = records.len() - 1;
-        records.insert(
-            eom_pos,
-            rec(
-                true,
-                RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
-            ),
-        );
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::DuplicateAeadAlgorithm) => {}
-            other => panic!("expected DuplicateAeadAlgorithm, got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.2 — symmetric to the AeadAlgorithm case above;
-    /// duplicate NextProtocol records must short-circuit the
-    /// handshake before either NextProtocol value is honoured.
-    /// Mirrors the request-side guard ntpd-rs ships in
-    /// `ntp-proto/src/nts/messages.rs::test_request_basic_reject_multiple`
-    /// (v1.7.2).
-    #[test]
-    fn validate_response_rejects_duplicate_next_protocol() {
-        let mut records = well_formed_response();
-        let eom_pos = records.len() - 1;
-        records.insert(
-            eom_pos,
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-        );
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::DuplicateNextProtocol) => {}
-            other => panic!("expected DuplicateNextProtocol, got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.7 — a Server record with an empty body names no
-    /// host. Taken raw it would reach the resolver as an empty string
-    /// and fail there, so the violation must surface as a KE protocol
-    /// error before any post-handshake I/O. The `request_host` passed
-    /// here is deliberately non-empty: the fallback is not what is
-    /// under test, the redirect is.
-    #[test]
-    fn validate_response_rejects_empty_server_record() {
-        let mut records = well_formed_response();
-        records.insert(2, rec(false, RecordKind::Server(String::new())));
-        match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::EmptyServer) => {}
-            other => panic!("expected EmptyServer, got {other:?}"),
-        }
     }
 
     /// RFC 8915 §4.1.7 — a non-empty Server record that is not a valid
@@ -1585,104 +1582,6 @@ mod validate_response {
         }
     }
 
-    /// RFC 8915 §4.1.8 — port 0 is not a routable UDP destination.
-    /// Distinct from an absent Port record, which falls back to
-    /// [`DEFAULT_NTPV4_PORT`]; the explicit zero is a malformation.
-    #[test]
-    fn validate_response_rejects_zero_port_record() {
-        let mut records = well_formed_response();
-        records.insert(2, rec(false, RecordKind::Port(0)));
-        match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::ZeroPort) => {}
-            other => panic!("expected ZeroPort, got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.7 — two Server records leave the NTP endpoint
-    /// ambiguous. The duplicate carries a *different* host so a
-    /// regression that silently took the first occurrence would still
-    /// produce a plausible outcome rather than an obvious one; only
-    /// the record count drives the rejection.
-    #[test]
-    fn validate_response_rejects_duplicate_server() {
-        let mut records = well_formed_response();
-        records.insert(
-            2,
-            rec(false, RecordKind::Server("ntp.alt.example".to_owned())),
-        );
-        records.insert(
-            3,
-            rec(false, RecordKind::Server("ntp.other.example".to_owned())),
-        );
-        match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::DuplicateServer) => {}
-            other => panic!("expected DuplicateServer, got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.8 — symmetric to the Server case above.
-    #[test]
-    fn validate_response_rejects_duplicate_port() {
-        let mut records = well_formed_response();
-        records.insert(2, rec(false, RecordKind::Port(4123)));
-        records.insert(3, rec(false, RecordKind::Port(4124)));
-        match validate_response("ke.example.com", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::DuplicatePort) => {}
-            other => panic!("expected DuplicatePort, got {other:?}"),
-        }
-    }
-
-    /// An Error record appearing alongside otherwise-valid response
-    /// records must short-circuit the handshake. RFC 8915 is silent
-    /// on the precise interaction (the spec treats Error as the
-    /// server's signal to decline the request, not as a record that
-    /// can co-occur with a successful negotiation), but the safe
-    /// behaviour is to surface the server's error code rather than
-    /// silently completing key export against a response the server
-    /// has explicitly disclaimed. Pinned here as `ServerError(code)`
-    /// (the existing arm in the per-record loop already catches it
-    /// regardless of position or critical bit) — the choice is to
-    /// preserve the server's diagnostic code rather than collapse
-    /// onto a generic `MalformedResponse` so the Dart side can
-    /// surface "server said error N" verbatim. Mirrors the
-    /// request-side guard ntpd-rs ships in
-    /// `ntp-proto/src/nts/messages.rs::test_request_basic_reject_problematic`
-    /// (v1.7.2).
-    #[test]
-    fn validate_response_rejects_extra_error_record_after_handshake() {
-        let mut records = well_formed_response();
-        // Inject a non-critical Error record immediately before the
-        // EOM. The Error variant is RFC 8915 §4.1.3 record type 2
-        // with a u16 payload; using `0xBEEF` as an arbitrary
-        // server-defined code so the test pins both the rejection
-        // *and* the round-trip of the code through `ServerError`.
-        let eom_pos = records.len() - 1;
-        records.insert(
-            eom_pos,
-            rec(false, RecordKind::Error(ErrorCode::Unknown(0xBEEF))),
-        );
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::ServerError(ErrorCode::Unknown(0xBEEF))) => {}
-            other => panic!("expected ServerError(Unknown(0xBEEF)), got {other:?}"),
-        }
-    }
-
-    /// RFC 8915 §4.1.2 — a NextProtocol record without the Critical bit
-    /// is a protocol violation and must be rejected before any further
-    /// processing of the response. Crafted response is otherwise
-    /// well-formed (correct kind, NTPv4 protocol ID, valid AEAD, present
-    /// cookies) so the only signal driving the rejection is the cleared
-    /// C bit on the first record.
-    #[test]
-    fn validate_response_rejects_non_critical_next_protocol() {
-        let mut records = well_formed_response();
-        records[0] = rec(false, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::NonCriticalNextProtocol) => {}
-            other => panic!("expected NonCriticalNextProtocol, got {other:?}"),
-        }
-    }
-
     /// RFC 8915 §4.1.5 — deliberately *not* symmetric to the
     /// NextProtocol case above. §4.1.2 says the NextProtocol record MUST
     /// carry the Critical bit; §4.1.5 says the AeadAlgorithm record's
@@ -1727,25 +1626,6 @@ mod validate_response {
             .expect("ntp.br record shape is RFC 8915 conforming");
         assert_eq!(partial.aead_id, aead::AES_SIV_CMAC_256);
         assert_eq!(partial.cookies.len(), 8);
-    }
-
-    /// When both the NextProtocol and AeadAlgorithm records lack the
-    /// Critical bit, the NextProtocol violation still surfaces — it is
-    /// the only one of the two that is a violation at all (§4.1.2 MUST
-    /// vs §4.1.5 MAY), so the cleared AEAD bit contributes nothing to
-    /// the outcome.
-    #[test]
-    fn validate_response_rejects_non_critical_next_protocol_first() {
-        let mut records = well_formed_response();
-        records[0] = rec(false, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4]));
-        records[1] = rec(
-            false,
-            RecordKind::AeadAlgorithm(vec![aead::AES_SIV_CMAC_256]),
-        );
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::NonCriticalNextProtocol) => {}
-            other => panic!("expected NonCriticalNextProtocol, got {other:?}"),
-        }
     }
 
     /// When the client offers `[SIV-CMAC-256, AES-128-GCM-SIV]` and the server
@@ -1797,21 +1677,6 @@ mod validate_response {
         }
     }
 
-    /// The Critical bit is orthogonal to the empty-body refusal signal.
-    /// Because §4.1.5 permits a cleared bit, an `AeadAlgorithm` record
-    /// that is both non-critical *and* empty must still surface the
-    /// content-level diagnostic — `AeadNegotiationRefused` — rather than
-    /// being masked by a shape-level rejection that no longer exists.
-    #[test]
-    fn validate_response_non_critical_empty_aead_is_negotiation_refusal() {
-        let mut records = well_formed_response();
-        records[1] = rec(false, RecordKind::AeadAlgorithm(vec![]));
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::AeadNegotiationRefused) => {}
-            other => panic!("expected AeadNegotiationRefused, got {other:?}"),
-        }
-    }
-
     /// RFC 8915 §4 — unknown non-critical records MUST be ignored
     /// (the response remains valid). The diagnostic-logging change in
     /// nts-b8x must not alter that behaviour: a well-formed response
@@ -1837,26 +1702,6 @@ mod validate_response {
             validate_response("h", &[aead::AES_SIV_CMAC_256], &records).expect("response valid");
         assert_eq!(p.aead_id, aead::AES_SIV_CMAC_256);
         assert_eq!(p.cookies.len(), 2);
-    }
-
-    /// RFC 8915 §4.1.3 requires the Critical bit on the `Error`
-    /// record. A non-critical `Error` record is a protocol violation,
-    /// but the fail-safe contract is preserved — the server is still
-    /// telling us something went wrong, so the response is still
-    /// failed with `ServerError(code)`. The deviation is reported via
-    /// the log channel rather than promoted into a distinct error
-    /// variant; this test pins the fail-safe contract.
-    #[test]
-    fn validate_response_honors_non_critical_error_record() {
-        let records = vec![
-            rec(true, RecordKind::NextProtocol(vec![NEXT_PROTO_NTPV4])),
-            rec(false, RecordKind::Error(ErrorCode::BadRequest)),
-            rec(true, RecordKind::EndOfMessage),
-        ];
-        match validate_response("h", &[aead::AES_SIV_CMAC_256], &records) {
-            Err(KeError::ServerError(ErrorCode::BadRequest)) => {}
-            other => panic!("expected ServerError(BadRequest), got {other:?}"),
-        }
     }
 
     #[test]
@@ -3090,14 +2935,6 @@ mod error_translation {
         }
     }
 
-    /// Unwraps the `KeError::Io` message or fails the test.
-    fn io_message(err: KeError) -> (std::io::ErrorKind, String) {
-        match err {
-            KeError::Io(e) => (e.kind(), e.to_string()),
-            other => panic!("expected KeError::Io, got {other:?}"),
-        }
-    }
-
     /// Under `StrictPostQuantum` a server that cannot do ML-KEM / a
     /// 256-bit suite either hangs up after the ClientHello or sends a
     /// `handshake_failure` / `insufficient_security` alert. A bare close
@@ -3118,7 +2955,7 @@ mod error_translation {
             ErrorKind::BrokenPipe,
         ] {
             let raw = std::io::Error::new(kind, "peer went away");
-            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+            let (got_kind, msg) = unwrap_ke_io(tls_phase_io_to_ke(
                 raw,
                 KeCryptoPolicy::StrictPostQuantum,
                 true,
@@ -3191,7 +3028,7 @@ mod error_translation {
             ErrorKind::BrokenPipe,
         ] {
             let raw = std::io::Error::new(kind, "peer went away");
-            let (got_kind, msg) = io_message(tls_phase_io_to_ke(
+            let (got_kind, msg) = unwrap_ke_io(tls_phase_io_to_ke(
                 raw,
                 KeCryptoPolicy::StrictPostQuantum,
                 false,
@@ -3349,7 +3186,7 @@ mod error_translation {
 
         // Standard policy: same EOF and alert, no policy wording.
         let eof = std::io::Error::new(ErrorKind::UnexpectedEof, "eof");
-        let (_, msg) = io_message(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard, true));
+        let (_, msg) = unwrap_ke_io(tls_phase_io_to_ke(eof, KeCryptoPolicy::Standard, true));
         assert_eq!(msg, "eof");
         let alert = std::io::Error::new(
             ErrorKind::InvalidData,
@@ -3374,7 +3211,7 @@ mod error_translation {
 
         // Strict policy: failures that are not a refusal stay verbatim.
         let refused = std::io::Error::new(ErrorKind::ConnectionRefused, "ECONNREFUSED");
-        let (_, msg) = io_message(tls_phase_io_to_ke(
+        let (_, msg) = unwrap_ke_io(tls_phase_io_to_ke(
             refused,
             KeCryptoPolicy::StrictPostQuantum,
             true,
@@ -4297,32 +4134,49 @@ pub(crate) mod loopback_preferred_aeads {
         TEST_MLDSA44_CA_DER.to_vec()
     }
 
-    /// Spawns a single-accept TLS 1.3 loopback server presenting the Ed25519
-    /// test leaf that tolerates client-side certificate rejection without
-    /// panicking on the server read.
-    pub(crate) fn spawn_reject_ke_server() -> (u16, std::thread::JoinHandle<()>) {
-        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
+    fn test_tls_server_config(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        leaf_der_bytes: Vec<u8>,
+        leaf_key_bytes: Vec<u8>,
+    ) -> Arc<ServerConfig> {
+        let mut server_cfg = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .expect("TLS 1.3 server config")
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(test_leaf_der())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(test_leaf_key_der())),
+                vec![CertificateDer::from(leaf_der_bytes)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_bytes)),
             )
             .expect("test cert and key load");
         server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        Arc::new(server_cfg)
+    }
+
+    fn spawn_rejecting_tls_server_with_cert(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        leaf_der_bytes: Vec<u8>,
+        leaf_key_bytes: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let server_cfg = test_tls_server_config(provider, leaf_der_bytes, leaf_key_bytes);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
         let handle = std::thread::spawn(move || {
             let (mut tcp, _) = listener.accept().expect("accept client");
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut conn = ServerConnection::new(server_cfg).expect("server conn");
             let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
             let mut buf = [0u8; 64];
             let _ = stream.read(&mut buf);
         });
         (port, handle)
+    }
+
+    /// Spawns a single-accept TLS 1.3 loopback server presenting the Ed25519
+    /// test leaf that tolerates client-side certificate rejection without
+    /// panicking on the server read.
+    pub(crate) fn spawn_reject_ke_server() -> (u16, std::thread::JoinHandle<()>) {
+        spawn_rejecting_tls_server(nts_crypto_provider())
     }
 
     pub(crate) struct ServerHandshakeResult {
@@ -4343,73 +4197,19 @@ pub(crate) mod loopback_preferred_aeads {
         pub(crate) ntp_port: Option<u16>,
     }
 
-    fn spawn_ke_server(
-        selected_aead_id: u16,
-        expected_key_len: usize,
-        server_cookie: Vec<u8>,
-    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        spawn_ke_server_with_provider(
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            selected_aead_id,
-            expected_key_len,
-            server_cookie,
-        )
-    }
-
-    fn spawn_ke_server_with_provider(
-        provider: Arc<rustls::crypto::CryptoProvider>,
-        selected_aead_id: u16,
-        expected_key_len: usize,
-        server_cookie: Vec<u8>,
-    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        spawn_ke_server_with_cert_and_provider(
-            provider,
-            decode_hex(TEST_LEAF_DER_HEX),
-            decode_hex(TEST_LEAF_KEY_DER_HEX),
-            selected_aead_id,
-            expected_key_len,
-            server_cookie,
-        )
-    }
-
-    fn spawn_ke_server_with_cert_and_provider(
-        provider: Arc<rustls::crypto::CryptoProvider>,
-        leaf_der_bytes: Vec<u8>,
-        leaf_key_bytes: Vec<u8>,
-        selected_aead_id: u16,
-        expected_key_len: usize,
-        server_cookie: Vec<u8>,
-    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        spawn_ke_server_full(
-            provider,
-            leaf_der_bytes,
-            leaf_key_bytes,
-            OFFERED_AEAD_IDS,
-            selected_aead_id,
-            expected_key_len,
-            server_cookie,
-        )
-    }
-
-    fn spawn_ke_server_full(
-        provider: Arc<rustls::crypto::CryptoProvider>,
-        leaf_der_bytes: Vec<u8>,
-        leaf_key_bytes: Vec<u8>,
-        expected_offered_aeads: &'static [u16],
-        selected_aead_id: u16,
-        expected_key_len: usize,
-        server_cookie: Vec<u8>,
-    ) -> (u16, std::thread::JoinHandle<ServerHandshakeResult>) {
-        spawn_ke_server_with_config(TestKeServerConfig {
-            provider,
-            leaf_der_bytes,
-            leaf_key_bytes,
-            expected_offered_aeads,
-            selected_aead_id,
-            expected_key_len,
-            server_cookie,
-            ntp_port: None,
-        })
+    impl Default for TestKeServerConfig {
+        fn default() -> Self {
+            Self {
+                provider: nts_crypto_provider(),
+                leaf_der_bytes: test_leaf_der(),
+                leaf_key_bytes: test_leaf_key_der(),
+                expected_offered_aeads: OFFERED_AEAD_IDS,
+                selected_aead_id: aead::AES_SIV_CMAC_512,
+                expected_key_len: KEY_LEN_SIV_512,
+                server_cookie: vec![0xC1u8; 64],
+                ntp_port: None,
+            }
+        }
     }
 
     fn build_test_ke_reply(
@@ -4443,17 +4243,8 @@ pub(crate) mod loopback_preferred_aeads {
         listener: TcpListener,
         cfg: TestKeServerConfig,
     ) -> std::thread::JoinHandle<ServerHandshakeResult> {
-        let leaf_der = CertificateDer::from(cfg.leaf_der_bytes);
-        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cfg.leaf_key_bytes));
-
-        let mut server_cfg = ServerConfig::builder_with_provider(cfg.provider)
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-        let server_cfg = Arc::new(server_cfg);
+        let server_cfg =
+            test_tls_server_config(cfg.provider, cfg.leaf_der_bytes, cfg.leaf_key_bytes);
 
         std::thread::spawn(move || {
             let (mut tcp, _) = listener.accept().expect("accept client");
@@ -4667,8 +4458,13 @@ pub(crate) mod loopback_preferred_aeads {
     ) {
         let ca_der = decode_hex(TEST_CA_DER_HEX);
         let initial_cookie = vec![0xC1u8; 64];
-        let (port, server_thread) =
-            spawn_ke_server(selected_aead_id, expected_key_len, initial_cookie.clone());
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            selected_aead_id,
+            expected_key_len,
+            server_cookie: initial_cookie.clone(),
+            ..Default::default()
+        });
 
         let clock = SequentialReader::bind();
         let req = make_loopback_ke_request(port, ca_der);
@@ -4840,12 +4636,11 @@ pub(crate) mod loopback_preferred_aeads {
         let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
         classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
 
-        let (port, server_thread) = spawn_ke_server_with_provider(
-            Arc::new(classical_only),
-            aead::AES_SIV_CMAC_512,
-            KEY_LEN_SIV_512,
-            initial_cookie,
-        );
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            provider: Arc::new(classical_only),
+            server_cookie: initial_cookie,
+            ..Default::default()
+        });
 
         let clock = SequentialReader::bind();
         let req = make_loopback_ke_request(port, ca_der);
@@ -4871,14 +4666,12 @@ pub(crate) mod loopback_preferred_aeads {
     #[test]
     fn loopback_ke_verifies_ml_dsa_44_certificate_chain_and_tls_signature() {
         let initial_cookie = vec![0xC3u8; 64];
-        let (port, server_thread) = spawn_ke_server_with_cert_and_provider(
-            nts_crypto_provider(),
-            TEST_MLDSA44_LEAF_DER.to_vec(),
-            TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
-            aead::AES_SIV_CMAC_512,
-            KEY_LEN_SIV_512,
-            initial_cookie,
-        );
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            leaf_der_bytes: TEST_MLDSA44_LEAF_DER.to_vec(),
+            leaf_key_bytes: TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
+            server_cookie: initial_cookie,
+            ..Default::default()
+        });
 
         let clock = SequentialReader::bind();
         let req = make_loopback_ke_request(port, TEST_MLDSA44_CA_DER.to_vec());
@@ -4897,27 +4690,11 @@ pub(crate) mod loopback_preferred_aeads {
 
         // Negative control: presenting the ML-DSA-44 leaf against an
         // unrelated CA must fail TLS verification rather than succeeding.
-        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(TEST_MLDSA44_LEAF_DER.to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_MLDSA44_LEAF_KEY_DER.to_vec())),
-            )
-            .expect("ML-DSA-44 cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let bad_port = listener.local_addr().expect("local addr").port();
-        let reject_server = std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().expect("accept client");
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
-            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-            let mut buf = [0u8; 64];
-            let _ = stream.read(&mut buf);
-        });
+        let (bad_port, reject_server) = spawn_rejecting_tls_server_with_cert(
+            nts_crypto_provider(),
+            TEST_MLDSA44_LEAF_DER.to_vec(),
+            TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
+        );
 
         let bad_req = make_loopback_ke_request(bad_port, decode_hex(TEST_CA_DER_HEX));
         let err = perform_handshake(&bad_req, &clock)
@@ -5170,14 +4947,12 @@ pub(crate) mod loopback_preferred_aeads {
         // End-to-end handshake under the hostile global provider: both
         // X25519MLKEM768 key exchange and ML-DSA-44 verification must
         // still succeed via `nts_crypto_provider()`.
-        let (port, server_thread) = spawn_ke_server_with_cert_and_provider(
-            nts_crypto_provider(),
-            TEST_MLDSA44_LEAF_DER.to_vec(),
-            TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
-            aead::AES_SIV_CMAC_512,
-            KEY_LEN_SIV_512,
-            vec![0xC4u8; 64],
-        );
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            leaf_der_bytes: TEST_MLDSA44_LEAF_DER.to_vec(),
+            leaf_key_bytes: TEST_MLDSA44_LEAF_KEY_DER.to_vec(),
+            server_cookie: vec![0xC4u8; 64],
+            ..Default::default()
+        });
         let clock = SequentialReader::bind();
         let req = make_loopback_ke_request(port, TEST_MLDSA44_CA_DER.to_vec());
         let outcome =
@@ -5196,28 +4971,7 @@ pub(crate) mod loopback_preferred_aeads {
     pub(crate) fn spawn_rejecting_tls_server(
         provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> (u16, std::thread::JoinHandle<()>) {
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
-        let mut server_cfg = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        let handle = std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().expect("accept client");
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
-            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-            let mut buf = [0u8; 64];
-            let _ = stream.read(&mut buf);
-        });
-        (port, handle)
+        spawn_rejecting_tls_server_with_cert(provider, test_leaf_der(), test_leaf_key_der())
     }
 
     #[test]
@@ -5258,15 +5012,11 @@ pub(crate) mod loopback_preferred_aeads {
     #[test]
     fn strict_pq_loopback_succeeds_with_pq_256bit_server() {
         let ca_der = decode_hex(TEST_CA_DER_HEX);
-        let (port, server_thread) = spawn_ke_server_full(
-            nts_crypto_provider(),
-            decode_hex(TEST_LEAF_DER_HEX),
-            decode_hex(TEST_LEAF_KEY_DER_HEX),
-            STRICT_256BIT_AEAD_IDS,
-            aead::AES_SIV_CMAC_512,
-            KEY_LEN_SIV_512,
-            vec![0xC5u8; 64],
-        );
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+            server_cookie: vec![0xC5u8; 64],
+            ..Default::default()
+        });
 
         let clock = SequentialReader::bind();
         let mut req = make_loopback_ke_request(port, ca_der);
@@ -5423,17 +5173,9 @@ pub(crate) mod loopback_preferred_aeads {
             .to_owned();
         let client = ClientConnection::new(build.config.clone(), name).expect("client connection");
 
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
-        let mut server_cfg = ServerConfig::builder_with_provider(server_provider)
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
-        let server = ServerConnection::new(Arc::new(server_cfg)).expect("server connection");
+        let server_cfg =
+            test_tls_server_config(server_provider, test_leaf_der(), test_leaf_key_der());
+        let server = ServerConnection::new(server_cfg).expect("server connection");
         (client, server)
     }
 
@@ -5473,13 +5215,6 @@ pub(crate) mod loopback_preferred_aeads {
         panic!("in-memory handshake neither finished nor failed");
     }
 
-    fn io_parts(error: KeError) -> (std::io::ErrorKind, String) {
-        match error {
-            KeError::Io(e) => (e.kind(), e.to_string()),
-            other => panic!("expected KeError::Io, got {other:?}"),
-        }
-    }
-
     /// A reset on the TLS stream says "the server cannot serve this policy"
     /// only while the handshake is still running. Once it has finished, the
     /// ML-KEM group and 256-bit suite were evidently accepted, and a reset
@@ -5498,7 +5233,7 @@ pub(crate) mod loopback_preferred_aeads {
 
         // Nothing has moved yet: plainly mid-handshake, so it is labelled.
         assert!(client.is_handshaking());
-        let (kind, msg) = io_parts(tls_stream_io_to_ke(
+        let (kind, msg) = unwrap_ke_io(tls_stream_io_to_ke(
             &client,
             reset(),
             KeCryptoPolicy::StrictPostQuantum,
@@ -5515,7 +5250,7 @@ pub(crate) mod loopback_preferred_aeads {
 
         // The same reset after the handshake finished is not a policy
         // refusal: same error kind, original text, no policy wording.
-        let (kind, msg) = io_parts(tls_stream_io_to_ke(
+        let (kind, msg) = unwrap_ke_io(tls_stream_io_to_ke(
             &client,
             reset(),
             KeCryptoPolicy::StrictPostQuantum,
@@ -5524,7 +5259,7 @@ pub(crate) mod loopback_preferred_aeads {
         assert_eq!(msg, "reset by peer");
 
         // The standard policy never relabels, finished or not.
-        let (_, msg) = io_parts(tls_stream_io_to_ke(
+        let (_, msg) = unwrap_ke_io(tls_stream_io_to_ke(
             &client,
             reset(),
             KeCryptoPolicy::Standard,
@@ -5811,15 +5546,10 @@ pub(crate) mod loopback_preferred_aeads {
         let post_expiry = UnixTime::since_unix_epoch(Duration::from_secs(1_830_297_600)); // 2028-01-01
 
         let run_case = |policy: Option<VerificationTimePolicy>| -> Result<KeOutcome, KeFailure> {
-            let (port, server_thread) = spawn_ke_server_full(
-                nts_crypto_provider(),
-                decode_hex(TEST_LEAF_DER_HEX),
-                decode_hex(TEST_LEAF_KEY_DER_HEX),
-                OFFERED_AEAD_IDS,
-                aead::AES_SIV_CMAC_512,
-                KEY_LEN_SIV_512,
-                vec![0xE1u8; 64],
-            );
+            let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+                server_cookie: vec![0xE1u8; 64],
+                ..Default::default()
+            });
             let clock = SequentialReader::bind();
             let mut req = make_loopback_ke_request(port, ca_der.clone());
             req.verification_time_override = policy;
@@ -5917,15 +5647,13 @@ pub(crate) mod loopback_preferred_aeads {
     #[test]
     fn strict_pq_loopback_rejects_128bit_aead_only_server() {
         let ca_der = decode_hex(TEST_CA_DER_HEX);
-        let (port, server_thread) = spawn_ke_server_full(
-            nts_crypto_provider(),
-            decode_hex(TEST_LEAF_DER_HEX),
-            decode_hex(TEST_LEAF_KEY_DER_HEX),
-            STRICT_256BIT_AEAD_IDS,
-            aead::AES_SIV_CMAC_256,
-            32,
-            vec![0xC6u8; 64],
-        );
+        let (port, server_thread) = spawn_ke_server_with_config(TestKeServerConfig {
+            expected_offered_aeads: STRICT_256BIT_AEAD_IDS,
+            selected_aead_id: aead::AES_SIV_CMAC_256,
+            expected_key_len: 32,
+            server_cookie: vec![0xC6u8; 64],
+            ..Default::default()
+        });
 
         let clock = SequentialReader::bind();
         let mut req = make_loopback_ke_request(port, ca_der);
@@ -6133,16 +5861,8 @@ pub(crate) mod loopback_preferred_aeads {
     /// resolved `trust_backend` attached.
     #[test]
     fn loopback_post_handshake_tls_record_failure_surfaces_as_ke_protocol() {
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
-        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let server_cfg =
+            test_tls_server_config(nts_crypto_provider(), test_leaf_der(), test_leaf_key_der());
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
@@ -6150,7 +5870,7 @@ pub(crate) mod loopback_preferred_aeads {
             let (mut tcp, _) = listener.accept().expect("accept client");
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut conn = ServerConnection::new(server_cfg).expect("server conn");
             {
                 let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
                 let mut req_buf = [0u8; 64];
@@ -6332,16 +6052,8 @@ pub(crate) mod loopback_preferred_aeads {
         reply: Vec<u8>,
         post: LoopbackPostReply,
     ) -> (u16, std::thread::JoinHandle<()>) {
-        let leaf_der = CertificateDer::from(decode_hex(TEST_LEAF_DER_HEX));
-        let leaf_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_LEAF_KEY_DER_HEX)));
-        let mut server_cfg = ServerConfig::builder_with_provider(nts_crypto_provider())
-            .with_protocol_versions(&[&TLS13])
-            .expect("TLS 1.3 server config")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_der], leaf_key)
-            .expect("test cert and key load");
-        server_cfg.alpn_protocols = vec![ALPN_NTSKE.to_vec()];
+        let server_cfg =
+            test_tls_server_config(nts_crypto_provider(), test_leaf_der(), test_leaf_key_der());
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
@@ -6349,7 +6061,7 @@ pub(crate) mod loopback_preferred_aeads {
             let (mut tcp, _) = listener.accept().expect("accept client");
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = ServerConnection::new(Arc::new(server_cfg)).expect("server conn");
+            let mut conn = ServerConnection::new(server_cfg).expect("server conn");
             {
                 let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
                 let mut req_buf = Vec::new();
