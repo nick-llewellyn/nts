@@ -1,6 +1,6 @@
 use super::*;
 use crate::nts::records::record_type;
-use crate::nts::test_helpers::rec;
+use crate::nts::test_helpers::{assert_zeroizing_vec, rec};
 
 mod tls_config {
     use super::*;
@@ -3677,8 +3677,6 @@ mod streaming_read {
     /// `NTS_KE_READ_BUDGET`.
     #[test]
     fn read_ke_message_capped_stops_at_eom_ignoring_embedded_eom_bytes_and_zeroizes() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
-
         let cookie_with_eom_bytes =
             vec![0xAA, 0x80, 0x00, 0x00, 0x00, 0xBB, 0x00, 0x00, 0x00, 0x00];
         let wire = serialize_message(&[
@@ -3992,7 +3990,6 @@ mod ke_outcome {
     /// downstream of the field types is being asserted.
     #[test]
     fn ke_outcome_exporter_keys_are_zeroizing_wrapped() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
         let outcome = KeOutcome {
             ntpv4_host: String::new(),
             ntpv4_port: 0,

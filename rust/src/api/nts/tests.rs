@@ -7521,7 +7521,6 @@ fn query_context_cookie_is_zeroizing_wrapped() {
     use crate::nts::records::aead::AES_SIV_CMAC_256;
     use zeroize::Zeroizing;
 
-    fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
     let ctx = super::QueryContext {
         session_generation: 0,
         cookie: Zeroizing::new(vec![0u8; 1]),
@@ -7541,7 +7540,7 @@ fn query_context_cookie_is_zeroizing_wrapped() {
             tls_cipher_suite: None,
         },
     };
-    assert_zeroizing_vec(&ctx.cookie);
+    crate::nts::test_helpers::assert_zeroizing_vec(&ctx.cookie);
 }
 
 // ---------------------------------------------------------------------------

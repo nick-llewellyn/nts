@@ -549,7 +549,7 @@ const _ASSERT_HASH_DERIVES: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nts::test_helpers::rec;
+    use crate::nts::test_helpers::{assert_zeroizing_vec, rec};
 
     #[test]
     fn round_trip_full_message() {
@@ -1035,7 +1035,6 @@ mod tests {
     /// the analogous pin in `cookies::tests::take_returns_zeroizing_wrapped_cookie`.
     #[test]
     fn new_cookie_payload_is_zeroizing_wrapped() {
-        fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
         let kind = RecordKind::NewCookie(Zeroizing::new(vec![0xAB; 32]));
         match &kind {
             RecordKind::NewCookie(b) => assert_zeroizing_vec(b),

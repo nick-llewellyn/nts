@@ -71,6 +71,12 @@ pub(crate) fn rec(critical: bool, kind: RecordKind) -> Record {
     Record::new(critical, kind)
 }
 
+/// Compile-time pin asserting that a secret-bearing field is wrapped in
+/// [`Zeroizing<Vec<u8>>`]. Any regression that reverts the field to a bare
+/// `Vec<u8>` fails to compile at every call site.
+#[cfg(test)]
+pub(crate) fn assert_zeroizing_vec(_: &Zeroizing<Vec<u8>>) {}
+
 /// Construct the canonical `(c2s, s2c)` AEAD key pair used by every
 /// crafted-response test. Bytes are fixed so output is deterministic;
 /// the IANA AEAD ID `15` is `AES_SIV_CMAC_256` per RFC 8915 §5.1.
