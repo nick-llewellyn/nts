@@ -100,8 +100,11 @@ jobs:
               - 'example/android/**'
               - 'example/pubspec.yaml'
               - 'tool/check_android_jni_contract.py'
+              - 'tool/test_check_android_jni_contract.py'
+              - 'tool/android_jvm_stubs/**'
               - 'tool/test_android_kgp_gate.sh'
               - 'tool/test_revocation_check.sh'
+              - 'tool/revocation_harness/**'
 
       # Exercise the same matcher and rules on a local diff, not the PR's
       # files. base: HEAD selects staged/unstaged changes even on a PR.
