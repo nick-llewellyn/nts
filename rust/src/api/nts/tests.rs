@@ -1,6 +1,17 @@
 use super::*;
 use crate::nts::records::aead as aead_ids;
 
+fn test_spec(host: impl Into<String>, port: u16) -> NtsServerSpec {
+    NtsServerSpec {
+        host: host.into(),
+        port,
+    }
+}
+
+fn spec_4460(host: impl Into<String>) -> NtsServerSpec {
+    test_spec(host, 4460)
+}
+
 #[test]
 fn worker_budget_counts_queue_time_and_does_not_reanchor_on_admission() {
     use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
@@ -43,10 +54,7 @@ fn worker_budget_rejects_expired_work_with_or_without_the_dart_timer() {
                     if poll {
                         assert_eq!(budget.pending_micros().unwrap(), Some(0));
                     }
-                    let spec = NtsServerSpec {
-                        host: "127.0.0.1".into(),
-                        port: 4460,
-                    };
+                    let spec = spec_4460("127.0.0.1");
                     let result = budget.warm_cookies_default(spec, 1, None);
                     assert!(matches!(
                         result,
@@ -104,10 +112,7 @@ fn worker_budget_rejects_a_backwards_poll_that_stays_above_the_anchor() {
         // remainder nor reads the clock again, and the worker that
         // dequeues it later is refused without touching the network.
         assert_eq!(budget.pending_micros().unwrap(), None);
-        let spec = NtsServerSpec {
-            host: "127.0.0.1".into(),
-            port: 4460,
-        };
+        let spec = spec_4460("127.0.0.1");
         assert!(matches!(
             budget.query_default(spec, 1, None),
             Err(NtsError::Timeout {
@@ -330,21 +335,13 @@ fn worker_budget_polls_from_many_threads_never_report_a_false_regression() {
 
 #[test]
 fn validate_rejects_empty_host() {
-    let err = validate(&NtsServerSpec {
-        host: String::new(),
-        port: 4460,
-    })
-    .unwrap_err();
+    let err = validate(&spec_4460(String::new())).unwrap_err();
     assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
 }
 
 #[test]
 fn validate_rejects_zero_port() {
-    let err = validate(&NtsServerSpec {
-        host: "h".into(),
-        port: 0,
-    })
-    .unwrap_err();
+    let err = validate(&test_spec("h", 0)).unwrap_err();
     assert!(matches!(err, NtsError::InvalidSpec(_)), "got {err:?}");
 }
 
@@ -368,11 +365,7 @@ fn validate_rejects_a_host_that_is_not_a_valid_tls_server_name() {
         "tab\there",
         too_long_label.as_str(),
     ] {
-        let err = validate(&NtsServerSpec {
-            host: host.to_owned(),
-            port: 4460,
-        })
-        .unwrap_err();
+        let err = validate(&spec_4460(host.to_owned())).unwrap_err();
         match err {
             NtsError::InvalidSpec(m) => {
                 assert_eq!(m, INVALID_HOST_MESSAGE, "{host:?}");
@@ -405,11 +398,8 @@ fn validate_accepts_hosts_the_tls_layer_accepts() {
         "2001:db8::1",
         longest_label.as_str(),
     ] {
-        validate(&NtsServerSpec {
-            host: host.to_owned(),
-            port: 4460,
-        })
-        .unwrap_or_else(|e| panic!("{host:?} must be accepted: {e:?}"));
+        validate(&spec_4460(host.to_owned()))
+            .unwrap_or_else(|e| panic!("{host:?} must be accepted: {e:?}"));
     }
 }
 
@@ -442,11 +432,7 @@ fn validate_agrees_with_the_handshake_server_name_parser() {
         long_label.as_str(),
     ];
     for host in hosts {
-        let validated = validate(&NtsServerSpec {
-            host: host.to_owned(),
-            port: 4460,
-        })
-        .is_ok();
+        let validated = validate(&spec_4460(host.to_owned())).is_ok();
         let handshake_accepts = ServerName::try_from(host).is_ok();
         assert_eq!(validated, handshake_accepts, "{host:?}");
     }
@@ -458,10 +444,7 @@ fn validate_agrees_with_the_handshake_server_name_parser() {
 #[test]
 fn query_and_warm_report_an_invalid_host_as_invalid_spec() {
     let table = SessionTable::new();
-    let spec = || NtsServerSpec {
-        host: "bad host".to_owned(),
-        port: 4460,
-    };
+    let spec = || spec_4460("bad host");
     let policy = || HandshakePolicy::standard(KeTrustMode::BundledOnly);
 
     match super::nts_query_inner(&table, spec(), 1000, 1, policy(), false, None) {
@@ -488,10 +471,7 @@ fn an_invalid_host_is_rejected_before_the_session_cache_is_consulted() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
     let host = "bad host";
-    let spec = || NtsServerSpec {
-        host: host.to_owned(),
-        port: 4460,
-    };
+    let spec = || spec_4460(host.to_owned());
     table.install(
         &spec(),
         make_test_session_with_cookies(host, 4460, next_session_generation(), 1),
@@ -511,10 +491,7 @@ fn an_invalid_host_is_rejected_before_the_session_cache_is_consulted() {
 #[test]
 fn nts_client_rejects_an_invalid_host_via_validate() {
     let client = NtsClient::new();
-    let spec = NtsServerSpec {
-        host: "http://example.com".to_owned(),
-        port: 4460,
-    };
+    let spec = spec_4460("http://example.com");
     match client.query(spec, 1000, 1, None) {
         Err(NtsError::InvalidSpec(m)) => assert_eq!(m, INVALID_HOST_MESSAGE),
         other => panic!("expected InvalidSpec, got {other:?}"),
@@ -569,10 +546,7 @@ fn invalid_server_record_maps_to_ke_protocol_before_ntp_io() {
     let (port, server) = spawn_raw_ke_reply_server(reply);
 
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "127.0.0.1".to_owned(),
-        port,
-    };
+    let spec = test_spec("127.0.0.1", port);
     let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
     let res = nts_query_inner_using(
         &table,
@@ -630,10 +604,7 @@ fn warm_cookies_invalid_server_record_maps_to_ke_protocol() {
     let (port, server) = spawn_raw_ke_reply_server(reply);
 
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "127.0.0.1".to_owned(),
-        port,
-    };
+    let spec = test_spec("127.0.0.1", port);
     let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
     let res = nts_warm_cookies_inner(
         &table,
@@ -703,10 +674,7 @@ fn max_length_absolute_fqdn_server_record_reaches_ntp_lookup_verbatim() {
     let observed: Arc<Mutex<Option<(String, u16)>>> = Arc::new(Mutex::new(None));
     let observed_for_lookup = Arc::clone(&observed);
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "127.0.0.1".to_owned(),
-        port,
-    };
+    let spec = test_spec("127.0.0.1", port);
     let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
     let res = nts_query_inner_using(
         &table,
@@ -782,10 +750,7 @@ fn server_record_resolution_follows_rfc8915_fqdn_rules() {
         let observed: Arc<Mutex<Option<(String, u16)>>> = Arc::new(Mutex::new(None));
         let observed_for_lookup = Arc::clone(&observed);
         let table = SessionTable::new();
-        let spec = NtsServerSpec {
-            host: "127.0.0.1".to_owned(),
-            port,
-        };
+        let spec = test_spec("127.0.0.1", port);
         let policy = HandshakePolicy::standard(TrustMode::Custom(test_ca_der()).into());
         let res = nts_query_inner_using(
             &table,
@@ -1383,10 +1348,7 @@ fn t1_is_stamped_after_the_udp_bind_on_the_production_path() {
         NtpHeader::from_bytes(&header).transmit_timestamp
     });
 
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
+    let spec = test_spec(host.to_owned(), server_port);
     let call_started = system_time_to_ntp64(&SequentialReader::bind()).expect("call start stamp");
     let result = nts_query_inner_using(
         &table,
@@ -2135,8 +2097,24 @@ fn evict_session_is_noop_when_session_missing() {
 /// now-stale cookie pool through identical failures and the
 /// per-source exponential backoff that produces the multi-hour
 /// recovery stall downstream consumers observed.
-#[test]
-fn nts_query_evicts_session_on_aead_authentication_failure() {
+struct DefaultTableFauxUdpOutcome {
+    result: Result<NtsTimeSample, NtsError>,
+    installed_generation: u64,
+    remaining_generation: Option<u64>,
+}
+
+fn run_default_table_faux_udp_query(
+    cookie_byte: u8,
+    timeout_ms: u32,
+    build_reply: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
+) -> DefaultTableFauxUdpOutcome {
+    struct SessionCleanup(SessionKey);
+    impl Drop for SessionCleanup {
+        fn drop(&mut self) {
+            lock_recover(&default_session_table().map).remove(&self.0);
+        }
+    }
+
     let _shared = crate::nts::boottime::test_sync::shared();
     let faux_server = UdpSocket::bind("127.0.0.1:0").expect("bind faux server");
     faux_server
@@ -2144,58 +2122,69 @@ fn nts_query_evicts_session_on_aead_authentication_failure() {
         .expect("set faux server read timeout");
     let server_port = faux_server.local_addr().expect("local addr").port();
     let host = "127.0.0.1";
-    let key = format!("{host}:{server_port}");
+    let key = SessionKey::unpinned(&format!("{host}:{server_port}"));
 
-    // Defensive cleanup in case a prior test crashed mid-run.
+    // Defensive cleanup in case a prior test crashed mid-run, plus RAII
+    // cleanup on exit or panic so this test never leaks global state.
     sessions()
         .lock()
         .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
+        .remove(&key);
+    let _cleanup = SessionCleanup(key.clone());
 
-    // Pre-install a session with a single cookie so `checkout`
-    // does not trigger a real KE handshake. The AEAD keys are
-    // valid (any 32 bytes is accepted by AES-SIV-CMAC-256), so
-    // `build_client_request` produces a real authenticated
-    // packet that the faux server can mutate.
-    let generation = next_session_generation();
-    let mut session = make_test_session(host, server_port, generation);
-    session.jar.put_many([vec![0xAB; 32]]);
+    let installed_generation = next_session_generation();
+    let mut session = make_test_session(host, server_port, installed_generation);
+    session.jar.put_many([vec![cookie_byte; 32]]);
     sessions()
         .lock()
         .expect("session table poisoned")
-        .insert(SessionKey::unpinned(&key), session);
+        .insert(key.clone(), session);
 
     let handler = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
         let (n, src) = faux_server
             .recv_from(&mut buf)
             .expect("faux server recv_from");
+        let reply = build_reply(&buf[..n]);
+        faux_server
+            .send_to(&reply, src)
+            .expect("faux server send_to");
+    });
+
+    let result = nts_query(test_spec(host, server_port), timeout_ms, 64, None);
+    handler.join().expect("faux server thread panicked");
+
+    let remaining_generation = sessions()
+        .lock()
+        .expect("session table poisoned")
+        .get(&key)
+        .map(|entry| entry.generation);
+    DefaultTableFauxUdpOutcome {
+        result,
+        installed_generation,
+        remaining_generation,
+    }
+}
+
+#[test]
+fn nts_query_evicts_session_on_aead_authentication_failure() {
+    let out = run_default_table_faux_udp_query(0xAB, 2_000, |req| {
         // Flip mode bits in the LI/VN/Mode byte: CLIENT (3) ->
         // SERVER (4). The AEAD-sealed AAD covers the original
         // byte, so the client's S2C open will fail on a tag
         // mismatch — same shape as a real server-side master
         // key rotation.
-        buf[0] = (buf[0] & !0b0000_0111) | 0b0000_0100;
-        faux_server
-            .send_to(&buf[..n], src)
-            .expect("faux server send_to");
+        let mut reply = req.to_vec();
+        reply[0] = (reply[0] & !0b0000_0111) | 0b0000_0100;
+        reply
     });
 
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
-    let result = nts_query(spec, 2_000, 64, None);
-    handler.join().expect("faux server thread panicked");
-
-    match result {
+    match out.result {
         Err(NtsError::Authentication { .. }) => {}
         other => panic!("expected NtsError::Authentication, got {other:?}"),
     }
-
-    let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&SessionKey::unpinned(&key)).is_none(),
+        out.remaining_generation.is_none(),
         "fail-fast eviction must remove the session entry on AEAD authentication failure",
     );
 }
@@ -2210,75 +2199,20 @@ fn nts_query_evicts_session_on_aead_authentication_failure() {
 /// cookie pool.
 #[test]
 fn nts_query_preserves_session_on_non_authentication_failure() {
-    let _shared = crate::nts::boottime::test_sync::shared();
-    let faux_server = UdpSocket::bind("127.0.0.1:0").expect("bind faux server");
-    faux_server
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set faux server read timeout");
-    let server_port = faux_server.local_addr().expect("local addr").port();
-    let host = "127.0.0.1";
-    let key = format!("{host}:{server_port}");
+    // Echo the request back unmodified — mode is still CLIENT (3), which
+    // `parse_server_response` rejects with `UnexpectedMode` before reaching
+    // AEAD verify. The reply is discarded, so the query runs to its deadline.
+    let out = run_default_table_faux_udp_query(0xCD, 1_000, <[u8]>::to_vec);
 
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
-
-    let generation = next_session_generation();
-    let mut session = make_test_session(host, server_port, generation);
-    session.jar.put_many([vec![0xCD; 32]]);
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .insert(SessionKey::unpinned(&key), session);
-
-    let handler = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        let (n, src) = faux_server
-            .recv_from(&mut buf)
-            .expect("faux server recv_from");
-        // Echo the request back unmodified — mode is still
-        // CLIENT (3), which `parse_server_response` rejects
-        // with `UnexpectedMode` before reaching AEAD verify.
-        // Maps to `NtsError::NtpProtocol`.
-        faux_server
-            .send_to(&buf[..n], src)
-            .expect("faux server send_to");
-    });
-
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
-    // The reply is discarded, so the query runs to this deadline.
-    let result = nts_query(spec, 1_000, 64, None);
-    handler.join().expect("faux server thread panicked");
-
-    match result {
+    match out.result {
         Err(NtsError::NtpProtocol { .. }) => {}
         other => panic!("expected NtsError::NtpProtocol, got {other:?}"),
     }
-
-    let guard = sessions().lock().expect("session table poisoned");
-    assert!(
-        guard.get(&SessionKey::unpinned(&key)).is_some(),
-        "non-authentication failures must leave the cached session intact",
-    );
     assert_eq!(
-        guard
-            .get(&SessionKey::unpinned(&key))
-            .expect("entry present")
-            .generation,
-        generation,
-        "preserved session must still be the same generation",
+        out.remaining_generation,
+        Some(out.installed_generation),
+        "non-authentication failures must leave the same cached session generation intact",
     );
-    drop(guard);
-
-    // Cleanup so this test does not leak global state to others.
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
 }
 
 /// End-to-end coverage for `nts_query`'s eviction on a
@@ -2298,77 +2232,26 @@ fn nts_query_preserves_session_on_non_authentication_failure() {
 /// the same generation-guarded eviction as the AEAD path.
 #[test]
 fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
-    use crate::nts::ntp::{
-        ext_type, mode, parse_extensions, NtpHeader, HEADER_LEN, STRATUM_KISS_OF_DEATH, VERSION_4,
-    };
+    use crate::nts::ntp::{ext_type, parse_extensions, HEADER_LEN};
 
-    let _shared = crate::nts::boottime::test_sync::shared();
-    let faux_server = UdpSocket::bind("127.0.0.1:0").expect("bind faux server");
-    faux_server
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set faux server read timeout");
-    let server_port = faux_server.local_addr().expect("local addr").port();
-    let host = "127.0.0.1";
-    let key = format!("{host}:{server_port}");
-
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
-
-    let generation = next_session_generation();
-    let mut session = make_test_session(host, server_port, generation);
-    session.jar.put_many([vec![0xEF; 32]]);
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .insert(SessionKey::unpinned(&key), session);
-
-    let handler = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        let (n, src) = faux_server
-            .recv_from(&mut buf)
-            .expect("faux server recv_from");
-        // Recover the client's Unique Identifier so the reply can
-        // echo it (RFC 8915 §5.7's MUST). Any other UID would be
-        // treated as untrustworthy by the parser and fall through
-        // to MissingAuthenticator instead of StaleCookie.
-        let exts = parse_extensions(&buf[HEADER_LEN..n]).expect("parse client extensions");
+    let out = run_default_table_faux_udp_query(0xEF, 2_000, |req| {
+        // Recover the client's Unique Identifier so the reply can echo it
+        // (RFC 8915 §5.7's MUST). Any other UID falls through to
+        // MissingAuthenticator instead of StaleCookie.
+        let exts = parse_extensions(&req[HEADER_LEN..]).expect("parse client extensions");
         let client_uid = exts
             .iter()
             .find(|ext| ext.field_type == ext_type::UNIQUE_IDENTIFIER)
             .expect("client request must include a Unique Identifier")
             .body
             .clone();
-
-        // Build a wire-correct §5.7 NAK: stratum 0 + ref_id NTSN +
-        // server mode + echoed UID, no Authenticator and no
-        // Encrypted Extension Fields.
-        let mut header = NtpHeader::client_request(0);
-        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-        header.stratum = STRATUM_KISS_OF_DEATH;
-        header.reference_id = *b"NTSN";
-        let mut reply = header.to_bytes().to_vec();
-        reply.extend_from_slice(&crate::nts::ntp::encode_extension(
-            ext_type::UNIQUE_IDENTIFIER,
-            &client_uid,
-        ));
-        faux_server
-            .send_to(&reply, src)
-            .expect("faux server send_to");
+        crate::nts::test_helpers::craft_unauthenticated_ntsn(Some(&client_uid))
     });
-
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
-    let result = nts_query(spec, 2_000, 64, None);
-    handler.join().expect("faux server thread panicked");
 
     // The unauthenticated NTSN routes through `From<NtpError>` to
     // `NtpProtocol` for the Dart-facing diagnostic, but eviction
     // already fired pre-conversion inside `evict_on_rekey_signal`.
-    match result {
+    match out.result {
         Err(NtsError::NtpProtocol {
             message: msg,
             kiss_code: Some(code),
@@ -2376,10 +2259,8 @@ fn nts_query_evicts_session_on_ntsn_kod_with_matching_uid() {
         }) if msg.contains("NTSN") && code == "NTSN" => {}
         other => panic!("expected NtpProtocol(StaleCookie) for NTSN reply, got {other:?}"),
     }
-
-    let guard = sessions().lock().expect("session table poisoned");
     assert!(
-        guard.get(&SessionKey::unpinned(&key)).is_none(),
+        out.remaining_generation.is_none(),
         "RFC 8915 §5.7 NTSN with matching UID must evict the cached session",
     );
 }
@@ -2456,15 +2337,7 @@ mod receive_loop {
             }
         });
         let started = Instant::now();
-        let result = client.query(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port,
-            },
-            timeout_ms,
-            64,
-            None,
-        );
+        let result = client.query(test_spec("127.0.0.1", port), timeout_ms, 64, None);
         let took = started.elapsed();
         handler.join().expect("server thread");
         let session_kept = lock_recover(&client.table.map).contains_key(&key);
@@ -2658,15 +2531,7 @@ mod receive_loop {
                 }
             });
             let started = Instant::now();
-            let result = client.query(
-                NtsServerSpec {
-                    host: "127.0.0.1".to_owned(),
-                    port,
-                },
-                timeout_ms,
-                64,
-                None,
-            );
+            let result = client.query(test_spec("127.0.0.1", port), timeout_ms, 64, None);
             let took = started.elapsed();
             handler.join().expect("server thread");
             let session_kept = lock_recover(&client.table.map).contains_key(&key);
@@ -2889,87 +2754,25 @@ mod receive_loop {
 /// on a UID-mismatched NAK.
 #[test]
 fn nts_query_preserves_session_on_ntsn_kod_with_wrong_uid() {
-    use crate::nts::ntp::{ext_type, mode, NtpHeader, STRATUM_KISS_OF_DEATH, VERSION_4};
-
-    let _shared = crate::nts::boottime::test_sync::shared();
-    let faux_server = UdpSocket::bind("127.0.0.1:0").expect("bind faux server");
-    faux_server
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set faux server read timeout");
-    let server_port = faux_server.local_addr().expect("local addr").port();
-    let host = "127.0.0.1";
-    let key = format!("{host}:{server_port}");
-
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
-
-    let generation = next_session_generation();
-    let mut session = make_test_session(host, server_port, generation);
-    session.jar.put_many([vec![0x12; 32]]);
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .insert(SessionKey::unpinned(&key), session);
-
-    let handler = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        let (_n, src) = faux_server
-            .recv_from(&mut buf)
-            .expect("faux server recv_from");
-        // Build an NTSN reply with a *different* UID — the shape
-        // an off-path attacker would forge if they could send to
-        // our ephemeral source port without observing our request.
-        let mut header = NtpHeader::client_request(0);
-        header.li_vn_mode = (VERSION_4 << 3) | mode::SERVER;
-        header.stratum = STRATUM_KISS_OF_DEATH;
-        header.reference_id = *b"NTSN";
-        let mut reply = header.to_bytes().to_vec();
-        let attacker_uid = [0xA5u8; 32];
-        reply.extend_from_slice(&crate::nts::ntp::encode_extension(
-            ext_type::UNIQUE_IDENTIFIER,
-            &attacker_uid,
-        ));
-        faux_server
-            .send_to(&reply, src)
-            .expect("faux server send_to");
+    // Build an NTSN reply with a *different* UID — the shape an off-path
+    // attacker would forge without observing our request. The reply is
+    // discarded, so the query runs to its deadline.
+    let out = run_default_table_faux_udp_query(0x12, 1_000, |_| {
+        crate::nts::test_helpers::craft_unauthenticated_ntsn(Some(&[0xA5u8; 32]))
     });
-
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
-    // The reply is discarded, so the query runs to this deadline.
-    let result = nts_query(spec, 1_000, 64, None);
-    handler.join().expect("faux server thread panicked");
 
     // Wrong-UID NTSN falls through to `MissingAuthenticator` in
     // the parser, which maps to `NtpProtocol` and bypasses the
     // eviction match arm.
-    match result {
+    match out.result {
         Err(NtsError::NtpProtocol { .. }) => {}
         other => panic!("expected NtpProtocol for wrong-UID NTSN, got {other:?}"),
     }
-
-    let guard = sessions().lock().expect("session table poisoned");
-    assert!(
-        guard.get(&SessionKey::unpinned(&key)).is_some(),
+    assert_eq!(
+        out.remaining_generation,
+        Some(out.installed_generation),
         "wrong-UID NTSN must not evict (no authenticity signal)",
     );
-    assert_eq!(
-        guard
-            .get(&SessionKey::unpinned(&key))
-            .expect("entry present")
-            .generation,
-        generation,
-        "preserved session must still be the same generation",
-    );
-    drop(guard);
-    sessions()
-        .lock()
-        .expect("session table poisoned")
-        .remove(&SessionKey::unpinned(&key));
 }
 
 /// A hostname that resolves to nothing maps to a structured
@@ -3573,14 +3376,8 @@ fn udp_deadline_remaining_or_timeout_short_circuits_at_or_past_deadline() {
 fn session_table_install_invalidate_clear_round_trip() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec_a = NtsServerSpec {
-        host: "table-rt-a.invalid".into(),
-        port: 4460,
-    };
-    let spec_b = NtsServerSpec {
-        host: "table-rt-b.invalid".into(),
-        port: 4460,
-    };
+    let spec_a = spec_4460("table-rt-a.invalid");
+    let spec_b = spec_4460("table-rt-b.invalid");
 
     let key_a = session_key(&spec_a);
     let key_b = session_key(&spec_b);
@@ -3644,10 +3441,7 @@ fn session_table_instances_are_independent() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let a = SessionTable::new();
     let b = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "table-iso.invalid".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("table-iso.invalid");
     let key = session_key(&spec);
 
     a.install(&spec, make_test_session("table-iso.invalid", 200, 1));
@@ -3699,10 +3493,7 @@ fn session_table_instances_are_independent() {
 fn nts_client_invalidate_and_clear_pass_through_to_table() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let client = NtsClient::new();
-    let spec = NtsServerSpec {
-        host: "client-pass-through.invalid".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("client-pass-through.invalid");
     let key = session_key(&spec);
 
     // Empty client: invalidate returns false, no panic, table
@@ -3734,10 +3525,7 @@ fn nts_client_invalidate_and_clear_pass_through_to_table() {
     // entries first so a single-entry clear cannot pass by
     // accident.
     for i in 0..3u16 {
-        let s = NtsServerSpec {
-            host: format!("client-clear-{i}.invalid"),
-            port: 4460 + i,
-        };
+        let s = test_spec(format!("client-clear-{i}.invalid"), 4460 + i);
         client
             .table
             .install(&s, make_test_session(&s.host, 1, (10 + i).into()));
@@ -3768,10 +3556,7 @@ fn nts_client_invalidate_and_clear_pass_through_to_table() {
 #[test]
 fn nts_client_query_rejects_invalid_spec_via_validate() {
     let client = NtsClient::new();
-    let spec = NtsServerSpec {
-        host: String::new(),
-        port: 4460,
-    };
+    let spec = spec_4460(String::new());
     match client.query(spec, 1000, 1, None) {
         Err(NtsError::InvalidSpec(_)) => {}
         other => panic!("expected InvalidSpec, got {other:?}"),
@@ -3781,10 +3566,7 @@ fn nts_client_query_rejects_invalid_spec_via_validate() {
 #[test]
 fn nts_client_warm_cookies_rejects_invalid_spec_via_validate() {
     let client = NtsClient::new();
-    let spec = NtsServerSpec {
-        host: "ok.invalid".to_owned(),
-        port: 0,
-    };
+    let spec = test_spec("ok.invalid", 0);
     match client.warm_cookies(spec, 1000, 1, None) {
         Err(NtsError::InvalidSpec(_)) => {}
         other => panic!("expected InvalidSpec, got {other:?}"),
@@ -3793,10 +3575,7 @@ fn nts_client_warm_cookies_rejects_invalid_spec_via_validate() {
 
 #[test]
 fn nts_warm_cookies_top_level_rejects_invalid_spec_via_validate() {
-    let spec = NtsServerSpec {
-        host: String::new(),
-        port: 4460,
-    };
+    let spec = spec_4460(String::new());
     match nts_warm_cookies(spec, 1000, 1, None) {
         Err(NtsError::InvalidSpec(_)) => {}
         other => panic!("expected InvalidSpec, got {other:?}"),
@@ -3840,10 +3619,7 @@ fn nts_client_query_evicts_session_on_aead_failure_in_client_table() {
         .expect("client table poisoned")
         .insert(SessionKey::unpinned(&key), session);
 
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: server_port,
-    };
+    let spec = test_spec(host.to_owned(), server_port);
     expect_loopback_auth_failure(&client, spec, faux_server, None);
 
     // Eviction landed on the client's own table.
@@ -4106,10 +3882,7 @@ fn assert_cloudflare_time_sample(sample: &NtsTimeSample) {
 /// session table.
 #[test]
 fn nts_query_live_cloudflare() {
-    let spec = NtsServerSpec {
-        host: "time.cloudflare.com".to_owned(),
-        port: DEFAULT_KE_PORT,
-    };
+    let spec = test_spec("time.cloudflare.com", DEFAULT_KE_PORT);
     let sample = retry_on_transient("nts_query cloudflare", || {
         nts_query(spec.clone(), 10_000, 0, None)
     });
@@ -4137,10 +3910,7 @@ fn nts_query_live_cloudflare_via_client() {
     // test-sync share so no concurrent test advances the generation
     // underneath it and retires the cached session as foreign.
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "time.cloudflare.com".to_owned(),
-        port: DEFAULT_KE_PORT,
-    };
+    let spec = test_spec("time.cloudflare.com", DEFAULT_KE_PORT);
     let client = NtsClient::new();
     let sample = retry_on_transient("NtsClient::query cloudflare (fresh)", || {
         client.query(spec.clone(), 10_000, 0, None)
@@ -4187,10 +3957,7 @@ fn nts_query_live_cloudflare_via_client() {
 /// trip a `phase_timings > 0` assertion.
 #[test]
 fn nts_warm_cookies_live_cloudflare() {
-    let spec = NtsServerSpec {
-        host: "time.cloudflare.com".to_owned(),
-        port: DEFAULT_KE_PORT,
-    };
+    let spec = test_spec("time.cloudflare.com", DEFAULT_KE_PORT);
     let outcome = retry_on_transient("nts_warm_cookies cloudflare", || {
         nts_warm_cookies(spec.clone(), 10_000, 0, None)
     });
@@ -4217,10 +3984,7 @@ fn nts_warm_cookies_live_cloudflare() {
 /// why phase-timing assertions are deliberately omitted.
 #[test]
 fn nts_warm_cookies_live_cloudflare_via_client() {
-    let spec = NtsServerSpec {
-        host: "time.cloudflare.com".to_owned(),
-        port: DEFAULT_KE_PORT,
-    };
+    let spec = test_spec("time.cloudflare.com", DEFAULT_KE_PORT);
     let client = NtsClient::new();
     let outcome = retry_on_transient("NtsClient::warm_cookies cloudflare", || {
         client.warm_cookies(spec.clone(), 10_000, 0, None)
@@ -4255,10 +4019,7 @@ fn nts_warm_cookies_live_cloudflare_via_client() {
 #[test]
 #[ignore = "requires outbound TCP/4460 + UDP/123 IPv6 to ptbtime1.ptb.de"]
 fn nts_query_live_ipv6_ptb() {
-    let spec = NtsServerSpec {
-        host: "ptbtime1.ptb.de".to_owned(),
-        port: DEFAULT_KE_PORT,
-    };
+    let spec = test_spec("ptbtime1.ptb.de", DEFAULT_KE_PORT);
     match nts_query(spec, 10_000, 0, None) {
         Ok(sample) => {
             assert!(sample.server_stratum > 0 && sample.server_stratum < 16);
@@ -4466,10 +4227,7 @@ impl ReleaseHandle {
 fn checkout_collapses_concurrent_cold_queries_onto_one_handshake() {
     const N: usize = 6;
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "singleflight-collapse.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("singleflight-collapse.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     // Park the leader's handshake until the test confirms every
     // follower has reached phase B and elected the leader's slot,
@@ -4568,14 +4326,8 @@ fn checkout_collapses_concurrent_cold_queries_onto_one_handshake() {
 #[test]
 fn checkout_does_not_serialize_handshakes_across_distinct_hosts() {
     let table = Arc::new(SessionTable::new());
-    let spec_a = NtsServerSpec {
-        host: "singleflight-host-a.test".into(),
-        port: 4460,
-    };
-    let spec_b = NtsServerSpec {
-        host: "singleflight-host-b.test".into(),
-        port: 4460,
-    };
+    let spec_a = spec_4460("singleflight-host-a.test");
+    let spec_b = spec_4460("singleflight-host-b.test");
     let arrived_count = Arc::new(AtomicUsize::new(0));
     let do_handshake = {
         let arrived_count = arrived_count.clone();
@@ -4657,10 +4409,7 @@ fn checkout_does_not_serialize_handshakes_across_distinct_hosts() {
 #[test]
 fn checkout_waiter_returns_timeout_when_leader_outlasts_deadline() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "singleflight-waiter-timeout.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("singleflight-waiter-timeout.test");
     let leader_release = BoundedRelease::new();
     let leader_release_handle = leader_release.handle();
     let do_handshake = move |spec: &NtsServerSpec,
@@ -4758,10 +4507,7 @@ fn checkout_waiter_returns_timeout_when_leader_outlasts_deadline() {
 fn checkout_propagates_leader_failure_to_every_waiter() {
     const N: usize = 4;
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "singleflight-leader-fail.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("singleflight-leader-fail.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let release_handle = release.handle();
@@ -4844,10 +4590,7 @@ fn checkout_propagates_leader_failure_to_every_waiter() {
 #[test]
 fn checkout_consecutive_handshakes_get_distinct_generations() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "singleflight-generations.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("singleflight-generations.test");
     // Each handshake delivers exactly 1 cookie, so the next caller
     // re-enters phase B and triggers another handshake.
     let do_handshake = move |spec: &NtsServerSpec,
@@ -4897,10 +4640,7 @@ fn checkout_consecutive_handshakes_get_distinct_generations() {
 #[test]
 fn ke_warnings_propagate_to_cached_session_queries() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "ke-warnings-cached.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("ke-warnings-cached.test");
     // Two cookies, so the second checkout is served from the cache
     // without re-running the handshake. The counter is what proves the
     // second sample came from the cache rather than a second KE.
@@ -4996,10 +4736,7 @@ fn ke_warning_log_attributes_ke_host_and_optional_redirect_ntp_host() {
 #[test]
 fn tls_telemetry_propagates_to_cached_session_queries() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "tls-telemetry-cached.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("tls-telemetry-cached.test");
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_inner = Arc::clone(&calls);
     let do_handshake = move |spec: &NtsServerSpec,
@@ -5052,10 +4789,7 @@ fn tls_telemetry_propagates_to_cached_session_queries() {
 #[test]
 fn tls_telemetry_propagates_to_warm_cookies_singleflight_waiter() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "tls-telemetry-warm-waiter.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("tls-telemetry-warm-waiter.test");
     let release = BoundedRelease::new();
     let release_handle = release.handle();
     let do_handshake = move |spec: &NtsServerSpec,
@@ -5132,10 +4866,7 @@ fn tls_telemetry_propagates_to_warm_cookies_singleflight_waiter() {
 #[test]
 fn ke_warnings_empty_when_server_sends_none() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "ke-warnings-absent.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("ke-warnings-absent.test");
     let do_handshake = move |spec: &NtsServerSpec,
                              _deadline: BootInstant,
                              _c: usize,
@@ -5320,10 +5051,7 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
     // underneath it and retires the cached session as foreign.
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "trust-backend-cache-hit.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("trust-backend-cache-hit.test");
     // Pre-install a session whose trust_backend is
     // `PlatformWithHybridFallback` (a non-default value, so a
     // regression that hard-codes Platform on the cache-hit path
@@ -5366,10 +5094,7 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
 fn warm_cookies_collapses_concurrent_forced_refreshes_onto_one_handshake() {
     const N: usize = 6;
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-singleflight-collapse.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-singleflight-collapse.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let release_handle = release.handle();
@@ -5477,10 +5202,7 @@ fn warm_cookies_collapses_concurrent_forced_refreshes_onto_one_handshake() {
 fn warm_cookies_propagates_leader_failure_to_every_waiter() {
     const N: usize = 4;
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-singleflight-leader-fail.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-singleflight-leader-fail.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let release_handle = release.handle();
@@ -5550,10 +5272,7 @@ fn warm_cookies_propagates_leader_failure_to_every_waiter() {
 #[test]
 fn warm_cookies_collapses_with_concurrent_query_against_same_host() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-and-query-singleflight-collapse.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-and-query-singleflight-collapse.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let release_handle = release.handle();
@@ -5665,10 +5384,7 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
     const DELIVERED: usize = 4;
     const EXPECTED_TLS: (Option<u16>, Option<u16>) = (Some(0x11ec), Some(0x1302));
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-waiter-vs-query-leader-pop.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-waiter-vs-query-leader-pop.test");
     let handshake_count = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let release_handle = release.handle();
@@ -5776,14 +5492,8 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
 #[test]
 fn warm_cookies_does_not_serialize_across_distinct_hosts() {
     let table = Arc::new(SessionTable::new());
-    let spec_a = NtsServerSpec {
-        host: "warm-host-a.test".into(),
-        port: 4460,
-    };
-    let spec_b = NtsServerSpec {
-        host: "warm-host-b.test".into(),
-        port: 4460,
-    };
+    let spec_a = spec_4460("warm-host-a.test");
+    let spec_b = spec_4460("warm-host-b.test");
     // Bounded rendezvous: each leader bumps `arrived_count`, then
     // polls until it reaches 2. If singleflight ever regresses
     // and serialises the two warms, the second leader never
@@ -5863,10 +5573,7 @@ fn warm_cookies_does_not_serialize_across_distinct_hosts() {
 #[test]
 fn warm_cookies_waiter_returns_timeout_when_leader_outlasts_deadline() {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-singleflight-waiter-timeout.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-singleflight-waiter-timeout.test");
     let leader_release = BoundedRelease::new();
     let leader_release_handle = leader_release.handle();
     let do_handshake = move |spec: &NtsServerSpec,
@@ -5966,10 +5673,7 @@ fn run_warm_waiter_with_scripted_wake_read(
     use crate::nts::boottime::{test_sync, with_raw_override, RawSample};
 
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let release = BoundedRelease::new();
     let release_handle = release.handle();
     let do_handshake = move |spec: &NtsServerSpec,
@@ -6135,10 +5839,7 @@ fn warm_cookies_entry_read_fault_is_admission_before_any_handshake() {
     use crate::nts::boottime::with_raw_override;
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "warm-entry-read-fault.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-entry-read-fault.test");
     let outcome = with_raw_override(
         || Err(ClockFault::SyscallFailed { errno: 5 }),
         || {
@@ -6182,10 +5883,7 @@ fn run_leader_with_faulting_install_read(
     use std::sync::atomic::AtomicBool;
 
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let handshaken = Arc::new(AtomicBool::new(false));
     let do_handshake = {
         let handshaken = handshaken.clone();
@@ -6329,10 +6027,7 @@ fn warm_cookies_install_clock_fault_carries_the_handshake_backend() {
 #[test]
 fn warm_cookies_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "warm-singleflight-budget-exhausted.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-singleflight-budget-exhausted.test");
     let clock = SequentialReader::bind();
     let outcome = table.warm_cookies_with(
         &clock,
@@ -6391,10 +6086,7 @@ fn warm_cookies_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
 #[test]
 fn checkout_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "checkout-singleflight-budget-exhausted.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("checkout-singleflight-budget-exhausted.test");
     let clock = SequentialReader::bind();
     let outcome = table.checkout_with(
         &clock,
@@ -6437,10 +6129,7 @@ fn checkout_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
 #[test]
 fn warm_cookies_leader_refuses_zero_cookie_session() {
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "warm-singleflight-zero-cookie.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-singleflight-zero-cookie.test");
     let do_handshake =
         |spec: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
             // `make_test_session` returns a session whose `jar` has
@@ -6639,10 +6328,7 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
     let host = "custom-counter-bump.invalid";
-    let spec = NtsServerSpec {
-        host: host.to_owned(),
-        port: 4460,
-    };
+    let spec = spec_4460(host.to_owned());
 
     // Pre-install a session with one cookie so the checkout phase
     // returns a cache hit and bypasses establish_session (no network).
@@ -6686,10 +6372,7 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
 
     // Verify that is_default_client = false DOES NOT increment.
     let host2 = "custom-counter-no-bump.invalid";
-    let spec2 = NtsServerSpec {
-        host: host2.to_owned(),
-        port: 4460,
-    };
+    let spec2 = spec_4460(host2.to_owned());
     let mut session2 = make_test_session_with_cookies(host2, 4460, next_session_generation(), 1);
     session2.meta.trust_backend = TrustBackend::Custom;
     table.install(&spec2, session2);
@@ -6791,10 +6474,7 @@ fn nts_client_strict_pq_warm_cookies_succeeds_with_pq_256bit_peer() {
     );
     let outcome = warm_client
         .warm_cookies(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: warm_port,
-            },
+            test_spec("127.0.0.1", warm_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -6909,10 +6589,7 @@ fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
     );
     let sample = query_client
         .query(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: query_port,
-            },
+            test_spec("127.0.0.1", query_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -6960,10 +6637,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
     );
     let err = strict_warm
         .warm_cookies(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: warm_port,
-            },
+            test_spec("127.0.0.1", warm_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -6989,10 +6663,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
     );
     let err = strict_query
         .query(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: query_port,
-            },
+            test_spec("127.0.0.1", query_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -7025,10 +6696,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
         NtsClient::with_policy(TrustMode::Custom(test_ca_der()), CryptoPolicy::Standard);
     let outcome = standard_client
         .warm_cookies(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: std_port,
-            },
+            test_spec("127.0.0.1", std_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -7060,10 +6728,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
     );
     let err = strict_warm
         .warm_cookies(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: warm_port,
-            },
+            test_spec("127.0.0.1", warm_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -7088,10 +6753,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
     );
     let err = strict_query
         .query(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: query_port,
-            },
+            test_spec("127.0.0.1", query_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -7139,10 +6801,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
     );
     let err = strict_warm
         .warm_cookies(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: warm_port,
-            },
+            test_spec("127.0.0.1", warm_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -7161,10 +6820,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
     );
     let err = strict_query
         .query(
-            NtsServerSpec {
-                host: "127.0.0.1".to_owned(),
-                port: query_port,
-            },
+            test_spec("127.0.0.1", query_port),
             5_000,
             64,
             Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
@@ -8030,10 +7686,7 @@ fn session_table_install_stays_within_the_capacity_bound() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
     for i in 0..(SESSION_TABLE_CAP + 16) {
-        let spec = NtsServerSpec {
-            host: format!("cap-{i}.invalid"),
-            port: 4460,
-        };
+        let spec = spec_4460(format!("cap-{i}.invalid"));
         table.install(&spec, make_test_session(&spec.host, 123, i as u64 + 1));
     }
 
@@ -8059,10 +7712,7 @@ fn reinstalling_a_cached_key_evicts_nothing() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
     let specs: Vec<NtsServerSpec> = (0..SESSION_TABLE_CAP)
-        .map(|i| NtsServerSpec {
-            host: format!("overwrite-{i}.invalid"),
-            port: 4460,
-        })
+        .map(|i| spec_4460(format!("overwrite-{i}.invalid")))
         .collect();
     for (i, spec) in specs.iter().enumerate() {
         table.install(spec, make_test_session(&spec.host, 123, i as u64 + 1));
@@ -8101,10 +7751,7 @@ fn checkout_cache_hit_refreshes_the_lru_stamp() {
     // underneath it and retires the cached session as foreign.
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "atime-refresh.invalid".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("atime-refresh.invalid");
     let key = session_key(&spec);
     let mut session = make_test_session_with_cookies("atime-refresh.invalid", 123, 1, 2);
     // Old enough to be the LRU victim, but inside the idle TTL: the
@@ -8145,10 +7792,7 @@ fn checkout_cache_hit_refreshes_the_lru_stamp() {
 fn checkout_drops_a_session_idle_past_the_ttl_instead_of_serving_it() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "ttl-expired.invalid".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("ttl-expired.invalid");
     let key = session_key(&spec);
     let mut session = make_test_session_with_cookies("ttl-expired.invalid", 123, 1, 2);
     let ttl_micros = i64::try_from(SESSION_TABLE_IDLE_TTL.as_micros()).expect("TTL fits in i64");
@@ -8426,10 +8070,7 @@ fn a_faulting_source_refuses_every_strict_read_and_leaves_the_descriptor_alone()
 fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "pre-jni-bootstrap.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("pre-jni-bootstrap.test");
     let pre_gen = next_session_generation();
     let mut pre_session =
         make_test_session_with_cookies("pre-jni-bootstrap.test", 4460, pre_gen, 4);
@@ -8488,10 +8129,7 @@ fn checkout_retires_pre_android_init_session_once_jni_bootstrap_succeeds() {
 fn checkout_keeps_post_init_webpki_session_when_android_init_is_ready() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = SessionTable::new();
-    let spec = NtsServerSpec {
-        host: "post-jni-webpki.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("post-jni-webpki.test");
     let gen = next_session_generation();
     let mut session = make_test_session_with_cookies("post-jni-webpki.test", 4460, gen, 4);
     session.meta.trust_backend = TrustBackend::WebpkiRoots;
@@ -8607,10 +8245,7 @@ fn should_retry_ke_failure_on_android_init_gates_on_policy_pre_init_and_cert_err
 fn checkout_post_init_waiters_discard_pre_init_ok_session_and_collapse_onto_one_retry() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "sf-pre-init-ok.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("sf-pre-init-ok.test");
     let key = session_key(&spec);
     let pre_release = BoundedRelease::new();
     let pre_handle = pre_release.handle();
@@ -8698,10 +8333,7 @@ fn checkout_post_init_waiters_discard_pre_init_ok_session_and_collapse_onto_one_
 fn checkout_post_init_waiter_retries_after_pre_init_leader_error() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "sf-pre-init-err.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("sf-pre-init-err.test");
     let key = session_key(&spec);
     let pre_release = BoundedRelease::new();
     let pre_handle = pre_release.handle();
@@ -8769,10 +8401,7 @@ fn warm_cookies_post_init_waiter_retries_after_pre_init_webpki_or_error() {
         } else {
             "sf-warm-pre-ok.test"
         };
-        let spec = NtsServerSpec {
-            host: host.into(),
-            port: 4460,
-        };
+        let spec = spec_4460(host);
         let key = session_key(&spec);
         let pre_release = BoundedRelease::new();
         let pre_handle = pre_release.handle();
@@ -8904,10 +8533,7 @@ fn assert_no_retry_case(
     make_err: Option<fn() -> KeFailure>,
 ) {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let pre_release = BoundedRelease::new();
     let pre_handle = pre_release.handle();
@@ -9037,10 +8663,7 @@ fn run_warm_delayed_post_init_case(retry_succeeds: bool) {
     } else {
         "sf-warm-delay-err.test"
     };
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -9151,10 +8774,7 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
     } else {
         "sf-co-delay-ok.test"
     };
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -9284,10 +8904,7 @@ fn handshake_completion_deadline_is_per_caller() {
     for warm in [false, true] {
         for finish in [1_009, 1_010, 1_011] {
             let table = Arc::new(SessionTable::new());
-            let spec = NtsServerSpec {
-                host: "completion.test".into(),
-                port: 4460,
-            };
+            let spec = spec_4460("completion.test");
             let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
             let release = BoundedRelease::new();
             let gate = release.handle();
@@ -9388,10 +9005,7 @@ fn udp_receipt_probe(
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let addr = server.local_addr().unwrap();
-    let spec = NtsServerSpec {
-        host: addr.ip().to_string(),
-        port: addr.port(),
-    };
+    let spec = test_spec(addr.ip().to_string(), addr.port());
     let table = SessionTable::new();
     let mut session = make_test_session_with_cookies(&spec.host, spec.port, 42, 1);
     let handler = thread::spawn(move || {
@@ -9563,10 +9177,7 @@ fn run_expired_successor_replacement_case(is_warm: bool) {
         "sf-expired-succ-co.test"
     };
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
     let (pre_rel, w2_rel, w3_rel) = (
@@ -9663,10 +9274,7 @@ fn expired_retry_leader_no_attempt_successor_is_replaced_by_eligible_waiter() {
 fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "sf-adopt-active.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("sf-adopt-active.test");
     let key = session_key(&spec);
     let (pre_rel, w1_rel, active_rel, w2_rel) = (
         BoundedRelease::new(),
@@ -9780,10 +9388,7 @@ fn platform_only_pre_init_unavailable_retries_on_checkout_and_warm_cookies() {
         } else {
             "sf-po-unavail-co.test"
         };
-        let spec = NtsServerSpec {
-            host: host.into(),
-            port: 4460,
-        };
+        let spec = spec_4460(host);
         let key = session_key(&spec);
         let pre_rel = BoundedRelease::new();
         let pre_h = pre_rel.handle();
@@ -9843,10 +9448,7 @@ fn checkout_false_to_true_readiness_transition_links_successor_for_delayed_sibli
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "sf-false-to-true.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -10018,10 +9620,7 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         "sf-joined-exp-co.test"
     };
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
     let (pre_rel, expire_rel, w2_rel, w3_rel) = (
@@ -10130,10 +9729,7 @@ fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "sf-drained-after-phase-a.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -10252,10 +9848,7 @@ fn loopback_uninit_android_jni_provenance_propagates_to_session_retirement() {
         server_cookie: vec![0xAA; 16],
         ntp_port: None,
     });
-    let ok_spec = NtsServerSpec {
-        host: "127.0.0.1".into(),
-        port: ok_port,
-    };
+    let ok_spec = test_spec("127.0.0.1", ok_port);
     let table = SessionTable::new();
     let hs_calls = AtomicUsize::new(0);
     let init_ready = std::sync::atomic::AtomicBool::new(false);
@@ -10341,10 +9934,7 @@ fn loopback_uninit_android_jni_provenance_propagates_to_retry_classification() {
     let policy = HandshakePolicy::standard(KeTrustMode::PlatformWithFallback);
     for uninit_jni in [true, false] {
         let (rej_port, rej_server) = spawn_reject_ke_server();
-        let rej_spec = NtsServerSpec {
-            host: "127.0.0.1".into(),
-            port: rej_port,
-        };
+        let rej_spec = test_spec("127.0.0.1", rej_port);
         let slot_err = establish_session_with_handshake(
             &clock,
             &rej_spec,
@@ -10396,10 +9986,7 @@ fn checkout_never_ready_waiter_does_not_reuse_completed_successor_error() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "sf-never-ready.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -10503,10 +10090,7 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "sf-pre-init-err-succ.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -10609,10 +10193,7 @@ fn checkout_rechecks_readiness_in_election_to_share_completed_post_init_retry() 
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "sf-recheck-inflight.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (pre_rel, delay_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (pre_h, delay_h) = (pre_rel.handle(), delay_rel.handle());
@@ -10781,10 +10362,7 @@ fn run_multi_hop_chain_case(delayed_is_warm: bool) {
     } else {
         "sf-chain-co.test"
     };
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (s0_rel, s1_rel) = (BoundedRelease::new(), BoundedRelease::new());
     let (s0_waiter_rel, s1_waiter_rel) = (BoundedRelease::new(), BoundedRelease::new());
@@ -10915,10 +10493,7 @@ fn run_direct_joined_retry_slot_expiry_case(is_warm: bool) {
         "sf-direct-retry-exp-co.test"
     };
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
     let (pre_rel, expire_rel, w3_rel) = (
@@ -11029,10 +10604,7 @@ fn run_unrelated_non_retry_no_attempt_case(is_warm: bool) {
         "sf-non-retry-exp-co.test"
     };
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
     let expire_rel = BoundedRelease::new();
@@ -11140,10 +10712,7 @@ mod floor_revalidation {
             KeCryptoPolicy::Standard,
             UNIX_EPOCH,
         ));
-        let spec = NtsServerSpec {
-            host: "127.0.0.1".into(),
-            port: 4460,
-        };
+        let spec = spec_4460("127.0.0.1");
         let mut s = make_test_session_with_cookies(&spec.host, 123, 71, 2);
         s.peer_chain = Some(Arc::from([rustls::pki_types::CertificateDer::from(
             test_leaf_der(),
@@ -11221,10 +10790,7 @@ mod floor_revalidation {
     fn loopback_ke_rechecks_later_floors_without_refreshing_or_rekeying() {
         let _shared = crate::nts::boottime::test_sync::shared();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let spec = NtsServerSpec {
-            host: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-        };
+        let spec = test_spec("127.0.0.1", listener.local_addr().unwrap().port());
         let host = session_key(&spec);
         let key = SessionKey::new(host.clone(), floor(START));
         for crypto in [CryptoPolicy::Standard, CryptoPolicy::StrictPostQuantum] {
@@ -11308,10 +10874,7 @@ mod floor_revalidation {
                 cookies[0].to_vec(),
                 Some(udp.local_addr().unwrap().port()),
             ));
-            let spec = NtsServerSpec {
-                host: "127.0.0.1".into(),
-                port,
-            };
+            let spec = test_spec("127.0.0.1", port);
             // Warm through the normal install path with the test CA and fixed
             // clock. Join the one-shot KE server before any public query: a
             // fallback handshake cannot rescue a lost deposit.
@@ -11372,10 +10935,7 @@ mod floor_revalidation {
     fn auth_failure_requires_fresh_ke_before_another_cross_floor_draw() {
         let _shared = crate::nts::boottime::test_sync::shared();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let spec = NtsServerSpec {
-            host: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-        };
+        let spec = test_spec("127.0.0.1", listener.local_addr().unwrap().port());
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut client = NtsClient::with_bundled_revalidation(CryptoPolicy::Standard);
@@ -11544,10 +11104,7 @@ mod floor_revalidation {
                 .unwrap()
                 .is_none());
         }
-        let other = NtsServerSpec {
-            port: 4461,
-            ..spec.clone()
-        };
+        let other = test_spec(spec.clone().host, 4461);
         let key = SessionKey::new(session_key(&other), target.verification_time);
         assert!(table
             .revalidated_draw(&clock, deadline, &other, &key)
@@ -11674,10 +11231,7 @@ mod floor_revalidation {
                 let (table, spec, target) = fixture();
                 let host = session_key(&spec);
                 let source = SessionKey::new(host.clone(), floor(START));
-                let other = NtsServerSpec {
-                    port: 4461,
-                    ..spec.clone()
-                };
+                let other = test_spec(spec.clone().host, 4461);
                 let evidence = lock_recover(&table.map)[&source].peer_chain.clone();
                 let session = |generation| {
                     let mut s = make_test_session_with_cookies(&spec.host, 123, generation, 2);
@@ -11810,10 +11364,7 @@ mod floor_revalidation {
         ] {
             let (table, spec, target) = fixture();
             let source = SessionKey::new(session_key(&spec), floor(START));
-            let unrelated = NtsServerSpec {
-                port: 4461,
-                ..spec.clone()
-            };
+            let unrelated = test_spec(spec.clone().host, 4461);
             table.install(
                 &unrelated,
                 make_test_session_with_cookies(&unrelated.host, 123, 80, 1),
@@ -12060,10 +11611,7 @@ mod floor_revalidation {
 fn session_table_cache_enforces_verification_time_policy() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let clock = SequentialReader::bind();
-    let spec = NtsServerSpec {
-        host: "vt-cache.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-cache.example");
     let floor1 = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
     let floor_mid = UnixTime::since_unix_epoch(Duration::from_secs(1_750_000_000));
     let floor2 = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
@@ -12166,10 +11714,7 @@ fn session_table_cache_enforces_verification_time_policy() {
 #[test]
 fn singleflight_coalesces_matching_at_least_floor() {
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "vt-sf-same.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-sf-same.example");
     let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_700_000_000),
     )));
@@ -12259,10 +11804,7 @@ fn singleflight_coalesces_matching_at_least_floor() {
 #[test]
 fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "vt-sf-unpinned.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-sf-unpinned.example");
     let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_800_000_000),
     )));
@@ -12340,10 +11882,7 @@ fn singleflight_isolates_at_least_from_failing_unpinned_leader() {
 #[test]
 fn singleflight_isolates_higher_floor_from_lower_floor_leader() {
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "vt-sf-floors.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-sf-floors.example");
     let floor1 = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_700_000_000),
     )));
@@ -12430,10 +11969,7 @@ thread_local! {
 fn checkout_rechecks_a_missed_session_after_election() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "election.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("election.test");
     let calls = Arc::new(AtomicUsize::new(0));
     let policy = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_800_000_000),
@@ -12491,10 +12027,7 @@ fn checkout_rechecks_a_missed_session_after_election() {
 fn checkout_recheck_skips_expired_entries() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "expired-gap.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("expired-gap.test");
     let t = table.clone();
     let s = spec.clone();
     BEFORE_QUERY_ELECTION.set(Some(Box::new(move || {
@@ -12519,10 +12052,7 @@ fn checkout_recheck_skips_expired_entries() {
 fn warm_waiter_on_a_cache_only_leader_still_forces_a_handshake() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-gap.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-gap.test");
     let resume = BoundedRelease::new();
     let gate = resume.handle();
     let (rechecking, ready) = std::sync::mpsc::channel();
@@ -12640,10 +12170,7 @@ fn checkout_cache_only_retirable_leader_shares_failed_retry_with_delayed_sibling
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
     let host = "cache-only-retire.test";
-    let spec = NtsServerSpec {
-        host: host.into(),
-        port: 4460,
-    };
+    let spec = spec_4460(host);
     let key = session_key(&spec);
     let (enter, recheck, delay) = (
         BoundedRelease::new(),
@@ -12804,10 +12331,7 @@ impl SiblingRefresh {
 /// refreshes; the second only resumes after that refresh has completed.
 fn run_warm_siblings_on_cache_only_slot_case(refresh: SiblingRefresh) {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: refresh.host().into(),
-        port: 4460,
-    };
+    let spec = spec_4460(refresh.host());
     let key = session_key(&spec);
     let (recheck, delay) = (BoundedRelease::new(), BoundedRelease::new());
     let (rechecking, leader_ready) = std::sync::mpsc::channel();
@@ -12935,10 +12459,7 @@ fn spawn_blocking_policy_leader(
 #[test]
 fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_leader() {
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "vt-coexist.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-coexist.example");
     let floor2 = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_800_000_000),
     )));
@@ -13046,10 +12567,7 @@ fn policy_scoped_session_cache_preserves_waiters_session_across_incompatible_lea
 #[test]
 fn policy_scoped_cache_preserves_generation_deposit_eviction_and_host_invalidate() {
     let _shared = crate::nts::boottime::test_sync::shared();
-    let spec = NtsServerSpec {
-        host: "vt-ops.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-ops.example");
     let host_port = session_key(&spec);
     let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(1_800_000_000),
@@ -13113,14 +12631,8 @@ fn invalidation_detaches_old_leaders_before_and_after_publication() {
 
 fn check_invalidation_order(clear: bool, immediate: bool) {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "retire.test".into(),
-        port: 4460,
-    };
-    let other = NtsServerSpec {
-        host: spec.host.clone(),
-        port: 4461,
-    };
+    let spec = spec_4460("retire.test");
+    let other = test_spec(spec.host.clone(), 4461);
     let floor = Some(VerificationTimePolicy::AtLeast(UnixTime::since_unix_epoch(
         Duration::from_secs(123),
     )));
@@ -13207,10 +12719,7 @@ fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
     let _exclusive = test_sync::exclusive();
     for clear in [false, true] {
         let table = Arc::new(SessionTable::new());
-        let spec = NtsServerSpec {
-            host: "retire-waiter.test".into(),
-            port: 4460,
-        };
+        let spec = spec_4460("retire-waiter.test");
         let key = session_key(&spec);
         let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
         let release = BoundedRelease::new();
@@ -13298,10 +12807,7 @@ fn parked_query_replaces_a_detached_leader_within_its_original_deadline() {
 fn invalidated_warm_up_cannot_overwrite_a_newer_session() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: "warm-retire.test".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("warm-retire.test");
     let (tx, rx) = std::sync::mpsc::channel();
     let release = BoundedRelease::new();
     let gate = release.handle();
@@ -13353,15 +12859,11 @@ type HandshakeBody =
 
 fn check_detached_leader_panic(clear: bool) {
     let table = Arc::new(SessionTable::new());
-    let spec = NtsServerSpec {
-        host: if clear {
-            "retire-panic-clear.test"
-        } else {
-            "retire-panic.test"
-        }
-        .into(),
-        port: 4460,
-    };
+    let spec = spec_4460(if clear {
+        "retire-panic-clear.test"
+    } else {
+        "retire-panic.test"
+    });
     let key = session_key(&spec);
     let (old_gate, new_gate) = (BoundedRelease::new(), BoundedRelease::new());
     let (old_entered, old_started) = std::sync::mpsc::channel();
@@ -13460,18 +12962,9 @@ fn check_detached_leader_panic(clear: bool) {
 fn targeted_invalidation_leaves_other_endpoints_in_flight_handshakes_alone() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let target = NtsServerSpec {
-        host: "invalidate-target.test".into(),
-        port: 4460,
-    };
-    let same_host = NtsServerSpec {
-        host: target.host.clone(),
-        port: 4461,
-    };
-    let other_host = NtsServerSpec {
-        host: "invalidate-other.test".into(),
-        port: 4460,
-    };
+    let target = spec_4460("invalidate-target.test");
+    let same_host = test_spec(target.host.clone(), 4461);
+    let other_host = spec_4460("invalidate-other.test");
     let calls = Arc::new(AtomicUsize::new(0));
     let release = BoundedRelease::new();
     let leaders: Vec<_> = [(&target, 40), (&same_host, 41), (&other_host, 42)]
@@ -13548,10 +13041,7 @@ fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
     let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
     with_scripted_sec_clock(&now, |clock| {
         let table = SessionTable::new();
-        let spec = NtsServerSpec {
-            host: "policy-cap.test".into(),
-            port: 4460,
-        };
+        let spec = spec_4460("policy-cap.test");
         let key = SessionKey::unpinned(&session_key(&spec));
         let mut original = make_test_session_with_cookies(&spec.host, 123, 1, 2);
         original.atime = clock.instant().unwrap();
@@ -13591,10 +13081,7 @@ fn sixty_fifth_policy_evicts_oldest_entry_across_the_shared_table() {
 #[test]
 fn checkout_retires_foreign_generation_session_and_rehandshakes() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    let spec = NtsServerSpec {
-        host: "vt-foreign-gen.example".into(),
-        port: 4460,
-    };
+    let spec = spec_4460("vt-foreign-gen.example");
     let table = SessionTable::new();
     table.install(
         &spec,
@@ -13892,15 +13379,7 @@ fn query_cookie_drop_warning_logs_ntp_endpoint_not_ke_endpoint() {
     });
 
     let (result, logs) = capture_thread_logs(|| {
-        client.query(
-            NtsServerSpec {
-                host: ke_host.to_owned(),
-                port: ke_port,
-            },
-            2_000,
-            64,
-            None,
-        )
+        client.query(test_spec(ke_host.to_owned(), ke_port), 2_000, 64, None)
     });
     handler.join().expect("server thread panicked");
 
