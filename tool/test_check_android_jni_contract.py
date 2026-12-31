@@ -254,50 +254,70 @@ class TestRulesAndParser(unittest.TestCase):
         checker.validate_bootstrap_calls(contract)
         checker.validate_consumer_rules(contract, harmless_rules)
 
-    def test_rejects_renamed_static_method_in_rust(self) -> None:
-        rust_renamed = _sub_once(
-            _FIXTURE_RUST,
-            r'jni_str!\("verifyCertificateChain"\)',
-            'jni_str!("verifyCertRenamed")',
-            "rust rename",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(
-                checker.parse_rust_jni_contract(rust_renamed, _FIXTURE_KT, _FIXTURE_PUBSPEC),
-                _FIXTURE_RULES,
-            )
+    def _mutate_contract_sources(
+        self, target: str, pattern: str, repl: str, label: str
+    ) -> tuple[str, str]:
+        sources = {"rust": _FIXTURE_RUST, "kt": _FIXTURE_KT}
+        sources[target] = _sub_once(sources[target], pattern, repl, label)
+        return sources["rust"], sources["kt"]
 
-    def test_rejects_changed_param_type_in_rust(self) -> None:
-        rust_sig = _sub_once(_FIXTURE_RUST, r"jlong,\s*jlong", "jint, jlong", "rust param type")
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(
-                checker.parse_rust_jni_contract(rust_sig, _FIXTURE_KT, _FIXTURE_PUBSPEC),
-                _FIXTURE_RULES,
-            )
-
-    def test_rejects_renamed_rust_export(self) -> None:
-        rust_export = _sub_once(
-            _FIXTURE_RUST,
-            r'(pub\s+extern\s+"system"\s+fn\s+)Java_com_nllewellyn_nts_PlatformInit_nativeInit',
-            r"\1Java_com_nllewellyn_nts_PlatformInit_nativeInitRenamed",
-            "rust export rename",
+    def test_rejects_source_consumer_rule_drift(self) -> None:
+        cases = (
+            (
+                "rust rename",
+                "rust",
+                r'jni_str!\("verifyCertificateChain"\)',
+                'jni_str!("verifyCertRenamed")',
+            ),
+            ("rust param type", "rust", r"jlong,\s*jlong", "jint, jlong"),
+            (
+                "kt param",
+                "kt",
+                r"(external\s+fun\s+nativeInit\(\s*context:\s*)Context\)",
+                r"\1String)",
+            ),
         )
-        with self.assertRaises(ValueError):
-            checker.parse_rust_jni_contract(rust_export, _FIXTURE_KT, _FIXTURE_PUBSPEC)
+        for label, target, pattern, repl in cases:
+            with self.subTest(case=label):
+                rust_src, kt_src = self._mutate_contract_sources(target, pattern, repl, label)
+                with self.assertRaises(ValueError):
+                    checker.validate_consumer_rules(
+                        checker.parse_rust_jni_contract(rust_src, kt_src, _FIXTURE_PUBSPEC),
+                        _FIXTURE_RULES,
+                    )
 
-    def test_rejects_incompatible_rust_native_arg_type(self) -> None:
-        rust_bad_arg = _sub_once(
-            _FIXTURE_RUST, r"(context\s*:\s*)JObject<[^>]+>", r"\1jboolean", "rust native arg type"
+    def test_rejects_invalid_rust_jni_contract(self) -> None:
+        cases = (
+            (
+                "rust export rename",
+                "rust",
+                r'(pub\s+extern\s+"system"\s+fn\s+)Java_com_nllewellyn_nts_PlatformInit_nativeInit',
+                r"\1Java_com_nllewellyn_nts_PlatformInit_nativeInitRenamed",
+            ),
+            (
+                "rust native arg type",
+                "rust",
+                r"(context\s*:\s*)JObject<[^>]+>",
+                r"\1jboolean",
+            ),
+            (
+                "rust envelope class type",
+                "rust",
+                r"(_class\s*:\s*)JClass<[^>]+>",
+                r"\1f64",
+            ),
+            (
+                "kt nullable Boolean return",
+                "kt",
+                r"(external\s+fun\s+nativeInit\([^)]*\)\s*:\s*)Boolean\b",
+                r"\1Boolean?",
+            ),
         )
-        with self.assertRaises(ValueError):
-            checker.parse_rust_jni_contract(rust_bad_arg, _FIXTURE_KT, _FIXTURE_PUBSPEC)
-
-    def test_rejects_incompatible_rust_envelope_class_type(self) -> None:
-        rust_bad_env = _sub_once(
-            _FIXTURE_RUST, r"(_class\s*:\s*)JClass<[^>]+>", r"\1f64", "rust envelope class type"
-        )
-        with self.assertRaises(ValueError):
-            checker.parse_rust_jni_contract(rust_bad_env, _FIXTURE_KT, _FIXTURE_PUBSPEC)
+        for label, target, pattern, repl in cases:
+            with self.subTest(case=label):
+                rust_src, kt_src = self._mutate_contract_sources(target, pattern, repl, label)
+                with self.assertRaises(ValueError):
+                    checker.parse_rust_jni_contract(rust_src, kt_src, _FIXTURE_PUBSPEC)
 
     def test_rejects_drifted_load_class_return(self) -> None:
         rust_bad_load_cls = _sub_once(
@@ -323,68 +343,49 @@ class TestRulesAndParser(unittest.TestCase):
                 checker.parse_rust_jni_contract(rust_bad_get_cl, _FIXTURE_KT, _FIXTURE_PUBSPEC)
             )
 
-    def test_rejects_changed_kotlin_param_type(self) -> None:
-        kt_bad_param = _sub_once(
-            _FIXTURE_KT,
-            r"(external\s+fun\s+nativeInit\(\s*context:\s*)Context\)",
-            r"\1String)",
-            "kt param",
+    def test_rejects_invalid_consumer_rules(self) -> None:
+        cases = (
+            (
+                "drop verify keep",
+                r"^[ \t]*public static java\.lang\.String verifyCertificateChain[^\n]*\n?",
+                "",
+            ),
+            (
+                "rules param type",
+                r"(verifyCertificateChain\([^\n]*?)byte\[\]\[\]",
+                r"\1byte[]",
+            ),
+            (
+                "commented keep rule",
+                r"^([ \t]*)(public static java\.lang\.String verifyCertificateChain)",
+                r"\1# \2",
+            ),
+            (
+                "drop PlatformInit",
+                r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}",
+                "",
+            ),
+            (
+                "conditional -if keep",
+                r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+                r"-if class com.nts.example.MainActivity\n\1",
+            ),
+            (
+                "conditional -if block keep",
+                r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+                r"-if class com.nts.example.MainActivity {\n    void onCreate(android.os.Bundle);\n}\n\1",
+            ),
+            (
+                "allowshrinking keep",
+                r"-keep(\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
+                r"-keep,allowshrinking\1",
+            ),
         )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(
-                checker.parse_rust_jni_contract(_FIXTURE_RUST, kt_bad_param, _FIXTURE_PUBSPEC),
-                _FIXTURE_RULES,
-            )
-
-    def test_rejects_dropped_verify_rule(self) -> None:
-        rules_drop_verify = _sub_once(
-            _FIXTURE_RULES,
-            r"^[ \t]*public static java\.lang\.String verifyCertificateChain[^\n]*\n?",
-            "",
-            "drop verify keep",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_drop_verify)
-
-    def test_rejects_changed_rule_signature(self) -> None:
-        rules_bad_sig = _sub_once(
-            _FIXTURE_RULES,
-            r"(verifyCertificateChain\([^\n]*?)byte\[\]\[\]",
-            r"\1byte[]",
-            "rules param type",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_bad_sig)
-
-    def test_rejects_commented_keep_rule(self) -> None:
-        rules_commented = _sub_once(
-            _FIXTURE_RULES,
-            r"^([ \t]*)(public static java\.lang\.String verifyCertificateChain)",
-            r"\1# \2",
-            "commented keep rule",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_commented)
-
-    def test_rejects_removed_platform_init_block(self) -> None:
-        rules_no_pi = _sub_once(
-            _FIXTURE_RULES,
-            r"-keep\s+class\s+com\.nllewellyn\.nts\.PlatformInit\s*\{[^}]*\}",
-            "",
-            "drop PlatformInit",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_no_pi)
-
-    def test_rejects_nullable_kotlin_primitive_return(self) -> None:
-        kt_nullable_ret = _sub_once(
-            _FIXTURE_KT,
-            r"(external\s+fun\s+nativeInit\([^)]*\)\s*:\s*)Boolean\b",
-            r"\1Boolean?",
-            "kt nullable Boolean return",
-        )
-        with self.assertRaises(ValueError):
-            checker.parse_rust_jni_contract(_FIXTURE_RUST, kt_nullable_ret, _FIXTURE_PUBSPEC)
+        for label, pattern, repl in cases:
+            with self.subTest(case=label):
+                mutated = _sub_once(_FIXTURE_RULES, pattern, repl, label)
+                with self.assertRaises(ValueError):
+                    checker.validate_consumer_rules(self.base_contract, mutated)
 
     def test_byte_array_vs_boxed_array(self) -> None:
         rust_byte_arr = _sub_once(
@@ -407,36 +408,6 @@ class TestRulesAndParser(unittest.TestCase):
             rust_byte_arr, kt_nullable_arr, _FIXTURE_PUBSPEC
         )
         self.assertEqual(nullable_contract.native_exports[0].jni_descriptor, "([B)Z")
-
-    def test_rejects_conditional_if_keep(self) -> None:
-        rules_if_cond = _sub_once(
-            _FIXTURE_RULES,
-            r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
-            r"-if class com.nts.example.MainActivity\n\1",
-            "conditional -if keep",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_if_cond)
-
-    def test_rejects_conditional_if_block_keep(self) -> None:
-        rules_if_block = _sub_once(
-            _FIXTURE_RULES,
-            r"(-keep\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
-            r"-if class com.nts.example.MainActivity {\n    void onCreate(android.os.Bundle);\n}\n\1",
-            "conditional -if block keep",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_if_block)
-
-    def test_rejects_allowshrinking_keep(self) -> None:
-        rules_allowshrink = _sub_once(
-            _FIXTURE_RULES,
-            r"-keep(\s+class\s+com\.nllewellyn\.nts\.AndroidCertVerifier)",
-            r"-keep,allowshrinking\1",
-            "allowshrinking keep",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_consumer_rules(self.base_contract, rules_allowshrink)
 
     def test_fail_closed_unsupported_types_and_symbols(self) -> None:
         for kt_sample in (
@@ -540,57 +511,44 @@ class TestApkContract(unittest.TestCase):
                 _MOCK_DEX_CODE,
             )
 
-    def test_rejects_renamed_verifier_method_in_dex(self) -> None:
-        target_sm = self.contract.static_methods[-1]
-        target_sig = f"{target_sm.method_name}{target_sm.jni_descriptor}"
-        mut_dex = dict(_MOCK_DEX_CODE)
-        mut_dex[self.contract.verifier_class] = _mutate_dex_method_header(
-            _MOCK_DEX_CODE[self.contract.verifier_class],
-            target_sig,
-            lambda toks: " ".join([*toks[:-1], f"a{target_sm.jni_descriptor}"]),
-            "dex rename verifier static method",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_dex_contract(self.contract, _MOCK_DEFINED_CLASSES, mut_dex)
-
-    def test_rejects_changed_verifier_descriptor_in_dex(self) -> None:
-        target_sm = self.contract.static_methods[-1]
-        target_sig = f"{target_sm.method_name}{target_sm.jni_descriptor}"
-        mut_dex = dict(_MOCK_DEX_CODE)
-        mut_dex[self.contract.verifier_class] = _mutate_dex_method_header(
-            _MOCK_DEX_CODE[self.contract.verifier_class],
-            target_sig,
-            lambda toks: " ".join([*toks[:-1], f"{target_sm.method_name}(I)V"]),
-            "dex changed verifier descriptor",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_dex_contract(self.contract, _MOCK_DEFINED_CLASSES, mut_dex)
-
-    def test_rejects_non_static_verifier_method_in_dex(self) -> None:
+    def test_rejects_mutated_dex_method_headers(self) -> None:
+        last_sm = self.contract.static_methods[-1]
         first_sm = self.contract.static_methods[0]
-        first_sig = f"{first_sm.method_name}{first_sm.jni_descriptor}"
-        mut_dex = dict(_MOCK_DEX_CODE)
-        mut_dex[self.contract.verifier_class] = _mutate_dex_method_header(
-            _MOCK_DEX_CODE[self.contract.verifier_class],
-            first_sig,
-            lambda toks: " ".join([t for t in toks[:-1] if t != "static"] + [toks[-1]]),
-            "dex non-static verifier method",
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_dex_contract(self.contract, _MOCK_DEFINED_CLASSES, mut_dex)
-
-    def test_rejects_non_native_export_in_dex(self) -> None:
         first_exp = self.contract.native_exports[0]
-        first_sig = f"{first_exp.method_name}{first_exp.jni_descriptor}"
-        mut_dex = dict(_MOCK_DEX_CODE)
-        mut_dex[first_exp.class_name] = _mutate_dex_method_header(
-            _MOCK_DEX_CODE[first_exp.class_name],
-            first_sig,
-            lambda toks: " ".join([t for t in toks[:-1] if t != "native"] + [toks[-1]]),
-            "dex non-native export method",
+        cases = (
+            (
+                self.contract.verifier_class,
+                f"{last_sm.method_name}{last_sm.jni_descriptor}",
+                lambda toks: " ".join([*toks[:-1], f"a{last_sm.jni_descriptor}"]),
+                "dex rename verifier static method",
+            ),
+            (
+                self.contract.verifier_class,
+                f"{last_sm.method_name}{last_sm.jni_descriptor}",
+                lambda toks: " ".join([*toks[:-1], f"{last_sm.method_name}(I)V"]),
+                "dex changed verifier descriptor",
+            ),
+            (
+                self.contract.verifier_class,
+                f"{first_sm.method_name}{first_sm.jni_descriptor}",
+                lambda toks: " ".join([t for t in toks[:-1] if t != "static"] + [toks[-1]]),
+                "dex non-static verifier method",
+            ),
+            (
+                first_exp.class_name,
+                f"{first_exp.method_name}{first_exp.jni_descriptor}",
+                lambda toks: " ".join([t for t in toks[:-1] if t != "native"] + [toks[-1]]),
+                "dex non-native export method",
+            ),
         )
-        with self.assertRaises(ValueError):
-            checker.validate_dex_contract(self.contract, _MOCK_DEFINED_CLASSES, mut_dex)
+        for cls_name, sig, mutator, label in cases:
+            with self.subTest(case=label):
+                mut_dex = dict(_MOCK_DEX_CODE)
+                mut_dex[cls_name] = _mutate_dex_method_header(
+                    _MOCK_DEX_CODE[cls_name], sig, mutator, label
+                )
+                with self.assertRaises(ValueError):
+                    checker.validate_dex_contract(self.contract, _MOCK_DEFINED_CLASSES, mut_dex)
 
     def test_rejects_missing_elf_symbol(self) -> None:
         first_exp = self.contract.native_exports[0]
@@ -776,73 +734,56 @@ class TestBundledXmlPolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.validate_source_manifest_str(mutated)
 
-    def test_rejects_nsc_base_cleartext_true(self) -> None:
-        mutated = self._mutate(
-            self.nsc_path,
-            lambda root: self._require_child(root, "base-config").set(
-                "cleartextTrafficPermitted", "true"
+    def _require_domain(self, root: ET.Element, host: str) -> tuple[ET.Element, ET.Element]:
+        dom_cfg = self._require_child(root, "domain-config")
+        for child in dom_cfg.findall("domain"):
+            if (child.text or "").strip() == host:
+                return dom_cfg, child
+        raise AssertionError(f"test setup failed: missing domain {host}")
+
+    def _remove_domain(self, root: ET.Element, host: str) -> None:
+        dom_cfg, child = self._require_domain(root, host)
+        dom_cfg.remove(child)
+
+    def test_rejects_invalid_nsc_mutations(self) -> None:
+        cases = (
+            (
+                "base_cleartext_true",
+                lambda root: self._require_child(root, "base-config").set(
+                    "cleartextTrafficPermitted", "true"
+                ),
+            ),
+            (
+                "base_trust_anchors",
+                lambda root: self._add_user_trust_anchors(self._require_child(root, "base-config")),
+            ),
+            (
+                "domain_trust_anchors",
+                lambda root: self._add_user_trust_anchors(
+                    self._require_child(root, "domain-config")
+                ),
+            ),
+            (
+                "debug_overrides",
+                lambda root: self._add_user_trust_anchors(ET.SubElement(root, "debug-overrides")),
+            ),
+            ("removed_domain", lambda root: self._remove_domain(root, "x1.c.lencr.org")),
+            (
+                "include_subdomains_false",
+                lambda root: self._require_domain(root, "x1.c.lencr.org")[1].set(
+                    "includeSubdomains", "false"
+                ),
+            ),
+            (
+                "missing_domain_config",
+                lambda root: root.remove(self._require_child(root, "domain-config")),
             ),
         )
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_base_trust_anchors(self) -> None:
-        mutated = self._mutate(
-            self.nsc_path,
-            lambda root: self._add_user_trust_anchors(self._require_child(root, "base-config")),
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_domain_trust_anchors(self) -> None:
-        mutated = self._mutate(
-            self.nsc_path,
-            lambda root: self._add_user_trust_anchors(self._require_child(root, "domain-config")),
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_debug_overrides(self) -> None:
-        mutated = self._mutate(
-            self.nsc_path,
-            lambda root: self._add_user_trust_anchors(ET.SubElement(root, "debug-overrides")),
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_removed_domain(self) -> None:
-        def mutate(root: ET.Element) -> None:
-            dom_cfg = self._require_child(root, "domain-config")
-            for child in dom_cfg.findall("domain"):
-                if (child.text or "").strip() == "x1.c.lencr.org":
-                    dom_cfg.remove(child)
-                    return
-            raise AssertionError("test setup failed: missing domain x1.c.lencr.org")
-
-        mutated = self._mutate(self.nsc_path, mutate)
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_include_subdomains_false(self) -> None:
-        def mutate(root: ET.Element) -> None:
-            dom_cfg = self._require_child(root, "domain-config")
-            for child in dom_cfg.findall("domain"):
-                if (child.text or "").strip() == "x1.c.lencr.org":
-                    child.set("includeSubdomains", "false")
-                    return
-            raise AssertionError("test setup failed: missing domain x1.c.lencr.org")
-
-        mutated = self._mutate(self.nsc_path, mutate)
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
-
-    def test_rejects_nsc_missing_domain_config(self) -> None:
-        mutated = self._mutate(
-            self.nsc_path,
-            lambda root: root.remove(self._require_child(root, "domain-config")),
-        )
-        with self.assertRaises(ValueError):
-            checker.validate_source_nsc_policy_str(mutated)
+        for name, mutate_fn in cases:
+            with self.subTest(case=name):
+                mutated = self._mutate(self.nsc_path, mutate_fn)
+                with self.assertRaises(ValueError):
+                    checker.validate_source_nsc_policy_str(mutated)
 
 
 if __name__ == "__main__":

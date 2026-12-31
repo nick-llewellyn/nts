@@ -419,18 +419,13 @@ def parse_kotlin_external_methods(
             if t.endswith("?"):
                 raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
         resolved = imports.get(t, t)
-        if resolved.startswith("kotlin."):
-            builtin = resolved[len("kotlin.") :]
-            if nullable and builtin in _KOTLIN_PRIMITIVES:
-                raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
-            if builtin in _KOTLIN_TYPES:
-                return _KOTLIN_TYPES[builtin]
-            raise ValueError(f"unsupported Kotlin JNI type {raw!r} in {fq_class}")
-        if nullable and resolved in _KOTLIN_PRIMITIVES:
+        is_kotlin_pkg = resolved.startswith("kotlin.")
+        lookup = resolved[len("kotlin.") :] if is_kotlin_pkg else resolved
+        if nullable and lookup in _KOTLIN_PRIMITIVES:
             raise ValueError(f"unsupported nullable Kotlin JNI type {raw!r} in {fq_class}")
-        if resolved in _KOTLIN_TYPES:
-            return _KOTLIN_TYPES[resolved]
-        if _FQDN_RE.fullmatch(resolved):
+        if lookup in _KOTLIN_TYPES:
+            return _KOTLIN_TYPES[lookup]
+        if not is_kotlin_pkg and _FQDN_RE.fullmatch(resolved):
             return "L" + resolved.replace(".", "/") + ";", resolved
         raise ValueError(f"unsupported Kotlin JNI type {raw!r} in {fq_class}")
 
