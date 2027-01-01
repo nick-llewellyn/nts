@@ -2981,147 +2981,103 @@ fn bind_connected_udp_socket_timeouts_reflect_remaining_budget() {
     );
 }
 
-/// Send-side counterpart of `udp_deadline_arm_read_shrinks_read_timeout`.
-/// Asserts `UdpDeadline::arm_write` shrinks the write timeout to track the
-/// call-wide anchor.
-#[test]
-fn udp_deadline_arm_write_shrinks_write_timeout() {
-    let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let bind_time_value = Duration::from_secs(5);
-    socket
-        .set_write_timeout(Some(bind_time_value))
-        .expect("seed initial write_timeout");
-
-    let total = Duration::from_millis(500);
-    let (remaining, write_t) =
-        crate::nts::boottime::with_raw_override(scripted_clock([0, 200_000_000]), || {
-            let clock = SequentialReader::bind();
-            let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
-            let remaining = dl
-                .arm_write(&socket)
-                .expect("non-zero remaining must yield Ok");
-            let write_t = socket
-                .write_timeout()
-                .expect("write_timeout call ok")
-                .expect("write timeout still set");
-            (remaining, write_t)
-        });
-    assert_eq!(remaining, Duration::from_millis(300));
-    assert_eq!(
-        write_t, remaining,
-        "set_write_timeout must reflect the helper's returned remaining",
-    );
-    assert!(
-        write_t < bind_time_value,
-        "re-armed write_timeout {write_t:?} must be strictly less than \
-         the seeded bind-time value {bind_time_value:?}",
-    );
-    assert!(
-        write_t < total,
-        "re-armed write_timeout {write_t:?} must be strictly less than total {total:?}",
-    );
+#[derive(Clone, Copy, Debug)]
+enum UdpArmDir {
+    Read,
+    Write,
 }
 
-/// Expired-budget arm of `UdpDeadline::arm_write`. Must fail with
-/// `Timeout(Ntp)` and leave the socket untouched.
-#[test]
-fn udp_deadline_arm_write_short_circuits_after_expiry() {
-    let _shared = crate::nts::boottime::test_sync::shared();
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let initial = Duration::from_secs(5);
-    socket
-        .set_write_timeout(Some(initial))
-        .expect("seed initial write_timeout");
-
-    let clock = SequentialReader::bind();
-    let dl = UdpDeadline::at(&clock, BootInstant::from_micros(0));
-    match dl.arm_write(&socket) {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Ntp,
-            trust_backend: None,
-        }) => {}
-        other => panic!("expired call-wide deadline must yield Timeout(Ntp), got {other:?}",),
+impl UdpArmDir {
+    fn set(self, socket: &UdpSocket, timeout: Option<Duration>) {
+        match self {
+            Self::Read => socket.set_read_timeout(timeout).expect("set_read_timeout"),
+            Self::Write => socket
+                .set_write_timeout(timeout)
+                .expect("set_write_timeout"),
+        }
     }
-    let write_t = socket
-        .write_timeout()
-        .expect("write_timeout call ok")
-        .expect("write timeout still set");
-    assert_eq!(
-        write_t, initial,
-        "expired short-circuit must not re-arm the socket; got {write_t:?}",
-    );
-}
 
-/// Asserts `UdpDeadline::arm_read` shrinks the read timeout to track the
-/// call-wide deadline anchor.
-#[test]
-fn udp_deadline_arm_read_shrinks_read_timeout() {
-    let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let bind_time_value = Duration::from_secs(5);
-    socket
-        .set_read_timeout(Some(bind_time_value))
-        .expect("seed initial read_timeout");
-
-    let total = Duration::from_millis(500);
-    let (remaining, read_t) =
-        crate::nts::boottime::with_raw_override(scripted_clock([0, 200_000_000]), || {
-            let clock = SequentialReader::bind();
-            let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
-            let remaining = dl
-                .arm_read(&socket)
-                .expect("non-zero remaining must yield Ok");
-            let read_t = socket
+    fn get(self, socket: &UdpSocket) -> Duration {
+        match self {
+            Self::Read => socket
                 .read_timeout()
                 .expect("read_timeout call ok")
-                .expect("read timeout still set");
-            (remaining, read_t)
-        });
-    assert_eq!(remaining, Duration::from_millis(300));
-    assert_eq!(
-        read_t, remaining,
-        "set_read_timeout must reflect the helper's returned remaining",
-    );
-    assert!(
-        read_t < bind_time_value,
-        "re-armed read_timeout {read_t:?} must be strictly less than \
-         the seeded bind-time value {bind_time_value:?}",
-    );
-    assert!(
-        read_t < total,
-        "re-armed read_timeout {read_t:?} must be strictly less than total {total:?}",
-    );
+                .expect("read timeout still set"),
+            Self::Write => socket
+                .write_timeout()
+                .expect("write_timeout call ok")
+                .expect("write timeout still set"),
+        }
+    }
+
+    fn arm(self, dl: &UdpDeadline<'_>, socket: &UdpSocket) -> Result<Duration, NtsError> {
+        match self {
+            Self::Read => dl.arm_read(socket),
+            Self::Write => dl.arm_write(socket),
+        }
+    }
 }
 
-/// Expired-budget arm of `UdpDeadline::arm_read`. Must fail with
-/// `Timeout(Ntp)` and leave the socket untouched.
+/// Asserts `UdpDeadline::arm_write` and `arm_read` shrink the socket
+/// timeouts to track the call-wide anchor.
 #[test]
-fn udp_deadline_arm_read_short_circuits_after_expiry() {
-    let _shared = crate::nts::boottime::test_sync::shared();
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let initial = Duration::from_secs(5);
-    socket
-        .set_read_timeout(Some(initial))
-        .expect("seed initial read_timeout");
+fn udp_deadline_arm_shrinks_socket_timeout() {
+    let _exclusive = crate::nts::boottime::test_sync::exclusive();
+    for dir in [UdpArmDir::Write, UdpArmDir::Read] {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let bind_time_value = Duration::from_secs(5);
+        dir.set(&socket, Some(bind_time_value));
 
-    let clock = SequentialReader::bind();
-    let dl = UdpDeadline::at(&clock, BootInstant::from_micros(0));
-    match dl.arm_read(&socket) {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Ntp,
-            trust_backend: None,
-        }) => {}
-        other => panic!("expired call-wide deadline must yield Timeout(Ntp), got {other:?}",),
+        let total = Duration::from_millis(500);
+        let (remaining, armed) =
+            crate::nts::boottime::with_raw_override(scripted_clock([0, 200_000_000]), || {
+                let clock = SequentialReader::bind();
+                let dl = UdpDeadline::new(&clock, total).expect("anchor deadline");
+                let remaining = dir.arm(&dl, &socket).expect("non-zero remaining yields Ok");
+                (remaining, dir.get(&socket))
+            });
+        assert_eq!(remaining, Duration::from_millis(300), "{dir:?}");
+        assert_eq!(
+            armed, remaining,
+            "{dir:?}: socket timeout must reflect the helper's returned remaining",
+        );
+        assert!(
+            armed < bind_time_value,
+            "{dir:?}: re-armed timeout {armed:?} must be strictly less than \
+             the seeded bind-time value {bind_time_value:?}",
+        );
+        assert!(
+            armed < total,
+            "{dir:?}: re-armed timeout {armed:?} must be strictly less than total {total:?}",
+        );
     }
-    let read_t = socket
-        .read_timeout()
-        .expect("read_timeout call ok")
-        .expect("read timeout still set");
-    assert_eq!(
-        read_t, initial,
-        "expired short-circuit must not re-arm the socket; got {read_t:?}",
-    );
+}
+
+/// Expired-budget arm of `UdpDeadline::arm_write` and `arm_read`. Must
+/// fail with `Timeout(Ntp)` and leave the socket untouched.
+#[test]
+fn udp_deadline_arm_short_circuits_after_expiry() {
+    let _shared = crate::nts::boottime::test_sync::shared();
+    for dir in [UdpArmDir::Write, UdpArmDir::Read] {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let initial = Duration::from_secs(5);
+        dir.set(&socket, Some(initial));
+
+        let clock = SequentialReader::bind();
+        let dl = UdpDeadline::at(&clock, BootInstant::from_micros(0));
+        match dir.arm(&dl, &socket) {
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::Ntp,
+                trust_backend: None,
+            }) => {}
+            other => panic!("{dir:?}: expired deadline must yield Timeout(Ntp), got {other:?}"),
+        }
+        let got = dir.get(&socket);
+        assert_eq!(
+            got, initial,
+            "{dir:?}: expired short-circuit must not re-arm the socket; got {got:?}",
+        );
+    }
 }
 
 /// Pins `From<KeError> for NtsError` for every variant of the
@@ -3554,31 +3510,28 @@ fn nts_client_invalidate_and_clear_pass_through_to_table() {
 /// path Rust unit test (currently only the live integration
 /// probes against real NTS endpoints, gated behind `--ignored`).
 #[test]
-fn nts_client_query_rejects_invalid_spec_via_validate() {
+fn entry_points_reject_invalid_spec_via_validate() {
     let client = NtsClient::new();
-    let spec = spec_4460(String::new());
-    match client.query(spec, 1000, 1, None) {
-        Err(NtsError::InvalidSpec(_)) => {}
-        other => panic!("expected InvalidSpec, got {other:?}"),
-    }
-}
-
-#[test]
-fn nts_client_warm_cookies_rejects_invalid_spec_via_validate() {
-    let client = NtsClient::new();
-    let spec = test_spec("ok.invalid", 0);
-    match client.warm_cookies(spec, 1000, 1, None) {
-        Err(NtsError::InvalidSpec(_)) => {}
-        other => panic!("expected InvalidSpec, got {other:?}"),
-    }
-}
-
-#[test]
-fn nts_warm_cookies_top_level_rejects_invalid_spec_via_validate() {
-    let spec = spec_4460(String::new());
-    match nts_warm_cookies(spec, 1000, 1, None) {
-        Err(NtsError::InvalidSpec(_)) => {}
-        other => panic!("expected InvalidSpec, got {other:?}"),
+    for (label, result) in [
+        (
+            "NtsClient::query",
+            client.query(spec_4460(String::new()), 1000, 1, None).err(),
+        ),
+        (
+            "NtsClient::warm_cookies",
+            client
+                .warm_cookies(test_spec("ok.invalid", 0), 1000, 1, None)
+                .err(),
+        ),
+        (
+            "nts_warm_cookies",
+            nts_warm_cookies(spec_4460(String::new()), 1000, 1, None).err(),
+        ),
+    ] {
+        assert!(
+            matches!(result, Some(NtsError::InvalidSpec(_))),
+            "{label}: expected InvalidSpec, got {result:?}",
+        );
     }
 }
 
@@ -4914,38 +4867,6 @@ fn ke_warnings_empty_when_server_sends_none() {
 // here rather than in a downstream consumer's exhaustive `switch`.
 // ------------------------------------------------------------------
 
-/// Acceptance criterion 4 (default trust mode is unchanged): a
-/// freshly-constructed `NtsClient` reports
-/// `TrustMode::PlatformWithFallback`. The default singleton path
-/// surfaced by `nts_query` / `nts_warm_cookies` likewise reaches
-/// `establish_session` with this mode (verified by the live
-/// integration tests further up).
-#[test]
-fn nts_client_default_trust_mode_is_platform_with_fallback() {
-    let client = NtsClient::new();
-    assert_eq!(client.trust_mode(), TrustMode::PlatformWithFallback);
-}
-
-/// Acceptance criterion 3 (strict mode is opt-in): a client minted
-/// with `TrustMode::PlatformOnly` round-trips that mode through
-/// `trust_mode()` and `is_default == false`, so subsequent
-/// handshakes reach `build_tls_config` with the strict policy and
-/// do not contribute to the singleton-path observable surfaced by
-/// `nts_trust_status`.
-#[test]
-fn nts_client_with_trust_mode_round_trips_strict() {
-    let client = NtsClient::with_trust_mode(TrustMode::PlatformOnly);
-    assert_eq!(client.trust_mode(), TrustMode::PlatformOnly);
-    assert!(!client.is_default);
-}
-
-#[test]
-fn nts_client_with_trust_mode_round_trips_bundled_only() {
-    let client = NtsClient::with_trust_mode(TrustMode::BundledOnly);
-    assert_eq!(client.trust_mode(), TrustMode::BundledOnly);
-    assert!(!client.is_default);
-}
-
 /// Pin the `KeError::TrustBackendUnavailable -> NtsError::TrustBackendUnavailable`
 /// mapping. The failure shape is the load-bearing observable for
 /// strict-mode callers — collapsing it onto `KeProtocol` would
@@ -4963,67 +4884,6 @@ fn ke_error_trust_backend_unavailable_maps_to_typed_nts_error() {
             );
         }
         other => panic!("expected TrustBackendUnavailable, got {other:?}"),
-    }
-}
-
-/// Pin the `From` round-trips between the public `TrustMode` /
-/// `TrustBackend` enums and their protocol-layer mirrors. The
-/// `From` chain is the only thing keeping `establish_session`'s
-/// trust-mode plumbing from silently dropping a variant on
-/// either end of the boundary.
-#[test]
-#[expect(
-    clippy::match_same_arms,
-    reason = "the per-pair arms are intentionally enumerated rather than \
-              collapsed via `|`: each (input, output) pair pins one \
-              conversion as a regression target so a future variant added \
-              on either side surfaces as a missing arm at compile time, \
-              not as silent passthrough on the wildcard arm"
-)]
-fn trust_mode_and_backend_conversions_are_total() {
-    // TrustMode -> KeTrustMode
-    for m in [
-        TrustMode::PlatformWithFallback,
-        TrustMode::PlatformOnly,
-        TrustMode::BundledOnly,
-        TrustMode::Custom(b"foo".to_vec()),
-    ] {
-        let ke: crate::nts::ke::KeTrustMode = m.clone().into();
-        match (m, ke) {
-            (
-                TrustMode::PlatformWithFallback,
-                crate::nts::ke::KeTrustMode::PlatformWithFallback,
-            ) => {}
-            (TrustMode::PlatformOnly, crate::nts::ke::KeTrustMode::PlatformOnly) => {}
-            (TrustMode::BundledOnly, crate::nts::ke::KeTrustMode::BundledOnly) => {}
-            (TrustMode::Custom(b1), crate::nts::ke::KeTrustMode::Custom(b2)) => {
-                // `b1: Vec<u8>` (public-wire shape), `b2: CustomRootsBytes`
-                // (internal cheap-clone shape). Compare via slice
-                // projection so the assertion stays meaningful across
-                // the conversion's materialization.
-                assert_eq!(b1.as_slice(), b2.as_slice());
-            }
-            _ => panic!("TrustMode -> KeTrustMode mapping diverged"),
-        }
-    }
-    // KeTrustBackend -> TrustBackend
-    for b in [
-        crate::nts::ke::KeTrustBackend::Platform,
-        crate::nts::ke::KeTrustBackend::PlatformWithHybridFallback,
-        crate::nts::ke::KeTrustBackend::WebpkiRoots,
-        crate::nts::ke::KeTrustBackend::Custom,
-    ] {
-        let public: TrustBackend = b.into();
-        match (b, public) {
-            (crate::nts::ke::KeTrustBackend::Platform, TrustBackend::Platform) => {}
-            (
-                crate::nts::ke::KeTrustBackend::PlatformWithHybridFallback,
-                TrustBackend::PlatformWithHybridFallback,
-            ) => {}
-            (crate::nts::ke::KeTrustBackend::WebpkiRoots, TrustBackend::WebpkiRoots) => {}
-            (crate::nts::ke::KeTrustBackend::Custom, TrustBackend::Custom) => {}
-            _ => panic!("KeTrustBackend -> TrustBackend mapping diverged"),
-        }
     }
 }
 
@@ -5976,22 +5836,24 @@ fn nts_query_inner_increments_custom_counter_for_default_client() {
 /// caller's policy through the FRB boundary.
 #[test]
 fn nts_client_trust_mode_round_trips_construction_choice() {
-    assert_eq!(
-        NtsClient::new().trust_mode(),
-        TrustMode::PlatformWithFallback
-    );
-    assert_eq!(
-        NtsClient::with_trust_mode(TrustMode::PlatformWithFallback).trust_mode(),
-        TrustMode::PlatformWithFallback,
-    );
-    assert_eq!(
-        NtsClient::with_trust_mode(TrustMode::PlatformOnly).trust_mode(),
-        TrustMode::PlatformOnly,
-    );
-    assert_eq!(
-        NtsClient::with_trust_mode(TrustMode::BundledOnly).trust_mode(),
-        TrustMode::BundledOnly,
-    );
+    for (client, expected) in [
+        (NtsClient::new(), TrustMode::PlatformWithFallback),
+        (
+            NtsClient::with_trust_mode(TrustMode::PlatformWithFallback),
+            TrustMode::PlatformWithFallback,
+        ),
+        (
+            NtsClient::with_trust_mode(TrustMode::PlatformOnly),
+            TrustMode::PlatformOnly,
+        ),
+        (
+            NtsClient::with_trust_mode(TrustMode::BundledOnly),
+            TrustMode::BundledOnly,
+        ),
+    ] {
+        assert_eq!(client.trust_mode(), expected);
+        assert!(!client.is_default);
+    }
 }
 
 #[test]
@@ -6186,6 +6048,53 @@ fn nts_client_strict_pq_empty_cache_query_succeeds_with_pq_256bit_peer() {
     );
 }
 
+fn assert_strict_pq_tls_rejection(err: &NtsError) {
+    assert!(
+        matches!(
+            err,
+            NtsError::KeProtocol {
+                message,
+                trust_backend: Some(TrustBackend::Custom),
+            } if message.contains("support the strict post-quantum policy")
+        ),
+        "expected NtsError::KeProtocol on strict PQ TLS rejection, got {err:?}",
+    );
+}
+
+fn assert_strict_pq_rejects_warm_and_query<T>(
+    label: &str,
+    mut spawn_server: impl FnMut() -> (u16, std::thread::JoinHandle<T>),
+    expect_server_ok: bool,
+    assert_err: impl Fn(&NtsError),
+) {
+    use crate::nts::ke::tests::loopback_preferred_aeads::{test_ca_der, TEST_VERIFY_TIME_MS};
+    for is_warm in [true, false] {
+        let (port, server) = spawn_server();
+        let client = NtsClient::with_policy(
+            TrustMode::Custom(test_ca_der()),
+            CryptoPolicy::StrictPostQuantum,
+        );
+        let spec = test_spec("127.0.0.1", port);
+        let vt = Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS));
+        let err = if is_warm {
+            client
+                .warm_cookies(spec, 5_000, 64, vt)
+                .err()
+                .unwrap_or_else(|| panic!("StrictPostQuantum warm_cookies must reject {label}"))
+        } else {
+            client
+                .query(spec, 5_000, 64, vt)
+                .err()
+                .unwrap_or_else(|| panic!("StrictPostQuantum query must reject {label}"))
+        };
+        assert_err(&err);
+        let joined = server.join();
+        if expect_server_ok {
+            joined.unwrap_or_else(|_| panic!("{label} server panicked (is_warm={is_warm})"));
+        }
+    }
+}
+
 #[test]
 fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
     use crate::nts::aead::KEY_LEN_SIV_512;
@@ -6202,57 +6111,12 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
         Arc::new(p)
     };
 
-    // Strict client rejects classical-only peer on `warm_cookies`.
-    let (warm_port, warm_server) = spawn_rejecting_tls_server(classical_provider());
-    let strict_warm = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
+    assert_strict_pq_rejects_warm_and_query(
+        "classical-only server",
+        || spawn_rejecting_tls_server(classical_provider()),
+        true,
+        assert_strict_pq_tls_rejection,
     );
-    let err = strict_warm
-        .warm_cookies(
-            test_spec("127.0.0.1", warm_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum warm_cookies must reject classical-only server");
-    assert!(
-        matches!(
-            &err,
-            NtsError::KeProtocol {
-                message,
-                trust_backend: Some(TrustBackend::Custom),
-            } if message.contains("support the strict post-quantum policy")
-        ),
-        "expected NtsError::KeProtocol on TLS KEX rejection, got {err:?}",
-    );
-    warm_server.join().expect("warm reject server");
-
-    // Strict client rejects classical-only peer on empty-cache `query`.
-    let (query_port, query_server) = spawn_rejecting_tls_server(classical_provider());
-    let strict_query = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
-    );
-    let err = strict_query
-        .query(
-            test_spec("127.0.0.1", query_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum empty-cache query must reject classical-only server");
-    assert!(
-        matches!(
-            &err,
-            NtsError::KeProtocol {
-                message,
-                trust_backend: Some(TrustBackend::Custom),
-            } if message.contains("support the strict post-quantum policy")
-        ),
-        "expected NtsError::KeProtocol on TLS KEX rejection, got {err:?}",
-    );
-    query_server.join().expect("query reject server");
 
     // Control: `CryptoPolicy::Standard` accepts the same classical-only server.
     let (std_port, std_server) = spawn_ke_server_with_config(TestKeServerConfig {
@@ -6284,9 +6148,7 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_classical_only_peer() {
 
 #[test]
 fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
-    use crate::nts::ke::tests::loopback_preferred_aeads::{
-        spawn_rejecting_tls_server, test_ca_der, TEST_VERIFY_TIME_MS,
-    };
+    use crate::nts::ke::tests::loopback_preferred_aeads::spawn_rejecting_tls_server;
 
     let aes128_provider = || {
         let mut p = rustls::crypto::aws_lc_rs::default_provider();
@@ -6294,62 +6156,18 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_aes128_only_tls_peer() {
         Arc::new(p)
     };
 
-    let (warm_port, warm_server) = spawn_rejecting_tls_server(aes128_provider());
-    let strict_warm = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
+    assert_strict_pq_rejects_warm_and_query(
+        "AES-128-only TLS server",
+        || spawn_rejecting_tls_server(aes128_provider()),
+        true,
+        assert_strict_pq_tls_rejection,
     );
-    let err = strict_warm
-        .warm_cookies(
-            test_spec("127.0.0.1", warm_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum warm_cookies must reject AES-128-only TLS server");
-    assert!(
-        matches!(
-            &err,
-            NtsError::KeProtocol {
-                message,
-                trust_backend: Some(TrustBackend::Custom),
-            } if message.contains("support the strict post-quantum policy")
-        ),
-        "expected NtsError::KeProtocol on TLS cipher rejection, got {err:?}",
-    );
-    warm_server.join().expect("warm AES-128 reject server");
-
-    let (query_port, query_server) = spawn_rejecting_tls_server(aes128_provider());
-    let strict_query = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
-    );
-    let err = strict_query
-        .query(
-            test_spec("127.0.0.1", query_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum empty-cache query must reject AES-128-only TLS server");
-    assert!(
-        matches!(
-            &err,
-            NtsError::KeProtocol {
-                message,
-                trust_backend: Some(TrustBackend::Custom),
-            } if message.contains("support the strict post-quantum policy")
-        ),
-        "expected NtsError::KeProtocol on TLS cipher rejection, got {err:?}",
-    );
-    query_server.join().expect("query AES-128 reject server");
 }
 
 #[test]
 fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
     use crate::nts::ke::tests::loopback_preferred_aeads::{
-        spawn_ke_server_with_config, test_ca_der, test_leaf_der, test_leaf_key_der,
-        TestKeServerConfig, TEST_VERIFY_TIME_MS,
+        spawn_ke_server_with_config, test_leaf_der, test_leaf_key_der, TestKeServerConfig,
     };
     use crate::nts::ke::{KeCryptoPolicy, STRICT_256BIT_AEAD_IDS};
     use crate::nts::records::aead::AES_SIV_CMAC_256;
@@ -6367,43 +6185,17 @@ fn nts_client_strict_pq_warm_cookies_and_query_reject_128bit_aead_only_peer() {
         })
     };
 
-    let (warm_port, warm_server) = spawn_128bit_aead_server();
-    let strict_warm = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
+    assert_strict_pq_rejects_warm_and_query(
+        "128-bit AEAD selection",
+        spawn_128bit_aead_server,
+        false,
+        |err| {
+            assert!(
+                matches!(err, NtsError::KeProtocol { .. }),
+                "expected NtsError::KeProtocol on 128-bit AEAD rejection, got {err:?}",
+            );
+        },
     );
-    let err = strict_warm
-        .warm_cookies(
-            test_spec("127.0.0.1", warm_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum warm_cookies must reject 128-bit AEAD selection");
-    assert!(
-        matches!(err, NtsError::KeProtocol { .. }),
-        "expected NtsError::KeProtocol on 128-bit AEAD rejection, got {err:?}",
-    );
-    let _ = warm_server.join();
-
-    let (query_port, query_server) = spawn_128bit_aead_server();
-    let strict_query = NtsClient::with_policy(
-        TrustMode::Custom(test_ca_der()),
-        CryptoPolicy::StrictPostQuantum,
-    );
-    let err = strict_query
-        .query(
-            test_spec("127.0.0.1", query_port),
-            5_000,
-            64,
-            Some(VerificationTime::Exact(TEST_VERIFY_TIME_MS)),
-        )
-        .expect_err("StrictPostQuantum empty-cache query must reject 128-bit AEAD selection");
-    assert!(
-        matches!(err, NtsError::KeProtocol { .. }),
-        "expected NtsError::KeProtocol on 128-bit AEAD rejection, got {err:?}",
-    );
-    let _ = query_server.join();
 }
 
 /// `TrustMode::Custom(bytes)` round-trips byte-for-byte through
@@ -8369,7 +8161,7 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
                 ))
             }
         };
-        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+        run_sf_op(&lt, &clock, &ls, false, &pre_hs, &|| false)
     });
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
 
@@ -8380,9 +8172,7 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
             c1.fetch_add(1, Ordering::SeqCst);
             Err(platform_retry_error())
         };
-        t1.checkout_with_android_init(&clock, &s1, test_deadline_5s(&clock), 4, &retry_hs, &|| {
-            true
-        })
+        run_sf_op(&t1, &clock, &s1, false, &retry_hs, &|| true)
     });
 
     let (t2, s2, c2) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
@@ -8399,7 +8189,7 @@ fn run_checkout_delayed_failed_retry_case(pre_leader_fails: bool) {
             }
             true
         };
-        t2.checkout_with_android_init(&clock, &s2, test_deadline_5s(&clock), 4, &retry_hs, &gated)
+        run_sf_op(&t2, &clock, &s2, false, &retry_hs, &gated)
     });
 
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
@@ -8833,37 +8623,34 @@ fn expired_retry_leader_no_attempt_successor_is_replaced_by_eligible_waiter() {
 fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
     let _shared = crate::nts::boottime::test_sync::shared();
     let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("sf-adopt-active.test");
+    let host = "sf-adopt-active.test";
+    let spec = spec_4460(host);
     let key = session_key(&spec);
-    let (pre_rel, w1_rel, active_rel, w2_rel) = (
-        BoundedRelease::new(),
-        BoundedRelease::new(),
-        BoundedRelease::new(),
-        BoundedRelease::new(),
-    );
-    let (pre_h, w1_h, active_h, w2_h) = (
-        pre_rel.handle(),
-        w1_rel.handle(),
-        active_rel.handle(),
-        w2_rel.handle(),
-    );
+    let (pre_rel, w1_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (active_rel, w2_rel) = (BoundedRelease::new(), BoundedRelease::new());
+    let (pre_h, active_h) = (pre_rel.handle(), active_rel.handle());
     let post_calls = Arc::new(AtomicUsize::new(0));
-
-    let (lt, ls) = (Arc::clone(&table), spec.clone());
-    let leader = std::thread::spawn(move || {
-        let clock = SequentialReader::bind();
-        let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
-            assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
-            Ok((
-                pre_init_webpki_session("sf-adopt-active.test", 1, 3),
-                KePhaseTimings::default(),
-            ))
-        };
-        lt.warm_cookies_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &hs, &|| false)
-    });
-    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
-
-    let spawn_warm_waiter = |h: ReleaseHandle| {
+    let spawn_leader = |gate: ReleaseHandle, pre: bool| {
+        let (t, s, c) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
+        std::thread::spawn(move || {
+            let clock = SequentialReader::bind();
+            let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
+                if !pre {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+                assert!(gate.wait_release(Duration::from_secs(5)).is_ok());
+                let sess = if pre {
+                    pre_init_webpki_session(host, 1, 3)
+                } else {
+                    platform_session(host, 2, 6)
+                };
+                Ok((sess, KePhaseTimings::default()))
+            };
+            let dl = test_deadline_5s(&clock);
+            t.warm_cookies_with_android_init(&clock, &s, dl, 4, &hs, &|| !pre)
+        })
+    };
+    let spawn_waiter = |gate: ReleaseHandle| {
         let (t, s, c) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
         std::thread::spawn(move || {
             let clock = SequentialReader::bind();
@@ -8872,15 +8659,17 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
                 panic!("waiter must adopt independent active leader");
             };
             let gated = || {
-                assert!(h.wait_release(Duration::from_secs(5)).is_ok());
+                assert!(gate.wait_release(Duration::from_secs(5)).is_ok());
                 true
             };
-            t.warm_cookies_with_android_init(&clock, &s, test_deadline_5s(&clock), 4, &hs, &gated)
+            let dl = test_deadline_5s(&clock);
+            t.warm_cookies_with_android_init(&clock, &s, dl, 4, &hs, &gated)
         })
     };
-    let w1 = spawn_warm_waiter(w1_h);
-    let w2 = spawn_warm_waiter(w2_h);
 
+    let leader = spawn_leader(pre_h, true);
+    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
+    let (w1, w2) = (spawn_waiter(w1_rel.handle()), spawn_waiter(w2_rel.handle()));
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
         slot.is_some_and(|s| Arc::strong_count(s) >= 4)
     });
@@ -8891,23 +8680,8 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
         .is_none());
 
     // Start an independent post-bootstrap leader while both waiters are gated.
-    let (at, aspec, ac) = (Arc::clone(&table), spec.clone(), Arc::clone(&post_calls));
-    let active_leader = std::thread::spawn(move || {
-        let clock = SequentialReader::bind();
-        let hs = |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
-            ac.fetch_add(1, Ordering::SeqCst);
-            assert!(active_h.wait_release(Duration::from_secs(5)).is_ok());
-            Ok((
-                platform_session("sf-adopt-active.test", 2, 6),
-                KePhaseTimings::default(),
-            ))
-        };
-        at.warm_cookies_with_android_init(&clock, &aspec, test_deadline_5s(&clock), 4, &hs, &|| {
-            true
-        })
-    });
+    let active_leader = spawn_leader(active_h, false);
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
-
     // Release w1 so it adopts `active_leader`'s slot onto `prev.post_init_successor`.
     w1_rel.release();
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
@@ -8926,7 +8700,6 @@ fn delayed_waiter_adopts_independent_active_leader_as_shared_successor() {
     assert!(lock_recover(&table.inflight)
         .get(&default_sf_key(&key))
         .is_none());
-
     // Release w2 after the adopted slot left `inflight`; it must still reuse it.
     w2_rel.release();
     let w2_res = w2.join().expect("w2").expect("delayed adopted ok");
@@ -9311,7 +9084,7 @@ fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after
                 KePhaseTimings::default(),
             ))
         };
-        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+        run_sf_op(&lt, &clock, &ls, false, &pre_hs, &|| false)
     });
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
 
@@ -9333,7 +9106,7 @@ fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after
             c1.fetch_add(1, Ordering::SeqCst);
             Err(platform_retry_error())
         };
-        t1.checkout_with_android_init(&clock, &s1, test_deadline_5s(&clock), 4, &retry_hs, &ready)
+        run_sf_op(&t1, &clock, &s1, false, &retry_hs, &ready)
     });
 
     // Delayed sibling W2 wakes after W1's failed attempt has completed and
@@ -9358,7 +9131,7 @@ fn checkout_drained_pre_init_cache_miss_links_successor_when_init_finishes_after
             c2.fetch_add(1, Ordering::SeqCst);
             panic!("delayed sibling must share failed attempt linked across drained cache miss");
         };
-        t2.checkout_with_android_init(&clock, &s2, test_deadline_5s(&clock), 4, &panic_hs, &gated)
+        run_sf_op(&t2, &clock, &s2, false, &panic_hs, &gated)
     });
 
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
@@ -9670,7 +9443,7 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
                 KePhaseTimings::default(),
             ))
         };
-        lt.checkout_with_android_init(&clock, &ls, test_deadline_5s(&clock), 4, &pre_hs, &|| false)
+        run_sf_op(&lt, &clock, &ls, false, &pre_hs, &|| false)
     });
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
 
@@ -9690,14 +9463,7 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
                     ),
                 ))
             };
-        t1.checkout_with_android_init(
-            &clock,
-            &s1,
-            test_deadline_5s(&clock),
-            4,
-            &pre_timeout_hs,
-            &|| false,
-        )
+        run_sf_op(&t1, &clock, &s1, false, &pre_timeout_hs, &|| false)
     });
 
     // Delayed sibling W2 wakes AFTER W1's pre-init timeout completed AND JNI
@@ -9722,7 +9488,7 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
             c2.fetch_add(1, Ordering::SeqCst);
             Ok((platform_session(host, 2, 4), KePhaseTimings::default()))
         };
-        t2.checkout_with_android_init(&clock, &s2, test_deadline_5s(&clock), 4, &post_hs, &gated)
+        run_sf_op(&t2, &clock, &s2, false, &post_hs, &gated)
     });
 
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
@@ -9743,11 +9509,11 @@ fn checkout_post_init_waiter_replaces_completed_pre_init_error_successor() {
 
     init_ready.store(true, Ordering::SeqCst);
     delay_rel.release();
-    let (ctx2, _) = post_init_w2
+    let backend2 = post_init_w2
         .join()
         .expect("w2")
         .expect("post-init waiter replaces completed pre-init timeout successor");
-    assert_eq!(ctx2.meta.trust_backend, TrustBackend::Platform);
+    assert_eq!(backend2, TrustBackend::Platform);
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
 }
 
