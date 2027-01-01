@@ -4218,364 +4218,379 @@ impl ReleaseHandle {
     }
 }
 
-/// Acceptance criterion 1: N concurrent cold checkouts against the
-/// same host collapse onto exactly one `establish_session` call.
-/// Pre-singleflight, every concurrent caller would have run its own
-/// handshake — verified by the same test against the pre-refactor
-/// path would observe `handshake_count == N`.
-#[test]
-fn checkout_collapses_concurrent_cold_queries_onto_one_handshake() {
-    const N: usize = 6;
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("singleflight-collapse.test");
-    let handshake_count = Arc::new(AtomicUsize::new(0));
-    // Park the leader's handshake until the test confirms every
-    // follower has reached phase B and elected the leader's slot,
-    // then release. Without the park, a fast leader could complete
-    // before the followers ever entered checkout. `BoundedRelease`
-    // (in place of `Barrier::new(2)`) is bounded by a per-call
-    // wait timeout *and* by a `Drop`-on-panic release, so a test
-    // that panics in `await_singleflight_state` cannot strand the
-    // leader thread.
-    let release = BoundedRelease::new();
-    let release_handle = release.handle();
-    let do_handshake = {
-        let handshake_count = handshake_count.clone();
-        move |spec: &NtsServerSpec,
-              _deadline: BootInstant,
-              _c: usize,
-              _r: Option<&PhaseReporter>| {
-            handshake_count.fetch_add(1, Ordering::SeqCst);
-            release_handle
-                .wait_release(Duration::from_secs(10))
-                .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-            Ok((
-                make_test_session_with_cookies(&spec.host, 123, next_session_generation(), N + 2),
-                KePhaseTimings::default(),
-            ))
-        }
-    };
+fn run_basic_sf_op(
+    table: &SessionTable,
+    clock: &SequentialReader,
+    spec: &NtsServerSpec,
+    deadline: BootInstant,
+    is_warm: bool,
+    do_handshake: &HandshakeFn<'_>,
+) -> Result<(usize, KePhaseTimings), NtsError> {
+    if is_warm {
+        table
+            .warm_cookies_with(clock, spec, deadline, 4, do_handshake)
+            .map(|w| (w.fresh_cookies as usize, w.ke_timings))
+    } else {
+        table
+            .checkout_with(clock, spec, deadline, 4, do_handshake)
+            .map(|(ctx, timings)| (ctx.cookie.len(), timings))
+    }
+}
 
-    let handles: Vec<_> = (0..N)
-        .map(|_| {
-            let table = table.clone();
-            let spec = spec.clone();
-            let do_handshake = do_handshake.clone();
-            thread::spawn(move || {
-                let clock = SequentialReader::bind();
-                table
-                    .checkout_with(
+/// Acceptance criterion 1: N concurrent cold checkouts or forced
+/// refreshes against the same host collapse onto exactly one
+/// `establish_session` call. Exactly one caller (the leader) surfaces
+/// the non-default `leader_timings`, and the remaining N-1 callers
+/// (waiters) surface `KePhaseTimings::default()`.
+#[test]
+fn singleflight_collapses_concurrent_calls_onto_one_handshake() {
+    const N: usize = 6;
+    let leader_timings = KePhaseTimings {
+        dns_micros: 11,
+        connect_micros: 22,
+        tls_handshake_micros: 33,
+        ke_record_io_micros: 44,
+    };
+    for is_warm in [false, true] {
+        let host = if is_warm {
+            "warm-singleflight-collapse.test"
+        } else {
+            "singleflight-collapse.test"
+        };
+        let table = Arc::new(SessionTable::new());
+        let spec = spec_4460(host);
+        let handshake_count = Arc::new(AtomicUsize::new(0));
+        // Park the leader's handshake until every follower has reached
+        // phase B and elected role, then release. `BoundedRelease` is
+        // bounded by a timeout and releases on `Drop` so a panic cannot
+        // strand the leader thread.
+        let release = BoundedRelease::new();
+        let release_handle = release.handle();
+        let do_handshake = {
+            let handshake_count = handshake_count.clone();
+            move |spec: &NtsServerSpec,
+                  _deadline: BootInstant,
+                  _c: usize,
+                  _r: Option<&PhaseReporter>| {
+                handshake_count.fetch_add(1, Ordering::SeqCst);
+                release_handle
+                    .wait_release(Duration::from_secs(10))
+                    .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
+                Ok((
+                    make_test_session_with_cookies(
+                        &spec.host,
+                        123,
+                        next_session_generation(),
+                        N + 2,
+                    ),
+                    leader_timings,
+                ))
+            }
+        };
+
+        let handles: Vec<_> = (0..N)
+            .map(|_| {
+                let table = table.clone();
+                let spec = spec.clone();
+                let do_handshake = do_handshake.clone();
+                thread::spawn(move || {
+                    let clock = SequentialReader::bind();
+                    run_basic_sf_op(
+                        &table,
                         &clock,
                         &spec,
                         deadline_after(&clock, Duration::from_secs(10)),
-                        4,
+                        is_warm,
                         &do_handshake,
                     )
-                    .map(|(ctx, _)| ctx)
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    // Wait until every spawned thread has reached phase B and one
-    // has elected itself as the leader (registered the inflight
-    // slot) and N-1 have elected as waiters (each holding a clone
-    // of the slot Arc). The slot's `Arc::strong_count` reaches
-    // `1 (inflight map) + 1 (LeaderGuard) + (N-1) (waiters)` =
-    // `N + 1` exactly when every concurrent caller has made its
-    // role-election decision; polling against that count
-    // replaces the original `thread::sleep(50ms)` with a
-    // deterministic singleflight-state signal that does not flake
-    // under CI scheduling jitter.
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
-    });
-    release.release();
+        // Strong count reaches 1 (inflight map) + 1 (LeaderGuard) +
+        // (N-1) (waiters) = N + 1 when every caller has chosen its role.
+        let key = session_key(&spec);
+        await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+            slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
+        });
+        release.release();
 
-    let mut ok_count = 0;
-    for h in handles {
-        let result = h.join().expect("checkout thread panicked");
-        if let Err(e) = result {
-            panic!("checkout failed: {e:?}");
+        let mut leader_count = 0;
+        let mut waiter_count = 0;
+        for h in handles {
+            let (metric, timings) = h
+                .join()
+                .expect("singleflight thread panicked")
+                .unwrap_or_else(|e| panic!("singleflight failed (is_warm={is_warm}): {e:?}"));
+            assert!(
+                metric > 0,
+                "every concurrent call returned a non-empty cookie/count (is_warm={is_warm})",
+            );
+            if timings == KePhaseTimings::default() {
+                waiter_count += 1;
+            } else {
+                assert_eq!(
+                    timings, leader_timings,
+                    "leader surfaced unexpected KePhaseTimings (is_warm={is_warm})",
+                );
+                leader_count += 1;
+            }
         }
-        ok_count += 1;
+        assert_eq!(
+            leader_count, 1,
+            "exactly one caller observed leader timings (is_warm={is_warm})",
+        );
+        assert_eq!(
+            waiter_count,
+            N - 1,
+            "remaining N-1 callers observed waiter timings (is_warm={is_warm})",
+        );
+        assert_eq!(
+            handshake_count.load(Ordering::SeqCst),
+            1,
+            "exactly one handshake ran across {N} concurrent calls (is_warm={is_warm})",
+        );
     }
-    assert_eq!(ok_count, N, "every concurrent checkout returned a context");
-    assert_eq!(
-        handshake_count.load(Ordering::SeqCst),
-        1,
-        "exactly one handshake ran across {N} concurrent cold checkouts",
-    );
 }
 
-/// Acceptance criterion 2: concurrent checkouts against *different*
-/// hosts continue to run their handshakes in parallel. The
-/// singleflight is keyed by `session_key(spec)` (i.e. `host:port`),
-/// so two different keys must each elect their own leader and the
-/// two handshakes must be in-flight simultaneously. Verified by
-/// gating the per-host handshakes on a shared rendezvous counter
-/// with a bounded deadline: each leader increments
-/// `arrived_count`, then polls until it sees `arrived_count == 2`.
-/// If singleflight regresses and serialises the two handshakes,
-/// the second leader never arrives, the first leader's poll
-/// deadline elapses, and the closure surfaces a synthetic
-/// `NtsError::Internal` so the test fails fast instead of
-/// hanging the CI job indefinitely (cargo test has no built-in
-/// per-test timeout and CI runs `cargo test --lib` without an
-/// external timeout wrapper).
+/// Acceptance criterion 2: concurrent singleflight calls against
+/// *different* hosts continue to run their handshakes in parallel.
+/// Singleflight is keyed by `session_key(spec)` (`host:port`), so each
+/// host elects its own leader and enters a bounded rendezvous.
 #[test]
-fn checkout_does_not_serialize_handshakes_across_distinct_hosts() {
-    let table = Arc::new(SessionTable::new());
-    let spec_a = spec_4460("singleflight-host-a.test");
-    let spec_b = spec_4460("singleflight-host-b.test");
-    let arrived_count = Arc::new(AtomicUsize::new(0));
-    let do_handshake = {
-        let arrived_count = arrived_count.clone();
-        move |spec: &NtsServerSpec,
-              _deadline: BootInstant,
-              _c: usize,
-              _r: Option<&PhaseReporter>| {
-            // Prove both handshakes are in flight at the same
-            // time: each leader announces its arrival, then
-            // polls until the partner has also announced.
-            // Bounded by a 10s deadline so a regression that
-            // serialises the leaders surfaces as a test
-            // failure rather than as a hang against cargo's
-            // per-test timeout.
-            arrived_count.fetch_add(1, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while arrived_count.load(Ordering::SeqCst) < 2 {
-                if Instant::now() >= deadline {
-                    return Err(NtsError::Internal(
-                        "parallel-hosts rendezvous never reached 2 leaders".into(),
-                    ));
+fn singleflight_does_not_serialize_across_distinct_hosts() {
+    for is_warm in [false, true] {
+        let (host_a, host_b) = if is_warm {
+            ("warm-host-a.test", "warm-host-b.test")
+        } else {
+            ("singleflight-host-a.test", "singleflight-host-b.test")
+        };
+        let table = Arc::new(SessionTable::new());
+        let spec_a = spec_4460(host_a);
+        let spec_b = spec_4460(host_b);
+        let arrived_count = Arc::new(AtomicUsize::new(0));
+        let do_handshake = {
+            let arrived_count = arrived_count.clone();
+            move |spec: &NtsServerSpec,
+                  _deadline: BootInstant,
+                  _c: usize,
+                  _r: Option<&PhaseReporter>| {
+                arrived_count.fetch_add(1, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while arrived_count.load(Ordering::SeqCst) < 2 {
+                    if Instant::now() >= deadline {
+                        return Err(NtsError::Internal(
+                            "parallel-hosts rendezvous never reached 2 leaders".into(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(1));
                 }
-                thread::sleep(Duration::from_millis(1));
+                Ok((
+                    make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
+                    KePhaseTimings::default(),
+                ))
             }
-            Ok((
-                make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
-                KePhaseTimings::default(),
-            ))
+        };
+
+        let spawn_host = |spec: NtsServerSpec| {
+            let table = table.clone();
+            let do_handshake = do_handshake.clone();
+            thread::spawn(move || {
+                let clock = SequentialReader::bind();
+                run_basic_sf_op(
+                    &table,
+                    &clock,
+                    &spec,
+                    deadline_after(&clock, Duration::from_secs(10)),
+                    is_warm,
+                    &do_handshake,
+                )
+            })
+        };
+        let h_a = spawn_host(spec_a);
+        let h_b = spawn_host(spec_b);
+
+        if let Err(e) = h_a.join().expect("host-a thread panicked") {
+            panic!("host-a call failed (is_warm={is_warm}): {e:?}");
         }
-    };
-
-    let h_a = {
-        let table = table.clone();
-        let spec_a = spec_a.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.checkout_with(
-                &clock,
-                &spec_a,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-    let h_b = {
-        let table = table.clone();
-        let spec_b = spec_b.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.checkout_with(
-                &clock,
-                &spec_b,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-
-    if let Err(e) = h_a.join().expect("host-a thread panicked") {
-        panic!("host-a checkout failed: {e:?}");
-    }
-    if let Err(e) = h_b.join().expect("host-b thread panicked") {
-        panic!("host-b checkout failed: {e:?}");
+        if let Err(e) = h_b.join().expect("host-b thread panicked") {
+            panic!("host-b call failed (is_warm={is_warm}): {e:?}");
+        }
     }
 }
 
 /// Acceptance criterion 3: a waiter whose per-call deadline expires
-/// before the leader finishes returns `NtsError::Timeout`, *not*
-/// `NtsError::Internal` and not an indefinite block. The leader here
-/// advances its `PhaseReporter` to the TLS milestone and then parks
-/// against a release channel, so the waiter must attribute its timeout
-/// to `TimeoutPhase::Tls` — the phase the leader was actually in —
-/// rather than the blanket `KeRecordIo` it used to report regardless of
-/// the leader's position (NTS-43).
+/// before the leader finishes returns `NtsError::Timeout` attributed to
+/// the phase the leader was actually in (`TimeoutPhase::Tls` here).
 #[test]
-fn checkout_waiter_returns_timeout_when_leader_outlasts_deadline() {
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("singleflight-waiter-timeout.test");
-    let leader_release = BoundedRelease::new();
-    let leader_release_handle = leader_release.handle();
-    let do_handshake = move |spec: &NtsServerSpec,
-                             _deadline: BootInstant,
-                             _c: usize,
-                             reporter: Option<&PhaseReporter>| {
-        // Advance the leader to the TLS milestone before parking. A
-        // waiter that times out while we hold here must read `Tls` from
-        // the slot's `PhaseReporter` rather than the old blanket
-        // `KeRecordIo` (NTS-43). Delay publication past the waiter's
-        // entire budget to exercise the distinction from registration.
-        thread::sleep(Duration::from_millis(150));
-        if let Some(r) = reporter {
-            r.enter(KeTimeoutPhase::Tls);
-        }
-        leader_release_handle
-            .wait_release(Duration::from_secs(10))
-            .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-        Ok((
-            make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
-            KePhaseTimings::default(),
-        ))
-    };
-
-    // Spawn the leader. It will park inside `do_handshake` until
-    // we release `leader_release` at the end of the test.
-    let leader = {
-        let table = table.clone();
-        let spec = spec.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.checkout_with(
-                &clock,
-                &spec,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-
-    // Registration precedes the callback. Wait for the actual phase.
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| matches!(s.waiter_timeout_phase(), TimeoutPhase::Tls))
-    });
-
-    // Waiter has a tight 100ms call budget; leader is parked, so
-    // the waiter must surface a Timeout once 100ms elapse.
-    let clock = SequentialReader::bind();
-    let waiter_started = Instant::now();
-    let waiter_outcome = table.checkout_with(
-        &clock,
-        &spec,
-        deadline_after(&clock, Duration::from_millis(100)),
-        4,
-        &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            panic!("waiter should never run a handshake; it must park on the leader's slot")
-        },
-    );
-    let waiter_elapsed = waiter_started.elapsed();
-
-    match waiter_outcome {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Tls,
-            trust_backend: None,
-        }) => {}
-        Err(other) => panic!("expected Timeout(Tls); got {other:?}"),
-        Ok(_) => panic!("waiter returned Ok despite a parked leader"),
-    }
-    assert!(
-        waiter_elapsed >= Duration::from_millis(100),
-        "waiter returned before its 100ms budget elapsed: {waiter_elapsed:?}",
-    );
-    assert!(
-        waiter_elapsed < Duration::from_millis(2_000),
-        "waiter overshot its budget by >2s; deadline plumbing is broken: {waiter_elapsed:?}",
-    );
-
-    // Release the leader so its thread joins cleanly.
-    leader_release.release();
-    if let Err(e) = leader.join().expect("leader thread panicked") {
-        panic!("leader checkout failed: {e:?}");
-    }
-}
-
-/// Acceptance criterion 4: when the leader's handshake fails,
-/// every waiter receives a cloned `NtsError` with the *same*
-/// variant/payload as the leader. Waiters must not silently retry
-/// (which would amplify load against a server that just rejected
-/// the leader's handshake) and must not see `NtsError::Internal`
-/// (which would mask the real failure shape under a sentinel).
-#[test]
-fn checkout_propagates_leader_failure_to_every_waiter() {
-    const N: usize = 4;
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("singleflight-leader-fail.test");
-    let handshake_count = Arc::new(AtomicUsize::new(0));
-    let release = BoundedRelease::new();
-    let release_handle = release.handle();
-    let do_handshake = {
-        let handshake_count = handshake_count.clone();
-        move |_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            handshake_count.fetch_add(1, Ordering::SeqCst);
-            release_handle
+fn singleflight_waiter_returns_timeout_when_leader_outlasts_deadline() {
+    for is_warm in [false, true] {
+        let host = if is_warm {
+            "warm-singleflight-waiter-timeout.test"
+        } else {
+            "singleflight-waiter-timeout.test"
+        };
+        let table = Arc::new(SessionTable::new());
+        let spec = spec_4460(host);
+        let leader_release = BoundedRelease::new();
+        let leader_release_handle = leader_release.handle();
+        let do_handshake = move |spec: &NtsServerSpec,
+                                 _deadline: BootInstant,
+                                 _c: usize,
+                                 reporter: Option<&PhaseReporter>| {
+            // Delay publication past the waiter's budget to exercise
+            // reading the phase from the slot's `PhaseReporter`.
+            thread::sleep(Duration::from_millis(150));
+            if let Some(r) = reporter {
+                r.enter(KeTimeoutPhase::Tls);
+            }
+            leader_release_handle
                 .wait_release(Duration::from_secs(10))
                 .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-            Err(NtsError::KeProtocol {
-                message: "synthetic leader-failure for singleflight test".into(),
-                trust_backend: None,
-            })
-        }
-    };
+            Ok((
+                make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
+                KePhaseTimings::default(),
+            ))
+        };
 
-    let handles: Vec<_> = (0..N)
-        .map(|_| {
+        let leader = {
             let table = table.clone();
             let spec = spec.clone();
             let do_handshake = do_handshake.clone();
             thread::spawn(move || {
                 let clock = SequentialReader::bind();
-                table.checkout_with(
+                run_basic_sf_op(
+                    &table,
                     &clock,
                     &spec,
                     deadline_after(&clock, Duration::from_secs(10)),
-                    4,
+                    is_warm,
                     &do_handshake,
                 )
             })
-        })
-        .collect();
+        };
 
-    // Same deterministic release pattern as criterion-1: wait
-    // until every spawned thread has reached phase B, with one
-    // leader (registered the inflight slot) and N-1 waiters
-    // (each holding a clone of the slot Arc), before allowing
-    // the leader to finish with a failure. Otherwise late
-    // arrivals would observe an empty inflight after the
-    // leader's `complete` and start their own (now-real)
-    // handshakes, which would fail the `handshake_count == 1`
-    // assertion below for reasons unrelated to the singleflight
-    // fan-out semantic this test is verifying.
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
-    });
-    release.release();
+        let key = session_key(&spec);
+        await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+            slot.is_some_and(|s| matches!(s.waiter_timeout_phase(), TimeoutPhase::Tls))
+        });
 
-    for h in handles {
-        let result = h.join().expect("thread panicked");
-        match result {
-            Err(NtsError::KeProtocol { message: msg, .. }) => {
-                assert_eq!(msg, "synthetic leader-failure for singleflight test");
-            }
-            Err(other) => {
-                panic!("expected the leader's KeProtocol; got {other:?}")
-            }
-            Ok(_) => panic!("checkout returned Ok despite the leader failing"),
+        let clock = SequentialReader::bind();
+        let waiter_started = Instant::now();
+        let waiter_outcome = run_basic_sf_op(
+            &table,
+            &clock,
+            &spec,
+            deadline_after(&clock, Duration::from_millis(100)),
+            is_warm,
+            &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
+                panic!("waiter should never run a handshake; it must park on the leader's slot")
+            },
+        );
+        let waiter_elapsed = waiter_started.elapsed();
+
+        match waiter_outcome {
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::Tls,
+                trust_backend: None,
+            }) => {}
+            Err(other) => panic!("expected Timeout(Tls) (is_warm={is_warm}); got {other:?}"),
+            Ok(_) => panic!("waiter returned Ok despite a parked leader (is_warm={is_warm})"),
+        }
+        assert!(
+            waiter_elapsed >= Duration::from_millis(100),
+            "waiter returned before its 100ms budget elapsed (is_warm={is_warm}): {waiter_elapsed:?}",
+        );
+        assert!(
+            waiter_elapsed < Duration::from_millis(2_000),
+            "waiter overshot its budget by >2s (is_warm={is_warm}): {waiter_elapsed:?}",
+        );
+
+        leader_release.release();
+        if let Err(e) = leader.join().expect("leader thread panicked") {
+            panic!("leader call failed (is_warm={is_warm}): {e:?}");
         }
     }
-    assert_eq!(
-        handshake_count.load(Ordering::SeqCst),
-        1,
-        "exactly one handshake ran; waiters did not silently retry",
-    );
+}
+
+/// Acceptance criterion 4: when the leader's handshake fails, every
+/// waiter receives a cloned `NtsError` with the same variant/payload
+/// as the leader without retrying.
+#[test]
+fn singleflight_propagates_leader_failure_to_every_waiter() {
+    const N: usize = 4;
+    for is_warm in [false, true] {
+        let host = if is_warm {
+            "warm-singleflight-leader-fail.test"
+        } else {
+            "singleflight-leader-fail.test"
+        };
+        let table = Arc::new(SessionTable::new());
+        let spec = spec_4460(host);
+        let handshake_count = Arc::new(AtomicUsize::new(0));
+        let release = BoundedRelease::new();
+        let release_handle = release.handle();
+        let do_handshake = {
+            let handshake_count = handshake_count.clone();
+            move |_: &NtsServerSpec,
+                  _deadline: BootInstant,
+                  _c: usize,
+                  _r: Option<&PhaseReporter>| {
+                handshake_count.fetch_add(1, Ordering::SeqCst);
+                release_handle
+                    .wait_release(Duration::from_secs(10))
+                    .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
+                Err(NtsError::KeProtocol {
+                    message: "synthetic leader-failure for singleflight test".into(),
+                    trust_backend: None,
+                })
+            }
+        };
+
+        let handles: Vec<_> = (0..N)
+            .map(|_| {
+                let table = table.clone();
+                let spec = spec.clone();
+                let do_handshake = do_handshake.clone();
+                thread::spawn(move || {
+                    let clock = SequentialReader::bind();
+                    run_basic_sf_op(
+                        &table,
+                        &clock,
+                        &spec,
+                        deadline_after(&clock, Duration::from_secs(10)),
+                        is_warm,
+                        &do_handshake,
+                    )
+                })
+            })
+            .collect();
+
+        let key = session_key(&spec);
+        await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
+            slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
+        });
+        release.release();
+
+        for h in handles {
+            match h.join().expect("thread panicked") {
+                Err(NtsError::KeProtocol { message: msg, .. }) => {
+                    assert_eq!(msg, "synthetic leader-failure for singleflight test");
+                }
+                Err(other) => {
+                    panic!("expected the leader's KeProtocol (is_warm={is_warm}); got {other:?}")
+                }
+                Ok(_) => {
+                    panic!("singleflight returned Ok despite leader failure (is_warm={is_warm})")
+                }
+            }
+        }
+        assert_eq!(
+            handshake_count.load(Ordering::SeqCst),
+            1,
+            "exactly one handshake ran; waiters did not silently retry (is_warm={is_warm})",
+        );
+    }
 }
 
 /// Acceptance criterion 5 (and a regression guard): the existing
@@ -5081,185 +5096,6 @@ fn checkout_cache_hit_preserves_session_trust_backend() {
     );
 }
 
-/// `nts-upv` acceptance criterion: N concurrent
-/// `warm_cookies_with` calls against the same `host:port`
-/// collapse onto exactly ONE KE handshake. Pre-4.0.0
-/// `nts_warm_cookies` called `establish_session` directly,
-/// bypassing the singleflight machinery and producing N parallel
-/// handshakes. Same `BoundedRelease` + `await_singleflight_state`
-/// test pattern as `checkout_collapses_concurrent_cold_queries_*`
-/// so the deterministic-release shape stays uniform across the
-/// two singleflight entry points.
-#[test]
-fn warm_cookies_collapses_concurrent_forced_refreshes_onto_one_handshake() {
-    const N: usize = 6;
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("warm-singleflight-collapse.test");
-    let handshake_count = Arc::new(AtomicUsize::new(0));
-    let release = BoundedRelease::new();
-    let release_handle = release.handle();
-    // Synthetic non-default KePhaseTimings sentinel returned by
-    // the test handshake closure. The leader surfaces these
-    // verbatim from `do_handshake`; waiters surface
-    // `KePhaseTimings::default()` because they did not perform KE
-    // work themselves. The two are observationally
-    // distinguishable, so the test can assert exactly 1 leader
-    // and N-1 waiters by inspecting `phase_timings` alongside
-    // counting handshake-closure invocations.
-    let leader_timings = KePhaseTimings {
-        dns_micros: 11,
-        connect_micros: 22,
-        tls_handshake_micros: 33,
-        ke_record_io_micros: 44,
-    };
-    let do_handshake = {
-        let handshake_count = handshake_count.clone();
-        move |spec: &NtsServerSpec,
-              _deadline: BootInstant,
-              _c: usize,
-              _r: Option<&PhaseReporter>| {
-            handshake_count.fetch_add(1, Ordering::SeqCst);
-            release_handle
-                .wait_release(Duration::from_secs(10))
-                .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-            Ok((
-                make_test_session_with_cookies(&spec.host, 123, next_session_generation(), N + 2),
-                leader_timings,
-            ))
-        }
-    };
-
-    let handles: Vec<_> = (0..N)
-        .map(|_| {
-            let table = table.clone();
-            let spec = spec.clone();
-            let do_handshake = do_handshake.clone();
-            thread::spawn(move || {
-                let clock = SequentialReader::bind();
-                table.warm_cookies_with(
-                    &clock,
-                    &spec,
-                    deadline_after(&clock, Duration::from_secs(10)),
-                    4,
-                    &do_handshake,
-                )
-            })
-        })
-        .collect();
-
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
-    });
-    release.release();
-
-    let mut leader_count = 0;
-    let mut waiter_count = 0;
-    for h in handles {
-        let WarmCookiesResult {
-            fresh_cookies: count,
-            ke_timings: timings,
-            ..
-        } = h
-            .join()
-            .expect("warm_cookies thread panicked")
-            .expect("warm_cookies returned Err");
-        assert!(
-            count > 0,
-            "every concurrent warm reported a non-zero cookie count",
-        );
-        if timings == KePhaseTimings::default() {
-            waiter_count += 1;
-        } else {
-            assert_eq!(
-                timings, leader_timings,
-                "leader surfaced unexpected KePhaseTimings",
-            );
-            leader_count += 1;
-        }
-    }
-    assert_eq!(
-        leader_count, 1,
-        "exactly one caller observed leader timings"
-    );
-    assert_eq!(
-        waiter_count,
-        N - 1,
-        "the remaining N-1 callers observed waiter (default) timings",
-    );
-    assert_eq!(
-        handshake_count.load(Ordering::SeqCst),
-        1,
-        "exactly one handshake ran across {N} concurrent warm_cookies",
-    );
-}
-
-/// Singleflight failure-fan-out semantic: when the leader's
-/// handshake fails, every waiter receives a cloned `NtsError`
-/// with the same variant/payload as the leader. Mirrors
-/// `checkout_propagates_leader_failure_to_every_waiter`.
-#[test]
-fn warm_cookies_propagates_leader_failure_to_every_waiter() {
-    const N: usize = 4;
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("warm-singleflight-leader-fail.test");
-    let handshake_count = Arc::new(AtomicUsize::new(0));
-    let release = BoundedRelease::new();
-    let release_handle = release.handle();
-    let do_handshake = {
-        let handshake_count = handshake_count.clone();
-        move |_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            handshake_count.fetch_add(1, Ordering::SeqCst);
-            release_handle
-                .wait_release(Duration::from_secs(10))
-                .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-            Err(NtsError::KeProtocol {
-                message: "synthetic warm-leader-failure for singleflight test".into(),
-                trust_backend: None,
-            })
-        }
-    };
-
-    let handles: Vec<_> = (0..N)
-        .map(|_| {
-            let table = table.clone();
-            let spec = spec.clone();
-            let do_handshake = do_handshake.clone();
-            thread::spawn(move || {
-                let clock = SequentialReader::bind();
-                table.warm_cookies_with(
-                    &clock,
-                    &spec,
-                    deadline_after(&clock, Duration::from_secs(10)),
-                    4,
-                    &do_handshake,
-                )
-            })
-        })
-        .collect();
-
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) == N + 1)
-    });
-    release.release();
-
-    for h in handles {
-        match h.join().expect("thread panicked") {
-            Err(NtsError::KeProtocol { message: msg, .. }) => {
-                assert_eq!(msg, "synthetic warm-leader-failure for singleflight test");
-            }
-            Err(other) => panic!("expected KeProtocol; got {other:?}"),
-            Ok(_) => panic!("warm_cookies returned Ok despite leader failure"),
-        }
-    }
-    assert_eq!(
-        handshake_count.load(Ordering::SeqCst),
-        1,
-        "waiters did not silently retry the failed handshake",
-    );
-}
-
 /// Cross-API singleflight collapse: a concurrent `checkout_with`
 /// (NTP-query path) and `warm_cookies_with` (forced-refresh path)
 /// against the same `host:port` collapse onto exactly ONE KE
@@ -5483,174 +5319,6 @@ fn warm_cookies_waiter_reports_delivered_count_when_query_leader_pops_first() {
         1,
         "query leader + warm waiter collapsed onto one handshake",
     );
-}
-
-/// Singleflight is keyed by `session_key(spec)`, so concurrent
-/// `warm_cookies_with` calls against *different* hosts continue to
-/// run their handshakes in parallel. Mirrors
-/// `checkout_does_not_serialize_handshakes_across_distinct_hosts`.
-#[test]
-fn warm_cookies_does_not_serialize_across_distinct_hosts() {
-    let table = Arc::new(SessionTable::new());
-    let spec_a = spec_4460("warm-host-a.test");
-    let spec_b = spec_4460("warm-host-b.test");
-    // Bounded rendezvous: each leader bumps `arrived_count`, then
-    // polls until it reaches 2. If singleflight ever regresses
-    // and serialises the two warms, the second leader never
-    // arrives, the first leader's poll deadline elapses, and the
-    // closure returns a synthetic `Internal` so the test fails
-    // fast instead of hanging the CI job.
-    let arrived_count = Arc::new(AtomicUsize::new(0));
-    let do_handshake = {
-        let arrived_count = arrived_count.clone();
-        move |spec: &NtsServerSpec,
-              _deadline: BootInstant,
-              _c: usize,
-              _r: Option<&PhaseReporter>| {
-            arrived_count.fetch_add(1, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while arrived_count.load(Ordering::SeqCst) < 2 {
-                if Instant::now() >= deadline {
-                    return Err(NtsError::Internal(
-                        "second handshake never arrived; singleflight is serialising hosts".into(),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Ok((
-                make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
-                KePhaseTimings::default(),
-            ))
-        }
-    };
-
-    let warm_a = {
-        let table = table.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.warm_cookies_with(
-                &clock,
-                &spec_a,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-    let warm_b = {
-        let table = table.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.warm_cookies_with(
-                &clock,
-                &spec_b,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-
-    warm_a
-        .join()
-        .expect("warm_a panicked")
-        .expect("warm_a returned Err — singleflight is serialising distinct hosts");
-    warm_b
-        .join()
-        .expect("warm_b panicked")
-        .expect("warm_b returned Err — singleflight is serialising distinct hosts");
-}
-
-/// Waiter timeout: when the leader's handshake outlasts the waiter's
-/// per-call deadline, the waiter surfaces `Timeout` attributed to the
-/// phase the leader was actually in. Here the leader advances its
-/// `PhaseReporter` to the TLS milestone before parking, so the waiter
-/// must report `TimeoutPhase::Tls` rather than the blanket `KeRecordIo`
-/// it used to guess (NTS-43). Mirror of
-/// `checkout_waiter_returns_timeout_when_leader_outlasts_deadline`.
-#[test]
-fn warm_cookies_waiter_returns_timeout_when_leader_outlasts_deadline() {
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460("warm-singleflight-waiter-timeout.test");
-    let leader_release = BoundedRelease::new();
-    let leader_release_handle = leader_release.handle();
-    let do_handshake = move |spec: &NtsServerSpec,
-                             _deadline: BootInstant,
-                             _c: usize,
-                             reporter: Option<&PhaseReporter>| {
-        // Advance the leader to the TLS milestone before parking; see
-        // the mirror test for the no-race rationale (NTS-43).
-        thread::sleep(Duration::from_millis(150));
-        if let Some(r) = reporter {
-            r.enter(KeTimeoutPhase::Tls);
-        }
-        leader_release_handle
-            .wait_release(Duration::from_secs(10))
-            .map_err(|()| NtsError::Internal("BoundedRelease timed out".into()))?;
-        Ok((
-            make_test_session_with_cookies(&spec.host, 123, next_session_generation(), 4),
-            KePhaseTimings::default(),
-        ))
-    };
-
-    let leader = {
-        let table = table.clone();
-        let spec = spec.clone();
-        let do_handshake = do_handshake.clone();
-        thread::spawn(move || {
-            let clock = SequentialReader::bind();
-            table.warm_cookies_with(
-                &clock,
-                &spec,
-                deadline_after(&clock, Duration::from_secs(10)),
-                4,
-                &do_handshake,
-            )
-        })
-    };
-
-    // Registration precedes the callback. Wait for the actual phase.
-    let key = session_key(&spec);
-    await_singleflight_state(&table, &key, Duration::from_secs(2), |slot| {
-        slot.is_some_and(|s| matches!(s.waiter_timeout_phase(), TimeoutPhase::Tls))
-    });
-
-    let clock = SequentialReader::bind();
-    let waiter_started = Instant::now();
-    let waiter_outcome = table.warm_cookies_with(
-        &clock,
-        &spec,
-        deadline_after(&clock, Duration::from_millis(100)),
-        4,
-        &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            panic!("waiter should never run a handshake; it must park on the leader's slot")
-        },
-    );
-    let waiter_elapsed = waiter_started.elapsed();
-
-    match waiter_outcome {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::Tls,
-            trust_backend: None,
-        }) => {}
-        Err(other) => panic!("expected Timeout(Tls); got {other:?}"),
-        Ok(_) => panic!("waiter returned Ok despite a parked leader"),
-    }
-    assert!(
-        waiter_elapsed >= Duration::from_millis(100),
-        "waiter returned before its 100ms budget elapsed: {waiter_elapsed:?}",
-    );
-    assert!(
-        waiter_elapsed < Duration::from_millis(2_000),
-        "waiter overshot its budget by >2s; deadline plumbing is broken: {waiter_elapsed:?}",
-    );
-
-    leader_release.release();
-    if let Err(e) = leader.join().expect("leader thread panicked") {
-        panic!("leader warm_cookies failed: {e:?}");
-    }
 }
 
 /// Drive a warm-cookies waiter whose strict source is scripted: its
@@ -5936,187 +5604,92 @@ fn run_leader_with_faulting_install_read(
     err
 }
 
-/// A clock fault while installing a handshaken query session is
-/// post-handshake: the error carries the backend the handshake
-/// resolved, as the `NoCookies` exits on the same branch do, rather
-/// than the `None` that means no handshake ran.
+/// A clock fault while installing a handshaken session is post-handshake:
+/// the error carries the backend the handshake resolved, as the
+/// `NoCookies` exits on the same branch do, rather than `None`.
 #[test]
-fn checkout_install_clock_fault_carries_the_handshake_backend() {
+fn singleflight_install_clock_fault_carries_the_handshake_backend() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    let err = run_leader_with_faulting_install_read(
-        "checkout-install-fault-backend.test",
-        TrustBackend::Custom,
-        |table, clock, spec, do_handshake| match table.checkout_with(
-            clock,
-            spec,
-            deadline_after(clock, Duration::from_secs(10)),
-            4,
-            do_handshake,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("a faulted install must fail the checkout"),
-        },
-    );
-    match err {
-        NtsError::ClockFault {
-            stage: ClockFaultStage::Session,
-            fault: NtsClockFault::SyscallFailed { errno: 5 },
-            trust_backend: Some(TrustBackend::Custom),
-            ..
-        } => {}
-        other => {
-            panic!("expected ClockFault(Session, SyscallFailed 5, Some(Custom)); got {other:?}")
+    for is_warm in [false, true] {
+        let host = if is_warm {
+            "warm-install-fault-backend.test"
+        } else {
+            "checkout-install-fault-backend.test"
+        };
+        let err = run_leader_with_faulting_install_read(
+            host,
+            TrustBackend::Custom,
+            |table, clock, spec, do_handshake| match run_basic_sf_op(
+                table,
+                clock,
+                spec,
+                deadline_after(clock, Duration::from_secs(10)),
+                is_warm,
+                do_handshake,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("a faulted install must fail the call (is_warm={is_warm})"),
+            },
+        );
+        match err {
+            NtsError::ClockFault {
+                stage: ClockFaultStage::Session,
+                fault: NtsClockFault::SyscallFailed { errno: 5 },
+                trust_backend: Some(TrustBackend::Custom),
+                ..
+            } => {}
+            other => {
+                panic!(
+                    "expected ClockFault(Session, SyscallFailed 5, Some(Custom)) \
+                     (is_warm={is_warm}); got {other:?}"
+                )
+            }
         }
     }
 }
 
-/// The warm-cookie install path has the same contract: a fault on the
-/// install stamp is attributed to the backend of the handshake that
-/// just completed.
+/// Pre-handshake budget exhaustion on a (re-)elected leader: entering
+/// with a zero remaining budget must surface `Timeout(DnsTimeout)`
+/// before invoking `do_handshake` and clean up the inflight slot.
 #[test]
-fn warm_cookies_install_clock_fault_carries_the_handshake_backend() {
-    let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    let err = run_leader_with_faulting_install_read(
-        "warm-install-fault-backend.test",
-        TrustBackend::Custom,
-        |table, clock, spec, do_handshake| match table.warm_cookies_with(
-            clock,
-            spec,
-            deadline_after(clock, Duration::from_secs(10)),
-            4,
-            do_handshake,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("a faulted install must fail the warm-up"),
-        },
-    );
-    match err {
-        NtsError::ClockFault {
-            stage: ClockFaultStage::Session,
-            fault: NtsClockFault::SyscallFailed { errno: 5 },
-            trust_backend: Some(TrustBackend::Custom),
-            ..
-        } => {}
-        other => {
-            panic!("expected ClockFault(Session, SyscallFailed 5, Some(Custom)); got {other:?}")
+fn singleflight_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
+    for is_warm in [false, true] {
+        let host = if is_warm {
+            "warm-singleflight-budget-exhausted.test"
+        } else {
+            "checkout-singleflight-budget-exhausted.test"
+        };
+        let table = SessionTable::new();
+        let spec = spec_4460(host);
+        let clock = SequentialReader::bind();
+        let outcome = run_basic_sf_op(
+            &table,
+            &clock,
+            &spec,
+            deadline_after(&clock, Duration::ZERO),
+            is_warm,
+            &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
+                panic!("do_handshake must not be invoked when the per-call budget is exhausted")
+            },
+        );
+        match outcome {
+            Err(NtsError::Timeout {
+                phase: TimeoutPhase::DnsTimeout,
+                trust_backend: None,
+            }) => {}
+            Err(other) => panic!("expected Timeout(DnsTimeout) (is_warm={is_warm}); got {other:?}"),
+            Ok(_) => panic!("returned Ok despite an exhausted budget (is_warm={is_warm})"),
         }
+        let key = session_key(&spec);
+        let g = table
+            .inflight
+            .lock()
+            .expect("inflight singleflight map poisoned");
+        assert!(
+            !g.contains_key(&default_sf_key(&key)),
+            "inflight slot leaked after budget-exhaustion path (is_warm={is_warm})",
+        );
     }
-}
-
-/// Pre-handshake budget exhaustion on a (re-)elected leader: when
-/// a thread enters `warm_cookies_with` with `started.elapsed()`
-/// already exceeding `timeout`, the leader path must surface
-/// `Timeout(DnsTimeout)` *before* invoking `do_handshake`, so a
-/// caller's documented per-call wall-clock budget cannot be
-/// silently extended by a re-leader's fresh `timeout`-long
-/// window. The phase tag is `DnsTimeout` (not `KeRecordIo`)
-/// because no record I/O has happened on this thread yet — the
-/// next phase that *would* have run is DNS. Same taxonomy as
-/// [`UdpDeadline::remaining_or_timeout`] applies pre-DNS on the
-/// UDP path. Provenance: bd nts-r54.
-///
-/// Driven directly via a `Duration::ZERO` budget on a fresh
-/// table so the leader's `checked_sub` falls into the budget-
-/// exhausted arm on the very first iteration: with `timeout =
-/// ZERO`, the subtraction returns `None` whenever
-/// `started.elapsed() > 0`, and even on the boundary case
-/// (`elapsed = 0`) returns `Some(0)` which the
-/// `Some(d) if !d.is_zero()` guard rejects, so the `_` arm
-/// fires either way. The handshake closure asserts it is never
-/// invoked.
-#[test]
-fn warm_cookies_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
-    let table = SessionTable::new();
-    let spec = spec_4460("warm-singleflight-budget-exhausted.test");
-    let clock = SequentialReader::bind();
-    let outcome = table.warm_cookies_with(
-        &clock,
-        &spec,
-        deadline_after(&clock, Duration::ZERO),
-        4,
-        &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            panic!("do_handshake must not be invoked when the per-call budget is exhausted")
-        },
-    );
-    match outcome {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::DnsTimeout,
-            trust_backend: None,
-        }) => {}
-        Err(other) => panic!("expected Timeout(DnsTimeout); got {other:?}"),
-        Ok(_) => panic!("warm_cookies returned Ok despite an exhausted budget"),
-    }
-    // The inflight slot must have been cleaned up by the
-    // LeaderGuard so a follow-up call against the same key can
-    // become a fresh leader; otherwise a single budget-exhaustion
-    // event would permanently strand future warms behind a
-    // slot whose result is `Timeout`.
-    let key = session_key(&spec);
-    let g = table
-        .inflight
-        .lock()
-        .expect("inflight singleflight map poisoned");
-    assert!(
-        !g.contains_key(&default_sf_key(&key)),
-        "inflight slot leaked after budget-exhaustion path",
-    );
-}
-
-/// Symmetric counterpart for `checkout_with`: pre-handshake
-/// budget exhaustion on a (re-)elected leader must surface
-/// `Timeout(DnsTimeout)`, not `KeRecordIo`. The bd ticket
-/// (nts-r54) describes the realistic scenario as a thread that
-/// previously parked as a waiter, woke when the leader signalled,
-/// found the cookie pool drained by another concurrent waker,
-/// fell through to phase B again, elected itself as the next
-/// leader, and then found the call-wide budget already
-/// exhausted. The bug it pins is in a single line — the
-/// `checked_sub` arm at the leader-budget check — so this test
-/// drives that line directly via a `Duration::ZERO` budget on a
-/// fresh table. With `timeout = ZERO`, the subtraction returns
-/// `None` whenever `started.elapsed() > 0`, and even on the
-/// boundary case (`elapsed = 0`) returns `Some(0)` which the
-/// `Some(d) if !d.is_zero()` guard rejects, so the budget-
-/// exhausted `_` arm fires on the very first iteration either
-/// way. The realistic re-leader scenario reaches the same
-/// `_` arm via a different multi-thread path; the underlying
-/// bug being pinned is the same.
-/// Mirrors `warm_cookies_leader_budget_exhausted_before_handshake_returns_dns_timeout`.
-/// Provenance: bd nts-r54.
-#[test]
-fn checkout_leader_budget_exhausted_before_handshake_returns_dns_timeout() {
-    let table = SessionTable::new();
-    let spec = spec_4460("checkout-singleflight-budget-exhausted.test");
-    let clock = SequentialReader::bind();
-    let outcome = table.checkout_with(
-        &clock,
-        &spec,
-        deadline_after(&clock, Duration::ZERO),
-        4,
-        &|_: &NtsServerSpec, _deadline: BootInstant, _c: usize, _r: Option<&PhaseReporter>| {
-            panic!("do_handshake must not be invoked when the per-call budget is exhausted")
-        },
-    );
-    match outcome {
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::DnsTimeout,
-            trust_backend: None,
-        }) => {}
-        Err(other) => panic!("expected Timeout(DnsTimeout); got {other:?}"),
-        Ok(_) => panic!("checkout returned Ok despite an exhausted budget"),
-    }
-    // Same inflight-slot cleanup invariant as the warm_cookies
-    // counterpart: a single budget-exhaustion event must not
-    // strand future checkouts behind a stale slot.
-    let key = session_key(&spec);
-    let g = table
-        .inflight
-        .lock()
-        .expect("inflight singleflight map poisoned");
-    assert!(
-        !g.contains_key(&default_sf_key(&key)),
-        "inflight slot leaked after checkout budget-exhaustion path",
-    );
 }
 
 /// Defensive shape: a handshake that returns a `Session` with
@@ -8514,16 +8087,15 @@ fn run_sf_op(
     hs: &ClassifiedHandshakeFn<'_>,
     is_ready: &dyn Fn() -> bool,
 ) -> Result<TrustBackend, NtsError> {
-    let dl = test_deadline_5s(clock);
-    if is_warm {
-        table
-            .warm_cookies_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|w| w.meta.trust_backend)
-    } else {
-        table
-            .checkout_with_android_init(clock, spec, dl, 4, hs, is_ready)
-            .map(|(q, _)| q.meta.trust_backend)
-    }
+    run_sf_op_with_dl(
+        table,
+        clock,
+        spec,
+        test_deadline_5s(clock),
+        is_warm,
+        hs,
+        is_ready,
+    )
 }
 
 fn assert_no_retry_case(
@@ -9170,7 +8742,6 @@ fn spawn_delayed_replacement_waiter(
 }
 
 fn run_expired_successor_replacement_case(is_warm: bool) {
-    use crate::nts::boottime::test_sync;
     let host = if is_warm {
         "sf-expired-succ-warm.test"
     } else {
@@ -9185,29 +8756,17 @@ fn run_expired_successor_replacement_case(is_warm: bool) {
         BoundedRelease::new(),
         BoundedRelease::new(),
     );
-    let (pre_h, w2_h, w3_h) = (pre_rel.handle(), w2_rel.handle(), w3_rel.handle());
+    let (w2_h, w3_h) = (w2_rel.handle(), w3_rel.handle());
     let post_calls = Arc::new(AtomicUsize::new(0));
 
-    let (lt, ls, lclk) = (Arc::clone(&table), spec.clone(), Arc::clone(&now_sec));
-    let leader = std::thread::spawn(move || {
-        test_sync::adopt_exclusive();
-        with_scripted_sec_clock(&lclk, |clock| {
-            let dl = clock
-                .instant()
-                .unwrap()
-                .checked_add(Duration::from_secs(60))
-                .unwrap();
-            let pre_hs =
-                |_: &NtsServerSpec, _: BootInstant, _: usize, _: Option<&PhaseReporter>| {
-                    assert!(pre_h.wait_release(Duration::from_secs(5)).is_ok());
-                    Ok((
-                        pre_init_webpki_session(host, 1, 4),
-                        KePhaseTimings::default(),
-                    ))
-                };
-            run_sf_op_with_dl(&lt, clock, &ls, dl, is_warm, &pre_hs, &|| false)
-        })
-    });
+    let leader = spawn_scripted_pre_init_leader(
+        Arc::clone(&table),
+        spec.clone(),
+        host,
+        Arc::clone(&now_sec),
+        pre_rel.handle(),
+        is_warm,
+    );
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
 
     let expired_w1 = spawn_expiring_retry_waiter(
@@ -9613,11 +9172,18 @@ fn spawn_scripted_pre_init_leader(
     })
 }
 
-fn run_joined_expired_successor_case(is_warm: bool) {
-    let host = if is_warm {
-        "sf-joined-exp-warm.test"
-    } else {
-        "sf-joined-exp-co.test"
+#[derive(Clone, Copy)]
+enum JoinedSlotExpiryMode {
+    AttachedWaiter,
+    DirectCaller,
+}
+
+fn run_joined_slot_expiry_case(is_warm: bool, mode: JoinedSlotExpiryMode) {
+    let host = match (mode, is_warm) {
+        (JoinedSlotExpiryMode::AttachedWaiter, false) => "sf-joined-exp-co.test",
+        (JoinedSlotExpiryMode::AttachedWaiter, true) => "sf-joined-exp-warm.test",
+        (JoinedSlotExpiryMode::DirectCaller, false) => "sf-direct-retry-exp-co.test",
+        (JoinedSlotExpiryMode::DirectCaller, true) => "sf-direct-retry-exp-warm.test",
     };
     let table = Arc::new(SessionTable::new());
     let spec = spec_4460(host);
@@ -9630,6 +9196,18 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         BoundedRelease::new(),
     );
     let post_calls = Arc::new(AtomicUsize::new(0));
+    let spawn_waiter = |rel: &BoundedRelease, can_run| {
+        spawn_delayed_replacement_waiter(
+            Arc::clone(&table),
+            spec.clone(),
+            host,
+            Arc::clone(&now_sec),
+            Arc::clone(&post_calls),
+            rel.handle(),
+            is_warm,
+            can_run,
+        )
+    };
 
     let leader = spawn_scripted_pre_init_leader(
         Arc::clone(&table),
@@ -9644,7 +9222,6 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         let g = lock_recover(&table.inflight);
         Arc::as_ptr(g.get(&default_sf_key(&key)).expect("pre slot")) as usize
     };
-
     let w1 = spawn_gated_expiring_leader(
         Arc::clone(&table),
         spec.clone(),
@@ -9652,44 +9229,34 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         expire_rel.handle(),
         is_warm,
     );
-    let w2 = spawn_delayed_replacement_waiter(
-        Arc::clone(&table),
-        spec.clone(),
-        host,
-        Arc::clone(&now_sec),
-        Arc::clone(&post_calls),
-        w2_rel.handle(),
-        is_warm,
-        true,
-    );
-    let w3 = spawn_delayed_replacement_waiter(
-        Arc::clone(&table),
-        spec.clone(),
-        host,
-        Arc::clone(&now_sec),
-        Arc::clone(&post_calls),
-        w3_rel.handle(),
-        is_warm,
-        false,
-    );
-
+    let attached_w2 =
+        matches!(mode, JoinedSlotExpiryMode::AttachedWaiter).then(|| spawn_waiter(&w2_rel, true));
+    let w3 = spawn_waiter(&w3_rel, false);
+    let pre_count = if attached_w2.is_some() { 5 } else { 4 };
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) >= 5)
+        slot.is_some_and(|s| Arc::strong_count(s) >= pre_count)
     });
     pre_rel.release();
     assert!(leader.join().expect("leader").is_ok());
-
-    // Wait until W1 has registered the successor slot `S1` (blocked in `remaining_until`),
-    // then release W2 so W2 attaches directly to `S1` BEFORE `no_attempt_deadline` fires.
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
         slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr)
     });
-    w2_rel.release();
+    let recoverer = if let Some(w2) = attached_w2 {
+        w2_rel.release();
+        w2
+    } else {
+        spawn_direct_post_init_caller(
+            Arc::clone(&table),
+            spec.clone(),
+            host,
+            Arc::clone(&now_sec),
+            Arc::clone(&post_calls),
+            is_warm,
+        )
+    };
     await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
         slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr && Arc::strong_count(s) >= 4)
     });
-
-    // Now let W1 publish `no_attempt_deadline`; W2 must wake from `S1`, replace it, and succeed.
     expire_rel.release();
     assert!(matches!(
         w1.join().expect("w1"),
@@ -9699,9 +9266,7 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         })
     ));
     assert_eq!(
-        w2.join()
-            .expect("w2")
-            .expect("joined waiter recovers after attached successor expires"),
+        recoverer.join().expect("recoverer").expect("recovers"),
         TrustBackend::Platform
     );
     assert!(lock_recover(&table.inflight)
@@ -9709,9 +9274,7 @@ fn run_joined_expired_successor_case(is_warm: bool) {
         .is_none());
     w3_rel.release();
     assert_eq!(
-        w3.join()
-            .expect("w3")
-            .expect("delayed sibling shares replacement"),
+        w3.join().expect("w3").expect("shares replacement"),
         TrustBackend::Platform
     );
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
@@ -9720,8 +9283,8 @@ fn run_joined_expired_successor_case(is_warm: bool) {
 #[test]
 fn joined_waiter_recovers_when_attached_successor_expires_before_handshake() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    run_joined_expired_successor_case(false);
-    run_joined_expired_successor_case(true);
+    run_joined_slot_expiry_case(false, JoinedSlotExpiryMode::AttachedWaiter);
+    run_joined_slot_expiry_case(true, JoinedSlotExpiryMode::AttachedWaiter);
 }
 
 #[test]
@@ -10486,113 +10049,11 @@ fn spawn_direct_post_init_caller(
     })
 }
 
-fn run_direct_joined_retry_slot_expiry_case(is_warm: bool) {
-    let host = if is_warm {
-        "sf-direct-retry-exp-warm.test"
-    } else {
-        "sf-direct-retry-exp-co.test"
-    };
-    let table = Arc::new(SessionTable::new());
-    let spec = spec_4460(host);
-    let key = session_key(&spec);
-    let now_sec = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
-    let (pre_rel, expire_rel, w3_rel) = (
-        BoundedRelease::new(),
-        BoundedRelease::new(),
-        BoundedRelease::new(),
-    );
-    let post_calls = Arc::new(AtomicUsize::new(0));
-
-    let leader = spawn_scripted_pre_init_leader(
-        Arc::clone(&table),
-        spec.clone(),
-        host,
-        Arc::clone(&now_sec),
-        pre_rel.handle(),
-        is_warm,
-    );
-    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| slot.is_some());
-    let pre_slot_ptr = {
-        let g = lock_recover(&table.inflight);
-        Arc::as_ptr(g.get(&default_sf_key(&key)).expect("pre slot")) as usize
-    };
-
-    let w1 = spawn_gated_expiring_leader(
-        Arc::clone(&table),
-        spec.clone(),
-        Arc::clone(&now_sec),
-        expire_rel.handle(),
-        is_warm,
-    );
-    let w3 = spawn_delayed_replacement_waiter(
-        Arc::clone(&table),
-        spec.clone(),
-        host,
-        Arc::clone(&now_sec),
-        Arc::clone(&post_calls),
-        w3_rel.handle(),
-        is_warm,
-        false,
-    );
-
-    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
-        slot.is_some_and(|s| Arc::strong_count(s) >= 4)
-    });
-    pre_rel.release();
-    assert!(leader.join().expect("leader").is_ok());
-
-    // Wait until W1 has registered the retry successor slot `S1` (blocked in `remaining_until`),
-    // then spawn a fresh post-bootstrap caller with NO `retry_origin` that joins `S1` directly.
-    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
-        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr)
-    });
-    let direct_caller = spawn_direct_post_init_caller(
-        Arc::clone(&table),
-        spec.clone(),
-        host,
-        Arc::clone(&now_sec),
-        Arc::clone(&post_calls),
-        is_warm,
-    );
-    await_singleflight_state(&table, &key, Duration::from_secs(5), |slot| {
-        slot.is_some_and(|s| (Arc::as_ptr(s) as usize) != pre_slot_ptr && Arc::strong_count(s) >= 4)
-    });
-
-    // Release W1 so it publishes `no_attempt_deadline` on `S1`; the direct caller must use
-    // `S1` as its retry origin, replace it with `S2`, and share `S2` with delayed sibling `W3`.
-    expire_rel.release();
-    assert!(matches!(
-        w1.join().expect("w1"),
-        Err(NtsError::Timeout {
-            phase: TimeoutPhase::DnsTimeout,
-            trust_backend: None,
-        })
-    ));
-    assert_eq!(
-        direct_caller
-            .join()
-            .expect("direct_caller")
-            .expect("direct caller joining retry slot must recover from no-attempt timeout"),
-        TrustBackend::Platform
-    );
-    assert!(lock_recover(&table.inflight)
-        .get(&default_sf_key(&key))
-        .is_none());
-    w3_rel.release();
-    assert_eq!(
-        w3.join()
-            .expect("w3")
-            .expect("delayed sibling shares direct caller's replacement"),
-        TrustBackend::Platform
-    );
-    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
-}
-
 #[test]
 fn direct_caller_recovers_when_joined_retry_slot_expires_before_handshake() {
     let _exclusive = crate::nts::boottime::test_sync::exclusive();
-    run_direct_joined_retry_slot_expiry_case(false);
-    run_direct_joined_retry_slot_expiry_case(true);
+    run_joined_slot_expiry_case(false, JoinedSlotExpiryMode::DirectCaller);
+    run_joined_slot_expiry_case(true, JoinedSlotExpiryMode::DirectCaller);
 }
 
 fn run_unrelated_non_retry_no_attempt_case(is_warm: bool) {
