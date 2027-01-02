@@ -222,7 +222,7 @@ impl KeNetworkCause {
     /// family. `DnsFailure` cannot mix with per-address failures
     /// because DNS runs before the address loop.
     #[must_use]
-    pub(crate) const fn multi_addr_rank(self) -> u8 {
+    const fn multi_addr_rank(self) -> u8 {
         match self {
             Self::ConnectionLost => 4,
             Self::Refused => 3,
@@ -231,14 +231,15 @@ impl KeNetworkCause {
         }
     }
 
-    /// Return whichever cause has the higher multi-address precedence,
-    /// preferring `candidate` on ties so single-cause hosts preserve
-    /// the final attempt's classification.
+    /// Return `true` when `candidate` should replace `current` under
+    /// multi-address precedence (`ConnectionLost > Refused > Unreachable > Other`,
+    /// preferring `candidate` on ties so single-cause hosts preserve the
+    /// final attempt's diagnostic).
     #[must_use]
-    pub(crate) const fn pick_winner(current: Option<Self>, candidate: Self) -> Self {
+    pub(crate) const fn should_replace(current: Option<Self>, candidate: Self) -> bool {
         match current {
-            Some(prev) if prev.multi_addr_rank() > candidate.multi_addr_rank() => prev,
-            _ => candidate,
+            None => true,
+            Some(prev) => candidate.multi_addr_rank() >= prev.multi_addr_rank(),
         }
     }
 }
@@ -2808,7 +2809,7 @@ where
 /// When `addrs` is empty, returns [`KeError::Dns`] so callers classify
 /// it as `DnsFailure` rather than `Unreachable`. When multiple
 /// candidates fail with non-timeout errors, the winning error follows
-/// [`KeNetworkCause::multi_addr_rank`]
+/// [`KeNetworkCause::should_replace`]
 /// (`ConnectionLost > Refused > Unreachable > Other`, last wins on
 /// ties). When a final attempt returns `TimedOut`,
 /// `PhaseTimeout(Connect)` is returned if the shared deadline is
@@ -2852,11 +2853,7 @@ where
             Err(e) => {
                 last_was_timeout = false;
                 let cause = KeNetworkCause::from_io(&e);
-                let replace = match &best_io {
-                    None => true,
-                    Some((prev, _)) => cause.multi_addr_rank() >= prev.multi_addr_rank(),
-                };
-                if replace {
+                if KeNetworkCause::should_replace(best_io.as_ref().map(|(prev, _)| *prev), cause) {
                     best_io = Some((cause, e));
                 }
             }

@@ -5234,10 +5234,10 @@ where
             Ok(socket) => return Ok(socket),
             Err(UdpAttemptFailure::Fatal(err)) => return Err(err),
             Err(UdpAttemptFailure::Io { context, err }) => {
-                best_cause = Some(KeNetworkCause::pick_winner(
-                    best_cause,
-                    KeNetworkCause::from_io(&err),
-                ));
+                let cause = KeNetworkCause::from_io(&err);
+                if KeNetworkCause::should_replace(best_cause, cause) {
+                    best_cause = Some(cause);
+                }
                 errors.push(format!("{context}: {err}"));
             }
         }
