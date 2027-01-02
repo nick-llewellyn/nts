@@ -2810,7 +2810,10 @@ where
 /// candidates fail with non-timeout errors, the winning error follows
 /// [`KeNetworkCause::multi_addr_rank`]
 /// (`ConnectionLost > Refused > Unreachable > Other`, last wins on
-/// ties).
+/// ties). When a final attempt returns `TimedOut`,
+/// `PhaseTimeout(Connect)` is returned if the shared deadline is
+/// exhausted (or no non-timeout error occurred), and otherwise the
+/// highest-precedence non-timeout error is returned.
 ///
 /// `connect` is [`TcpStream::connect_timeout`] in production; the
 /// tests inject a fake so a dead address can be simulated without

@@ -214,13 +214,20 @@ tarball.
 - `NtsErrorNetwork.cause` holds a typed `NetworkErrorCause`
   (`dnsFailure`, `unreachable`, `refused`, `connectionLost`, `other`)
   mapped from the failing step (`dnsFailure` for DNS errors or empty
-  address lists) and `std::io::ErrorKind` rather than message text,
-  while preserving existing diagnostic messages. On both TCP and UDP,
-  when a host with multiple addresses fails differently across
-  candidates, the winning cause follows
-  `connectionLost > refused > unreachable > other` (ties take the final
-  attempt; `dnsFailure` runs before the address loop). Diagnostic hint
-  only — does not prove the device is offline
+  address lists) and `std::io::ErrorKind` rather than message text.
+  Single-address, single-cause, and UDP joined diagnostic messages are
+  preserved unchanged. On both TCP and UDP, when a host with multiple
+  addresses fails differently across candidates, the winning cause
+  follows `connectionLost > refused > unreachable > other` (ties take
+  the final attempt; `dnsFailure` runs before the address loop). On
+  mixed multi-address TCP attempts, `connect_resolved` now returns the
+  winning candidate's diagnostic message rather than always the final
+  candidate's, and a final `TimedOut` that does not exhaust the shared
+  call deadline surfaces an earlier non-timeout `NtsError.network`
+  instead of `NtsError.timeout(phase: TimeoutPhase.connect)` (exhausting
+  the shared deadline still returns
+  `NtsError.timeout(phase: TimeoutPhase.connect)`). Diagnostic hint only
+  — does not prove the device is offline
   ([#563](https://github.com/nick-llewellyn/nts/pull/563)).
 - `NtsErrorKeProtocol.certReason` holds a typed
   `CertificateRejectionReason` (`expired`, `notYetValid`,

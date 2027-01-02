@@ -2904,6 +2904,49 @@ mod error_translation {
     }
 
     #[test]
+    fn connect_resolved_mixed_refusal_then_exhausting_timeout_returns_connect_timeout() {
+        let clock = SequentialReader::bind();
+        let deadline = Deadline::new(&clock, Duration::from_millis(80)).expect("strict clock");
+        let addrs = vec![
+            SocketAddr::from(([192, 0, 2, 1], 4460)),
+            SocketAddr::from(([192, 0, 2, 2], 4460)),
+        ];
+        let mut idx = 0usize;
+        let err = connect_resolved(
+            "mixed-timeout.test",
+            4460,
+            addrs,
+            &deadline,
+            |_, attempt| {
+                let current = idx;
+                idx += 1;
+                if current == 0 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    ))
+                } else {
+                    std::thread::sleep(attempt + Duration::from_millis(20));
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            },
+        )
+        .expect_err("refusal followed by exhausting timeout must fail");
+
+        assert!(
+            matches!(err, KeError::PhaseTimeout(KeTimeoutPhase::Connect)),
+            "expected PhaseTimeout(Connect) after deadline exhaustion",
+        );
+        assert!(matches!(
+            crate::api::nts::NtsError::from(err),
+            crate::api::nts::NtsError::Timeout {
+                phase: crate::api::nts::TimeoutPhase::Connect,
+                trust_backend: None,
+            }
+        ));
+    }
+
+    #[test]
     fn resolve_with_spawn_failure_reaches_dns_spawn_failed_phase() {
         use crate::nts::dns::{resolve_with_spawner, snapshot_of, PoolStats};
 
