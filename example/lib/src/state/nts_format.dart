@@ -13,6 +13,7 @@ import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
         CryptoPolicy,
+        NetworkErrorCause,
         NtsDnsPoolStats,
         NtsError,
         NtsErrorAbiMismatch,

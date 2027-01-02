@@ -151,12 +151,15 @@ tarball.
   custom `org.rustls` Maven entry for `:nts`
   ([#535](https://github.com/nick-llewellyn/nts/pull/535)).
 - **Native ABI change for separately built libraries.** The new
-  `kissCode` field changes the layout of an error that crosses the
-  bridge. With the 14.0 Dart bindings, `NtsBridge.ensureInitialized()`
-  rejects an older native library with a `StateError`. If you ship
-  `libnts_rust` separately, rebuild it from the matching 14.0 sources and
-  deploy both together
-  ([#531](https://github.com/nick-llewellyn/nts/pull/531)).
+  `kissCode` field on `NtsError.ntpProtocol`, `certReason` field on
+  `NtsError.keProtocol`, and `cause` field on `NtsError.network` change
+  the layout of errors that cross the bridge. With the 14.0 Dart
+  bindings, `NtsBridge.ensureInitialized()` rejects an older native
+  library with a `StateError`. If you ship `libnts_rust` separately,
+  rebuild it from the matching 14.0 sources and deploy both together
+  ([#531](https://github.com/nick-llewellyn/nts/pull/531),
+  [#562](https://github.com/nick-llewellyn/nts/pull/562),
+  [#563](https://github.com/nick-llewellyn/nts/pull/563)).
 - **NTS-KE now rejects malformed RFC 8915 §4.1.7 `Server` redirect
   records as `NtsError.keProtocol` before the redirect value is logged
   or NTP I/O starts.** Previously, `validate_response` checked only
