@@ -531,6 +531,7 @@ mod validation {
             NtsError::KeProtocol {
                 message,
                 trust_backend: None,
+                cert_reason: None,
             } => {
                 assert!(message.contains("§4.1.7"), "{message}");
             }
@@ -569,6 +570,7 @@ mod validation {
             Err(NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason: None,
             }) => {
                 assert!(!message.contains('\n'), "newline leaked: {message:?}");
                 assert!(!message.contains("forged"), "payload leaked: {message:?}");
@@ -626,6 +628,7 @@ mod validation {
             Err(NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason: None,
             }) => {
                 assert!(!message.contains('\n'), "newline leaked: {message:?}");
                 assert!(!message.contains("forged"), "payload leaked: {message:?}");
@@ -4547,6 +4550,7 @@ mod singleflight {
                     Err(NtsError::KeProtocol {
                         message: "synthetic leader-failure for singleflight test".into(),
                         trust_backend: None,
+                        cert_reason: None,
                     })
                 }
             };
@@ -6136,6 +6140,7 @@ mod trust_and_strict_pq {
                 NtsError::KeProtocol {
                     message,
                     trust_backend: Some(TrustBackend::Custom),
+                    cert_reason: None,
                 } if message.contains("support the strict post-quantum policy")
             ),
             "expected NtsError::KeProtocol on strict PQ TLS rejection, got {err:?}",
@@ -6342,6 +6347,173 @@ mod trust_and_strict_pq {
                 }
                 other => panic!("expected TrustMode::Custom across round-trip, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn ke_error_tls_cert_rejection_maps_every_reason_and_non_cert_is_none() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        use rustls::{AlertDescription, CertificateError, Error as TlsError};
+
+        let cases = [
+            (
+                "expired",
+                TlsError::InvalidCertificate(CertificateError::Expired),
+                Some(CertificateRejectionReason::Expired),
+            ),
+            (
+                "expired_context",
+                TlsError::InvalidCertificate(CertificateError::ExpiredContext {
+                    time: UnixTime::since_unix_epoch(Duration::from_secs(20)),
+                    not_after: UnixTime::since_unix_epoch(Duration::from_secs(10)),
+                }),
+                Some(CertificateRejectionReason::Expired),
+            ),
+            (
+                "not_yet_valid",
+                TlsError::InvalidCertificate(CertificateError::NotValidYet),
+                Some(CertificateRejectionReason::NotYetValid),
+            ),
+            (
+                "not_yet_valid_context",
+                TlsError::InvalidCertificate(CertificateError::NotValidYetContext {
+                    time: UnixTime::since_unix_epoch(Duration::from_secs(5)),
+                    not_before: UnixTime::since_unix_epoch(Duration::from_secs(10)),
+                }),
+                Some(CertificateRejectionReason::NotYetValid),
+            ),
+            (
+                "unknown_issuer",
+                TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
+                Some(CertificateRejectionReason::UnknownIssuer),
+            ),
+            (
+                "not_valid_for_name",
+                TlsError::InvalidCertificate(CertificateError::NotValidForName),
+                Some(CertificateRejectionReason::NameMismatch),
+            ),
+            (
+                "not_valid_for_name_context",
+                TlsError::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    expected: ServerName::try_from("example.com").expect("valid server name"),
+                    presented: vec!["other.example".into()],
+                }),
+                Some(CertificateRejectionReason::NameMismatch),
+            ),
+            (
+                "revoked",
+                TlsError::InvalidCertificate(CertificateError::Revoked),
+                Some(CertificateRejectionReason::Revoked),
+            ),
+            (
+                "bad_encoding",
+                TlsError::InvalidCertificate(CertificateError::BadEncoding),
+                Some(CertificateRejectionReason::Other),
+            ),
+            (
+                "handshake_failure",
+                TlsError::AlertReceived(AlertDescription::HandshakeFailure),
+                None,
+            ),
+            (
+                "failed_to_get_current_time",
+                TlsError::FailedToGetCurrentTime,
+                None,
+            ),
+        ];
+
+        for (label, tls_err, expected) in cases {
+            match NtsError::from(KeError::Tls(tls_err)) {
+                NtsError::KeProtocol { cert_reason, .. } => {
+                    assert_eq!(cert_reason, expected, "{label}");
+                }
+                _ => panic!("{label}: expected KeProtocol"),
+            }
+        }
+
+        for (label, err) in [
+            (
+                "unsupported_aead",
+                NtsError::from(KeError::UnsupportedAead(99)),
+            ),
+            ("missing_aead", NtsError::from(KeError::MissingAead)),
+            (
+                "unsupported_aead_ntp",
+                NtsError::from(NtpError::Aead(AeadError::UnsupportedAlgorithm(99))),
+            ),
+        ] {
+            match err {
+                NtsError::KeProtocol { cert_reason, .. } => {
+                    assert_eq!(cert_reason, None, "{label}");
+                }
+                _ => panic!("{label}: expected KeProtocol"),
+            }
+        }
+    }
+
+    #[test]
+    fn nts_client_loopback_cert_rejections_surface_typed_cert_reason() {
+        use crate::nts::ke::tests::loopback_preferred_aeads::{
+            spawn_reject_ke_server, test_ca_der, test_mldsa44_ca_der, TEST_VERIFY_TIME_MS,
+        };
+
+        let cases = [
+            (
+                "expired",
+                "127.0.0.1",
+                test_ca_der(),
+                2_000_000_000_000,
+                CertificateRejectionReason::Expired,
+            ),
+            (
+                "not_yet_valid",
+                "127.0.0.1",
+                test_ca_der(),
+                1_009_843_200_000,
+                CertificateRejectionReason::NotYetValid,
+            ),
+            (
+                "unknown_issuer",
+                "127.0.0.1",
+                test_mldsa44_ca_der(),
+                TEST_VERIFY_TIME_MS,
+                CertificateRejectionReason::UnknownIssuer,
+            ),
+            (
+                "name_mismatch",
+                "localhost",
+                test_ca_der(),
+                TEST_VERIFY_TIME_MS,
+                CertificateRejectionReason::NameMismatch,
+            ),
+        ];
+
+        for (label, host, ca_der, verify_ms, expected) in cases {
+            let (port, server) = spawn_reject_ke_server();
+            let client = NtsClient::with_trust_mode(TrustMode::Custom(ca_der));
+            let err = client
+                .warm_cookies(
+                    test_spec(host, port),
+                    5_000,
+                    64,
+                    Some(VerificationTime::Exact(verify_ms)),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected certificate rejection"));
+            match err {
+                NtsError::KeProtocol {
+                    trust_backend,
+                    cert_reason,
+                    ..
+                } => {
+                    assert_eq!(trust_backend, Some(TrustBackend::Custom), "{label}");
+                    assert_eq!(cert_reason, Some(expected), "{label}");
+                }
+                other => panic!("{label}: expected KeProtocol, got {other:?}"),
+            }
+            server
+                .join()
+                .unwrap_or_else(|_| panic!("{label}: loopback server panicked"));
         }
     }
 }
@@ -7560,6 +7732,7 @@ fn platform_retry_error() -> HandshakeSlotErr {
     HandshakeSlotErr::non_retriable(NtsError::KeProtocol {
         message: "retry failed on platform store".into(),
         trust_backend: Some(TrustBackend::Platform),
+        cert_reason: None,
     })
 }
 
@@ -11329,6 +11502,7 @@ mod policy_and_invalidation {
                 Err(HandshakeSlotErr::non_retriable(NtsError::KeProtocol {
                     message: "simulated NotValidYet on rolled-back RTC".into(),
                     trust_backend: Some(TrustBackend::WebpkiRoots),
+                    cert_reason: None,
                 }))
             };
             t1.checkout_with_policy_and_android_init(

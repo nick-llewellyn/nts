@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 239973011;
+  int get rustContentHash => -400566969;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -162,7 +162,7 @@ abstract class NtsRustLibApi extends BaseApi {
 
   PlatformInt64 crateApiNtsNtsBoottimeMicros();
 
-  int crateApiNtsNtsBridgeAbiV14();
+  int crateApiNtsNtsBridgeAbiV14R2();
 
   NtsClockDescriptor crateApiNtsNtsClockDescriptor();
 
@@ -861,7 +861,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       const TaskConstMeta(debugName: 'nts_boottime_micros', argNames: []);
 
   @override
-  int crateApiNtsNtsBridgeAbiV14() {
+  int crateApiNtsNtsBridgeAbiV14R2() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
@@ -872,15 +872,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeSuccessData: sse_decode_u_32,
           decodeErrorData: null,
         ),
-        constMeta: kCrateApiNtsNtsBridgeAbiV14ConstMeta,
+        constMeta: kCrateApiNtsNtsBridgeAbiV14R2ConstMeta,
         argValues: [],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14ConstMeta =>
-      const TaskConstMeta(debugName: 'nts_bridge_abi_v14', argNames: []);
+  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14R2ConstMeta =>
+      const TaskConstMeta(debugName: 'nts_bridge_abi_v14_r2', argNames: []);
 
   @override
   NtsClockDescriptor crateApiNtsNtsClockDescriptor() {
@@ -1190,6 +1190,13 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  CertificateRejectionReason
+  dco_decode_box_autoadd_certificate_rejection_reason(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_certificate_rejection_reason(raw);
+  }
+
+  @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_i_64(raw);
@@ -1229,6 +1236,14 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   VerificationTime dco_decode_box_autoadd_verification_time(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_verification_time(raw);
+  }
+
+  @protected
+  CertificateRejectionReason dco_decode_certificate_rejection_reason(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return CertificateRejectionReason.values[raw as int];
   }
 
   @protected
@@ -1362,6 +1377,9 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         return NtsError_KeProtocol(
           message: dco_decode_String(raw[1]),
           trustBackend: dco_decode_opt_box_autoadd_trust_backend(raw[2]),
+          certReason: dco_decode_opt_box_autoadd_certificate_rejection_reason(
+            raw[3],
+          ),
         );
       case 3:
         return NtsError_NtpProtocol(
@@ -1491,6 +1509,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
+  }
+
+  @protected
+  CertificateRejectionReason?
+  dco_decode_opt_box_autoadd_certificate_rejection_reason(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_certificate_rejection_reason(raw);
   }
 
   @protected
@@ -1693,6 +1720,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  CertificateRejectionReason
+  sse_decode_box_autoadd_certificate_rejection_reason(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_certificate_rejection_reason(deserializer));
+  }
+
+  @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_64(deserializer));
@@ -1740,6 +1776,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_verification_time(deserializer));
+  }
+
+  @protected
+  CertificateRejectionReason sse_decode_certificate_rejection_reason(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    final inner = sse_decode_i_32(deserializer);
+    return CertificateRejectionReason.values[inner];
   }
 
   @protected
@@ -1902,9 +1947,14 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         final var_trustBackend = sse_decode_opt_box_autoadd_trust_backend(
           deserializer,
         );
+        final var_certReason =
+            sse_decode_opt_box_autoadd_certificate_rejection_reason(
+              deserializer,
+            );
         return NtsError_KeProtocol(
           message: var_message,
           trustBackend: var_trustBackend,
+          certReason: var_certReason,
         );
       case 3:
         final var_message = sse_decode_String(deserializer);
@@ -2086,6 +2136,22 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_String(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  CertificateRejectionReason?
+  sse_decode_opt_box_autoadd_certificate_rejection_reason(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_certificate_rejection_reason(
+        deserializer,
+      ));
     } else {
       return null;
     }
@@ -2329,6 +2395,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_certificate_rejection_reason(
+    CertificateRejectionReason self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_certificate_rejection_reason(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
     SseSerializer serializer,
@@ -2386,6 +2461,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_verification_time(self, serializer);
+  }
+
+  @protected
+  void sse_encode_certificate_rejection_reason(
+    CertificateRejectionReason self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
   }
 
   @protected
@@ -2540,10 +2624,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       case NtsError_KeProtocol(
         message: final message,
         trustBackend: final trustBackend,
+        certReason: final certReason,
       ):
         sse_encode_i_32(2, serializer);
         sse_encode_String(message, serializer);
         sse_encode_opt_box_autoadd_trust_backend(trustBackend, serializer);
+        sse_encode_opt_box_autoadd_certificate_rejection_reason(
+          certReason,
+          serializer,
+        );
       case NtsError_NtpProtocol(
         message: final message,
         trustBackend: final trustBackend,
@@ -2676,6 +2765,19 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_String(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_certificate_rejection_reason(
+    CertificateRejectionReason? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_certificate_rejection_reason(self, serializer);
     }
   }
 

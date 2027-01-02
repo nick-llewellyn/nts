@@ -1355,6 +1355,8 @@ Map<String, Object?> jsonError(NtsError err) => {
   'message': describeError(err),
   'severity': isErrorSeverity(err) ? 'error' : 'warn',
   if (err is NtsErrorTimeout) 'phase': err.phase.name,
+  if (err case NtsErrorKeProtocol(:final certReason?))
+    'cert_reason': certReason.name,
   if (err case NtsErrorNtpProtocol(:final kissCode?)) 'kiss_code': kissCode,
 };
 

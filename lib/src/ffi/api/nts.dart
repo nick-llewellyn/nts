@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `admit`, `after`, `android_platform_init_ready`, `arm_read`, `arm_write`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `classify_waiter_outcome`, `clear`, `clock_fault`, `complete`, `complete`, `completed_cache_only`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `for_install`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_live_at`, `lock_recover`, `log_cookie_drops`, `log_ke_warnings`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_lookup_host`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `publish`, `receive`, `remaining_or_timeout`, `remaining`, `remaining`, `resolve_ntp_host`, `retire_on_android_platform_init`, `revalidated_draw`, `run_leader_handshake`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_trust_backend`
+// These functions are ignored because they are not marked as `pub`: `admit`, `after`, `android_platform_init_ready`, `arm_read`, `arm_write`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `cert_rejection_reason`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `classify_waiter_outcome`, `clear`, `clock_fault`, `complete`, `complete`, `completed_cache_only`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `for_install`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_live_at`, `lock_recover`, `log_cookie_drops`, `log_ke_warnings`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_lookup_host`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `publish`, `receive`, `remaining_or_timeout`, `remaining`, `remaining`, `resolve_ntp_host`, `retire_on_android_platform_init`, `revalidated_draw`, `run_leader_handshake`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_trust_backend`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CallBudget`, `HandshakeMeta`, `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NoReply`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SentRequest`, `SessionKey`, `SessionTable`, `Session`, `SlotFailureKind`, `SlotSuccess`, `UdpBindOutcome`, `UdpDeadline`, `VerifiedReply`, `WaiterOutcome`, `WarmCookiesResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
 /// Snapshot the bounded DNS resolver pool counters. Reads five atomics
 /// with `Relaxed` ordering; the snapshot is intended for
@@ -244,8 +244,9 @@ Future<NtsTimeSample> ntsQuery({
   verificationTime: verificationTime,
 );
 
-/// Bridge ABI epoch marker for the 14.0 wire layout, which adds
-/// `kiss_code` to [NtsError.ntpProtocol].
+/// Bridge ABI epoch marker for revision 2 of the 14.0 wire layout,
+/// which adds `kiss_code` to [NtsError.ntpProtocol] and
+/// `cert_reason` to [NtsError.keProtocol].
 ///
 /// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
 /// function names, not parameter, struct or enum layouts, so a field
@@ -257,7 +258,8 @@ Future<NtsTimeSample> ntsQuery({
 /// type that crosses the bridge changes layout and no exported function
 /// is added, removed or renamed. It was first exported in 13.0, when the
 /// verification timestamps became the tagged [VerificationTime] enum.
-int ntsBridgeAbiV14() => NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14();
+int ntsBridgeAbiV14R2() =>
+    NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14R2();
 
 /// Force a fresh NTS-KE handshake against `spec` and return the
 /// cookie count along with the per-phase wall-clock breakdown.
@@ -450,6 +452,61 @@ abstract class NtsWorkerBudget implements RustOpaqueInterface {
     required int dnsConcurrencyCap,
     VerificationTime? verificationTime,
   });
+}
+
+/// Typed reason a TLS server certificate was rejected during NTS-KE.
+///
+/// Carried on `NtsError::KeProtocol` as `cert_reason` (Dart:
+/// `NtsErrorKeProtocol.certReason`) when `rustls` rejects the peer
+/// certificate (`rustls::Error::InvalidCertificate`); `None` for every
+/// other `KeProtocol` failure (TLS alerts, record errors, time errors,
+/// NTS-KE framing/negotiation violations). Mapped from the typed
+/// `rustls::CertificateError` variant, never from error message text.
+///
+/// **Unauthenticated diagnostic only:** a rejected certificate has not
+/// been authenticated — any on-path peer can present an expired,
+/// not-yet-valid, untrusted, mismatched, or revoked certificate. Treat
+/// this value strictly as a hint for diagnostics and user-facing
+/// messages, never as evidence of the current time or proof of
+/// interception.
+///
+/// **Platform verifier reporting differs by backend:**
+/// - `TrustMode::BundledOnly`, `TrustMode::Custom`, and Linux
+///   platform mode use `webpki`, which distinguishes validity
+///   (`Expired`, `NotYetValid`), issuer (`UnknownIssuer`), hostname
+///   (`NameMismatch`), and `Other`; these modes do not perform
+///   revocation checking and do not emit `Revoked`.
+/// - Android's package verifier (plus Rust hostname checking) checks
+///   leaf revocation in addition to chain validity, issuer, and
+///   hostname, and can emit all six variants (`Expired`, `NotYetValid`,
+///   `UnknownIssuer`, `NameMismatch`, `Revoked`, `Other`); when a
+///   non-null `VerificationTime` is supplied on Android,
+///   `TrustMode::PlatformWithFallback` routes to `webpki` (no
+///   revocation checking).
+/// - Apple (`Security.framework` via `rustls-platform-verifier` 0.7.1)
+///   does not separate expired or not-yet-valid verdicts and reports
+///   `Other` when the OS does not classify a rejection.
+/// - Windows and other platform verifiers report only the reasons the
+///   underlying OS verifier distinguishes, and `Other` otherwise.
+enum CertificateRejectionReason {
+  /// Server certificate is past its `notAfter` validity bound.
+  expired,
+
+  /// Server certificate is before its `notBefore` validity bound.
+  notYetValid,
+
+  /// Server certificate chain did not anchor to a trusted issuer.
+  unknownIssuer,
+
+  /// Server certificate did not match the requested host name or IP.
+  nameMismatch,
+
+  /// Server certificate was reported as revoked.
+  revoked,
+
+  /// Certificate rejection whose cause is outside the variants above
+  /// or was not distinguished by the platform verifier.
+  other,
 }
 
 /// Where in an operation a strict clock fault was observed. Carried by
@@ -772,6 +829,12 @@ sealed class NtsError with _$NtsError implements FrbException {
   const factory NtsError.keProtocol({
     required String message,
     TrustBackend? trustBackend,
+
+    /// Typed reason when `rustls` rejected the server certificate
+    /// (`InvalidCertificate`), `None` for every other failure.
+    /// Diagnostic hint only — a rejected certificate is
+    /// unauthenticated and is never evidence of the current time.
+    CertificateRejectionReason? certReason,
   }) = NtsError_KeProtocol;
 
   /// NTPv4 packet parsing or extension validation failed.

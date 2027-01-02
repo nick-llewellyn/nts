@@ -5750,10 +5750,15 @@ pub(crate) mod loopback_preferred_aeads {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => {
                 assert!(message.starts_with("TLS: "), "{message}");
                 assert!(message.contains("not valid yet"), "{message}");
                 assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+                assert_eq!(
+                    cert_reason,
+                    Some(crate::api::nts::CertificateRejectionReason::NotYetValid)
+                );
             }
             other => panic!("NotValidYet must map to NtsError::KeProtocol, got {other:?}"),
         }
@@ -5842,10 +5847,15 @@ pub(crate) mod loopback_preferred_aeads {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => {
                 assert!(message.starts_with("TLS: "), "{message}");
                 assert!(message.contains("Revoked"), "{message}");
                 assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Platform));
+                assert_eq!(
+                    cert_reason,
+                    Some(crate::api::nts::CertificateRejectionReason::Revoked)
+                );
             }
             other => panic!("Revoked must map to NtsError::KeProtocol, got {other:?}"),
         }
@@ -5899,9 +5909,11 @@ pub(crate) mod loopback_preferred_aeads {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => {
                 assert!(message.starts_with("TLS: "), "{message}");
                 assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+                assert_eq!(cert_reason, None);
             }
             other => panic!("corrupt TLS record must map to NtsError::KeProtocol, got {other:?}"),
         }
@@ -6021,6 +6033,7 @@ pub(crate) mod loopback_preferred_aeads {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => {
                 assert!(!message.contains('\n'), "newline leaked: {message:?}");
                 assert!(!message.contains(sentinel), "payload leaked: {message:?}");
@@ -6029,6 +6042,7 @@ pub(crate) mod loopback_preferred_aeads {
                     "host prefix leaked: {message:?}"
                 );
                 assert_eq!(trust_backend, Some(crate::api::nts::TrustBackend::Custom));
+                assert_eq!(cert_reason, None);
             }
             other => {
                 panic!("invalid Server record must map to NtsError::KeProtocol, got {other:?}")
