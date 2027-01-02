@@ -2846,57 +2846,73 @@ mod error_translation {
                 "unreachable_then_refused",
                 vec![ErrorKind::NetworkUnreachable, ErrorKind::ConnectionRefused],
                 KeNetworkCause::Refused,
+                1usize,
             ),
             (
                 "refused_then_unreachable",
                 vec![ErrorKind::ConnectionRefused, ErrorKind::NetworkUnreachable],
                 KeNetworkCause::Refused,
+                0usize,
             ),
             (
                 "other_then_unreachable",
                 vec![ErrorKind::PermissionDenied, ErrorKind::HostUnreachable],
                 KeNetworkCause::Unreachable,
+                1usize,
             ),
             (
                 "unreachable_then_other",
                 vec![ErrorKind::HostUnreachable, ErrorKind::PermissionDenied],
                 KeNetworkCause::Unreachable,
+                0usize,
             ),
             (
                 "refused_then_connection_lost",
                 vec![ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset],
                 KeNetworkCause::ConnectionLost,
+                1usize,
             ),
             (
                 "connection_lost_then_refused",
                 vec![ErrorKind::ConnectionReset, ErrorKind::ConnectionRefused],
                 KeNetworkCause::ConnectionLost,
+                0usize,
             ),
             (
                 "timeout_then_refused",
                 vec![ErrorKind::TimedOut, ErrorKind::ConnectionRefused],
                 KeNetworkCause::Refused,
+                1usize,
             ),
             (
                 "refused_then_non_exhausting_timeout",
                 vec![ErrorKind::ConnectionRefused, ErrorKind::TimedOut],
                 KeNetworkCause::Refused,
+                0usize,
+            ),
+            (
+                "refused_tie_keeps_final",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::ConnectionRefused],
+                KeNetworkCause::Refused,
+                1usize,
             ),
         ];
-        for (label, kinds, expected) in precedence_cases {
+        for (label, kinds, expected, winning_idx) in precedence_cases {
             let addrs: Vec<SocketAddr> = (0..kinds.len())
                 .map(|i| SocketAddr::from(([192, 0, 2, (i + 1) as u8], 4460)))
                 .collect();
             let mut idx = 0usize;
             let err = connect_resolved("multi.test", 4460, addrs, &deadline, |_, _| {
-                let kind = kinds[idx];
+                let attempt_idx = idx;
+                let kind = kinds[attempt_idx];
                 idx += 1;
-                Err(std::io::Error::new(kind, label))
+                Err(std::io::Error::new(kind, format!("{label}#{attempt_idx}")))
             })
             .expect_err("all candidates fail");
             match err {
                 KeError::Io(e) => {
                     assert_eq!(KeNetworkCause::from_io(&e), expected, "{label}");
+                    assert_eq!(e.to_string(), format!("{label}#{winning_idx}"), "{label}");
                 }
                 _ => panic!("{label}: expected KeError::Io"),
             }
