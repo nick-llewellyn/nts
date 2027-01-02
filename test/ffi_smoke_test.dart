@@ -154,18 +154,27 @@ void main() {
       // bridge surface rotates `rustContentHash`, so an old native library
       // is rejected at init instead of silently misinterpreting the new
       // SSE argument frame. 13.0 introduced the marker as
-      // `nts_bridge_abi_v13`; 14.0 renamed it to `nts_bridge_abi_v14`.
+      // `nts_bridge_abi_v13`; 14.0 renamed it to `nts_bridge_abi_v14`,
+      // then to `nts_bridge_abi_v14_r2` when `cert_reason` was added to
+      // `NtsError::KeProtocol`.
       const pre13ContentHash = -179750661;
+      const preCertReason14ContentHash = 239973011;
       expect(NtsRustLib.instance.rustContentHash, isNot(pre13ContentHash));
+      expect(
+        NtsRustLib.instance.rustContentHash,
+        isNot(preCertReason14ContentHash),
+      );
     });
 
-    // Later releases changed the dispatch indices (13.1) and the layout of
-    // `NtsError.NtpProtocol` (14.0). Refuse an otherwise valid older library
-    // before dispatching through that table or decoding its frames.
+    // Later releases changed the dispatch indices (13.1) and the layouts of
+    // `NtsError.NtpProtocol` (14.0) and `NtsError.KeProtocol` (`cert_reason`,
+    // 14.0-r2). Refuse an otherwise valid older library before dispatching
+    // through that table or decoding its frames.
     for (final (version, oldHash) in [
       ('pre-13.0', -179750661),
       ('13.0.0', 990882199),
       ('13.1.0', 1698094137),
+      ('14.0-r1', 239973011),
     ]) {
       test(
         'NtsRustLib.init() rejects a $version native library',

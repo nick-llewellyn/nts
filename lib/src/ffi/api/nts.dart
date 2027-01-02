@@ -244,8 +244,9 @@ Future<NtsTimeSample> ntsQuery({
   verificationTime: verificationTime,
 );
 
-/// Bridge ABI epoch marker for the 14.0 wire layout, which adds
-/// `kiss_code` to [NtsError.ntpProtocol].
+/// Bridge ABI epoch marker for revision 2 of the 14.0 wire layout,
+/// which adds `kiss_code` to [NtsError.ntpProtocol] and
+/// `cert_reason` to [NtsError.keProtocol].
 ///
 /// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
 /// function names, not parameter, struct or enum layouts, so a field
@@ -257,7 +258,8 @@ Future<NtsTimeSample> ntsQuery({
 /// type that crosses the bridge changes layout and no exported function
 /// is added, removed or renamed. It was first exported in 13.0, when the
 /// verification timestamps became the tagged [VerificationTime] enum.
-int ntsBridgeAbiV14() => NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14();
+int ntsBridgeAbiV14R2() =>
+    NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14R2();
 
 /// Force a fresh NTS-KE handshake against `spec` and return the
 /// cookie count along with the per-phase wall-clock breakdown.
@@ -469,11 +471,18 @@ abstract class NtsWorkerBudget implements RustOpaqueInterface {
 /// interception.
 ///
 /// **Platform verifier reporting differs by backend:**
-/// - `TrustMode::BundledOnly` and `TrustMode::Custom` (and Linux
-///   platform mode), which use `webpki`, distinguish all six variants.
-/// - Android's package verifier (plus Rust hostname checking) reports
-///   `Expired`, `NotYetValid`, `UnknownIssuer`, `NameMismatch`,
-///   `Revoked`, and `Other`.
+/// - `TrustMode::BundledOnly`, `TrustMode::Custom`, and Linux
+///   platform mode use `webpki`, which distinguishes validity
+///   (`Expired`, `NotYetValid`), issuer (`UnknownIssuer`), hostname
+///   (`NameMismatch`), and `Other`; these modes do not perform
+///   revocation checking and do not emit `Revoked`.
+/// - Android's package verifier (plus Rust hostname checking) checks
+///   leaf revocation in addition to chain validity, issuer, and
+///   hostname, and can emit all six variants (`Expired`, `NotYetValid`,
+///   `UnknownIssuer`, `NameMismatch`, `Revoked`, `Other`); when a
+///   non-null `VerificationTime` is supplied on Android,
+///   `TrustMode::PlatformWithFallback` routes to `webpki` (no
+///   revocation checking).
 /// - Apple (`Security.framework` via `rustls-platform-verifier` 0.7.1)
 ///   does not separate expired or not-yet-valid verdicts and reports
 ///   `Other` when the OS does not classify a rejection.

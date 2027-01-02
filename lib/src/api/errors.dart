@@ -180,11 +180,18 @@ enum ClockFaultStage {
 /// interception.
 ///
 /// **Platform verifier reporting differs by backend:**
-/// - `TrustMode.bundledOnly` and `TrustMode.custom` (and Linux
-///   platform mode), which use `webpki`, distinguish all six variants.
-/// - Android's package verifier (plus Rust hostname checking) reports
-///   [expired], [notYetValid], [unknownIssuer], [nameMismatch],
-///   [revoked], and [other].
+/// - `TrustMode.bundledOnly`, `TrustMode.custom`, and Linux platform
+///   mode use `webpki`, which distinguishes validity ([expired],
+///   [notYetValid]), issuer ([unknownIssuer]), hostname
+///   ([nameMismatch]), and [other]; these modes do not perform
+///   revocation checking and do not emit [revoked].
+/// - Android's package verifier (plus Rust hostname checking) checks
+///   leaf revocation in addition to chain validity, issuer, and
+///   hostname, and can emit all six variants ([expired], [notYetValid],
+///   [unknownIssuer], [nameMismatch], [revoked], [other]); when a
+///   non-null `VerificationTime` is supplied on Android,
+///   `TrustMode.platformWithFallback` routes to `webpki` (no
+///   revocation checking).
 /// - Apple (`Security.framework` via `rustls-platform-verifier` 0.7.1)
 ///   does not separate expired or not-yet-valid verdicts and reports
 ///   [other] when the OS does not classify a rejection.

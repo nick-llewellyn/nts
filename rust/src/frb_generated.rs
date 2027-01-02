@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 239973011;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -400566969;
 
 // Section: executor
 
@@ -881,14 +881,14 @@ fn wire__crate__api__nts__nts_boottime_micros_impl(
         },
     )
 }
-fn wire__crate__api__nts__nts_bridge_abi_v14_impl(
+fn wire__crate__api__nts__nts_bridge_abi_v14_r2_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "nts_bridge_abi_v14",
+            debug_name: "nts_bridge_abi_v14_r2",
             port: None,
             mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
         },
@@ -904,7 +904,7 @@ fn wire__crate__api__nts__nts_bridge_abi_v14_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>(crate::api::nts::nts_bridge_abi_v14())?;
+                let output_ok = Ok::<_, ()>(crate::api::nts::nts_bridge_abi_v14_r2())?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -1900,7 +1900,7 @@ fn pde_ffi_dispatcher_sync_impl(
             wire__crate__api__nts__NtsWorkerBudget_pending_micros_impl(ptr, rust_vec_len, data_len)
         }
         18 => wire__crate__api__nts__nts_boottime_micros_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__nts__nts_bridge_abi_v14_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__nts__nts_bridge_abi_v14_r2_impl(ptr, rust_vec_len, data_len),
         20 => wire__crate__api__nts__nts_clock_descriptor_impl(ptr, rust_vec_len, data_len),
         21 => wire__crate__api__nts__nts_clock_invalidate_impl(ptr, rust_vec_len, data_len),
         22 => wire__crate__api__nts__nts_dns_pool_stats_impl(ptr, rust_vec_len, data_len),

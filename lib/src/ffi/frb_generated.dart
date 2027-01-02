@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 239973011;
+  int get rustContentHash => -400566969;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -162,7 +162,7 @@ abstract class NtsRustLibApi extends BaseApi {
 
   PlatformInt64 crateApiNtsNtsBoottimeMicros();
 
-  int crateApiNtsNtsBridgeAbiV14();
+  int crateApiNtsNtsBridgeAbiV14R2();
 
   NtsClockDescriptor crateApiNtsNtsClockDescriptor();
 
@@ -861,7 +861,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       const TaskConstMeta(debugName: 'nts_boottime_micros', argNames: []);
 
   @override
-  int crateApiNtsNtsBridgeAbiV14() {
+  int crateApiNtsNtsBridgeAbiV14R2() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
@@ -872,15 +872,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeSuccessData: sse_decode_u_32,
           decodeErrorData: null,
         ),
-        constMeta: kCrateApiNtsNtsBridgeAbiV14ConstMeta,
+        constMeta: kCrateApiNtsNtsBridgeAbiV14R2ConstMeta,
         argValues: [],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14ConstMeta =>
-      const TaskConstMeta(debugName: 'nts_bridge_abi_v14', argNames: []);
+  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14R2ConstMeta =>
+      const TaskConstMeta(debugName: 'nts_bridge_abi_v14_r2', argNames: []);
 
   @override
   NtsClockDescriptor crateApiNtsNtsClockDescriptor() {
