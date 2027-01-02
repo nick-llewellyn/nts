@@ -781,8 +781,10 @@ mod validation {
                 Err(NtsError::Network {
                     message,
                     trust_backend,
+                    cause,
                 }) => {
                     assert_eq!(trust_backend, Some(TrustBackend::Custom));
+                    assert_eq!(cause, NetworkErrorCause::DnsFailure);
                     assert!(
                     message.contains(&format!("{server_record}:4123")),
                     "error message should preserve canonical server record {server_record}: {message}",
@@ -2824,13 +2826,222 @@ mod udp_deadline_and_errors {
         )
         .expect_err("must fail");
         match err {
-            NtsError::Network { message: msg, .. } => {
+            NtsError::Network {
+                message: msg,
+                cause,
+                ..
+            } => {
+                assert_eq!(cause, NetworkErrorCause::DnsFailure);
                 assert!(
                     msg.contains("no-such-host.invalid"),
                     "expected hostname in error, got {msg}",
                 );
             }
             other => panic!("expected NtsError::Network, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bind_connected_udp_empty_address_list_reports_dns_failure() {
+        let clock = SequentialReader::bind();
+        let err = bind_connected_udp_using(
+            &clock,
+            "empty.invalid",
+            123,
+            NtpAddress::Lookup {
+                ke_peer: None,
+                from_server_record: false,
+            },
+            deadline_after(&clock, Duration::from_secs(1)),
+            64,
+            |_host, _port| Ok(vec![]),
+        )
+        .expect_err("empty address list must fail");
+        match err {
+            NtsError::Network {
+                message,
+                cause,
+                trust_backend: None,
+            } => {
+                assert_eq!(cause, NetworkErrorCause::DnsFailure);
+                assert!(message.contains("no addresses resolved"), "{message}");
+            }
+            _ => panic!("expected NtsError::Network with DnsFailure"),
+        }
+    }
+
+    #[test]
+    fn ke_error_and_io_error_map_every_network_cause() {
+        use std::io::ErrorKind;
+
+        match NtsError::from(KeError::Dns(std::io::Error::other("lookup-failed"))) {
+            NtsError::Network {
+                message,
+                cause,
+                trust_backend: None,
+            } => {
+                assert_eq!(cause, NetworkErrorCause::DnsFailure);
+                assert!(message.contains("lookup-failed"), "{message}");
+            }
+            _ => panic!("KeError::Dns must map to NtsError::Network"),
+        }
+
+        let cases = [
+            (
+                "network_unreachable",
+                ErrorKind::NetworkUnreachable,
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "host_unreachable",
+                ErrorKind::HostUnreachable,
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "network_down",
+                ErrorKind::NetworkDown,
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "addr_not_available",
+                ErrorKind::AddrNotAvailable,
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "connection_refused",
+                ErrorKind::ConnectionRefused,
+                NetworkErrorCause::Refused,
+            ),
+            (
+                "connection_reset",
+                ErrorKind::ConnectionReset,
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "connection_aborted",
+                ErrorKind::ConnectionAborted,
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "broken_pipe",
+                ErrorKind::BrokenPipe,
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "unexpected_eof",
+                ErrorKind::UnexpectedEof,
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "permission_denied",
+                ErrorKind::PermissionDenied,
+                NetworkErrorCause::Other,
+            ),
+        ];
+
+        for (label, kind, expected) in cases {
+            match NtsError::from(KeError::Io(std::io::Error::new(kind, label))) {
+                NtsError::Network { message, cause, .. } => {
+                    assert_eq!(cause, expected, "{label}");
+                    assert!(message.contains(label), "{label}: {message}");
+                }
+                _ => panic!("{label}: expected NtsError::Network from KeError::Io"),
+            }
+            match NtsError::from(std::io::Error::new(kind, label)) {
+                NtsError::Network { message, cause, .. } => {
+                    assert_eq!(cause, expected, "{label}");
+                    assert!(message.contains(label), "{label}: {message}");
+                }
+                _ => panic!("{label}: expected NtsError::Network from io::Error"),
+            }
+        }
+    }
+
+    #[test]
+    fn connect_udp_candidates_applies_multi_address_cause_precedence() {
+        use std::io::ErrorKind;
+
+        let clock = SequentialReader::bind();
+        let deadline = UdpDeadline::at(&clock, deadline_after(&clock, Duration::from_secs(1)));
+        let cases = [
+            (
+                "unreachable_then_refused",
+                vec![ErrorKind::NetworkUnreachable, ErrorKind::ConnectionRefused],
+                NetworkErrorCause::Refused,
+            ),
+            (
+                "refused_then_unreachable",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::NetworkUnreachable],
+                NetworkErrorCause::Refused,
+            ),
+            (
+                "other_then_unreachable",
+                vec![ErrorKind::PermissionDenied, ErrorKind::HostUnreachable],
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "unreachable_then_other",
+                vec![ErrorKind::HostUnreachable, ErrorKind::PermissionDenied],
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "refused_then_connection_lost",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset],
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "connection_lost_then_refused",
+                vec![ErrorKind::ConnectionReset, ErrorKind::ConnectionRefused],
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "single_unreachable",
+                vec![ErrorKind::NetworkUnreachable],
+                NetworkErrorCause::Unreachable,
+            ),
+            (
+                "single_refused",
+                vec![ErrorKind::ConnectionRefused],
+                NetworkErrorCause::Refused,
+            ),
+            (
+                "single_connection_lost",
+                vec![ErrorKind::BrokenPipe],
+                NetworkErrorCause::ConnectionLost,
+            ),
+            (
+                "single_other",
+                vec![ErrorKind::PermissionDenied],
+                NetworkErrorCause::Other,
+            ),
+        ];
+
+        for (label, kinds, expected) in cases {
+            let candidates: Vec<SocketAddr> = (0..kinds.len())
+                .map(|i| SocketAddr::from(([192, 0, 2, (i + 1) as u8], 123)))
+                .collect();
+            let mut idx = 0usize;
+            let err =
+                connect_udp_candidates(&deadline, "multi.invalid", 123, &candidates, |_, a| {
+                    let kind = kinds[idx];
+                    idx += 1;
+                    Err(UdpAttemptFailure::Io {
+                        context: format!("connect {a}"),
+                        err: std::io::Error::new(kind, label),
+                    })
+                })
+                .expect_err("all candidates fail");
+            match err {
+                NtsError::Network { message, cause, .. } => {
+                    assert_eq!(cause, expected, "{label}");
+                    assert!(
+                        message.contains("failed to bind/connect any of"),
+                        "{label}: {message}"
+                    );
+                    assert!(message.contains(label), "{label}: {message}");
+                }
+                _ => panic!("{label}: expected NtsError::Network"),
+            }
         }
     }
 

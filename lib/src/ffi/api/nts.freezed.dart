@@ -786,11 +786,11 @@ return internal(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String field0)?  invalidSpec,TResult Function( String message,  TrustBackend? trustBackend)?  network,TResult Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)?  keProtocol,TResult Function( String message,  TrustBackend? trustBackend,  String? kissCode)?  ntpProtocol,TResult Function( String message,  TrustBackend? trustBackend)?  authentication,TResult Function( TimeoutPhase phase,  TrustBackend? trustBackend)?  timeout,TResult Function( TrustBackend? trustBackend)?  noCookies,TResult Function( String field0)?  trustBackendUnavailable,TResult Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)?  clockFault,TResult Function( String field0)?  internal,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String field0)?  invalidSpec,TResult Function( String message,  TrustBackend? trustBackend,  NetworkErrorCause cause)?  network,TResult Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)?  keProtocol,TResult Function( String message,  TrustBackend? trustBackend,  String? kissCode)?  ntpProtocol,TResult Function( String message,  TrustBackend? trustBackend)?  authentication,TResult Function( TimeoutPhase phase,  TrustBackend? trustBackend)?  timeout,TResult Function( TrustBackend? trustBackend)?  noCookies,TResult Function( String field0)?  trustBackendUnavailable,TResult Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)?  clockFault,TResult Function( String field0)?  internal,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case NtsError_InvalidSpec() when invalidSpec != null:
 return invalidSpec(_that.field0);case NtsError_Network() when network != null:
-return network(_that.message,_that.trustBackend);case NtsError_KeProtocol() when keProtocol != null:
+return network(_that.message,_that.trustBackend,_that.cause);case NtsError_KeProtocol() when keProtocol != null:
 return keProtocol(_that.message,_that.trustBackend,_that.certReason);case NtsError_NtpProtocol() when ntpProtocol != null:
 return ntpProtocol(_that.message,_that.trustBackend,_that.kissCode);case NtsError_Authentication() when authentication != null:
 return authentication(_that.message,_that.trustBackend);case NtsError_Timeout() when timeout != null:
@@ -816,11 +816,11 @@ return internal(_that.field0);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String field0)  invalidSpec,required TResult Function( String message,  TrustBackend? trustBackend)  network,required TResult Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)  keProtocol,required TResult Function( String message,  TrustBackend? trustBackend,  String? kissCode)  ntpProtocol,required TResult Function( String message,  TrustBackend? trustBackend)  authentication,required TResult Function( TimeoutPhase phase,  TrustBackend? trustBackend)  timeout,required TResult Function( TrustBackend? trustBackend)  noCookies,required TResult Function( String field0)  trustBackendUnavailable,required TResult Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)  clockFault,required TResult Function( String field0)  internal,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String field0)  invalidSpec,required TResult Function( String message,  TrustBackend? trustBackend,  NetworkErrorCause cause)  network,required TResult Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)  keProtocol,required TResult Function( String message,  TrustBackend? trustBackend,  String? kissCode)  ntpProtocol,required TResult Function( String message,  TrustBackend? trustBackend)  authentication,required TResult Function( TimeoutPhase phase,  TrustBackend? trustBackend)  timeout,required TResult Function( TrustBackend? trustBackend)  noCookies,required TResult Function( String field0)  trustBackendUnavailable,required TResult Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)  clockFault,required TResult Function( String field0)  internal,}) {final _that = this;
 switch (_that) {
 case NtsError_InvalidSpec():
 return invalidSpec(_that.field0);case NtsError_Network():
-return network(_that.message,_that.trustBackend);case NtsError_KeProtocol():
+return network(_that.message,_that.trustBackend,_that.cause);case NtsError_KeProtocol():
 return keProtocol(_that.message,_that.trustBackend,_that.certReason);case NtsError_NtpProtocol():
 return ntpProtocol(_that.message,_that.trustBackend,_that.kissCode);case NtsError_Authentication():
 return authentication(_that.message,_that.trustBackend);case NtsError_Timeout():
@@ -842,11 +842,11 @@ return internal(_that.field0);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String field0)?  invalidSpec,TResult? Function( String message,  TrustBackend? trustBackend)?  network,TResult? Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)?  keProtocol,TResult? Function( String message,  TrustBackend? trustBackend,  String? kissCode)?  ntpProtocol,TResult? Function( String message,  TrustBackend? trustBackend)?  authentication,TResult? Function( TimeoutPhase phase,  TrustBackend? trustBackend)?  timeout,TResult? Function( TrustBackend? trustBackend)?  noCookies,TResult? Function( String field0)?  trustBackendUnavailable,TResult? Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)?  clockFault,TResult? Function( String field0)?  internal,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String field0)?  invalidSpec,TResult? Function( String message,  TrustBackend? trustBackend,  NetworkErrorCause cause)?  network,TResult? Function( String message,  TrustBackend? trustBackend,  CertificateRejectionReason? certReason)?  keProtocol,TResult? Function( String message,  TrustBackend? trustBackend,  String? kissCode)?  ntpProtocol,TResult? Function( String message,  TrustBackend? trustBackend)?  authentication,TResult? Function( TimeoutPhase phase,  TrustBackend? trustBackend)?  timeout,TResult? Function( TrustBackend? trustBackend)?  noCookies,TResult? Function( String field0)?  trustBackendUnavailable,TResult? Function( ClockFaultStage stage,  NtsClockFault fault,  PlatformInt64 generation,  TrustBackend? trustBackend)?  clockFault,TResult? Function( String field0)?  internal,}) {final _that = this;
 switch (_that) {
 case NtsError_InvalidSpec() when invalidSpec != null:
 return invalidSpec(_that.field0);case NtsError_Network() when network != null:
-return network(_that.message,_that.trustBackend);case NtsError_KeProtocol() when keProtocol != null:
+return network(_that.message,_that.trustBackend,_that.cause);case NtsError_KeProtocol() when keProtocol != null:
 return keProtocol(_that.message,_that.trustBackend,_that.certReason);case NtsError_NtpProtocol() when ntpProtocol != null:
 return ntpProtocol(_that.message,_that.trustBackend,_that.kissCode);case NtsError_Authentication() when authentication != null:
 return authentication(_that.message,_that.trustBackend);case NtsError_Timeout() when timeout != null:
@@ -934,11 +934,14 @@ as String,
 
 
 class NtsError_Network extends NtsError {
-  const NtsError_Network({required this.message, this.trustBackend}): super._();
+  const NtsError_Network({required this.message, this.trustBackend, required this.cause}): super._();
   
 
  final  String message;
  final  TrustBackend? trustBackend;
+/// Typed diagnostic cause of the network failure.
+/// Diagnostic hint only — does not prove the device is offline.
+ final  NetworkErrorCause cause;
 
 /// Create a copy of NtsError
 /// with the given fields replaced by the non-null parameter values.
@@ -950,18 +953,18 @@ $NtsError_NetworkCopyWith<NtsError_Network> get copyWith => _$NtsError_NetworkCo
 
 @override
 bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NtsError_Network&&(identical(other.message, message) || other.message == message)&&(identical(other.trustBackend, trustBackend) || other.trustBackend == trustBackend));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is NtsError_Network&&(identical(other.message, message) || other.message == message)&&(identical(other.trustBackend, trustBackend) || other.trustBackend == trustBackend)&&(identical(other.cause, cause) || other.cause == cause));
 }
 
 
 @override
 int get hashCode {
-    return Object.hash(runtimeType,message,trustBackend);
+    return Object.hash(runtimeType,message,trustBackend,cause);
 }
 
 @override
 String toString() {
-    return 'NtsError.network(message: $message, trustBackend: $trustBackend)';
+    return 'NtsError.network(message: $message, trustBackend: $trustBackend, cause: $cause)';
 }
 
 
@@ -972,7 +975,7 @@ abstract mixin class $NtsError_NetworkCopyWith<$Res> implements $NtsErrorCopyWit
   factory $NtsError_NetworkCopyWith(NtsError_Network value, $Res Function(NtsError_Network) _then) = _$NtsError_NetworkCopyWithImpl;
 @useResult
 $Res call({
- String message, TrustBackend? trustBackend
+ String message, TrustBackend? trustBackend, NetworkErrorCause cause
 });
 
 
@@ -989,11 +992,12 @@ class _$NtsError_NetworkCopyWithImpl<$Res>
 
 /// Create a copy of NtsError
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? message = null,Object? trustBackend = freezed,}) {
+@pragma('vm:prefer-inline') $Res call({Object? message = null,Object? trustBackend = freezed,Object? cause = null,}) {
   return _then(NtsError_Network(
 message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
 as String,trustBackend: freezed == trustBackend ? _self.trustBackend : trustBackend // ignore: cast_nullable_to_non_nullable
-as TrustBackend?,
+as TrustBackend?,cause: null == cause ? _self.cause : cause // ignore: cast_nullable_to_non_nullable
+as NetworkErrorCause,
   ));
 }
 

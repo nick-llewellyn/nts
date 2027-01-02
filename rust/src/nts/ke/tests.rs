@@ -2741,13 +2741,225 @@ mod error_translation {
             other => panic!("Timeout -> {other:?}; expected DnsTimeout"),
         }
         let raw = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "nxdomain");
-        match dns_error_to_ke(DnsError::Io(raw)) {
-            KeError::Io(e) => assert!(
+        let ke = dns_error_to_ke(DnsError::Io(raw));
+        match &ke {
+            KeError::Dns(e) => assert!(
                 e.to_string().contains("nxdomain"),
-                "Io passthrough lost diagnostic: {e}",
+                "Dns passthrough lost diagnostic: {e}",
             ),
-            other => panic!("Io -> {other:?}; expected KeError::Io"),
+            other => panic!("Io -> {other:?}; expected KeError::Dns"),
         }
+        match crate::api::nts::NtsError::from(ke) {
+            crate::api::nts::NtsError::Network { message, cause, .. } => {
+                assert!(message.contains("nxdomain"), "{message}");
+                assert_eq!(cause, crate::api::nts::NetworkErrorCause::DnsFailure);
+            }
+            _ => panic!("KeError::Dns must map to NtsError::Network"),
+        }
+    }
+
+    #[test]
+    fn ke_network_cause_from_io_classifies_error_kinds() {
+        use std::io::ErrorKind;
+
+        let kind_cases = [
+            (
+                "refused",
+                ErrorKind::ConnectionRefused,
+                KeNetworkCause::Refused,
+            ),
+            (
+                "host_unreachable",
+                ErrorKind::HostUnreachable,
+                KeNetworkCause::Unreachable,
+            ),
+            (
+                "network_unreachable",
+                ErrorKind::NetworkUnreachable,
+                KeNetworkCause::Unreachable,
+            ),
+            (
+                "network_down",
+                ErrorKind::NetworkDown,
+                KeNetworkCause::Unreachable,
+            ),
+            (
+                "addr_not_available",
+                ErrorKind::AddrNotAvailable,
+                KeNetworkCause::Unreachable,
+            ),
+            (
+                "connection_reset",
+                ErrorKind::ConnectionReset,
+                KeNetworkCause::ConnectionLost,
+            ),
+            (
+                "connection_aborted",
+                ErrorKind::ConnectionAborted,
+                KeNetworkCause::ConnectionLost,
+            ),
+            (
+                "broken_pipe",
+                ErrorKind::BrokenPipe,
+                KeNetworkCause::ConnectionLost,
+            ),
+            (
+                "unexpected_eof",
+                ErrorKind::UnexpectedEof,
+                KeNetworkCause::ConnectionLost,
+            ),
+            (
+                "permission_denied",
+                ErrorKind::PermissionDenied,
+                KeNetworkCause::Other,
+            ),
+        ];
+        for (label, kind, expected) in kind_cases {
+            let err = std::io::Error::new(kind, label);
+            assert_eq!(KeNetworkCause::from_io(&err), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn connect_resolved_empty_and_multi_address_precedence() {
+        use std::io::ErrorKind;
+
+        let clock = SequentialReader::bind();
+        let deadline = Deadline::new(&clock, Duration::from_secs(5)).expect("strict clock");
+        match connect_resolved("empty.test", 4460, vec![], &deadline, |_, _| {
+            unreachable!("no addresses to connect")
+        }) {
+            Err(KeError::Dns(e)) => {
+                assert!(e.to_string().contains("no addresses resolved"));
+                match crate::api::nts::NtsError::from(KeError::Dns(e)) {
+                    crate::api::nts::NtsError::Network { cause, .. } => {
+                        assert_eq!(cause, crate::api::nts::NetworkErrorCause::DnsFailure);
+                    }
+                    _ => panic!("empty addrs must map to NtsError::Network"),
+                }
+            }
+            _ => panic!("empty addrs must yield KeError::Dns"),
+        }
+
+        let precedence_cases = [
+            (
+                "unreachable_then_refused",
+                vec![ErrorKind::NetworkUnreachable, ErrorKind::ConnectionRefused],
+                KeNetworkCause::Refused,
+                1usize,
+            ),
+            (
+                "refused_then_unreachable",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::NetworkUnreachable],
+                KeNetworkCause::Refused,
+                0usize,
+            ),
+            (
+                "other_then_unreachable",
+                vec![ErrorKind::PermissionDenied, ErrorKind::HostUnreachable],
+                KeNetworkCause::Unreachable,
+                1usize,
+            ),
+            (
+                "unreachable_then_other",
+                vec![ErrorKind::HostUnreachable, ErrorKind::PermissionDenied],
+                KeNetworkCause::Unreachable,
+                0usize,
+            ),
+            (
+                "refused_then_connection_lost",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset],
+                KeNetworkCause::ConnectionLost,
+                1usize,
+            ),
+            (
+                "connection_lost_then_refused",
+                vec![ErrorKind::ConnectionReset, ErrorKind::ConnectionRefused],
+                KeNetworkCause::ConnectionLost,
+                0usize,
+            ),
+            (
+                "timeout_then_refused",
+                vec![ErrorKind::TimedOut, ErrorKind::ConnectionRefused],
+                KeNetworkCause::Refused,
+                1usize,
+            ),
+            (
+                "refused_then_non_exhausting_timeout",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::TimedOut],
+                KeNetworkCause::Refused,
+                0usize,
+            ),
+            (
+                "refused_tie_keeps_final",
+                vec![ErrorKind::ConnectionRefused, ErrorKind::ConnectionRefused],
+                KeNetworkCause::Refused,
+                1usize,
+            ),
+        ];
+        for (label, kinds, expected, winning_idx) in precedence_cases {
+            let addrs: Vec<SocketAddr> = (0..kinds.len())
+                .map(|i| SocketAddr::from(([192, 0, 2, (i + 1) as u8], 4460)))
+                .collect();
+            let mut idx = 0usize;
+            let err = connect_resolved("multi.test", 4460, addrs, &deadline, |_, _| {
+                let attempt_idx = idx;
+                let kind = kinds[attempt_idx];
+                idx += 1;
+                Err(std::io::Error::new(kind, format!("{label}#{attempt_idx}")))
+            })
+            .expect_err("all candidates fail");
+            match err {
+                KeError::Io(e) => {
+                    assert_eq!(KeNetworkCause::from_io(&e), expected, "{label}");
+                    assert_eq!(e.to_string(), format!("{label}#{winning_idx}"), "{label}");
+                }
+                _ => panic!("{label}: expected KeError::Io"),
+            }
+        }
+    }
+
+    #[test]
+    fn connect_resolved_mixed_refusal_then_exhausting_timeout_returns_connect_timeout() {
+        let clock = SequentialReader::bind();
+        let deadline = Deadline::new(&clock, Duration::from_millis(80)).expect("strict clock");
+        let addrs = vec![
+            SocketAddr::from(([192, 0, 2, 1], 4460)),
+            SocketAddr::from(([192, 0, 2, 2], 4460)),
+        ];
+        let mut idx = 0usize;
+        let err = connect_resolved(
+            "mixed-timeout.test",
+            4460,
+            addrs,
+            &deadline,
+            |_, attempt| {
+                let current = idx;
+                idx += 1;
+                if current == 0 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    ))
+                } else {
+                    std::thread::sleep(attempt + Duration::from_millis(20));
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            },
+        )
+        .expect_err("refusal followed by exhausting timeout must fail");
+
+        assert!(
+            matches!(err, KeError::PhaseTimeout(KeTimeoutPhase::Connect)),
+            "expected PhaseTimeout(Connect) after deadline exhaustion",
+        );
+        assert!(matches!(
+            crate::api::nts::NtsError::from(err),
+            crate::api::nts::NtsError::Timeout {
+                phase: crate::api::nts::TimeoutPhase::Connect,
+                trust_backend: None,
+            }
+        ));
     }
 
     #[test]

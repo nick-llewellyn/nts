@@ -70,7 +70,7 @@ class NtsRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -400566969;
+  int get rustContentHash => 1661320926;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -162,7 +162,7 @@ abstract class NtsRustLibApi extends BaseApi {
 
   PlatformInt64 crateApiNtsNtsBoottimeMicros();
 
-  int crateApiNtsNtsBridgeAbiV14R2();
+  int crateApiNtsNtsBridgeAbiV14R3();
 
   NtsClockDescriptor crateApiNtsNtsClockDescriptor();
 
@@ -861,7 +861,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       const TaskConstMeta(debugName: 'nts_boottime_micros', argNames: []);
 
   @override
-  int crateApiNtsNtsBridgeAbiV14R2() {
+  int crateApiNtsNtsBridgeAbiV14R3() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
@@ -872,15 +872,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
           decodeSuccessData: sse_decode_u_32,
           decodeErrorData: null,
         ),
-        constMeta: kCrateApiNtsNtsBridgeAbiV14R2ConstMeta,
+        constMeta: kCrateApiNtsNtsBridgeAbiV14R3ConstMeta,
         argValues: [],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14R2ConstMeta =>
-      const TaskConstMeta(debugName: 'nts_bridge_abi_v14_r2', argNames: []);
+  TaskConstMeta get kCrateApiNtsNtsBridgeAbiV14R3ConstMeta =>
+      const TaskConstMeta(debugName: 'nts_bridge_abi_v14_r3', argNames: []);
 
   @override
   NtsClockDescriptor crateApiNtsNtsClockDescriptor() {
@@ -1289,6 +1289,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  NetworkErrorCause dco_decode_network_error_cause(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return NetworkErrorCause.values[raw as int];
+  }
+
+  @protected
   NtsClockBackend dco_decode_nts_clock_backend(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return NtsClockBackend.values[raw as int];
@@ -1372,6 +1378,7 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         return NtsError_Network(
           message: dco_decode_String(raw[1]),
           trustBackend: dco_decode_opt_box_autoadd_trust_backend(raw[2]),
+          cause: dco_decode_network_error_cause(raw[3]),
         );
       case 2:
         return NtsError_KeProtocol(
@@ -1834,6 +1841,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  NetworkErrorCause sse_decode_network_error_cause(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    final inner = sse_decode_i_32(deserializer);
+    return NetworkErrorCause.values[inner];
+  }
+
+  @protected
   NtsClockBackend sse_decode_nts_clock_backend(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     final inner = sse_decode_i_32(deserializer);
@@ -1938,9 +1954,11 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
         final var_trustBackend = sse_decode_opt_box_autoadd_trust_backend(
           deserializer,
         );
+        final var_cause = sse_decode_network_error_cause(deserializer);
         return NtsError_Network(
           message: var_message,
           trustBackend: var_trustBackend,
+          cause: var_cause,
         );
       case 2:
         final var_message = sse_decode_String(deserializer);
@@ -2526,6 +2544,15 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_network_error_cause(
+    NetworkErrorCause self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_nts_clock_backend(
     NtsClockBackend self,
     SseSerializer serializer,
@@ -2617,10 +2644,12 @@ class NtsRustLibApiImpl extends NtsRustLibApiImplPlatform
       case NtsError_Network(
         message: final message,
         trustBackend: final trustBackend,
+        cause: final cause,
       ):
         sse_encode_i_32(1, serializer);
         sse_encode_String(message, serializer);
         sse_encode_opt_box_autoadd_trust_backend(trustBackend, serializer);
+        sse_encode_network_error_cause(cause, serializer);
       case NtsError_KeProtocol(
         message: final message,
         trustBackend: final trustBackend,

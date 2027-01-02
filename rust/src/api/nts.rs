@@ -73,8 +73,8 @@ use crate::nts::hybrid_verifier::VerificationTimePolicy;
 #[cfg(test)]
 use crate::nts::ke::OFFERED_AEAD_IDS;
 use crate::nts::ke::{
-    perform_handshake, BundledFloorVerifier, KeCryptoPolicy, KeError, KeFailure, KeOutcome,
-    KePhaseTimings, KeRequest, KeTimeoutPhase, KeTrustMode, PeerChain, PhaseReporter,
+    perform_handshake, BundledFloorVerifier, KeCryptoPolicy, KeError, KeFailure, KeNetworkCause,
+    KeOutcome, KePhaseTimings, KeRequest, KeTimeoutPhase, KeTrustMode, PeerChain, PhaseReporter,
 };
 use crate::nts::ntp::{build_client_request, parse_server_response, ClientRequest, NtpError};
 
@@ -268,6 +268,48 @@ fn cert_rejection_reason(err: &rustls::Error) -> Option<CertificateRejectionReas
         rustls::CertificateError::Revoked => CertificateRejectionReason::Revoked,
         _ => CertificateRejectionReason::Other,
     })
+}
+
+/// Typed diagnostic cause of an `NtsError::Network` failure.
+///
+/// Carried on `NtsError::Network` as `cause` (Dart:
+/// `NtsErrorNetwork.cause`). Mapped from the failing step (`DnsFailure`
+/// for DNS errors or empty resolved address lists) and
+/// `std::io::ErrorKind` — never by parsing error message text.
+///
+/// **Multi-address winner rule (TCP and UDP):** when a host resolves to
+/// multiple addresses that fail differently, the winning cause follows
+/// `ConnectionLost > Refused > Unreachable > Other` (ties take the
+/// final attempt). `DnsFailure` cannot mix with per-address failures
+/// because DNS runs before the address loop.
+///
+/// **Diagnostic hint only — does not prove the device is offline:** a
+/// DNS failure can reflect a missing domain or broken resolver rather
+/// than lost connectivity, and an on-path attacker or firewall can
+/// induce any of these causes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkErrorCause {
+    /// DNS lookup failed or returned no addresses.
+    DnsFailure,
+    /// Destination host or network was unreachable.
+    Unreachable,
+    /// Connection attempt was actively refused.
+    Refused,
+    /// An established or in-progress connection dropped or reset.
+    ConnectionLost,
+    /// Any other socket or transport failure.
+    Other,
+}
+
+impl From<KeNetworkCause> for NetworkErrorCause {
+    fn from(cause: KeNetworkCause) -> Self {
+        match cause {
+            KeNetworkCause::Unreachable => Self::Unreachable,
+            KeNetworkCause::Refused => Self::Refused,
+            KeNetworkCause::ConnectionLost => Self::ConnectionLost,
+            KeNetworkCause::Other => Self::Other,
+        }
+    }
 }
 
 /// Microsecond-resolution wall-clock breakdown of a successful
@@ -1605,6 +1647,9 @@ pub enum NtsError {
     Network {
         message: String,
         trust_backend: Option<TrustBackend>,
+        /// Typed diagnostic cause of the network failure.
+        /// Diagnostic hint only — does not prove the device is offline.
+        cause: NetworkErrorCause,
     },
     /// TLS handshake or NTS-KE record exchange failed.
     KeProtocol {
@@ -1795,7 +1840,13 @@ impl From<KeError> for NtsError {
                 phase: p.into(),
                 trust_backend: None,
             },
+            KeError::Dns(io) => Self::Network {
+                message: io.to_string(),
+                trust_backend: None,
+                cause: NetworkErrorCause::DnsFailure,
+            },
             KeError::Io(io) => Self::Network {
+                cause: KeNetworkCause::from_io(&io).into(),
                 message: io.to_string(),
                 trust_backend: None,
             },
@@ -1914,6 +1965,7 @@ impl From<std::io::Error> for NtsError {
                 trust_backend: None,
             },
             _ => Self::Network {
+                cause: KeNetworkCause::from_io(&e).into(),
                 message: e.to_string(),
                 trust_backend: None,
             },
@@ -5014,6 +5066,7 @@ impl<'c> UdpDeadline<'c> {
         socket
             .set_write_timeout(Some(remaining))
             .map_err(|e| NtsError::Network {
+                cause: KeNetworkCause::from_io(&e).into(),
                 message: format!("set_write_timeout for send: {e}"),
                 trust_backend: None,
             })?;
@@ -5025,6 +5078,7 @@ impl<'c> UdpDeadline<'c> {
         socket
             .set_read_timeout(Some(remaining))
             .map_err(|e| NtsError::Network {
+                cause: KeNetworkCause::from_io(&e).into(),
                 message: format!("set_read_timeout for recv: {e}"),
                 trust_backend: None,
             })?;
@@ -5097,50 +5151,95 @@ where
             (candidates, dns_micros)
         }
     };
+    let socket = connect_udp_candidates(&deadline, host, port, &candidates, |dl, addr| {
+        let socket = connect_udp_addr(dl, addr)?;
+        #[cfg(test)]
+        record_udp_connect_stamp(clock);
+        Ok(socket)
+    })?;
+    Ok(UdpBindOutcome { socket, dns_micros })
+}
+
+enum UdpAttemptFailure {
+    Fatal(NtsError),
+    Io {
+        context: String,
+        err: std::io::Error,
+    },
+}
+
+fn connect_udp_addr(
+    deadline: &UdpDeadline<'_>,
+    addr: &SocketAddr,
+) -> Result<UdpSocket, UdpAttemptFailure> {
+    // `[::]:0` works as a dual-stack bind on most modern stacks but
+    // causes `connect` to fail when the kernel has IPV6_V6ONLY
+    // forced on (Linux with `net.ipv6.bindv6only=1`, OpenBSD by
+    // default). Always pairing the bind family with the destination
+    // family avoids that whole class of failure.
+    let local: SocketAddr = match addr {
+        SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("constant is valid"),
+        SocketAddr::V6(_) => "[::]:0".parse().expect("constant is valid"),
+    };
+    let socket = UdpSocket::bind(local).map_err(|err| UdpAttemptFailure::Io {
+        context: format!("bind {local} for {addr}"),
+        err,
+    })?;
+    // Set socket timeouts to the *remaining* budget rather than the
+    // caller's original `timeout`. The subsequent `send`/`recv` in
+    // `nts_query` inherit these values, so the only blocking
+    // post-bind syscall (`recv`) trips no later than the global
+    // deadline. Re-arming the original `timeout` here is exactly
+    // the regression nts-zf2 fixes — it allowed the UDP phase to
+    // overshoot the caller's budget by up to 2x.
+    //
+    // Tag a post-DNS budget exhaustion as `Ntp` because the next
+    // blocking syscall after this point is the NTP `send`/`recv`.
+    let socket_budget = deadline
+        .remaining_or_timeout(TimeoutPhase::Ntp)
+        .map_err(UdpAttemptFailure::Fatal)?;
+    socket
+        .set_read_timeout(Some(socket_budget))
+        .map_err(|err| UdpAttemptFailure::Io {
+            context: format!("set_read_timeout for {addr}"),
+            err,
+        })?;
+    socket
+        .set_write_timeout(Some(socket_budget))
+        .map_err(|err| UdpAttemptFailure::Io {
+            context: format!("set_write_timeout for {addr}"),
+            err,
+        })?;
+    socket.connect(addr).map_err(|err| UdpAttemptFailure::Io {
+        context: format!("connect {addr}"),
+        err,
+    })?;
+    Ok(socket)
+}
+
+fn connect_udp_candidates<C>(
+    deadline: &UdpDeadline<'_>,
+    host: &str,
+    port: u16,
+    candidates: &[SocketAddr],
+    mut attempt: C,
+) -> Result<UdpSocket, NtsError>
+where
+    C: FnMut(&UdpDeadline<'_>, &SocketAddr) -> Result<UdpSocket, UdpAttemptFailure>,
+{
     let mut errors: Vec<String> = Vec::with_capacity(candidates.len());
-    for addr in &candidates {
-        // `[::]:0` works as a dual-stack bind on most modern stacks but
-        // causes `connect` to fail when the kernel has IPV6_V6ONLY
-        // forced on (Linux with `net.ipv6.bindv6only=1`, OpenBSD by
-        // default). Always pairing the bind family with the destination
-        // family avoids that whole class of failure.
-        let local: SocketAddr = match addr {
-            SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("constant is valid"),
-            SocketAddr::V6(_) => "[::]:0".parse().expect("constant is valid"),
-        };
-        let socket = match UdpSocket::bind(local) {
-            Ok(s) => s,
-            Err(e) => {
-                errors.push(format!("bind {local} for {addr}: {e}"));
-                continue;
+    let mut best_cause: Option<KeNetworkCause> = None;
+    for addr in candidates {
+        match attempt(deadline, addr) {
+            Ok(socket) => return Ok(socket),
+            Err(UdpAttemptFailure::Fatal(err)) => return Err(err),
+            Err(UdpAttemptFailure::Io { context, err }) => {
+                let cause = KeNetworkCause::from_io(&err);
+                if KeNetworkCause::should_replace(best_cause, cause) {
+                    best_cause = Some(cause);
+                }
+                errors.push(format!("{context}: {err}"));
             }
-        };
-        // Set socket timeouts to the *remaining* budget rather than the
-        // caller's original `timeout`. The subsequent `send`/`recv` in
-        // `nts_query` inherit these values, so the only blocking
-        // post-bind syscall (`recv`) trips no later than the global
-        // deadline. Re-arming the original `timeout` here is exactly
-        // the regression nts-zf2 fixes — it allowed the UDP phase to
-        // overshoot the caller's budget by up to 2x.
-        //
-        // Tag a post-DNS budget exhaustion as `Ntp` because the next
-        // blocking syscall after this point is the NTP `send`/`recv`.
-        let socket_budget = deadline.remaining_or_timeout(TimeoutPhase::Ntp)?;
-        if let Err(e) = socket.set_read_timeout(Some(socket_budget)) {
-            errors.push(format!("set_read_timeout for {addr}: {e}"));
-            continue;
-        }
-        if let Err(e) = socket.set_write_timeout(Some(socket_budget)) {
-            errors.push(format!("set_write_timeout for {addr}: {e}"));
-            continue;
-        }
-        match socket.connect(addr) {
-            Ok(()) => {
-                #[cfg(test)]
-                record_udp_connect_stamp(clock);
-                return Ok(UdpBindOutcome { socket, dns_micros });
-            }
-            Err(e) => errors.push(format!("connect {addr}: {e}")),
         }
     }
     Err(NtsError::Network {
@@ -5150,6 +5249,7 @@ where
             errors.join("; "),
         ),
         trust_backend: None,
+        cause: best_cause.unwrap_or(KeNetworkCause::Other).into(),
     })
 }
 
@@ -5209,6 +5309,7 @@ where
         DnsError::Io(io_err) => NtsError::Network {
             message: format!("DNS lookup failed for {host}:{port}: {io_err}"),
             trust_backend: None,
+            cause: NetworkErrorCause::DnsFailure,
         },
     };
     let lookup_host = ntp_lookup_host(host, from_server_record);
@@ -5222,6 +5323,7 @@ where
         return Err(NtsError::Network {
             message: format!("no addresses resolved for {host}:{port}"),
             trust_backend: None,
+            cause: NetworkErrorCause::DnsFailure,
         });
     }
     Ok((candidates, dns_micros))
@@ -5915,9 +6017,9 @@ where
     })
 }
 
-/// Bridge ABI epoch marker for revision 2 of the 14.0 wire layout,
-/// which adds `kiss_code` to [`NtsError::NtpProtocol`] and
-/// `cert_reason` to [`NtsError::KeProtocol`].
+/// Bridge ABI epoch marker for revision 3 of the 14.0 wire layout,
+/// which adds `kiss_code` to [`NtsError::NtpProtocol`], `cert_reason`
+/// to [`NtsError::KeProtocol`], and `cause` to [`NtsError::Network`].
 ///
 /// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
 /// function names, not parameter, struct or enum layouts, so a field
@@ -5930,7 +6032,7 @@ where
 /// is added, removed or renamed. It was first exported in 13.0, when the
 /// verification timestamps became the tagged [`VerificationTime`] enum.
 #[flutter_rust_bridge::frb(sync)]
-pub fn nts_bridge_abi_v14_r2() -> u32 {
+pub fn nts_bridge_abi_v14_r3() -> u32 {
     14
 }
 

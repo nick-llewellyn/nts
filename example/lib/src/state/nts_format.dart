@@ -13,6 +13,7 @@ import 'package:nts/nts.dart'
     show
         ClockSourceDescriptor,
         CryptoPolicy,
+        NetworkErrorCause,
         NtsDnsPoolStats,
         NtsError,
         NtsErrorAbiMismatch,
@@ -1343,6 +1344,10 @@ Map<String, Object?> jsonWarmSuccess(NtsWarmCookiesOutcome outcome) => {
 /// tag with the same human-readable description used in text output
 /// and the warn/error severity classification.
 ///
+/// `Network` failures additionally carry a structured `cause` field
+/// holding the [NetworkErrorCause] variant name (`dnsFailure`,
+/// `unreachable`, `refused`, `connectionLost`, `other`).
+///
 /// `Timeout` failures additionally carry a structured `phase` field
 /// holding the [TimeoutPhase] variant name (`bridgeSaturation`,
 /// `dnsSaturation`, `dnsSpawnFailed`, `dnsTimeout`, `connect`, `tls`,
@@ -1354,6 +1359,7 @@ Map<String, Object?> jsonError(NtsError err) => {
   'error_type': errorTypeName(err),
   'message': describeError(err),
   'severity': isErrorSeverity(err) ? 'error' : 'warn',
+  if (err is NtsErrorNetwork) 'cause': err.cause.name,
   if (err is NtsErrorTimeout) 'phase': err.phase.name,
   if (err case NtsErrorKeProtocol(:final certReason?))
     'cert_reason': certReason.name,

@@ -218,6 +218,40 @@ enum CertificateRejectionReason {
   other,
 }
 
+/// Typed diagnostic cause of an [NtsError.network] failure.
+///
+/// Carried on [NtsErrorNetwork.cause]. Mapped from the failing step
+/// ([dnsFailure] for DNS errors or empty resolved address lists) and
+/// `std::io::ErrorKind` — never by parsing error message text. New in
+/// 14.0.
+///
+/// **Multi-address winner rule (TCP and UDP):** when a host resolves to
+/// multiple addresses that fail differently, the winning cause follows
+/// [connectionLost] > [refused] > [unreachable] > [other] (ties take
+/// the final attempt). [dnsFailure] cannot mix with per-address
+/// failures because DNS runs before the address loop.
+///
+/// **Diagnostic hint only — does not prove the device is offline:** a
+/// DNS failure can reflect a missing domain or broken resolver rather
+/// than lost connectivity, and an on-path attacker or firewall can
+/// induce any of these causes.
+enum NetworkErrorCause {
+  /// DNS lookup failed or returned no addresses.
+  dnsFailure,
+
+  /// Destination host or network was unreachable.
+  unreachable,
+
+  /// Connection attempt was actively refused.
+  refused,
+
+  /// An established or in-progress connection dropped or reset.
+  connectionLost,
+
+  /// Any other socket or transport failure.
+  other,
+}
+
 /// Failure surface for `ntsQuery` and `ntsWarmCookies`.
 ///
 /// Sealed: every concrete instance is one of the eleven variants
@@ -243,9 +277,12 @@ sealed class NtsError implements Exception {
   /// per-handshake trust-anchor backend resolved before the failure
   /// fired (when the failure happened post-`build_tls_config`), or
   /// `null` when the failure pre-dated config construction.
+  /// [NtsErrorNetwork.cause] carries the typed diagnostic cause (does
+  /// not prove the device is offline).
   const factory NtsError.network({
     required String message,
     TrustBackend? trustBackend,
+    NetworkErrorCause cause,
   }) = NtsErrorNetwork;
 
   /// TLS handshake or NTS-KE record exchange failed.
@@ -468,23 +505,42 @@ final class NtsErrorNetwork extends NtsError {
   /// fired, or `null` if the failure pre-dated config construction.
   final TrustBackend? trustBackend;
 
+  /// Typed diagnostic cause of the network failure. New in 14.0.
+  ///
+  /// Diagnostic hint only — does not prove the device is offline. See
+  /// [NetworkErrorCause] for the mapping and multi-address precedence
+  /// rules.
+  final NetworkErrorCause cause;
+
   /// Construct a `Network` variant.
-  const NtsErrorNetwork({required this.message, this.trustBackend}) : super._();
+  const NtsErrorNetwork({
+    required this.message,
+    this.trustBackend,
+    this.cause = NetworkErrorCause.other,
+  }) : super._();
 
   @override
-  int get hashCode => Object.hash(NtsErrorNetwork, message, trustBackend);
+  int get hashCode =>
+      Object.hash(NtsErrorNetwork, message, trustBackend, cause);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is NtsErrorNetwork &&
           message == other.message &&
-          trustBackend == other.trustBackend);
+          trustBackend == other.trustBackend &&
+          cause == other.cause);
 
   @override
-  String toString() => trustBackend == null
-      ? 'NtsError.network($message)'
-      : 'NtsError.network($message, backend: ${trustBackend!.name})';
+  String toString() {
+    final extras = <String>[
+      if (trustBackend != null) 'backend: ${trustBackend!.name}',
+      if (cause != NetworkErrorCause.other) 'cause: ${cause.name}',
+    ];
+    return extras.isEmpty
+        ? 'NtsError.network($message)'
+        : 'NtsError.network($message, ${extras.join(', ')})';
+  }
 }
 
 /// Variant: TLS handshake or NTS-KE record exchange failed.

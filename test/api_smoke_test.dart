@@ -1923,9 +1923,26 @@ void main() {
             const NtsError.invalidSpec(message: 'bad'),
           ),
           (
-            const ffi.NtsError.network(message: 'eof'),
+            const ffi.NtsError.network(
+              message: 'eof',
+              cause: ffi.NetworkErrorCause.other,
+            ),
             const NtsError.network(message: 'eof'),
           ),
+          for (final (ffiCause, publicCause) in [
+            (ffi.NetworkErrorCause.dnsFailure, NetworkErrorCause.dnsFailure),
+            (ffi.NetworkErrorCause.unreachable, NetworkErrorCause.unreachable),
+            (ffi.NetworkErrorCause.refused, NetworkErrorCause.refused),
+            (
+              ffi.NetworkErrorCause.connectionLost,
+              NetworkErrorCause.connectionLost,
+            ),
+            (ffi.NetworkErrorCause.other, NetworkErrorCause.other),
+          ])
+            (
+              ffi.NtsError.network(message: 'net', cause: ffiCause),
+              NtsError.network(message: 'net', cause: publicCause),
+            ),
           (
             const ffi.NtsError.keProtocol(message: 'tls'),
             const NtsError.keProtocol(message: 'tls'),
@@ -2838,6 +2855,49 @@ void main() {
       expect(
         CertificateRejectionReason.values,
         hasLength(ffi.CertificateRejectionReason.values.length),
+      );
+    });
+
+    test('NtsError.network: cause default, equality, hashCode, and '
+        'toString', () {
+      const bare = NtsError.network(message: 'a');
+      const withBackend = NtsError.network(
+        message: 'a',
+        trustBackend: TrustBackend.platform,
+      );
+      const withCause = NtsError.network(
+        message: 'a',
+        cause: NetworkErrorCause.refused,
+      );
+      const withCauseCopy = NtsError.network(
+        message: 'a',
+        cause: NetworkErrorCause.refused,
+      );
+      const withOtherCause = NtsError.network(
+        message: 'a',
+        cause: NetworkErrorCause.dnsFailure,
+      );
+      const withBoth = NtsError.network(
+        message: 'a',
+        trustBackend: TrustBackend.custom,
+        cause: NetworkErrorCause.connectionLost,
+      );
+
+      expect((bare as NtsErrorNetwork).cause, NetworkErrorCause.other);
+      expect(withCause, equals(withCauseCopy));
+      expect(withCause.hashCode, withCauseCopy.hashCode);
+      expect(withCause, isNot(equals(bare)));
+      expect(withCause, isNot(equals(withOtherCause)));
+      expect(bare.toString(), 'NtsError.network(a)');
+      expect(withBackend.toString(), 'NtsError.network(a, backend: platform)');
+      expect(withCause.toString(), 'NtsError.network(a, cause: refused)');
+      expect(
+        withBoth.toString(),
+        'NtsError.network(a, backend: custom, cause: connectionLost)',
+      );
+      expect(
+        NetworkErrorCause.values,
+        hasLength(ffi.NetworkErrorCause.values.length),
       );
     });
 
@@ -4104,7 +4164,10 @@ void main() {
       api.queryScript = [
         const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         _ffiSample(utcUnixMicros: 5_000_000, roundTripMicros: 2000),
-        const ffi.NtsError.network(message: 'eof'),
+        const ffi.NtsError.network(
+          message: 'eof',
+          cause: ffi.NetworkErrorCause.other,
+        ),
         for (var i = 0; i < 5; i++)
           const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
       ];
@@ -4121,7 +4184,10 @@ void main() {
         'public twin', () async {
       api.nextWarm = _ffiWarm(8);
       api.queryScript = [
-        const ffi.NtsError.network(message: 'first'),
+        const ffi.NtsError.network(
+          message: 'first',
+          cause: ffi.NetworkErrorCause.other,
+        ),
         for (var i = 0; i < 6; i++)
           const ffi.NtsError.timeout(phase: ffi.TimeoutPhase.ntp),
         const ffi.NtsError.authentication(message: 'mac stripped'),
@@ -4369,7 +4435,10 @@ void main() {
           '($path)', () async {
         const tls = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.tls);
         const dns = ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsTimeout);
-        const network = ffi.NtsError.network(message: 'refused');
+        const network = ffi.NtsError.network(
+          message: 'refused',
+          cause: ffi.NetworkErrorCause.other,
+        );
         for (final (first, second) in [
           (tls, tls),
           (tls, network),
@@ -4479,7 +4548,10 @@ void main() {
         // variant that has no native counterpart.
         final failures = <Object>[
           const ffi.NtsError.invalidSpec('spec'),
-          const ffi.NtsError.network(message: 'eof'),
+          const ffi.NtsError.network(
+            message: 'eof',
+            cause: ffi.NetworkErrorCause.other,
+          ),
           const ffi.NtsError.keProtocol(message: 'ke'),
           const ffi.NtsError.ntpProtocol(message: 'unsynchronized'),
           const ffi.NtsError.authentication(message: 'tag'),
@@ -7241,7 +7313,10 @@ void main() {
           'does not mask the active error or strand the queue', () async {
         final gate = Completer<void>();
         api.asyncGate = () => gate.future;
-        api.nextThrow = const ffi.NtsError.network(message: 'active error');
+        api.nextThrow = const ffi.NtsError.network(
+          message: 'active error',
+          cause: ffi.NetworkErrorCause.other,
+        );
         final holder = expectLater(
           ntsQuery(spec: spec, bridgeConcurrencyCap: 1),
           throwsA(isA<NtsErrorNetwork>()),
@@ -7915,7 +7990,10 @@ void main() {
       test('a bridge reset while a failing handshake is parked surfaces '
           'as the clock fault, not the handshake error', () async {
         final ctx = StrictClockContext.resolveForTesting();
-        api.nextThrow = const ffi.NtsError.network(message: 'eof');
+        api.nextThrow = const ffi.NtsError.network(
+          message: 'eof',
+          cause: ffi.NetworkErrorCause.other,
+        );
         final parked = Completer<void>();
         api.asyncGate = () => parked.future;
         final call = ntsGetTimeStrict(spec: spec, context: ctx);
@@ -7946,6 +8024,7 @@ void main() {
             api.nextThrow = ffi.NtsError.network(
               message: 'eof',
               trustBackend: attributed ? ffi.TrustBackend.webpkiRoots : null,
+              cause: ffi.NetworkErrorCause.other,
             );
             api.asyncGate = () async {
               api.crateApiNtsNtsClockInvalidate();
@@ -7993,7 +8072,10 @@ void main() {
                   'surfaces as the clock fault, not the query error',
               1,
               ffi.TrustBackend.platform,
-              () => throw const ffi.NtsError.network(message: 'reset by peer'),
+              () => throw const ffi.NtsError.network(
+                message: 'reset by peer',
+                cause: ffi.NetworkErrorCause.other,
+              ),
               TrustBackend.platform,
               StrictClockInvalidationReason.nativeGeneration,
             ),
@@ -8030,6 +8112,7 @@ void main() {
               () => throw const ffi.NtsError.network(
                 message: 'reset by peer',
                 trustBackend: ffi.TrustBackend.webpkiRoots,
+                cause: ffi.NetworkErrorCause.other,
               ),
               TrustBackend.webpkiRoots,
               StrictClockInvalidationReason.nativeGeneration,
@@ -8131,7 +8214,10 @@ void main() {
                 );
               }
             };
-            throw const ffi.NtsError.network(message: 'reset by peer');
+            throw const ffi.NtsError.network(
+              message: 'reset by peer',
+              cause: ffi.NetworkErrorCause.other,
+            );
           },
         ];
         await expectLater(
@@ -8335,7 +8421,10 @@ void main() {
             // reading is strictly above it.
             stale = api.crateApiNtsNtsBoottimeMicros();
             api.suspendOffsetMicros += 1_000;
-            throw const ffi.NtsError.network(message: 'eof');
+            throw const ffi.NtsError.network(
+              message: 'eof',
+              cause: ffi.NetworkErrorCause.other,
+            );
           },
           () => strictSample(stampMicros: stale),
         ];

@@ -181,14 +181,77 @@ impl<'a> Deadline<'a> {
     }
 }
 
+/// Internal network-failure cause shared by the NTS-KE connect/I/O
+/// pipeline and the UDP/NTP layer in `crate::api::nts`. Mirrors the
+/// public `NetworkErrorCause` enum in `crate::api::nts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeNetworkCause {
+    Unreachable,
+    Refused,
+    ConnectionLost,
+    Other,
+}
+
+impl KeNetworkCause {
+    /// Classify a non-DNS socket / transport `io::Error` purely by
+    /// [`std::io::ErrorKind`] (never by parsing error text).
+    #[must_use]
+    pub(crate) fn from_io(err: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match err.kind() {
+            ErrorKind::ConnectionRefused => Self::Refused,
+            ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::AddrNotAvailable => Self::Unreachable,
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof => Self::ConnectionLost,
+            _ => Self::Other,
+        }
+    }
+
+    /// Precedence rank used to pick a deterministic, order-independent
+    /// cause when a multi-address host fails differently across
+    /// candidates: `ConnectionLost > Refused > Unreachable > Other`.
+    ///
+    /// A cause further along the connection lifecycle wins so an
+    /// unreachable address family (such as IPv6 on an IPv4-only link)
+    /// never masks an active refusal or connection drop on a reachable
+    /// family. `DnsFailure` cannot mix with per-address failures
+    /// because DNS runs before the address loop.
+    #[must_use]
+    const fn multi_addr_rank(self) -> u8 {
+        match self {
+            Self::ConnectionLost => 4,
+            Self::Refused => 3,
+            Self::Unreachable => 2,
+            Self::Other => 1,
+        }
+    }
+
+    /// Return `true` when `candidate` should replace `current` under
+    /// multi-address precedence (`ConnectionLost > Refused > Unreachable > Other`,
+    /// preferring `candidate` on ties so single-cause hosts preserve the
+    /// final attempt's diagnostic).
+    #[must_use]
+    pub(crate) const fn should_replace(current: Option<Self>, candidate: Self) -> bool {
+        match current {
+            None => true,
+            Some(prev) => candidate.multi_addr_rank() >= prev.multi_addr_rank(),
+        }
+    }
+}
+
 /// Translate a typed [`DnsError`] from the bounded DNS resolver into
-/// the matching [`KeError::PhaseTimeout`] tag or `KeError::Io`.
+/// the matching [`KeError::PhaseTimeout`] tag or [`KeError::Dns`].
 fn dns_error_to_ke(e: DnsError) -> KeError {
     match e {
         DnsError::SpawnFailed(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsSpawnFailed),
         DnsError::Saturation(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsSaturation),
         DnsError::Timeout(_) => KeError::PhaseTimeout(KeTimeoutPhase::DnsTimeout),
-        DnsError::Io(io_err) => KeError::Io(io_err),
+        DnsError::Io(io_err) => KeError::Dns(io_err),
     }
 }
 
@@ -980,6 +1043,8 @@ impl std::fmt::Debug for KeOutcome {
 
 #[derive(Debug)]
 pub enum KeError {
+    /// DNS lookup failure (or empty address list) before TCP connect.
+    Dns(std::io::Error),
     Io(std::io::Error),
     /// A timeout-shaped failure (`io::ErrorKind::TimedOut` or
     /// `WouldBlock`) tagged with the handshake phase it tripped.
@@ -1255,6 +1320,7 @@ impl From<KeError> for KeFailure {
 impl std::fmt::Display for KeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Dns(e) => write!(f, "DNS error: {e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::PhaseTimeout(p) => write!(f, "NTS-KE timeout in phase {p:?}"),
             Self::ClockFault { fault, generation } => write!(
@@ -2740,6 +2806,16 @@ where
 /// last attempt gets everything that remains, so the deadline is
 /// still the only bound on the total.
 ///
+/// When `addrs` is empty, returns [`KeError::Dns`] so callers classify
+/// it as `DnsFailure` rather than `Unreachable`. When multiple
+/// candidates fail with non-timeout errors, the winning error follows
+/// [`KeNetworkCause::should_replace`]
+/// (`ConnectionLost > Refused > Unreachable > Other`, last wins on
+/// ties). When a final attempt returns `TimedOut`,
+/// `PhaseTimeout(Connect)` is returned if the shared deadline is
+/// exhausted (or no non-timeout error occurred), and otherwise the
+/// highest-precedence non-timeout error is returned.
+///
 /// `connect` is [`TcpStream::connect_timeout`] in production; the
 /// tests inject a fake so a dead address can be simulated without
 /// depending on how the host's network treats an unroutable one.
@@ -2753,8 +2829,15 @@ fn connect_resolved<C>(
 where
     C: FnMut(&SocketAddr, Duration) -> std::io::Result<TcpStream>,
 {
+    if addrs.is_empty() {
+        return Err(KeError::Dns(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {host}:{port}"),
+        )));
+    }
     let addrs = interleave_families(addrs);
-    let mut last_err: Option<std::io::Error> = None;
+    let mut best_io: Option<(KeNetworkCause, std::io::Error)> = None;
+    let mut last_was_timeout = false;
     for (tried, addr) in addrs.iter().enumerate() {
         let remaining = deadline.check_or_timeout(KeTimeoutPhase::Connect)?;
         let left = u32::try_from(addrs.len() - tried).unwrap_or(u32::MAX);
@@ -2764,15 +2847,25 @@ where
         let attempt = if share.is_zero() { remaining } else { share };
         match connect(addr, attempt) {
             Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                last_was_timeout = true;
+            }
+            Err(e) => {
+                last_was_timeout = false;
+                let cause = KeNetworkCause::from_io(&e);
+                if KeNetworkCause::should_replace(best_io.as_ref().map(|(prev, _)| *prev), cause) {
+                    best_io = Some((cause, e));
+                }
+            }
         }
     }
-    Err(connect_error_to_ke(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            format!("no addresses resolved for {host}:{port}"),
-        )
-    })))
+    if last_was_timeout {
+        deadline.check_or_timeout(KeTimeoutPhase::Connect)?;
+    }
+    match best_io {
+        Some((_, e)) => Err(connect_error_to_ke(e)),
+        None => Err(KeError::PhaseTimeout(KeTimeoutPhase::Connect)),
+    }
 }
 
 /// Reorder `addrs` so IPv6 and IPv4 alternate, starting with the

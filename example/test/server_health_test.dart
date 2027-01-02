@@ -28,6 +28,7 @@ import 'package:nts/src/ffi/api/nts.dart'
     as ffi
     show
         ClockFaultStage,
+        NetworkErrorCause,
         NtsClient,
         NtsClockBackend,
         NtsClockFault,
@@ -658,7 +659,13 @@ void main() {
         ffi.NtsError.timeout(phase: ffi.TimeoutPhase.dnsTimeout),
         'Timeout(dnsTimeout)',
       ),
-      (ffi.NtsError.network(message: 'I/O failed'), 'Network'),
+      (
+        ffi.NtsError.network(
+          message: 'I/O failed',
+          cause: ffi.NetworkErrorCause.other,
+        ),
+        'Network',
+      ),
     ]) {
       test('successful warm then repeated query failure: $tag', () async {
         api.queryErrors = List.filled(3, error);

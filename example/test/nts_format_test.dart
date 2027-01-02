@@ -16,6 +16,7 @@ import 'package:nts/nts.dart'
         CryptoPolicy,
         NtsClient,
         NtsDnsPoolStats,
+        NetworkErrorCause,
         NtsError,
         NtsErrorAbiMismatch,
         NtsErrorAuthentication,
@@ -1989,7 +1990,22 @@ void main() {
         'error_type': 'Network',
         'message': 'Network: boom',
         'severity': 'warn',
+        'cause': 'other',
       });
+      expect(
+        jsonError(
+          const NtsError.network(
+            message: 'lookup failed',
+            cause: NetworkErrorCause.dnsFailure,
+          ),
+        ),
+        {
+          'error_type': 'Network',
+          'message': 'Network: lookup failed',
+          'severity': 'warn',
+          'cause': 'dnsFailure',
+        },
+      );
       expect(jsonError(const NtsError.noCookies()), {
         'error_type': 'NoCookies',
         'message': 'NoCookies (server completed KE but issued zero cookies)',
@@ -2034,6 +2050,13 @@ void main() {
           isNot(contains('phase')),
           reason: errorTypeName(err),
         );
+        if (err is! NtsErrorNetwork) {
+          expect(
+            jsonError(err),
+            isNot(contains('cause')),
+            reason: errorTypeName(err),
+          );
+        }
       }
     });
 
