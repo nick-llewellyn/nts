@@ -6357,10 +6357,12 @@ mod trust_and_strict_pq {
 
         let cases = [
             (
+                "expired",
                 TlsError::InvalidCertificate(CertificateError::Expired),
                 Some(CertificateRejectionReason::Expired),
             ),
             (
+                "expired_context",
                 TlsError::InvalidCertificate(CertificateError::ExpiredContext {
                     time: UnixTime::since_unix_epoch(Duration::from_secs(20)),
                     not_after: UnixTime::since_unix_epoch(Duration::from_secs(10)),
@@ -6368,10 +6370,12 @@ mod trust_and_strict_pq {
                 Some(CertificateRejectionReason::Expired),
             ),
             (
+                "not_yet_valid",
                 TlsError::InvalidCertificate(CertificateError::NotValidYet),
                 Some(CertificateRejectionReason::NotYetValid),
             ),
             (
+                "not_yet_valid_context",
                 TlsError::InvalidCertificate(CertificateError::NotValidYetContext {
                     time: UnixTime::since_unix_epoch(Duration::from_secs(5)),
                     not_before: UnixTime::since_unix_epoch(Duration::from_secs(10)),
@@ -6379,14 +6383,17 @@ mod trust_and_strict_pq {
                 Some(CertificateRejectionReason::NotYetValid),
             ),
             (
+                "unknown_issuer",
                 TlsError::InvalidCertificate(CertificateError::UnknownIssuer),
                 Some(CertificateRejectionReason::UnknownIssuer),
             ),
             (
+                "not_valid_for_name",
                 TlsError::InvalidCertificate(CertificateError::NotValidForName),
                 Some(CertificateRejectionReason::NameMismatch),
             ),
             (
+                "not_valid_for_name_context",
                 TlsError::InvalidCertificate(CertificateError::NotValidForNameContext {
                     expected: ServerName::try_from("example.com").expect("valid server name"),
                     presented: vec!["other.example".into()],
@@ -6394,39 +6401,52 @@ mod trust_and_strict_pq {
                 Some(CertificateRejectionReason::NameMismatch),
             ),
             (
+                "revoked",
                 TlsError::InvalidCertificate(CertificateError::Revoked),
                 Some(CertificateRejectionReason::Revoked),
             ),
             (
+                "bad_encoding",
                 TlsError::InvalidCertificate(CertificateError::BadEncoding),
                 Some(CertificateRejectionReason::Other),
             ),
             (
+                "handshake_failure",
                 TlsError::AlertReceived(AlertDescription::HandshakeFailure),
                 None,
             ),
-            (TlsError::FailedToGetCurrentTime, None),
+            (
+                "failed_to_get_current_time",
+                TlsError::FailedToGetCurrentTime,
+                None,
+            ),
         ];
 
-        for (tls_err, expected) in cases {
-            match NtsError::from(KeError::Tls(tls_err.clone())) {
+        for (label, tls_err, expected) in cases {
+            match NtsError::from(KeError::Tls(tls_err)) {
                 NtsError::KeProtocol { cert_reason, .. } => {
-                    assert_eq!(cert_reason, expected, "tls_err={tls_err:?}");
+                    assert_eq!(cert_reason, expected, "{label}");
                 }
-                other => panic!("expected KeProtocol for {tls_err:?}, got {other:?}"),
+                _ => panic!("{label}: expected KeProtocol"),
             }
         }
 
-        for non_cert in [
-            NtsError::from(KeError::UnsupportedAead(99)),
-            NtsError::from(KeError::MissingAead),
-            NtsError::from(NtpError::Aead(AeadError::UnsupportedAlgorithm(99))),
+        for (label, err) in [
+            (
+                "unsupported_aead",
+                NtsError::from(KeError::UnsupportedAead(99)),
+            ),
+            ("missing_aead", NtsError::from(KeError::MissingAead)),
+            (
+                "unsupported_aead_ntp",
+                NtsError::from(NtpError::Aead(AeadError::UnsupportedAlgorithm(99))),
+            ),
         ] {
-            match non_cert {
+            match err {
                 NtsError::KeProtocol { cert_reason, .. } => {
-                    assert_eq!(cert_reason, None);
+                    assert_eq!(cert_reason, None, "{label}");
                 }
-                other => panic!("expected KeProtocol for non-cert error, got {other:?}"),
+                _ => panic!("{label}: expected KeProtocol"),
             }
         }
     }
