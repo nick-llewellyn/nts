@@ -108,6 +108,7 @@ void main() {
           ffi.NtsError.network(
             message: 'delayed failure',
             trustBackend: known ? ffi.TrustBackend.platform : null,
+            cause: ffi.NetworkErrorCause.other,
           ),
         );
         await tester.pumpAndSettle();

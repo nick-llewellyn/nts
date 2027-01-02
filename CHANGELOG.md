@@ -211,6 +211,17 @@ tarball.
 
 ### Added
 
+- `NtsErrorNetwork.cause` holds a typed `NetworkErrorCause`
+  (`dnsFailure`, `unreachable`, `refused`, `connectionLost`, `other`)
+  mapped from the failing step (`dnsFailure` for DNS errors or empty
+  address lists) and `std::io::ErrorKind` rather than message text,
+  while preserving existing diagnostic messages. On both TCP and UDP,
+  when a host with multiple addresses fails differently across
+  candidates, the winning cause follows
+  `connectionLost > refused > unreachable > other` (ties take the final
+  attempt; `dnsFailure` runs before the address loop). Diagnostic hint
+  only — does not prove the device is offline
+  ([#563](https://github.com/nick-llewellyn/nts/pull/563)).
 - `NtsErrorKeProtocol.certReason` holds a typed
   `CertificateRejectionReason` (`expired`, `notYetValid`,
   `unknownIssuer`, `nameMismatch`, `revoked`, `other`) when `rustls`

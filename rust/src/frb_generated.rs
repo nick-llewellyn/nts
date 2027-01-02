@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -400566969;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1661320926;
 
 // Section: executor
 
@@ -881,14 +881,14 @@ fn wire__crate__api__nts__nts_boottime_micros_impl(
         },
     )
 }
-fn wire__crate__api__nts__nts_bridge_abi_v14_r2_impl(
+fn wire__crate__api__nts__nts_bridge_abi_v14_r3_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "nts_bridge_abi_v14_r2",
+            debug_name: "nts_bridge_abi_v14_r3",
             port: None,
             mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
         },
@@ -904,7 +904,7 @@ fn wire__crate__api__nts__nts_bridge_abi_v14_r2_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>(crate::api::nts::nts_bridge_abi_v14_r2())?;
+                let output_ok = Ok::<_, ()>(crate::api::nts::nts_bridge_abi_v14_r3())?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -1330,6 +1330,21 @@ impl SseDecode for Vec<u8> {
     }
 }
 
+impl SseDecode for crate::api::nts::NetworkErrorCause {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::nts::NetworkErrorCause::DnsFailure,
+            1 => crate::api::nts::NetworkErrorCause::Unreachable,
+            2 => crate::api::nts::NetworkErrorCause::Refused,
+            3 => crate::api::nts::NetworkErrorCause::ConnectionLost,
+            4 => crate::api::nts::NetworkErrorCause::Other,
+            _ => unreachable!("Invalid variant for NetworkErrorCause: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::nts::NtsClockBackend {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1447,9 +1462,11 @@ impl SseDecode for crate::api::nts::NtsError {
                 let mut var_message = <String>::sse_decode(deserializer);
                 let mut var_trustBackend =
                     <Option<crate::api::nts::TrustBackend>>::sse_decode(deserializer);
+                let mut var_cause = <crate::api::nts::NetworkErrorCause>::sse_decode(deserializer);
                 return crate::api::nts::NtsError::Network {
                     message: var_message,
                     trust_backend: var_trustBackend,
+                    cause: var_cause,
                 };
             }
             2 => {
@@ -1900,7 +1917,7 @@ fn pde_ffi_dispatcher_sync_impl(
             wire__crate__api__nts__NtsWorkerBudget_pending_micros_impl(ptr, rust_vec_len, data_len)
         }
         18 => wire__crate__api__nts__nts_boottime_micros_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__nts__nts_bridge_abi_v14_r2_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__nts__nts_bridge_abi_v14_r3_impl(ptr, rust_vec_len, data_len),
         20 => wire__crate__api__nts__nts_clock_descriptor_impl(ptr, rust_vec_len, data_len),
         21 => wire__crate__api__nts__nts_clock_invalidate_impl(ptr, rust_vec_len, data_len),
         22 => wire__crate__api__nts__nts_dns_pool_stats_impl(ptr, rust_vec_len, data_len),
@@ -2009,6 +2026,30 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::nts::CryptoPolicy>
     for crate::api::nts::CryptoPolicy
 {
     fn into_into_dart(self) -> crate::api::nts::CryptoPolicy {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::nts::NetworkErrorCause {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::DnsFailure => 0.into_dart(),
+            Self::Unreachable => 1.into_dart(),
+            Self::Refused => 2.into_dart(),
+            Self::ConnectionLost => 3.into_dart(),
+            Self::Other => 4.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::nts::NetworkErrorCause
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::nts::NetworkErrorCause>
+    for crate::api::nts::NetworkErrorCause
+{
+    fn into_into_dart(self) -> crate::api::nts::NetworkErrorCause {
         self
     }
 }
@@ -2149,10 +2190,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::nts::NtsError {
             crate::api::nts::NtsError::Network {
                 message,
                 trust_backend,
+                cause,
             } => [
                 1.into_dart(),
                 message.into_into_dart().into_dart(),
                 trust_backend.into_into_dart().into_dart(),
+                cause.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::nts::NtsError::KeProtocol {
@@ -2635,6 +2678,25 @@ impl SseEncode for Vec<u8> {
     }
 }
 
+impl SseEncode for crate::api::nts::NetworkErrorCause {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::nts::NetworkErrorCause::DnsFailure => 0,
+                crate::api::nts::NetworkErrorCause::Unreachable => 1,
+                crate::api::nts::NetworkErrorCause::Refused => 2,
+                crate::api::nts::NetworkErrorCause::ConnectionLost => 3,
+                crate::api::nts::NetworkErrorCause::Other => 4,
+                _ => {
+                    unimplemented!("flutter_rust_bridge generated codec: unexpected enum variant tag in SSE wire format");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::nts::NtsClockBackend {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2735,10 +2797,12 @@ impl SseEncode for crate::api::nts::NtsError {
             crate::api::nts::NtsError::Network {
                 message,
                 trust_backend,
+                cause,
             } => {
                 <i32>::sse_encode(1, serializer);
                 <String>::sse_encode(message, serializer);
                 <Option<crate::api::nts::TrustBackend>>::sse_encode(trust_backend, serializer);
+                <crate::api::nts::NetworkErrorCause>::sse_encode(cause, serializer);
             }
             crate::api::nts::NtsError::KeProtocol {
                 message,

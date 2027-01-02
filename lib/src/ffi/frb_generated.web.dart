@@ -125,6 +125,9 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  NetworkErrorCause dco_decode_network_error_cause(dynamic raw);
+
+  @protected
   NtsClockBackend dco_decode_nts_clock_backend(dynamic raw);
 
   @protected
@@ -305,6 +308,11 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  NetworkErrorCause sse_decode_network_error_cause(
+    SseDeserializer deserializer,
+  );
 
   @protected
   NtsClockBackend sse_decode_nts_clock_backend(SseDeserializer deserializer);
@@ -523,6 +531,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_network_error_cause(
+    NetworkErrorCause self,
     SseSerializer serializer,
   );
 

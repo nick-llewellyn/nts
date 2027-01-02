@@ -137,14 +137,25 @@ CertificateRejectionReason _publicCertReason(
   ffi.CertificateRejectionReason.other => CertificateRejectionReason.other,
 };
 
+NetworkErrorCause _publicNetworkCause(ffi.NetworkErrorCause cause) =>
+    switch (cause) {
+      ffi.NetworkErrorCause.dnsFailure => NetworkErrorCause.dnsFailure,
+      ffi.NetworkErrorCause.unreachable => NetworkErrorCause.unreachable,
+      ffi.NetworkErrorCause.refused => NetworkErrorCause.refused,
+      ffi.NetworkErrorCause.connectionLost => NetworkErrorCause.connectionLost,
+      ffi.NetworkErrorCause.other => NetworkErrorCause.other,
+    };
+
 NtsError _publicError(ffi.NtsError err) => switch (err) {
   ffi.NtsError_InvalidSpec(:final field0) => NtsError.invalidSpec(
     message: field0,
   ),
-  ffi.NtsError_Network(:final message, :final trustBackend) => NtsError.network(
-    message: message,
-    trustBackend: _maybePublicTrustBackend(trustBackend),
-  ),
+  ffi.NtsError_Network(:final message, :final trustBackend, :final cause) =>
+    NtsError.network(
+      message: message,
+      trustBackend: _maybePublicTrustBackend(trustBackend),
+      cause: _publicNetworkCause(cause),
+    ),
   ffi.NtsError_KeProtocol(
     :final message,
     :final trustBackend,

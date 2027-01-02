@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'nts.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `admit`, `after`, `android_platform_init_ready`, `arm_read`, `arm_write`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `cert_rejection_reason`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `classify_waiter_outcome`, `clear`, `clock_fault`, `complete`, `complete`, `completed_cache_only`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `for_install`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_live_at`, `lock_recover`, `log_cookie_drops`, `log_ke_warnings`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_lookup_host`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `publish`, `receive`, `remaining_or_timeout`, `remaining`, `remaining`, `resolve_ntp_host`, `retire_on_android_platform_init`, `revalidated_draw`, `run_leader_handshake`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_trust_backend`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CallBudget`, `HandshakeMeta`, `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NoReply`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SentRequest`, `SessionKey`, `SessionTable`, `Session`, `SlotFailureKind`, `SlotSuccess`, `UdpBindOutcome`, `UdpDeadline`, `VerifiedReply`, `WaiterOutcome`, `WarmCookiesResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
+// These functions are ignored because they are not marked as `pub`: `admit`, `after`, `android_platform_init_ready`, `arm_read`, `arm_write`, `at`, `bind_connected_udp_using`, `build_query_context`, `can_join_as_successor`, `cert_rejection_reason`, `checkout_with_policy_and_android_init`, `checkout`, `classify_ke_failure`, `classify_waiter_outcome`, `clear`, `clock_fault`, `complete`, `complete`, `completed_cache_only`, `connect_udp_addr`, `connect_udp_candidates`, `cookies_remaining`, `counter_to_i64`, `default_nts_client`, `deposit_cookies`, `effective_dns_concurrency_cap`, `effective_timeout`, `elect_or_join`, `establish_session_with_handshake`, `establish_session`, `evict_session`, `for_install`, `fresh_request_uid_and_nonce`, `from_handshake`, `from_slot_ok`, `handshake_policy`, `invalidate`, `is_live_at`, `lock_recover`, `log_cookie_drops`, `log_ke_warnings`, `new`, `new`, `new`, `new`, `new`, `next_session_generation`, `no_attempt_deadline`, `non_retriable`, `note_unique_id`, `note`, `ntp64_to_unix_micros`, `ntp_lookup_host`, `ntp_short_signed_to_micros`, `ntp_short_to_micros`, `nts_query_inner_using`, `nts_query_inner`, `nts_warm_cookies_inner`, `on_wire_statistics`, `pre_epoch_fallback_ntp64`, `pre_epoch_token_ntp64`, `prune_sessions`, `prune`, `publish`, `receive`, `remaining_or_timeout`, `remaining`, `remaining`, `resolve_ntp_host`, `retire_on_android_platform_init`, `revalidated_draw`, `run_leader_handshake`, `session_key`, `system_time_to_ntp64`, `unix_duration_to_ntp64`, `validate_verification_time`, `validate`, `wait_until`, `waiter_timeout_phase`, `warm_cookies_with_policy_and_android_init`, `warm_cookies`, `with_pre_android_init`, `with_trust_backend`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CallBudget`, `HandshakeMeta`, `HandshakePolicy`, `HandshakeSlotErr`, `HandshakeSlotOk`, `HandshakeSlot`, `LeaderGuard`, `NoReply`, `NtpAddress`, `QueryContext`, `Role`, `SeenUidCache`, `SentRequest`, `SessionKey`, `SessionTable`, `Session`, `SlotFailureKind`, `SlotSuccess`, `UdpAttemptFailure`, `UdpBindOutcome`, `UdpDeadline`, `VerifiedReply`, `WaiterOutcome`, `WarmCookiesResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`, `hash`
 
 /// Snapshot the bounded DNS resolver pool counters. Reads five atomics
 /// with `Relaxed` ordering; the snapshot is intended for
@@ -244,9 +244,9 @@ Future<NtsTimeSample> ntsQuery({
   verificationTime: verificationTime,
 );
 
-/// Bridge ABI epoch marker for revision 2 of the 14.0 wire layout,
-/// which adds `kiss_code` to [NtsError.ntpProtocol] and
-/// `cert_reason` to [NtsError.keProtocol].
+/// Bridge ABI epoch marker for revision 3 of the 14.0 wire layout,
+/// which adds `kiss_code` to [NtsError.ntpProtocol], `cert_reason`
+/// to [NtsError.keProtocol], and `cause` to [NtsError.network].
 ///
 /// FRB's `FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH` hashes exported
 /// function names, not parameter, struct or enum layouts, so a field
@@ -258,8 +258,8 @@ Future<NtsTimeSample> ntsQuery({
 /// type that crosses the bridge changes layout and no exported function
 /// is added, removed or renamed. It was first exported in 13.0, when the
 /// verification timestamps became the tagged [VerificationTime] enum.
-int ntsBridgeAbiV14R2() =>
-    NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14R2();
+int ntsBridgeAbiV14R3() =>
+    NtsRustLib.instance.api.crateApiNtsNtsBridgeAbiV14R3();
 
 /// Force a fresh NTS-KE handshake against `spec` and return the
 /// cookie count along with the per-phase wall-clock breakdown.
@@ -572,6 +572,40 @@ enum CryptoPolicy {
   strictPostQuantum,
 }
 
+/// Typed diagnostic cause of an `NtsError::Network` failure.
+///
+/// Carried on `NtsError::Network` as `cause` (Dart:
+/// `NtsErrorNetwork.cause`). Mapped from the failing step (`DnsFailure`
+/// for DNS errors or empty resolved address lists) and
+/// `std::io::ErrorKind` — never by parsing error message text.
+///
+/// **Multi-address winner rule (TCP and UDP):** when a host resolves to
+/// multiple addresses that fail differently, the winning cause follows
+/// `ConnectionLost > Refused > Unreachable > Other` (ties take the
+/// final attempt). `DnsFailure` cannot mix with per-address failures
+/// because DNS runs before the address loop.
+///
+/// **Diagnostic hint only — does not prove the device is offline:** a
+/// DNS failure can reflect a missing domain or broken resolver rather
+/// than lost connectivity, and an on-path attacker or firewall can
+/// induce any of these causes.
+enum NetworkErrorCause {
+  /// DNS lookup failed or returned no addresses.
+  dnsFailure,
+
+  /// Destination host or network was unreachable.
+  unreachable,
+
+  /// Connection attempt was actively refused.
+  refused,
+
+  /// An established or in-progress connection dropped or reset.
+  connectionLost,
+
+  /// Any other socket or transport failure.
+  other,
+}
+
 /// Native suspend-inclusive clock source family, as reported on a
 /// [NtsStrictClockReading] and in the [NtsClockDescriptor].
 ///
@@ -823,6 +857,10 @@ sealed class NtsError with _$NtsError implements FrbException {
   const factory NtsError.network({
     required String message,
     TrustBackend? trustBackend,
+
+    /// Typed diagnostic cause of the network failure.
+    /// Diagnostic hint only — does not prove the device is offline.
+    required NetworkErrorCause cause,
   }) = NtsError_Network;
 
   /// TLS handshake or NTS-KE record exchange failed.
