@@ -211,6 +211,17 @@ tarball.
 
 ### Added
 
+- `NtsErrorKeProtocol.certReason` holds a typed
+  `CertificateRejectionReason` (`expired`, `notYetValid`,
+  `unknownIssuer`, `nameMismatch`, `revoked`, `other`) when `rustls`
+  rejected the server certificate during NTS-KE, and `null` for other
+  `keProtocol` failures. Mapped from `rustls::Error::InvalidCertificate`
+  rather than message text. Platform verifiers report less than
+  `webpki` on some OSes (Apple's `Security.framework` via
+  `rustls-platform-verifier` 0.7.1 does not separate expiry or
+  not-yet-valid verdicts and reports `other`). Because a rejected
+  certificate is unauthenticated, `certReason` is a diagnostic hint
+  only and never evidence of the current time.
 - `NtsErrorNtpProtocol.kissCode` holds the server's kiss code (`RATE`,
   `DENY`, `RSTR`, `NTSN` and others) when it refused the request, and is
   `null` otherwise. `NtsSyncedTime.kissCode` and

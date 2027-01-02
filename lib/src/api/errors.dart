@@ -163,6 +163,54 @@ enum ClockFaultStage {
   projection,
 }
 
+/// Typed reason a TLS server certificate was rejected during NTS-KE.
+///
+/// Carried on [NtsErrorKeProtocol.certReason] when `rustls` rejects the
+/// peer certificate (`rustls::Error::InvalidCertificate`); `null` for
+/// every other [NtsError.keProtocol] failure (TLS alerts, record errors,
+/// time errors, NTS-KE framing or negotiation violations). Mapped from
+/// the typed `rustls::CertificateError` variant, never from message
+/// text. New in 14.0.
+///
+/// **Unauthenticated diagnostic only:** a rejected certificate has not
+/// been authenticated — any on-path peer can present an expired,
+/// not-yet-valid, untrusted, mismatched, or revoked certificate. Treat
+/// this value strictly as a hint for diagnostics and user-facing
+/// messages, never as evidence of the current time or proof of
+/// interception.
+///
+/// **Platform verifier reporting differs by backend:**
+/// - `TrustMode.bundledOnly` and `TrustMode.custom` (and Linux
+///   platform mode), which use `webpki`, distinguish all six variants.
+/// - Android's package verifier (plus Rust hostname checking) reports
+///   [expired], [notYetValid], [unknownIssuer], [nameMismatch],
+///   [revoked], and [other].
+/// - Apple (`Security.framework` via `rustls-platform-verifier` 0.7.1)
+///   does not separate expired or not-yet-valid verdicts and reports
+///   [other] when the OS does not classify a rejection.
+/// - Windows and other platform verifiers report only the reasons the
+///   underlying OS verifier distinguishes, and [other] otherwise.
+enum CertificateRejectionReason {
+  /// Server certificate is past its `notAfter` validity bound.
+  expired,
+
+  /// Server certificate is before its `notBefore` validity bound.
+  notYetValid,
+
+  /// Server certificate chain did not anchor to a trusted issuer.
+  unknownIssuer,
+
+  /// Server certificate did not match the requested host name or IP.
+  nameMismatch,
+
+  /// Server certificate was reported as revoked.
+  revoked,
+
+  /// Certificate rejection whose cause is outside the variants above
+  /// or was not distinguished by the platform verifier.
+  other,
+}
+
 /// Failure surface for `ntsQuery` and `ntsWarmCookies`.
 ///
 /// Sealed: every concrete instance is one of the eleven variants
@@ -202,11 +250,15 @@ sealed class NtsError implements Exception {
   /// [CryptoPolicy.strictPostQuantum]), post-handshake TLS record
   /// errors, and TLS-time errors (`FailedToGetCurrentTime`), in
   /// addition to NTS-KE record violations. Earlier releases surfaced
-  /// those TLS stream failures as [NtsError.network]. See
-  /// [NtsError.network] for `trustBackend` semantics.
+  /// those TLS stream failures as [NtsError.network]. When `rustls`
+  /// rejects the server certificate, [NtsErrorKeProtocol.certReason]
+  /// carries the typed [CertificateRejectionReason] (diagnostic hint
+  /// only — unauthenticated and never evidence of the current time).
+  /// See [NtsError.network] for `trustBackend` semantics.
   const factory NtsError.keProtocol({
     required String message,
     TrustBackend? trustBackend,
+    CertificateRejectionReason? certReason,
   }) = NtsErrorKeProtocol;
 
   /// NTPv4 packet parsing or extension validation failed, or the server
@@ -443,24 +495,44 @@ final class NtsErrorKeProtocol extends NtsError {
   /// fired, or `null` if the failure pre-dated config construction.
   final TrustBackend? trustBackend;
 
+  /// Typed reason when `rustls` rejected the server certificate, or
+  /// `null` for every other `KeProtocol` failure. New in 14.0.
+  ///
+  /// Diagnostic hint only: a rejected certificate is unauthenticated
+  /// and anyone on the path can present one, so never treat this as
+  /// evidence of the current time. See [CertificateRejectionReason]
+  /// for platform-verifier differences.
+  final CertificateRejectionReason? certReason;
+
   /// Construct a `KeProtocol` variant.
-  const NtsErrorKeProtocol({required this.message, this.trustBackend})
-    : super._();
+  const NtsErrorKeProtocol({
+    required this.message,
+    this.trustBackend,
+    this.certReason,
+  }) : super._();
 
   @override
-  int get hashCode => Object.hash(NtsErrorKeProtocol, message, trustBackend);
+  int get hashCode =>
+      Object.hash(NtsErrorKeProtocol, message, trustBackend, certReason);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is NtsErrorKeProtocol &&
           message == other.message &&
-          trustBackend == other.trustBackend);
+          trustBackend == other.trustBackend &&
+          certReason == other.certReason);
 
   @override
-  String toString() => trustBackend == null
-      ? 'NtsError.keProtocol($message)'
-      : 'NtsError.keProtocol($message, backend: ${trustBackend!.name})';
+  String toString() {
+    final extras = <String>[
+      if (trustBackend != null) 'backend: ${trustBackend!.name}',
+      if (certReason != null) 'certReason: ${certReason!.name}',
+    ];
+    return extras.isEmpty
+        ? 'NtsError.keProtocol($message)'
+        : 'NtsError.keProtocol($message, ${extras.join(', ')})';
+  }
 }
 
 /// Variant: NTPv4 packet parsing or extension validation failed, or the

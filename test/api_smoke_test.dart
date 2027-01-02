@@ -1930,6 +1930,37 @@ void main() {
             const ffi.NtsError.keProtocol(message: 'tls'),
             const NtsError.keProtocol(message: 'tls'),
           ),
+          for (final (ffiReason, publicReason) in [
+            (null, null),
+            (
+              ffi.CertificateRejectionReason.expired,
+              CertificateRejectionReason.expired,
+            ),
+            (
+              ffi.CertificateRejectionReason.notYetValid,
+              CertificateRejectionReason.notYetValid,
+            ),
+            (
+              ffi.CertificateRejectionReason.unknownIssuer,
+              CertificateRejectionReason.unknownIssuer,
+            ),
+            (
+              ffi.CertificateRejectionReason.nameMismatch,
+              CertificateRejectionReason.nameMismatch,
+            ),
+            (
+              ffi.CertificateRejectionReason.revoked,
+              CertificateRejectionReason.revoked,
+            ),
+            (
+              ffi.CertificateRejectionReason.other,
+              CertificateRejectionReason.other,
+            ),
+          ])
+            (
+              ffi.NtsError.keProtocol(message: 'cert', certReason: ffiReason),
+              NtsError.keProtocol(message: 'cert', certReason: publicReason),
+            ),
           (
             const ffi.NtsError.ntpProtocol(message: 'kod', kissCode: 'RATE'),
             const NtsError.ntpProtocol(message: 'kod', kissCode: 'RATE'),
@@ -2760,6 +2791,54 @@ void main() {
         expect(a == 'a', isFalse);
         expect(a.toString(), str);
       }
+    });
+
+    test('NtsError.keProtocol: certReason equality, hashCode, and '
+        'toString', () {
+      const bare = NtsError.keProtocol(message: 'a');
+      const withBackend = NtsError.keProtocol(
+        message: 'a',
+        trustBackend: TrustBackend.platform,
+      );
+      const withReason = NtsError.keProtocol(
+        message: 'a',
+        certReason: CertificateRejectionReason.expired,
+      );
+      const withReasonCopy = NtsError.keProtocol(
+        message: 'a',
+        certReason: CertificateRejectionReason.expired,
+      );
+      const withOtherReason = NtsError.keProtocol(
+        message: 'a',
+        certReason: CertificateRejectionReason.unknownIssuer,
+      );
+      const withBoth = NtsError.keProtocol(
+        message: 'a',
+        trustBackend: TrustBackend.custom,
+        certReason: CertificateRejectionReason.nameMismatch,
+      );
+
+      expect(withReason, equals(withReasonCopy));
+      expect(withReason.hashCode, withReasonCopy.hashCode);
+      expect(withReason, isNot(equals(bare)));
+      expect(withReason, isNot(equals(withOtherReason)));
+      expect(bare.toString(), 'NtsError.keProtocol(a)');
+      expect(
+        withBackend.toString(),
+        'NtsError.keProtocol(a, backend: platform)',
+      );
+      expect(
+        withReason.toString(),
+        'NtsError.keProtocol(a, certReason: expired)',
+      );
+      expect(
+        withBoth.toString(),
+        'NtsError.keProtocol(a, backend: custom, certReason: nameMismatch)',
+      );
+      expect(
+        CertificateRejectionReason.values,
+        hasLength(ffi.CertificateRejectionReason.values.length),
+      );
     });
 
     test('NtsError.timeout: factory→subclass, ==, hashCode, '

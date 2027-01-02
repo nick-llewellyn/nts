@@ -197,6 +197,72 @@ impl From<KeTimeoutPhase> for TimeoutPhase {
     }
 }
 
+/// Typed reason a TLS server certificate was rejected during NTS-KE.
+///
+/// Carried on `NtsError::KeProtocol` as `cert_reason` (Dart:
+/// `NtsErrorKeProtocol.certReason`) when `rustls` rejects the peer
+/// certificate (`rustls::Error::InvalidCertificate`); `None` for every
+/// other `KeProtocol` failure (TLS alerts, record errors, time errors,
+/// NTS-KE framing/negotiation violations). Mapped from the typed
+/// `rustls::CertificateError` variant, never from error message text.
+///
+/// **Unauthenticated diagnostic only:** a rejected certificate has not
+/// been authenticated — any on-path peer can present an expired,
+/// not-yet-valid, untrusted, mismatched, or revoked certificate. Treat
+/// this value strictly as a hint for diagnostics and user-facing
+/// messages, never as evidence of the current time or proof of
+/// interception.
+///
+/// **Platform verifier reporting differs by backend:**
+/// - `TrustMode::BundledOnly` and `TrustMode::Custom` (and Linux
+///   platform mode), which use `webpki`, distinguish all six variants.
+/// - Android's package verifier (plus Rust hostname checking) reports
+///   `Expired`, `NotYetValid`, `UnknownIssuer`, `NameMismatch`,
+///   `Revoked`, and `Other`.
+/// - Apple (`Security.framework` via `rustls-platform-verifier` 0.7.1)
+///   does not separate expired or not-yet-valid verdicts and reports
+///   `Other` when the OS does not classify a rejection.
+/// - Windows and other platform verifiers report only the reasons the
+///   underlying OS verifier distinguishes, and `Other` otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateRejectionReason {
+    /// Server certificate is past its `notAfter` validity bound.
+    Expired,
+    /// Server certificate is before its `notBefore` validity bound.
+    NotYetValid,
+    /// Server certificate chain did not anchor to a trusted issuer.
+    UnknownIssuer,
+    /// Server certificate did not match the requested host name or IP.
+    NameMismatch,
+    /// Server certificate was reported as revoked.
+    Revoked,
+    /// Certificate rejection whose cause is outside the variants above
+    /// or was not distinguished by the platform verifier.
+    Other,
+}
+
+fn cert_rejection_reason(err: &rustls::Error) -> Option<CertificateRejectionReason> {
+    let rustls::Error::InvalidCertificate(cert_err) = err else {
+        return None;
+    };
+    Some(match cert_err {
+        rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. } => {
+            CertificateRejectionReason::Expired
+        }
+        rustls::CertificateError::NotValidYet
+        | rustls::CertificateError::NotValidYetContext { .. } => {
+            CertificateRejectionReason::NotYetValid
+        }
+        rustls::CertificateError::UnknownIssuer => CertificateRejectionReason::UnknownIssuer,
+        rustls::CertificateError::NotValidForName
+        | rustls::CertificateError::NotValidForNameContext { .. } => {
+            CertificateRejectionReason::NameMismatch
+        }
+        rustls::CertificateError::Revoked => CertificateRejectionReason::Revoked,
+        _ => CertificateRejectionReason::Other,
+    })
+}
+
 /// Microsecond-resolution wall-clock breakdown of a successful
 /// `nts_query` (Dart: `ntsQuery`) or `nts_warm_cookies`
 /// (Dart: `ntsWarmCookies`) call, surfaced on the `phase_timings`
@@ -1537,6 +1603,11 @@ pub enum NtsError {
     KeProtocol {
         message: String,
         trust_backend: Option<TrustBackend>,
+        /// Typed reason when `rustls` rejected the server certificate
+        /// (`InvalidCertificate`), `None` for every other failure.
+        /// Diagnostic hint only — a rejected certificate is
+        /// unauthenticated and is never evidence of the current time.
+        cert_reason: Option<CertificateRejectionReason>,
     },
     /// NTPv4 packet parsing or extension validation failed.
     NtpProtocol {
@@ -1722,6 +1793,7 @@ impl From<KeError> for NtsError {
                 trust_backend: None,
             },
             KeError::Tls(t) => Self::KeProtocol {
+                cert_reason: cert_rejection_reason(&t),
                 message: format!("TLS: {t}"),
                 trust_backend: None,
             },
@@ -1750,6 +1822,7 @@ impl From<KeError> for NtsError {
             other => Self::KeProtocol {
                 message: other.to_string(),
                 trust_backend: None,
+                cert_reason: None,
             },
         }
     }
@@ -1785,6 +1858,7 @@ impl From<NtpError> for NtsError {
                     return Self::KeProtocol {
                         message: a.to_string(),
                         trust_backend: None,
+                        cert_reason: None,
                     };
                 }
                 // Pre-tag input-shape failures (such as a malformed wire

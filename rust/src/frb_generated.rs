@@ -1239,6 +1239,22 @@ impl SseDecode for bool {
     }
 }
 
+impl SseDecode for crate::api::nts::CertificateRejectionReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::nts::CertificateRejectionReason::Expired,
+            1 => crate::api::nts::CertificateRejectionReason::NotYetValid,
+            2 => crate::api::nts::CertificateRejectionReason::UnknownIssuer,
+            3 => crate::api::nts::CertificateRejectionReason::NameMismatch,
+            4 => crate::api::nts::CertificateRejectionReason::Revoked,
+            5 => crate::api::nts::CertificateRejectionReason::Other,
+            _ => unreachable!("Invalid variant for CertificateRejectionReason: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::nts::ClockFaultStage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1440,9 +1456,12 @@ impl SseDecode for crate::api::nts::NtsError {
                 let mut var_message = <String>::sse_decode(deserializer);
                 let mut var_trustBackend =
                     <Option<crate::api::nts::TrustBackend>>::sse_decode(deserializer);
+                let mut var_certReason =
+                    <Option<crate::api::nts::CertificateRejectionReason>>::sse_decode(deserializer);
                 return crate::api::nts::NtsError::KeProtocol {
                     message: var_message,
                     trust_backend: var_trustBackend,
+                    cert_reason: var_certReason,
                 };
             }
             3 => {
@@ -1627,6 +1646,19 @@ impl SseDecode for Option<String> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<String>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::nts::CertificateRejectionReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::nts::CertificateRejectionReason>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -1911,6 +1943,31 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<NtsWorkerBudget>> for NtsWorke
 }
 
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::nts::CertificateRejectionReason {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Expired => 0.into_dart(),
+            Self::NotYetValid => 1.into_dart(),
+            Self::UnknownIssuer => 2.into_dart(),
+            Self::NameMismatch => 3.into_dart(),
+            Self::Revoked => 4.into_dart(),
+            Self::Other => 5.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::nts::CertificateRejectionReason
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::nts::CertificateRejectionReason>
+    for crate::api::nts::CertificateRejectionReason
+{
+    fn into_into_dart(self) -> crate::api::nts::CertificateRejectionReason {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::nts::ClockFaultStage {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -2101,10 +2158,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::nts::NtsError {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => [
                 2.into_dart(),
                 message.into_into_dart().into_dart(),
                 trust_backend.into_into_dart().into_dart(),
+                cert_reason.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::nts::NtsError::NtpProtocol {
@@ -2477,6 +2536,26 @@ impl SseEncode for bool {
     }
 }
 
+impl SseEncode for crate::api::nts::CertificateRejectionReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::nts::CertificateRejectionReason::Expired => 0,
+                crate::api::nts::CertificateRejectionReason::NotYetValid => 1,
+                crate::api::nts::CertificateRejectionReason::UnknownIssuer => 2,
+                crate::api::nts::CertificateRejectionReason::NameMismatch => 3,
+                crate::api::nts::CertificateRejectionReason::Revoked => 4,
+                crate::api::nts::CertificateRejectionReason::Other => 5,
+                _ => {
+                    unimplemented!("flutter_rust_bridge generated codec: unexpected enum variant tag in SSE wire format");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::nts::ClockFaultStage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2664,10 +2743,15 @@ impl SseEncode for crate::api::nts::NtsError {
             crate::api::nts::NtsError::KeProtocol {
                 message,
                 trust_backend,
+                cert_reason,
             } => {
                 <i32>::sse_encode(2, serializer);
                 <String>::sse_encode(message, serializer);
                 <Option<crate::api::nts::TrustBackend>>::sse_encode(trust_backend, serializer);
+                <Option<crate::api::nts::CertificateRejectionReason>>::sse_encode(
+                    cert_reason,
+                    serializer,
+                );
             }
             crate::api::nts::NtsError::NtpProtocol {
                 message,
@@ -2801,6 +2885,16 @@ impl SseEncode for Option<String> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <String>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::nts::CertificateRejectionReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::nts::CertificateRejectionReason>::sse_encode(value, serializer);
         }
     }
 }

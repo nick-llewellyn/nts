@@ -119,6 +119,24 @@ ClockFaultStage _publicClockFaultStage(ffi.ClockFaultStage stage) =>
       ffi.ClockFaultStage.projection => ClockFaultStage.projection,
     };
 
+CertificateRejectionReason? _maybePublicCertReason(
+  ffi.CertificateRejectionReason? reason,
+) => reason == null ? null : _publicCertReason(reason);
+
+CertificateRejectionReason _publicCertReason(
+  ffi.CertificateRejectionReason reason,
+) => switch (reason) {
+  ffi.CertificateRejectionReason.expired => CertificateRejectionReason.expired,
+  ffi.CertificateRejectionReason.notYetValid =>
+    CertificateRejectionReason.notYetValid,
+  ffi.CertificateRejectionReason.unknownIssuer =>
+    CertificateRejectionReason.unknownIssuer,
+  ffi.CertificateRejectionReason.nameMismatch =>
+    CertificateRejectionReason.nameMismatch,
+  ffi.CertificateRejectionReason.revoked => CertificateRejectionReason.revoked,
+  ffi.CertificateRejectionReason.other => CertificateRejectionReason.other,
+};
+
 NtsError _publicError(ffi.NtsError err) => switch (err) {
   ffi.NtsError_InvalidSpec(:final field0) => NtsError.invalidSpec(
     message: field0,
@@ -127,10 +145,15 @@ NtsError _publicError(ffi.NtsError err) => switch (err) {
     message: message,
     trustBackend: _maybePublicTrustBackend(trustBackend),
   ),
-  ffi.NtsError_KeProtocol(:final message, :final trustBackend) =>
+  ffi.NtsError_KeProtocol(
+    :final message,
+    :final trustBackend,
+    :final certReason,
+  ) =>
     NtsError.keProtocol(
       message: message,
       trustBackend: _maybePublicTrustBackend(trustBackend),
+      certReason: _maybePublicCertReason(certReason),
     ),
   ffi.NtsError_NtpProtocol(
     :final message,

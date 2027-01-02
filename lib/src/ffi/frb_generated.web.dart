@@ -74,6 +74,10 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  CertificateRejectionReason
+  dco_decode_box_autoadd_certificate_rejection_reason(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
@@ -93,6 +97,11 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   VerificationTime dco_decode_box_autoadd_verification_time(dynamic raw);
+
+  @protected
+  CertificateRejectionReason dco_decode_certificate_rejection_reason(
+    dynamic raw,
+  );
 
   @protected
   ClockFaultStage dco_decode_clock_fault_stage(dynamic raw);
@@ -147,6 +156,10 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  CertificateRejectionReason?
+  dco_decode_opt_box_autoadd_certificate_rejection_reason(dynamic raw);
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
@@ -233,6 +246,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  CertificateRejectionReason
+  sse_decode_box_autoadd_certificate_rejection_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
@@ -258,6 +277,11 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   VerificationTime sse_decode_box_autoadd_verification_time(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CertificateRejectionReason sse_decode_certificate_rejection_reason(
     SseDeserializer deserializer,
   );
 
@@ -320,6 +344,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  CertificateRejectionReason?
+  sse_decode_opt_box_autoadd_certificate_rejection_reason(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
@@ -416,6 +446,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_certificate_rejection_reason(
+    CertificateRejectionReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
     SseSerializer serializer,
@@ -451,6 +487,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
   @protected
   void sse_encode_box_autoadd_verification_time(
     VerificationTime self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_certificate_rejection_reason(
+    CertificateRejectionReason self,
     SseSerializer serializer,
   );
 
@@ -534,6 +576,12 @@ abstract class NtsRustLibApiImplPlatform extends BaseApiImpl<NtsRustLibWire> {
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_certificate_rejection_reason(
+    CertificateRejectionReason? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_i_64(

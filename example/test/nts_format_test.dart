@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nts/nts.dart'
     show
+        CertificateRejectionReason,
         ClockBackend,
         ClockFaultStage,
         ClockSourceDescriptor,
@@ -2043,9 +2044,24 @@ void main() {
         )['severity'],
         'error',
       );
+      expect(jsonError(const NtsError.keProtocol(message: 'bad alpn')), {
+        'error_type': 'KeProtocol',
+        'message': 'KeProtocol: bad alpn',
+        'severity': 'error',
+      });
       expect(
-        jsonError(const NtsError.keProtocol(message: 'bad alpn'))['severity'],
-        'error',
+        jsonError(
+          const NtsError.keProtocol(
+            message: 'TLS: expired',
+            certReason: CertificateRejectionReason.expired,
+          ),
+        ),
+        {
+          'error_type': 'KeProtocol',
+          'message': 'KeProtocol: TLS: expired',
+          'severity': 'error',
+          'cert_reason': 'expired',
+        },
       );
       expect(jsonError(const NtsError.ntpProtocol(message: 'bad pkt')), {
         'error_type': 'NtpProtocol',
